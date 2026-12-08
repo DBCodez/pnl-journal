@@ -9,6 +9,27 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.3.0] - 2026-12-08
+
+### Friendly Summary
+- **Standalone 7-Day Shared Schwab Auto-Refresh (`Use PnL Enforcer Credentials`):** Launch PnL Journal anytime within Schwab's 7-day OAuth window — even while PnL Enforcer is closed — and silently refresh expired 30-minute tokens via Enforcer's `.lock` file (`RE-AUTH NEEDED` appears only when the 7-day login expires).
+- **Clean `~/.pnl_journal/` Home Folder & Dual-Path Enforcer Link:** Automatically organizes your database, backups, config, and logs inside `~/.pnl_journal/` on first launch (with rollback-safe legacy `~/` preservation) and auto-detects PnL Enforcer across both `~/.pnl_enforcer/` and legacy `~/`.
+- **Tradervue-Style Reports, Visual Charts & Cumulative P&L Curve:** Explore filter-reactive Cumulative P&L curves (`By Date` or `By Trade`) and rich SVG report charts across Time of Day, Day of Week, Ticker, Hold Duration, and Entry Price / Volume tiers in **Detailed Stats & Breakdowns**.
+- **Read-Only Webull 2FA `token.txt` Sync & Hardened Wire Transport:** Supports read-only Webull 2FA session tokens (`~/.pnl_enforcer/conf/token.txt` and `~/conf/token.txt`) with automatic status diagnostics, anti-shadowing token ranking, gzip response decoding, and 1-day sync window fixes.
+
+### Detailed Summary
+- **Shared PnL Enforcer Schwab 30-Min Auto-Refresh (`broker_sync.py`, `journal_server.py`):**
+  - Added dedicated schema- and structural-diff-validated shared `schwab_token.json` atomic writer coordinated via sibling `<token_path>.lock` (`1-byte msvcrt.locking` / `fcntl.flock`, `lstat`/`fstat` guard, monotonic `st_mtime_ns` advance) while keeping all other Enforcer files strictly read-only.
+  - Implemented Check-Lock-Recheck OAuth refresh (`1.5s` Enforcer-first wait, legacy live-Enforcer no-`.lock` guard, in-lock re-read, crash-safe `.tmp` recovery, mid-sync `401` retry, and `RE-AUTH NEEDED` reserved strictly for 7-day `invalid_grant` expiry).
+- **Dedicated `~/.pnl_journal/` Migration & Dual-Path Enforcer Link (`journal_db.py`, `broker_sync.py`, `journal_server.py`):**
+  - Added two-phase rollback-safe user data migration from legacy `~/` into `~/.pnl_journal/` (`pnl_journal.db`, `backups/`, config, standalone Schwab token, and logs) with seamless `v2.2.0` port-8765 takeover and `.prev` rollback compatibility (`SCHEMA_VERSION = 2`).
+  - Added dual-path PnL Enforcer discovery across `~/.pnl_enforcer/` and legacy `~/` with read-only path guards (`_assert_never_enforcer_path`) covering both locations.
+- **Tradervue-Style Reports, SVG Charts & Cumulative P&L Curve (`journal_db.py`, `journal_server.py`):**
+  - Added filter-reactive Cumulative Realized P&L equity curve (`By Date` and `By Trade` modes) and Tradervue-style SVG distribution charts across Detailed Stats & Breakdowns while keeping strict `default-src 'self'` CSP and zero external libraries.
+- **Hardened Webull 2FA `token.txt` Discovery & `HTTPSConnection` Transport (`broker_sync.py`):**
+  - Switched `WebullSyncAdapter._http_get_signed()` to stdlib `http.client.HTTPSConnection` for verbatim lowercase `x-access-token` / `signature` headers, bounded `gzip`/`deflate` decoding on 2xx and error payloads, and 1-day HTTP `417` date-window handling.
+  - Added strictly read-only Webull 2FA `conf/token.txt` discovery across `~/.pnl_enforcer/` and `~/` with anti-shadowing scan-all ranking, SDK 3.1.2 3-line status diagnostics (`PENDING`/`EXPIRED`/`INVALID`), `PENDING -> NORMAL` promotion retry, and standalone App-Key isolation.
+
 ## [2.2.0] - 2026-12-08
 
 ### Friendly Summary

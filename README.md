@@ -38,7 +38,7 @@ python journal_server.py --db demo.db
 4. Press `Ctrl+C` in the terminal (or run `python journal_server.py --db demo.db --stop`) and delete `demo.db*` when finished.
 
 ### Everyday Personal Use
-- **Windows (Silent Background Launcher):** Double-click **`Launch_Journal.bat`**. It automatically locates Python 3.9+ (even if not on `PATH`, or offers a transparent `[Y/N]` official Windows `winget` per-user Python 3.14 install on fresh PCs), starts a windowless background server on `http://127.0.0.1:8765/` backed by `~/pnl_journal.db`, and opens your browser.
+- **Windows (Silent Background Launcher):** Double-click **`Launch_Journal.bat`**. It automatically locates Python 3.9+ (even if not on `PATH`, or offers a transparent `[Y/N]` official Windows `winget` per-user Python 3.14 install on fresh PCs), starts a windowless background server on `http://127.0.0.1:8765/` backed by `~/.pnl_journal/pnl_journal.db`, and opens your browser.
   - **Smart Reload:** Re-running `Launch_Journal.bat` after updating local code automatically reloads an idle background worker onto the latest files without interrupting active imports, broker syncs, or AI review generations.
   - **Stopping the Server:** Click the 2-click **Quit Server** button in the topbar (which flushes unsaved session notes/rules first and lets your open tab wake up automatically on restart), or run `Launch_Journal.bat --stop` / `python journal_server.py --stop` from a terminal.
 - **macOS / Linux / Windows CLI:**
@@ -59,12 +59,12 @@ python journal_server.py --db demo.db
 - **Crisp Dark-Mode Session Review & Tradervue-Grade Analytics:**
   - **Calendar View:** Mon–Fri workweek toggle (with automatic weekend trade indicator), weekly P&L totals, and session-note badges.
   - **Session Drill-Down:** Intraday cumulative realized P&L SVG curve, per-ticker session table, expandable round-trip trade rows showing every underlying fill, plus auto-saving daily session notes, tags, and mood/discipline tracking.
-  - **Detailed Stats & Breakdowns:** Net vs. Gross P&L toggle, configurable scratch tolerance, Profit Factor, Win/Loss/Scratch rates, hold durations, chronological win/loss streaks, SQN, Kelly %, K-Ratio, one-tailed Student-t *Probability of Random Chance*, and visual breakdowns by **Time of Day** (session buckets or 15-min bars), **Day of Week**, **Ticker**, **Hold Duration**, and **Entry Price / Volume Tiers**.
+  - **Detailed Stats & Breakdowns:** Filter-reactive Cumulative Realized P&L curve (`By Date` or `By Trade`), Net vs. Gross P&L toggle, configurable scratch tolerance, Profit Factor, Win/Loss/Scratch rates, hold durations, chronological win/loss streaks, SQN, Kelly %, K-Ratio, one-tailed Student-t *Probability of Random Chance*, and Tradervue-style visual report charts across **Time of Day** (session buckets or 15-min bars), **Day of Week**, **Ticker**, **Hold Duration**, and **Entry Price / Volume Tiers**.
 - **Optional Read-Only Broker Sync (`Settings` Modal):**
   - Works 100% offline in CSV-only mode out of the box with zero token prompts.
   - Optional **PnL Enforcer Link (`Use PnL Enforcer Credentials`):** when local `~/.pnl_enforcer/enforcer_config.json` (or legacy `~/enforcer_config.json`) is detected, PnL Journal reads Enforcer's config and Webull `token.txt` strictly read-only, and silently refreshes expired 30-minute shared `schwab_token.json` sessions via Enforcer's sibling `.lock` file anytime within Schwab's 7-day OAuth window — with every other Enforcer file hard-blocked from writes.
   - Optional **Schwab Sync** tab: connect your own standalone Schwab Individual Developer App Key & Secret via 2-step loopback OAuth 2.0 (saved locally to `~/.pnl_journal/pnl_journal_schwab_token.json` with automatic 7-day access-token refresh).
-  - Optional **Webull Sync** tab: connect your Webull OpenAPI App Key & Secret with pure-stdlib HMAC-SHA256 account discovery (saved locally to `~/.pnl_journal/pnl_journal_config.json`).
+  - Optional **Webull Sync** tab: connect your Webull OpenAPI App Key & Secret with pure-stdlib HMAC-SHA256 account discovery (saved locally to `~/.pnl_journal/pnl_journal_config.json`), plus read-only Webull 2FA `conf/token.txt` support when linked to PnL Enforcer.
 - **Optional Hybrid AI Coaching Review (`Settings > AI Review`, Strictly OFF by Default):**
   - Disabled out of the box (`0` background calls; all AI buttons and drawers remain hidden across Session Review and Detailed Stats until explicitly enabled).
   - Define your personal **My Trading Rules** playbook, review per-session or filtered date-range execution, and save/edit coaching reviews locally inside SQLite rendered through a strict DOM-only Markdown viewer (zero `innerHTML` or clickable external links).
