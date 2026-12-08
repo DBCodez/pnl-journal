@@ -443,7 +443,7 @@ AI_PROMPT_SCHEMA_VERSION = 1
 MAX_AI_REVIEW_CHARS = 100_000
 ALLOWED_AI_SCOPE_TYPES = frozenset({"session", "range"})
 ALLOWED_AI_SOURCES = frozenset({"handoff", "api", "local"})
-ALLOWED_AI_PROVIDERS = frozenset({"manual", "gemini", "claude", "chatgpt", "local", "other", "anthropic", "openai", "ollama"})
+ALLOWED_AI_PROVIDERS = frozenset({"manual", "gemini", "claude", "chatgpt", "local", "other", "anthropic", "openai", "ollama", "lmstudio"})
 
 
 class JournalDBBusyError(RuntimeError):

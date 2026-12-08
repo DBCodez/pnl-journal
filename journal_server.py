@@ -253,6 +253,8 @@ try:
     )
     from journal_db import (
         AI_PROMPT_SCHEMA_VERSION,
+        ALLOWED_AI_PROVIDERS,
+        ALLOWED_AI_SOURCES,
         DEFAULT_DB_PATH,
         JournalDB,
         JournalDBBusyError,
@@ -276,12 +278,44 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.2.0-beta.1"
+APP_VERSION = "2.2.0-beta.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
+DEFAULT_LMSTUDIO_LOOPBACK_URL = "http://127.0.0.1:1234"
 MAX_TRADING_RULES_CHARS = 8_000
-ALLOWED_AI_CONFIG_PROVIDERS = frozenset({"handoff", "gemini", "anthropic", "openai", "ollama"})
+ALLOWED_AI_CONFIG_PROVIDERS = frozenset({"handoff", "ollama", "lmstudio", "gemini", "anthropic", "openai"})
+AI_LOCAL_PROVIDERS = frozenset({"ollama", "lmstudio"})
+AI_CLOUD_PROVIDERS = frozenset({"gemini", "anthropic", "openai"})
+AI_CLOUD_PROVIDER_HOSTS: Dict[str, str] = {
+    "gemini": "generativelanguage.googleapis.com",
+    "anthropic": "api.anthropic.com",
+    "openai": "api.openai.com",
+}
+_ALLOWED_AI_CLOUD_HOSTS = frozenset(AI_CLOUD_PROVIDER_HOSTS.values())
+AI_CLOUD_TIMEOUT_SEC = 180.0
+AI_LOCAL_TIMEOUT_SEC = 300.0
+AI_LOCAL_MODELS_TIMEOUT_SEC = 5.0
+MAX_AI_HTTP_RESPONSE_BYTES = 1_048_576
+MAX_AI_MODELS_RESPONSE_BYTES = 262_144
+ANTHROPIC_API_VERSION = "2023-06-01"
+ANTHROPIC_MAX_TOKENS = 4096
+_AI_API_KEY_RE = re.compile(r"^[\x21-\x7e]{16,512}$")
+_AI_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+_AI_ANTHROPIC_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+_AI_OPENAI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
+_AI_LOCAL_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}$")
+_AI_LOOPBACK_URL_RE = re.compile(r"^http://(127\.0\.0\.1|localhost):(\d{1,5})(/v1)?/?$", re.IGNORECASE)
+_AI_PROMPT_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+_AI_THINK_BLOCK_RE = re.compile(r"^\s*<think>[\s\S]*?</think>\s*", re.IGNORECASE)
+_AI_PROVIDER_DISPLAY_LABELS: Dict[str, str] = {
+    "handoff": "Thread Handoff (Zero Network)",
+    "ollama": "Ollama (Local)",
+    "lmstudio": "LM Studio / OpenAI-Compatible (Local)",
+    "gemini": "Gemini (Cloud BYOK)",
+    "anthropic": "Claude (Cloud BYOK)",
+    "openai": "OpenAI (Cloud BYOK)",
+}
 DEFAULT_LOG_PATH = os.path.join(os.path.expanduser("~"), "pnl_journal.log")
 MAX_LOG_BYTES = 262_144
 KEEP_LOG_TAIL_BYTES = 131_072
@@ -453,6 +487,7 @@ class SingleFlightJobManager:
         self._closing = False
         self._updating = False
         self._update_takeover_ready = False
+        self._ai_gen_active = False
         self._on_error_log = on_error_log
         self._state: Dict[str, Any] = {
             "job_id": 0,
@@ -469,6 +504,7 @@ class SingleFlightJobManager:
         with self._lock:
             snap = dict(self._state)
             snap["updating"] = self._updating
+            snap["ai_generation_running"] = self._ai_gen_active
             return snap
 
     def is_closing(self) -> bool:
@@ -479,18 +515,45 @@ class SingleFlightJobManager:
         with self._lock:
             return self._updating
 
-    def begin_update(self) -> Tuple[bool, Dict[str, Any]]:
-        """Atomically latches exclusive OTA update mode so no new CSV import or broker sync
-        can start mid-update and block port-8765 takeover with a `409 job_running` response."""
+    def is_ai_generation_running(self) -> bool:
         with self._lock:
-            if self._closing or self._updating or self._state["running"]:
+            return self._ai_gen_active
+
+    def begin_ai_generation(self) -> Tuple[bool, str, Dict[str, Any]]:
+        """Atomically latches exclusive AI inference mode under the same lock as shutdown/update/jobs,
+        preventing double-click duplicate paid calls and blocking shutdown/update mid-flight."""
+        with self._lock:
+            snap = dict(self._state)
+            snap["updating"] = self._updating
+            snap["ai_generation_running"] = self._ai_gen_active
+            if self._closing or self._updating:
+                return False, "server_closing_or_updating", snap
+            if self._state["running"]:
+                return False, "job_running", snap
+            if self._ai_gen_active:
+                return False, "ai_generation_in_flight", snap
+            self._ai_gen_active = True
+            snap["ai_generation_running"] = True
+            return True, "ok", snap
+
+    def finish_ai_generation(self) -> None:
+        with self._lock:
+            self._ai_gen_active = False
+
+    def begin_update(self) -> Tuple[bool, Dict[str, Any]]:
+        """Atomically latches exclusive OTA update mode so no new CSV import, broker sync, or AI
+        generation can collide with port-8765 takeover."""
+        with self._lock:
+            if self._closing or self._updating or self._state["running"] or self._ai_gen_active:
                 snap = dict(self._state)
                 snap["updating"] = self._updating
+                snap["ai_generation_running"] = self._ai_gen_active
                 return False, snap
             self._updating = True
             self._update_takeover_ready = False
             snap = dict(self._state)
             snap["updating"] = True
+            snap["ai_generation_running"] = False
             return True, snap
 
     def mark_update_takeover_ready(self) -> None:
@@ -504,16 +567,18 @@ class SingleFlightJobManager:
             self._update_takeover_ready = False
 
     def begin_shutdown(self) -> Tuple[bool, Dict[str, Any]]:
-        """Atomically latches shutdown mode if no background job is active (or if an in-app
-        update has finished swapping files and explicitly marked `_update_takeover_ready`)."""
+        """Atomically latches shutdown mode if no background job or AI review generation is active
+        (or if an in-app update has finished swapping files and marked `_update_takeover_ready`)."""
         with self._lock:
-            if self._state["running"] or (self._updating and not self._update_takeover_ready):
+            if self._state["running"] or self._ai_gen_active or (self._updating and not self._update_takeover_ready):
                 snap = dict(self._state)
                 snap["updating"] = self._updating
+                snap["ai_generation_running"] = self._ai_gen_active
                 return False, snap
             self._closing = True
             snap = dict(self._state)
             snap["updating"] = self._updating
+            snap["ai_generation_running"] = False
             return True, snap
 
     def start_job(self, kind: str, fn: Callable[[], Dict[str, Any]]) -> Tuple[bool, Dict[str, Any]]:
@@ -521,6 +586,7 @@ class SingleFlightJobManager:
             if self._closing or self._updating or self._state["running"]:
                 snap = dict(self._state)
                 snap["updating"] = self._updating
+                snap["ai_generation_running"] = self._ai_gen_active
                 return False, snap
             job_id = int(self._state["job_id"]) + 1
             self._state = {
@@ -534,6 +600,8 @@ class SingleFlightJobManager:
                 "error": None,
             }
             snap = dict(self._state)
+            snap["updating"] = self._updating
+            snap["ai_generation_running"] = self._ai_gen_active
 
         def _worker() -> None:
             try:
@@ -1057,6 +1125,8 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/settings/webull/save",
         "/api/settings/webull/disconnect",
         "/api/ai-review/prompt",
+        "/api/ai-review/generate",
+        "/api/ai-review/local-models",
         "/api/ai-reviews",
         "/api/ai-reviews/save",
         "/api/ai-reviews/delete",
@@ -2563,6 +2633,970 @@ def build_sanitized_ai_prompt(
     }
 
 
+# ==============================================================================
+# Pass 2 Hybrid AI Inference Engine (Loopback Ollama/LM Studio + Allowlisted BYOK)
+# ==============================================================================
+
+class _AIProviderError(RuntimeError):
+    """Closed, privacy-safe AI inference error carrying zero API keys or raw upstream bodies."""
+
+    def __init__(self, code: str, http_status: int, user_message: str, upstream_status: int = 0) -> None:
+        super().__init__(user_message)
+        self.code = str(code)
+        self.http_status = int(http_status)
+        self.user_message = str(user_message)
+        self.upstream_status = int(upstream_status or 0)
+
+
+def _is_loopback_ip(ip_str: str) -> bool:
+    raw = str(ip_str or "").strip()
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback)
+
+
+def _default_local_base_url(provider: str) -> str:
+    return DEFAULT_LMSTUDIO_LOOPBACK_URL if provider == "lmstudio" else DEFAULT_OLLAMA_LOOPBACK_URL
+
+
+def _validate_local_loopback_url(raw_url: Any, provider: str) -> Tuple[str, str, int]:
+    """Strictly validates and canonicalizes a local Ollama / LM Studio loopback URL using a single
+    `fullmatch` regex (`127.0.0.1` or `localhost` + explicit port 1..65535; `/v1` suffix permitted
+    and stripped for `lmstudio` only). Always canonicalizes `localhost` -> `127.0.0.1` to eliminate
+    Windows `::1`-first refused-connect delays and DNS lookups."""
+    if provider not in AI_LOCAL_PROVIDERS:
+        raise ValueError(f"Unsupported local AI provider: {provider!r}")
+    if raw_url is None:
+        raw_s = ""
+    elif not isinstance(raw_url, str):
+        raise ValueError(f"Invalid base_url for '{provider}'.")
+    else:
+        raw_s = raw_url.strip()
+
+    if not raw_s:
+        def_url = _default_local_base_url(provider)
+        def_port = 1234 if provider == "lmstudio" else 11434
+        return def_url, "127.0.0.1", def_port
+
+    if not raw_s.isascii():
+        raise ValueError("Local base URL must contain ASCII characters only.")
+    m = _AI_LOOPBACK_URL_RE.fullmatch(raw_s)
+    if not m:
+        raise ValueError(
+            "Local base URL must use http://127.0.0.1:<port> or http://localhost:<port> "
+            "with an explicit port (and no credentials, query, or extra path)."
+        )
+    v1_suffix = m.group(3)
+    if v1_suffix and provider != "lmstudio":
+        raise ValueError("Ollama base URL must not include a /v1 path suffix.")
+    port = int(m.group(2))
+    if port < 1 or port > 65535:
+        raise ValueError("Local base URL port must be between 1 and 65535.")
+    return f"http://127.0.0.1:{port}", "127.0.0.1", port
+
+
+def _normalize_and_validate_ai_model(provider: str, raw_model: Any, *, required: bool = False) -> str:
+    if raw_model is None:
+        s = ""
+    elif not isinstance(raw_model, str):
+        raise ValueError(f"Invalid model string for '{provider}'.")
+    else:
+        s = raw_model.strip()
+
+    if not s:
+        if required:
+            raise ValueError(f"Model name is required for '{provider}'.")
+        return ""
+
+    if not s.isascii() or _strip_control_and_bidi(s) != s or ".." in s:
+        raise ValueError(f"Invalid model identifier for '{provider}'.")
+
+    if provider == "gemini":
+        if s.startswith("models/"):
+            s = s[len("models/"):]
+        if not s or not _AI_GEMINI_MODEL_RE.fullmatch(s):
+            raise ValueError("Invalid Gemini model identifier.")
+        return s
+    if provider == "anthropic":
+        if not _AI_ANTHROPIC_MODEL_RE.fullmatch(s):
+            raise ValueError("Invalid Anthropic model identifier.")
+        return s
+    if provider == "openai":
+        if not _AI_OPENAI_MODEL_RE.fullmatch(s):
+            raise ValueError("Invalid OpenAI model identifier.")
+        return s
+    if provider in AI_LOCAL_PROVIDERS:
+        if not _AI_LOCAL_MODEL_RE.fullmatch(s):
+            raise ValueError(f"Invalid local model identifier for '{provider}'.")
+        return s
+    raise ValueError(f"Unsupported AI provider: {provider!r}")
+
+
+def _validate_ai_api_key_for_save(raw_key: Any, provider: str) -> str:
+    """Validates a BYOK cloud API key on `POST /api/settings/ai-review`:
+    - Rejects any control characters (including CR/LF/TAB) BEFORE trimming outer spaces.
+    - Trims leading/trailing ASCII spaces so an accidental copied space does not fail save.
+    - Returns `""` for blank input (treated as a strict no-op by the settings mutator).
+    - Enforces `^[\\x21-\\x7e]{16,512}$` (rejects internal spaces or non-ASCII)."""
+    if not isinstance(raw_key, str):
+        raise ValueError(f"Invalid api_key for '{provider}'.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_key):
+        raise ValueError(f"API key for '{provider}' must not contain control characters or newlines.")
+    trimmed = raw_key.strip(" ")
+    if not trimmed:
+        return ""
+    if not _AI_API_KEY_RE.fullmatch(trimmed):
+        raise ValueError(
+            f"API key for '{provider}' must be 16–512 printable ASCII characters with no internal spaces."
+        )
+    return trimmed
+
+
+def _validate_ai_api_key_strict(raw_key: Any, provider: str) -> str:
+    """Strict read-for-inference validation (no trimming): rejects missing keys or any
+    hand-edited whitespace/control characters BEFORE building HTTP headers."""
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    if not isinstance(raw_key, str) or not raw_key or not _AI_API_KEY_RE.fullmatch(raw_key):
+        raise _AIProviderError(
+            "ai_provider_not_configured",
+            400,
+            f"Saved API key for {lbl} is missing or invalid — re-enter it in Settings > AI Review.",
+        )
+    return raw_key
+
+
+def _safe_int_opt(val: Any) -> Optional[int]:
+    if type(val) is int and val >= 0:
+        return val
+    return None
+
+
+def _sanitize_ai_review_meta(raw_meta: Any) -> Dict[str, Any]:
+    """Whitelists closed telemetry fields (`int` counters + `bool` flags only) so saved
+    `ai_reviews.meta_json` never stores untrusted strings or exceeds SQLite's 16 KB cap."""
+    if not isinstance(raw_meta, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for ik in ("elapsed_ms", "input_tokens", "output_tokens", "total_tokens", "num_ctx"):
+        iv = _safe_int_opt(raw_meta.get(ik))
+        if iv is not None:
+            out[ik] = iv
+    for bk in ("truncated", "context_warning"):
+        if type(raw_meta.get(bk)) is bool and raw_meta[bk]:
+            out[bk] = True
+    return out
+
+
+def _compute_ollama_num_ctx(approx_tokens: int) -> int:
+    """Sizes Ollama `options.num_ctx` from prompt estimate + output reserve, rounded to a
+    2048-token step and clamped to [8192, 32768] so long range prompts are not silently truncated."""
+    raw = max(0, int(approx_tokens)) + 4096
+    rounded = ((raw + 2047) // 2048) * 2048
+    return max(8192, min(32768, rounded))
+
+
+def _strip_local_think_prefix(text: str) -> str:
+    s = str(text or "")
+    while True:
+        nxt = _AI_THINK_BLOCK_RE.sub("", s, count=1)
+        if nxt == s:
+            break
+        s = nxt
+    return s.strip()
+
+
+def _read_http_response_bounded(
+    conn: http.client.HTTPConnection,
+    resp: http.client.HTTPResponse,
+    *,
+    deadline: float,
+    max_bytes: int,
+    provider_label: str,
+) -> bytes:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise _AIProviderError(
+                "ai_timeout",
+                504,
+                f"Request to {provider_label} timed out before completing.",
+            )
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(max(0.2, rem))
+            except OSError:
+                pass
+        piece = resp.read(32_768)
+        if not piece:
+            break
+        total += len(piece)
+        if total > max_bytes:
+            raise _AIProviderError(
+                "ai_parse_error",
+                502,
+                f"Response from {provider_label} exceeded the safety size limit.",
+            )
+        chunks.append(piece)
+    return b"".join(chunks)
+
+
+def default_ai_cloud_https_post(
+    host: str,
+    path: str,
+    headers: Dict[str, str],
+    payload_bytes: bytes,
+    timeout_sec: float = AI_CLOUD_TIMEOUT_SEC,
+) -> Tuple[int, bytes]:
+    """Direct stdlib `http.client.HTTPSConnection` POST strictly against server-allowlisted cloud AI
+    hosts: zero redirects, zero proxy env vars, post-connect global-IP verification BEFORE sending
+    any header or prompt byte, wall-clock deadline, hard 1 MB response cap, and zero raw exception leaks."""
+    host_norm = str(host or "").strip().lower()
+    if host_norm not in _ALLOWED_AI_CLOUD_HOSTS:
+        raise _AIProviderError("ai_ssrf_blocked", 502, "Blocked non-allowlisted cloud AI destination.")
+    if not isinstance(path, str) or not path.startswith("/") or any(c.isspace() or ord(c) < 0x20 for c in path):
+        raise _AIProviderError("ai_bad_request", 400, "Invalid cloud AI request path.")
+
+    safe_headers: Dict[str, str] = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": str(len(payload_bytes)),
+        "Accept": "application/json",
+        "User-Agent": f"PnL-Journal/{APP_VERSION}",
+        "Connection": "close",
+    }
+    for hk, hv in (headers or {}).items():
+        hk_s = str(hk or "")
+        hv_s = str(hv or "")
+        if (
+            not hk_s
+            or not hk_s.isascii()
+            or not hv_s.isascii()
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in hk_s)
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in hv_s)
+        ):
+            raise _AIProviderError("ai_bad_request", 400, "Invalid AI request header configuration.")
+        safe_headers[hk_s] = hv_s
+
+    total_timeout = max(1.0, float(timeout_sec))
+    deadline = time.monotonic() + total_timeout
+    conn = http.client.HTTPSConnection(
+        host_norm,
+        port=443,
+        timeout=min(15.0, total_timeout),
+        context=ssl.create_default_context(),
+    )
+    try:
+        conn.connect()
+        sock = conn.sock
+        if sock is None:
+            raise _AIProviderError("ai_network_error", 502, "Could not establish TLS connection to AI provider.")
+        peer = sock.getpeername()
+        peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        if not _is_public_global_ip(peer_ip):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise _AIProviderError("ai_ssrf_blocked", 502, "Blocked non-public network destination for cloud AI.")
+
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise _AIProviderError("ai_timeout", 504, "Cloud AI request timed out during connection.")
+        sock.settimeout(max(0.5, rem))
+        conn.request("POST", path, body=payload_bytes, headers=safe_headers)
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if 300 <= status < 400:
+            raise _AIProviderError(
+                "ai_redirect_blocked",
+                502,
+                "Blocked unexpected HTTP redirect from cloud AI provider.",
+                upstream_status=status,
+            )
+        body = _read_http_response_bounded(
+            conn,
+            resp,
+            deadline=deadline,
+            max_bytes=MAX_AI_HTTP_RESPONSE_BYTES,
+            provider_label="cloud AI provider",
+        )
+        return status, body
+    except _AIProviderError:
+        raise
+    except (socket.timeout, TimeoutError):
+        raise _AIProviderError(
+            "ai_timeout",
+            504,
+            f"Cloud AI request timed out after {int(round(total_timeout))}s — check your connection or try a faster model.",
+        )
+    except ssl.SSLError:
+        raise _AIProviderError(
+            "ai_network_error",
+            502,
+            "TLS certificate verification failed when contacting cloud AI provider.",
+        )
+    except (OSError, http.client.HTTPException):
+        raise _AIProviderError(
+            "ai_network_error",
+            502,
+            "Could not reach cloud AI provider over HTTPS — check your internet connection.",
+        )
+    except Exception:
+        raise _AIProviderError(
+            "ai_transport_error",
+            502,
+            "Cloud AI request failed before receiving a valid response.",
+        )
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def default_ai_local_http_request(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    payload_bytes: Optional[bytes],
+    timeout_sec: float,
+    max_bytes: int,
+    forbidden_port: int = 0,
+) -> Tuple[int, bytes]:
+    """Direct stdlib `http.client.HTTPConnection` strictly to literal `127.0.0.1:<port>` with
+    self-port loop guard, zero proxies, zero redirects, post-connect loopback verification,
+    wall-clock deadline, and hard byte cap."""
+    host_norm = str(host or "").strip()
+    port_i = int(port)
+    method_u = str(method or "GET").upper()
+    if host_norm != "127.0.0.1" or port_i < 1 or port_i > 65535 or method_u not in ("GET", "POST"):
+        raise _AIProviderError("ai_ssrf_blocked", 400, "Local AI requests are strictly restricted to 127.0.0.1.")
+    if forbidden_port and port_i == int(forbidden_port):
+        raise _AIProviderError(
+            "ai_ssrf_blocked",
+            400,
+            "Local AI base URL cannot point to PnL Journal's own server port.",
+        )
+    if not isinstance(path, str) or not path.startswith("/") or any(c.isspace() or ord(c) < 0x20 for c in path):
+        raise _AIProviderError("ai_bad_request", 400, "Invalid local AI request path.")
+
+    total_timeout = max(1.0, float(timeout_sec))
+    deadline = time.monotonic() + total_timeout
+    conn = http.client.HTTPConnection(
+        host_norm,
+        port=port_i,
+        timeout=min(5.0, total_timeout),
+    )
+    try:
+        conn.connect()
+        sock = conn.sock
+        if sock is None:
+            raise _AIProviderError(
+                "ai_local_offline",
+                502,
+                f"Could not connect to local AI server at http://127.0.0.1:{port_i} — make sure it is running locally.",
+            )
+        peer = sock.getpeername()
+        peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        if not _is_loopback_ip(peer_ip):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise _AIProviderError("ai_ssrf_blocked", 502, "Blocked non-loopback peer IP on local AI request.")
+
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise _AIProviderError("ai_timeout", 504, "Local AI request timed out during connection.")
+        sock.settimeout(max(0.5, rem))
+
+        hdrs: Dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": f"PnL-Journal/{APP_VERSION}",
+            "Connection": "close",
+        }
+        if method_u == "POST":
+            body_b = payload_bytes or b"{}"
+            hdrs["Content-Type"] = "application/json; charset=utf-8"
+            hdrs["Content-Length"] = str(len(body_b))
+            conn.request("POST", path, body=body_b, headers=hdrs)
+        else:
+            conn.request("GET", path, headers=hdrs)
+
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if 300 <= status < 400:
+            raise _AIProviderError(
+                "ai_redirect_blocked",
+                502,
+                "Blocked unexpected HTTP redirect from local AI server.",
+                upstream_status=status,
+            )
+        body = _read_http_response_bounded(
+            conn,
+            resp,
+            deadline=deadline,
+            max_bytes=max(1024, int(max_bytes)),
+            provider_label="local AI server",
+        )
+        return status, body
+    except _AIProviderError:
+        raise
+    except (socket.timeout, TimeoutError):
+        raise _AIProviderError(
+            "ai_timeout",
+            504,
+            f"Local AI request timed out after {int(round(total_timeout))}s — model may still be loading or context is large.",
+        )
+    except (ConnectionRefusedError, OSError):
+        raise _AIProviderError(
+            "ai_local_offline",
+            502,
+            f"Could not connect to local AI server at http://127.0.0.1:{port_i} — make sure Ollama or LM Studio is running.",
+        )
+    except http.client.HTTPException:
+        raise _AIProviderError(
+            "ai_transport_error",
+            502,
+            f"Local AI server at http://127.0.0.1:{port_i} returned an invalid HTTP response.",
+        )
+    except Exception:
+        raise _AIProviderError(
+            "ai_transport_error",
+            502,
+            "Local AI request failed before receiving a valid response.",
+        )
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _classify_ai_upstream_error(provider: str, status: int, body_bytes: bytes, model: str) -> _AIProviderError:
+    """Maps upstream provider HTTP error codes + closed machine fields into clean, privacy-safe
+    user guidance without ever echoing raw upstream error bodies or secrets."""
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    err_obj: Dict[str, Any] = {}
+    err_type = ""
+    err_code = ""
+    err_status = ""
+    err_msg_low = ""
+    err_reasons: set[str] = set()
+
+    try:
+        parsed = json.loads((body_bytes or b"")[:65_536].decode("utf-8", errors="replace"))
+        if isinstance(parsed, dict):
+            raw_e = parsed.get("error")
+            if isinstance(raw_e, dict):
+                err_obj = raw_e
+                err_type = str(raw_e.get("type") or "").strip().lower()
+                err_code = str(raw_e.get("code") or "").strip().lower()
+                err_status = str(raw_e.get("status") or "").strip().upper()
+                err_msg_low = str(raw_e.get("message") or "").strip().lower()
+                details = raw_e.get("details")
+                if isinstance(details, list):
+                    for d_item in details:
+                        if isinstance(d_item, dict) and d_item.get("reason"):
+                            err_reasons.add(str(d_item["reason"]).strip().upper())
+            elif isinstance(raw_e, str):
+                err_msg_low = raw_e.strip().lower()
+    except Exception:
+        pass
+
+    safe_mod = _strip_control_and_bidi(model or "").strip()[:80]
+
+    if provider == "gemini":
+        if status in (401, 403) or (status == 400 and ("API_KEY_INVALID" in err_reasons or "api key not valid" in err_msg_low)):
+            return _AIProviderError(
+                "ai_auth_failed",
+                502,
+                "Gemini rejected your API key — check or re-enter your Gemini key in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 404 or err_status == "NOT_FOUND":
+            return _AIProviderError(
+                "ai_model_not_found",
+                502,
+                f"Gemini model '{safe_mod}' was not found — verify the model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 429 or err_status == "RESOURCE_EXHAUSTED":
+            return _AIProviderError(
+                "ai_rate_limited",
+                502,
+                "Gemini rate limit or quota reached — check your API billing/quota or wait a moment and try again.",
+                upstream_status=status,
+            )
+        if status == 503 or err_status == "UNAVAILABLE":
+            return _AIProviderError(
+                "ai_provider_overloaded",
+                502,
+                "Gemini is temporarily overloaded — please try again in a moment.",
+                upstream_status=status,
+            )
+        if status in (400, 422):
+            return _AIProviderError(
+                "ai_bad_request",
+                502,
+                "Gemini rejected the request — verify the selected model name in Settings > AI Review.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_provider_unavailable",
+            502,
+            f"Gemini is temporarily unavailable (HTTP {status}) — please try again in a moment.",
+            upstream_status=status,
+        )
+
+    if provider == "anthropic":
+        if status in (401, 403) or err_type in ("authentication_error", "permission_error"):
+            return _AIProviderError(
+                "ai_auth_failed",
+                502,
+                "Anthropic rejected your API key — check or re-enter your Claude API key in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 400 and err_type == "invalid_request_error" and (
+            "credit" in err_msg_low or "billing" in err_msg_low or "balance" in err_msg_low
+        ):
+            return _AIProviderError(
+                "ai_quota_billing",
+                502,
+                "Anthropic reported insufficient API credit balance — check your Anthropic billing settings.",
+                upstream_status=status,
+            )
+        if status == 404 or err_type == "not_found_error":
+            return _AIProviderError(
+                "ai_model_not_found",
+                502,
+                f"Anthropic model '{safe_mod}' was not found — verify the model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 429 or err_type == "rate_limit_error":
+            return _AIProviderError(
+                "ai_rate_limited",
+                502,
+                "Anthropic rate limit reached — wait a moment and try again.",
+                upstream_status=status,
+            )
+        if status == 529 or err_type == "overloaded_error":
+            return _AIProviderError(
+                "ai_provider_overloaded",
+                502,
+                "Anthropic is temporarily overloaded — please try again in a moment.",
+                upstream_status=status,
+            )
+        if status in (400, 422):
+            return _AIProviderError(
+                "ai_bad_request",
+                502,
+                "Anthropic rejected the request — verify the selected Claude model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_provider_unavailable",
+            502,
+            f"Anthropic is temporarily unavailable (HTTP {status}) — please try again in a moment.",
+            upstream_status=status,
+        )
+
+    if provider == "openai":
+        if status in (401, 403) or err_code in ("invalid_api_key", "account_deactivated"):
+            return _AIProviderError(
+                "ai_auth_failed",
+                502,
+                "OpenAI rejected your API key — check or re-enter your OpenAI key in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 429:
+            if err_code == "insufficient_quota" or err_type == "insufficient_quota":
+                return _AIProviderError(
+                    "ai_quota_billing",
+                    502,
+                    "OpenAI reported insufficient API quota/billing — check your OpenAI billing settings.",
+                    upstream_status=status,
+                )
+            return _AIProviderError(
+                "ai_rate_limited",
+                502,
+                "OpenAI rate limit reached — wait a moment and try again.",
+                upstream_status=status,
+            )
+        if status == 404 or err_code == "model_not_found":
+            return _AIProviderError(
+                "ai_model_not_found",
+                502,
+                f"OpenAI model '{safe_mod}' was not found or is not available on your account — verify the model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 503:
+            return _AIProviderError(
+                "ai_provider_overloaded",
+                502,
+                "OpenAI is temporarily overloaded — please try again in a moment.",
+                upstream_status=status,
+            )
+        if status in (400, 422):
+            return _AIProviderError(
+                "ai_bad_request",
+                502,
+                "OpenAI rejected the request — verify the selected model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_provider_unavailable",
+            502,
+            f"OpenAI is temporarily unavailable (HTTP {status}) — please try again in a moment.",
+            upstream_status=status,
+        )
+
+    if provider == "ollama":
+        if status == 404:
+            if "not found" in err_msg_low and safe_mod:
+                return _AIProviderError(
+                    "ai_model_not_found",
+                    502,
+                    f"Ollama model '{safe_mod}' is not installed locally — run `ollama pull {safe_mod}` or pick an installed model in Settings > AI Review.",
+                    upstream_status=status,
+                )
+            return _AIProviderError(
+                "ai_model_not_found",
+                502,
+                f"Ollama returned HTTP 404 for '{safe_mod}' — verify Ollama is running on this port (if using LM Studio, select Local — LM Studio instead).",
+                upstream_status=status,
+            )
+        if status in (400, 422):
+            return _AIProviderError(
+                "ai_bad_request",
+                502,
+                "Ollama rejected the request — check the selected model name in Settings > AI Review.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_provider_unavailable",
+            502,
+            f"Local Ollama returned HTTP {status} — check that the model loaded cleanly.",
+            upstream_status=status,
+        )
+
+    # LM Studio / OpenAI-compatible local
+    if status == 404:
+        return _AIProviderError(
+            "ai_model_not_found",
+            502,
+            f"LM Studio returned HTTP 404 for '{safe_mod}' — ensure the local server is started and the model is loaded.",
+            upstream_status=status,
+        )
+    if status in (400, 422):
+        return _AIProviderError(
+            "ai_bad_request",
+            502,
+            "Local LM Studio rejected the request — verify a model is loaded and its context window fits this prompt.",
+            upstream_status=status,
+        )
+    return _AIProviderError(
+        "ai_provider_unavailable",
+        502,
+        f"{lbl} returned HTTP {status} — check your local model server.",
+        upstream_status=status,
+    )
+
+
+def _extract_ai_provider_reply(
+    provider: str,
+    body_bytes: bytes,
+    configured_model: str,
+    approx_tokens: int,
+    ollama_num_ctx: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Parses a 200 OK provider JSON body into `{"review_md", "model", "meta"}` with strict
+    schema guards, reasoning-part filtering, truncation/refusal detection, and integer-only meta."""
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    try:
+        data = json.loads((body_bytes or b"").decode("utf-8"))
+    except Exception:
+        raise _AIProviderError("ai_parse_error", 502, f"Received malformed JSON from {lbl}.")
+    if not isinstance(data, dict):
+        raise _AIProviderError("ai_parse_error", 502, f"Received unexpected JSON payload from {lbl}.")
+
+    text_out = ""
+    resolved_model = configured_model
+    meta: Dict[str, Any] = {}
+    truncated = False
+
+    if provider == "gemini":
+        pf = data.get("promptFeedback") if isinstance(data.get("promptFeedback"), dict) else {}
+        block_reason = str(pf.get("blockReason") or "").strip().upper()
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            if block_reason:
+                raise _AIProviderError(
+                    "ai_refused",
+                    502,
+                    "Gemini blocked or refused this request under safety filters — try adjusting notes or switching models.",
+                )
+            raise _AIProviderError(
+                "ai_empty_response",
+                502,
+                "Gemini returned an empty response — please try again or switch models.",
+            )
+        cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+        fin_reason = str(cand0.get("finishReason") or "").strip().upper()
+        content = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+        parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+        pieces: List[str] = []
+        for p in parts:
+            if isinstance(p, dict) and isinstance(p.get("text"), str) and p.get("thought") is not True:
+                pieces.append(p["text"])
+        text_out = "".join(pieces)
+        if fin_reason == "MAX_TOKENS":
+            truncated = True
+        if not text_out.strip():
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "Gemini hit its output/thinking token ceiling before writing the review — try again or use a faster model.",
+                )
+            if fin_reason in ("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII") or block_reason:
+                raise _AIProviderError(
+                    "ai_refused",
+                    502,
+                    "Gemini refused or safety-filtered this response — try adjusting notes or switching models.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "Gemini returned an empty response.")
+        um = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        in_tok = _safe_int_opt(um.get("promptTokenCount"))
+        out_tok = _safe_int_opt(um.get("candidatesTokenCount"))
+        tot_tok = _safe_int_opt(um.get("totalTokenCount"))
+        if in_tok is not None:
+            meta["input_tokens"] = in_tok
+        if out_tok is not None:
+            meta["output_tokens"] = out_tok
+        if tot_tok is not None:
+            meta["total_tokens"] = tot_tok
+        if isinstance(data.get("modelVersion"), str) and data["modelVersion"].strip():
+            resolved_model = data["modelVersion"].strip()
+
+    elif provider == "anthropic":
+        stop_reason = str(data.get("stop_reason") or "").strip().lower()
+        blocks = data.get("content") if isinstance(data.get("content"), list) else []
+        pieces = []
+        for blk in blocks:
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                pieces.append(blk["text"])
+        text_out = "".join(pieces)
+        if stop_reason == "max_tokens":
+            truncated = True
+        if not text_out.strip():
+            if stop_reason == "refusal":
+                raise _AIProviderError(
+                    "ai_refused",
+                    502,
+                    "Claude declined to generate a response for this request.",
+                )
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "Claude reached max_tokens before producing output — try again or shorten the date range.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "Claude returned an empty response.")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        in_tok = _safe_int_opt(usage.get("input_tokens"))
+        out_tok = _safe_int_opt(usage.get("output_tokens"))
+        if in_tok is not None:
+            meta["input_tokens"] = in_tok
+        if out_tok is not None:
+            meta["output_tokens"] = out_tok
+        if in_tok is not None and out_tok is not None:
+            meta["total_tokens"] = in_tok + out_tok
+        if isinstance(data.get("model"), str) and data["model"].strip():
+            resolved_model = data["model"].strip()
+
+    elif provider == "openai":
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise _AIProviderError("ai_empty_response", 502, "OpenAI returned an empty response.")
+        ch0 = choices[0]
+        msg = ch0.get("message") if isinstance(ch0.get("message"), dict) else {}
+        fin_reason = str(ch0.get("finish_reason") or "").strip().lower()
+        raw_content = msg.get("content")
+        text_out = raw_content if isinstance(raw_content, str) else ""
+        refusal_s = msg.get("refusal") if isinstance(msg.get("refusal"), str) else ""
+        if fin_reason == "length":
+            truncated = True
+        if not text_out.strip():
+            if refusal_s.strip() or fin_reason == "content_filter":
+                raise _AIProviderError(
+                    "ai_refused",
+                    502,
+                    "OpenAI refused or content-filtered this response.",
+                )
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "OpenAI reached its output/reasoning limit before producing text — try again or use a different model.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "OpenAI returned an empty response.")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        in_tok = _safe_int_opt(usage.get("prompt_tokens"))
+        out_tok = _safe_int_opt(usage.get("completion_tokens"))
+        tot_tok = _safe_int_opt(usage.get("total_tokens"))
+        if in_tok is not None:
+            meta["input_tokens"] = in_tok
+        if out_tok is not None:
+            meta["output_tokens"] = out_tok
+        if tot_tok is not None:
+            meta["total_tokens"] = tot_tok
+        if isinstance(data.get("model"), str) and data["model"].strip():
+            resolved_model = data["model"].strip()
+
+    elif provider == "ollama":
+        msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+        raw_content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+        text_out = _strip_local_think_prefix(raw_content)
+        done_reason = str(data.get("done_reason") or "").strip().lower()
+        if done_reason == "length":
+            truncated = True
+        if truncated and text_out.lstrip().lower().startswith("<think>") and "</think>" not in text_out.lower():
+            raise _AIProviderError(
+                "ai_empty_truncated",
+                502,
+                "Ollama hit its token limit mid-reasoning before writing a final coaching review — try a larger context or faster model.",
+            )
+        if not text_out.strip():
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "Ollama hit its token limit before writing a final answer — try a larger context or different model.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "Local Ollama returned an empty response.")
+        p_eval = _safe_int_opt(data.get("prompt_eval_count"))
+        e_cnt = _safe_int_opt(data.get("eval_count"))
+        if p_eval is not None:
+            meta["input_tokens"] = p_eval
+            if approx_tokens >= 2000 and p_eval > 0 and p_eval < int(approx_tokens * 0.55):
+                meta["context_warning"] = True
+        if e_cnt is not None:
+            meta["output_tokens"] = e_cnt
+        if p_eval is not None and e_cnt is not None:
+            meta["total_tokens"] = p_eval + e_cnt
+        if ollama_num_ctx is not None:
+            meta["num_ctx"] = int(ollama_num_ctx)
+        if isinstance(data.get("model"), str) and data["model"].strip():
+            resolved_model = data["model"].strip()
+
+    elif provider == "lmstudio":
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise _AIProviderError("ai_empty_response", 502, "Local LM Studio returned an empty response.")
+        ch0 = choices[0]
+        msg = ch0.get("message") if isinstance(ch0.get("message"), dict) else {}
+        fin_reason = str(ch0.get("finish_reason") or "").strip().lower()
+        raw_content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+        text_out = _strip_local_think_prefix(raw_content)
+        if fin_reason == "length":
+            truncated = True
+        if truncated and text_out.lstrip().lower().startswith("<think>") and "</think>" not in text_out.lower():
+            raise _AIProviderError(
+                "ai_empty_truncated",
+                502,
+                "LM Studio hit its token limit mid-reasoning before writing a final coaching review — increase context length in LM Studio.",
+            )
+        if not text_out.strip():
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "LM Studio hit its token limit before writing a final answer — increase context length in LM Studio.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "Local LM Studio returned an empty response.")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        in_tok = _safe_int_opt(usage.get("prompt_tokens"))
+        out_tok = _safe_int_opt(usage.get("completion_tokens"))
+        tot_tok = _safe_int_opt(usage.get("total_tokens"))
+        if in_tok is not None:
+            meta["input_tokens"] = in_tok
+        if out_tok is not None:
+            meta["output_tokens"] = out_tok
+        if tot_tok is not None:
+            meta["total_tokens"] = tot_tok
+        if isinstance(data.get("model"), str) and data["model"].strip():
+            resolved_model = data["model"].strip()
+    else:
+        raise _AIProviderError("ai_provider_not_configured", 400, "Unsupported AI provider.")
+
+    clean_md = _strip_control_and_bidi(text_out.replace("\r\n", "\n").replace("\r", "\n"), allow_newlines=True).strip()
+    if not clean_md:
+        raise _AIProviderError("ai_empty_response", 502, f"{lbl} returned an empty coaching review.")
+    if len(clean_md) > MAX_AI_REVIEW_CHARS:
+        suffix = "\n\n*(Response truncated to 100,000-character storage limit.)*"
+        clean_md = clean_md[: MAX_AI_REVIEW_CHARS - len(suffix)].rstrip() + suffix
+        truncated = True
+    if truncated:
+        meta["truncated"] = True
+
+    clean_model = _strip_control_and_bidi(str(resolved_model or configured_model or "")).strip()[:120]
+    return {
+        "review_md": clean_md,
+        "model": clean_model,
+        "meta": meta,
+    }
+
+
+def _parse_local_models_response(provider: str, body_bytes: bytes) -> List[str]:
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    try:
+        data = json.loads((body_bytes or b"").decode("utf-8"))
+    except Exception:
+        raise _AIProviderError("ai_parse_error", 502, f"Received invalid JSON while listing models from {lbl}.")
+    if not isinstance(data, dict):
+        raise _AIProviderError("ai_parse_error", 502, f"Unexpected model-list format from {lbl}.")
+
+    names: List[str] = []
+    if provider == "ollama":
+        items = data.get("models")
+        if not isinstance(items, list):
+            raise _AIProviderError(
+                "ai_parse_error",
+                502,
+                "Unexpected response from Ollama /api/tags (if using LM Studio, select Local — LM Studio instead).",
+            )
+        for it in items:
+            if isinstance(it, dict):
+                nm = _strip_control_and_bidi(str(it.get("name") or it.get("model") or "")).strip()[:120]
+                if nm and ".." not in nm and _AI_LOCAL_MODEL_RE.fullmatch(nm):
+                    names.append(nm)
+    else:
+        items = data.get("data")
+        if not isinstance(items, list):
+            raise _AIProviderError(
+                "ai_parse_error",
+                502,
+                "Unexpected response from LM Studio /v1/models.",
+            )
+        for it in items:
+            if isinstance(it, dict):
+                nm = _strip_control_and_bidi(str(it.get("id") or "")).strip()[:120]
+                if nm and ".." not in nm and _AI_LOCAL_MODEL_RE.fullmatch(nm):
+                    names.append(nm)
+
+    return sorted(set(names))[:100]
+
+
 def _is_public_global_ip(ip_str: str) -> bool:
     """Returns True ONLY for publicly routable global IPv4/IPv6 addresses (unwrapping IPv4-mapped
     IPv6 addresses and blocking loopback, RFC1918, link-local, multicast, reserved, and CGNAT)."""
@@ -3138,6 +4172,10 @@ class JournalAppContext:
         update_fetch_fn: Optional[Callable[[str, int, float], Tuple[int, bytes]]] = None,
         update_spawn_fn: Optional[Callable[[int, str, str, str], Any]] = None,
         bug_report_post_fn: Optional[Callable[[str, bytes], int]] = None,
+        ai_cloud_post_fn: Optional[Callable[[str, str, Dict[str, str], bytes, float], Tuple[int, bytes]]] = None,
+        ai_local_request_fn: Optional[
+            Callable[[str, int, str, str, Optional[bytes], float, int, int], Tuple[int, bytes]]
+        ] = None,
     ) -> None:
         self.db = db
         self.db_id = _compute_db_id(self.db.db_path)
@@ -3177,6 +4215,9 @@ class JournalAppContext:
             forbidden_paths=(self.enforcer_config_path, self.enforcer_token_path),
         )
         self._bug_report_post_fn = bug_report_post_fn or default_bug_report_https_post
+        self._ai_cloud_post_fn = ai_cloud_post_fn or default_ai_cloud_https_post
+        self._ai_local_request_fn = ai_local_request_fn or default_ai_local_http_request
+        self._ai_models_lock = threading.Lock()
 
         # Opt-in GitHub Release Updater state & injectable hooks
         self._update_fetch_fn = update_fetch_fn or default_github_https_fetch
@@ -3770,12 +4811,21 @@ class JournalAppContext:
 
         latched, job_snap = self.jobs.begin_update()
         if not latched:
-            msg = (
-                "Server is shutting down."
-                if self.jobs.is_closing()
-                else "Wait for the active import, sync, or update operation to finish first."
-            )
-            return 409, {"ok": False, "code": "job_running", "error": msg, "job": job_snap}
+            if self.jobs.is_closing():
+                return 409, {"ok": False, "code": "job_running", "error": "Server is shutting down.", "job": job_snap}
+            if job_snap.get("ai_generation_running") and not job_snap.get("running"):
+                return 409, {
+                    "ok": False,
+                    "code": "ai_generation_running",
+                    "error": "Wait for the active AI coaching review generation to finish before installing an update.",
+                    "job": job_snap,
+                }
+            return 409, {
+                "ok": False,
+                "code": "job_running",
+                "error": "Wait for the active import, sync, or update operation to finish first.",
+                "job": job_snap,
+            }
 
         zip_url = str(cached["_zip_url"])
         sums_url = str(cached["_sums_url"])
@@ -3946,46 +4996,22 @@ class JournalAppContext:
 
         threading.Thread(target=_bg_daily_send, name="JournalDailyBugReport", daemon=True).start()
 
-    def read_ai_review_config(self) -> Dict[str, Any]:
-        """Reads `ai_review` block from `~/pnl_journal_config.json` strictly fail-closed:
-        - Returns `enabled: False` defaults with ZERO disk writes when config is absent.
-        - Returns `enabled: False` + `config_error` (without crashing or wiping) if JSON is corrupt.
-        - Never exposes raw `api_key` values in returned dictionaries."""
-        default_providers: Dict[str, Dict[str, Any]] = {
-            "gemini": {"model": "", "has_api_key": False, "api_key_masked": ""},
-            "anthropic": {"model": "", "has_api_key": False, "api_key_masked": ""},
-            "openai": {"model": "", "has_api_key": False, "api_key_masked": ""},
-            "ollama": {"model": "", "base_url": DEFAULT_OLLAMA_LOOPBACK_URL},
-        }
-        if not os.path.isfile(self.journal_config_path):
-            return {
-                "enabled": False,
-                "mask_dollars": False,
-                "trading_rules": "",
-                "has_trading_rules": False,
-                "active_provider": "handoff",
-                "providers": default_providers,
-                "config_error": None,
-            }
-        try:
-            doc = read_journal_config_strict(self.journal_config_path)
-        except Exception as exc:
-            return {
-                "enabled": False,
-                "mask_dollars": False,
-                "trading_rules": "",
-                "has_trading_rules": False,
-                "active_provider": "handoff",
-                "providers": default_providers,
-                "config_error": _redact_sensitive(str(exc)),
-            }
-
+    def _parse_ai_review_doc(
+        self,
+        doc: Dict[str, Any],
+        *,
+        include_raw_secrets: bool = False,
+    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        """Normalizes the `ai_review` block from an already-loaded config dict into a strictly
+        secret-redacted public config snapshot plus (optionally) a separate raw-key dict for
+        single-snapshot inference. Raw API keys are NEVER placed in the public snapshot."""
         ai_raw = doc.get("ai_review")
         if not isinstance(ai_raw, dict):
             ai_raw = {}
 
         enabled = ai_raw.get("enabled") is True
         mask_dollars = ai_raw.get("mask_dollars") is True
+        preview_before_send = ai_raw.get("preview_before_send") is not False
         raw_rules = ai_raw.get("trading_rules")
         clean_rules = ""
         if isinstance(raw_rules, str):
@@ -4000,37 +5026,131 @@ class JournalAppContext:
 
         raw_provs = ai_raw.get("providers") if isinstance(ai_raw.get("providers"), dict) else {}
         out_provs: Dict[str, Dict[str, Any]] = {}
+        raw_secrets_out: Dict[str, str] = {}
+
         for p_key in ("gemini", "anthropic", "openai"):
             p_doc = raw_provs.get(p_key) if isinstance(raw_provs.get(p_key), dict) else {}
-            p_mod = _strip_control_and_bidi(str(p_doc.get("model") or "")).strip()[:120]
-            p_api = str(p_doc.get("api_key") or "").strip()
+            p_mod_raw = p_doc.get("model")
+            p_mod = _strip_control_and_bidi(str(p_mod_raw or "")).strip()[:120] if isinstance(p_mod_raw, str) else ""
+            raw_api_val = p_doc.get("api_key")
+            p_api = raw_api_val if isinstance(raw_api_val, str) else ""
+            has_key = bool(p_api.strip())
+            key_valid = bool(p_api and _AI_API_KEY_RE.fullmatch(p_api))
             out_provs[p_key] = {
                 "model": p_mod,
-                "has_api_key": bool(p_api),
-                "api_key_masked": mask_key_tail(p_api),
+                "has_api_key": has_key,
+                "api_key_masked": mask_key_tail(p_api.strip()) if has_key else "",
+                "api_key_valid": key_valid if has_key else False,
             }
-        ol_doc = raw_provs.get("ollama") if isinstance(raw_provs.get("ollama"), dict) else {}
-        ol_mod = _strip_control_and_bidi(str(ol_doc.get("model") or "")).strip()[:120]
-        ol_url = _strip_control_and_bidi(str(ol_doc.get("base_url") or DEFAULT_OLLAMA_LOOPBACK_URL)).strip()[:200]
-        out_provs["ollama"] = {
-            "model": ol_mod,
-            "base_url": ol_url or DEFAULT_OLLAMA_LOOPBACK_URL,
-        }
+            if include_raw_secrets and has_key:
+                raw_secrets_out[p_key] = p_api
 
-        return {
+        for l_key in ("ollama", "lmstudio"):
+            l_doc = raw_provs.get(l_key) if isinstance(raw_provs.get(l_key), dict) else {}
+            l_mod_raw = l_doc.get("model")
+            l_mod = _strip_control_and_bidi(str(l_mod_raw or "")).strip()[:120] if isinstance(l_mod_raw, str) else ""
+            l_url_raw = l_doc.get("base_url")
+            l_url_err: Optional[str] = None
+            try:
+                norm_url, _, _ = _validate_local_loopback_url(l_url_raw, l_key)
+            except ValueError as ve:
+                norm_url = _default_local_base_url(l_key)
+                l_url_err = str(ve)
+            out_provs[l_key] = {
+                "model": l_mod,
+                "base_url": norm_url,
+                "base_url_error": l_url_err,
+            }
+
+        active_ready = False
+        active_model = ""
+        missing_reason = ""
+        active_label = _AI_PROVIDER_DISPLAY_LABELS.get(act_prov, act_prov)
+
+        if act_prov == "handoff":
+            missing_reason = "Thread Handoff mode is active — select a Local or Cloud provider in AI Settings to enable 1-click generation."
+        elif act_prov in AI_LOCAL_PROVIDERS:
+            lp = out_provs[act_prov]
+            active_model = lp["model"]
+            if lp.get("base_url_error"):
+                missing_reason = f"Local base URL in config is invalid — fix it in Settings > AI Review."
+            elif not active_model:
+                missing_reason = f"Select or enter a local model name for {active_label} in Settings > AI Review."
+            else:
+                try:
+                    active_model = _normalize_and_validate_ai_model(act_prov, active_model, required=True)
+                    active_ready = True
+                except ValueError:
+                    missing_reason = f"Configured model name for {active_label} is invalid — update it in Settings > AI Review."
+        elif act_prov in AI_CLOUD_PROVIDERS:
+            cp = out_provs[act_prov]
+            active_model = cp["model"]
+            if not cp["has_api_key"]:
+                missing_reason = f"Save a {active_label} API key in Settings > AI Review to enable 1-click generation."
+            elif not cp["api_key_valid"]:
+                missing_reason = f"Saved {active_label} API key has invalid characters — re-enter it in Settings > AI Review."
+            elif not active_model:
+                missing_reason = f"Enter or choose a model ID for {active_label} in Settings > AI Review."
+            else:
+                try:
+                    active_model = _normalize_and_validate_ai_model(act_prov, active_model, required=True)
+                    active_ready = True
+                except ValueError:
+                    missing_reason = f"Configured model ID for {active_label} is invalid — update it in Settings > AI Review."
+
+        public_cfg = {
             "enabled": enabled,
             "mask_dollars": mask_dollars,
+            "preview_before_send": preview_before_send,
             "trading_rules": clean_rules,
             "has_trading_rules": bool(clean_rules),
             "active_provider": act_prov,
+            "active_provider_label": active_label,
+            "active_provider_ready": active_ready,
+            "active_model": active_model,
+            "active_provider_missing_reason": missing_reason,
             "providers": out_provs,
             "config_error": None,
         }
+        return public_cfg, raw_secrets_out
 
-    def collect_known_redaction_tokens(self) -> Tuple[List[str], List[str], List[str]]:
+    def _default_ai_review_config(self, config_error: Optional[str] = None) -> Dict[str, Any]:
+        cfg, _ = self._parse_ai_review_doc({}, include_raw_secrets=False)
+        cfg["config_error"] = config_error
+        return cfg
+
+    def read_ai_review_config(self) -> Dict[str, Any]:
+        """Reads `ai_review` block from `~/pnl_journal_config.json` strictly fail-closed:
+        - Returns `enabled: False` defaults with ZERO disk writes when config is absent.
+        - Returns `enabled: False` + `config_error` (without crashing or wiping) if JSON is corrupt.
+        - Never exposes raw `api_key` values in returned dictionaries."""
+        if not os.path.isfile(self.journal_config_path):
+            return self._default_ai_review_config(config_error=None)
+        try:
+            doc = read_journal_config_strict(self.journal_config_path)
+        except Exception as exc:
+            return self._default_ai_review_config(config_error=_redact_sensitive(str(exc)))
+        cfg, _ = self._parse_ai_review_doc(doc, include_raw_secrets=False)
+        return cfg
+
+    def read_ai_review_snapshot_strict_for_inference(self) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str]]:
+        """Reads `~/pnl_journal_config.json` ONCE strictly for `/api/ai-review/generate` so
+        gating, provider/model/key selection, masking, rules, and redaction canaries all share
+        one atomic snapshot (raising `RuntimeError` if the config file is unreadable/corrupt)."""
+        doc = read_journal_config_strict(self.journal_config_path)
+        cfg, raw_secrets = self._parse_ai_review_doc(doc, include_raw_secrets=True)
+        return doc, cfg, raw_secrets
+
+    def collect_known_redaction_tokens(
+        self,
+        *,
+        journal_doc_override: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[str], List[str], List[str]]:
         """Collects `(known_secrets, known_account_tokens, canary_secrets)` from local configs,
         token files (read-only one-shot), and SQLite account catalog so free-text scrubbing and
-        the final prompt canary catch any accidental credential or account-ID paste."""
+        the final prompt canary catch any accidental credential or account-ID paste.
+        When `journal_doc_override` is supplied (by `/api/ai-review/generate`), reuses that single
+        strictly-loaded snapshot instead of re-reading `journal_config_path`."""
         secrets_set: set[str] = set()
         canaries_set: set[str] = set()
         acct_tokens_set: set[str] = set()
@@ -4042,34 +5162,43 @@ class JournalAppContext:
                 if is_canary and len(s) >= 6:
                     canaries_set.add(s)
 
-        for cfg_p in (self.journal_config_path, self.enforcer_config_path):
-            if cfg_p and os.path.isfile(cfg_p):
-                try:
-                    c_doc = _read_json_one_shot(cfg_p)
-                except Exception:
-                    c_doc = {}
-                brokers = c_doc.get("brokers") if isinstance(c_doc.get("brokers"), dict) else {}
-                for b_name in ("SCHWAB", "WEBULL"):
-                    b_doc = brokers.get(b_name) if isinstance(brokers.get(b_name), dict) else {}
-                    _add_secret(b_doc.get("app_key"), is_canary=True)
-                    _add_secret(b_doc.get("app_secret"), is_canary=True)
-                    _add_secret(b_doc.get("selected_account_id"), is_canary=True)
-                    cached_a = b_doc.get("cached_accounts")
-                    if isinstance(cached_a, list):
-                        for item in cached_a:
-                            if isinstance(item, dict):
-                                _add_secret(item.get("id"), is_canary=True)
-                                _add_secret(item.get("hashValue"), is_canary=True)
-                                if item.get("account"):
-                                    acct_tokens_set.add(str(item["account"]).strip())
-                                if item.get("label"):
-                                    acct_tokens_set.add(str(item["label"]).strip())
-                ai_d = c_doc.get("ai_review") if isinstance(c_doc.get("ai_review"), dict) else {}
-                _add_secret(ai_d.get("api_key"), is_canary=True)
-                provs = ai_d.get("providers") if isinstance(ai_d.get("providers"), dict) else {}
-                for p_doc in provs.values():
-                    if isinstance(p_doc, dict):
-                        _add_secret(p_doc.get("api_key"), is_canary=True)
+        def _scan_config_doc(c_doc: Dict[str, Any]) -> None:
+            brokers = c_doc.get("brokers") if isinstance(c_doc.get("brokers"), dict) else {}
+            for b_name in ("SCHWAB", "WEBULL"):
+                b_doc = brokers.get(b_name) if isinstance(brokers.get(b_name), dict) else {}
+                _add_secret(b_doc.get("app_key"), is_canary=True)
+                _add_secret(b_doc.get("app_secret"), is_canary=True)
+                _add_secret(b_doc.get("selected_account_id"), is_canary=True)
+                cached_a = b_doc.get("cached_accounts")
+                if isinstance(cached_a, list):
+                    for item in cached_a:
+                        if isinstance(item, dict):
+                            _add_secret(item.get("id"), is_canary=True)
+                            _add_secret(item.get("hashValue"), is_canary=True)
+                            if item.get("account"):
+                                acct_tokens_set.add(str(item["account"]).strip())
+                            if item.get("label"):
+                                acct_tokens_set.add(str(item["label"]).strip())
+            ai_d = c_doc.get("ai_review") if isinstance(c_doc.get("ai_review"), dict) else {}
+            _add_secret(ai_d.get("api_key"), is_canary=True)
+            provs = ai_d.get("providers") if isinstance(ai_d.get("providers"), dict) else {}
+            for p_doc in provs.values():
+                if isinstance(p_doc, dict):
+                    _add_secret(p_doc.get("api_key"), is_canary=True)
+
+        if journal_doc_override is not None:
+            _scan_config_doc(journal_doc_override)
+        elif self.journal_config_path and os.path.isfile(self.journal_config_path):
+            try:
+                _scan_config_doc(_read_json_one_shot(self.journal_config_path))
+            except Exception:
+                pass
+
+        if self.enforcer_config_path and os.path.isfile(self.enforcer_config_path):
+            try:
+                _scan_config_doc(_read_json_one_shot(self.enforcer_config_path))
+            except Exception:
+                pass
 
         for tok_p in (self.journal_token_path, self.enforcer_token_path):
             if tok_p and os.path.isfile(tok_p):
@@ -4517,12 +5646,17 @@ def make_request_handler(ctx: JournalAppContext):
                 if path == "/api/shutdown":
                     accepted, snap = ctx.jobs.begin_shutdown()
                     if not accepted:
+                        is_ai_only = bool(snap.get("ai_generation_running")) and not bool(snap.get("running"))
                         self._send_json(
                             409,
                             {
                                 "ok": False,
-                                "code": "job_running",
-                                "error": "Cannot shut down while a CSV import or broker sync job is actively running.",
+                                "code": "ai_generation_running" if is_ai_only else "job_running",
+                                "error": (
+                                    "Cannot shut down while an AI coaching review is actively generating."
+                                    if is_ai_only
+                                    else "Cannot shut down while a CSV import or broker sync job is actively running."
+                                ),
                                 "job": snap,
                             },
                         )
@@ -5114,7 +6248,13 @@ def make_request_handler(ctx: JournalAppContext):
                         },
                     )
 
-                elif path in ("/api/ai-review/prompt", "/api/ai-reviews/save", "/api/ai-reviews/delete"):
+                elif path in (
+                    "/api/ai-review/prompt",
+                    "/api/ai-review/generate",
+                    "/api/ai-review/local-models",
+                    "/api/ai-reviews/save",
+                    "/api/ai-reviews/delete",
+                ):
                     self._handle_ai_review_action_post(path, body)
 
                 else:
@@ -5758,8 +6898,16 @@ def make_request_handler(ctx: JournalAppContext):
 
         def _handle_ai_review_settings_post(self, body: Dict[str, Any]) -> None:
             """Updates `ai_review` block in `~/pnl_journal_config.json` atomically without touching
-            broker adapters or wiping Pass-2 provider subkeys, failing closed if existing JSON is corrupt."""
-            allowed_keys = {"enabled", "mask_dollars", "trading_rules", "active_provider", "providers"}
+            broker adapters, treating blank `api_key` as a no-op (only explicit `clear_api_key: true`
+            removes a saved key), and failing closed if existing JSON is corrupt."""
+            allowed_keys = {
+                "enabled",
+                "mask_dollars",
+                "preview_before_send",
+                "trading_rules",
+                "active_provider",
+                "providers",
+            }
             if not body or not set(body.keys()).issubset(allowed_keys):
                 unknown = sorted(set(body.keys()) - allowed_keys)
                 self._send_json(
@@ -5768,7 +6916,7 @@ def make_request_handler(ctx: JournalAppContext):
                 )
                 return
 
-            for bk in ("enabled", "mask_dollars"):
+            for bk in ("enabled", "mask_dollars", "preview_before_send"):
                 if bk in body and type(body[bk]) is not bool:
                     self._send_json(400, {"ok": False, "error": f"Expected strict boolean for '{bk}'."})
                     return
@@ -5799,7 +6947,7 @@ def make_request_handler(ctx: JournalAppContext):
                     return
                 act_prov_in = ap.strip().lower()
 
-            provs_in: Optional[Dict[str, Dict[str, str]]] = None
+            provs_in: Optional[Dict[str, Dict[str, Any]]] = None
             if "providers" in body:
                 rp = body["providers"]
                 if not isinstance(rp, dict):
@@ -5807,38 +6955,66 @@ def make_request_handler(ctx: JournalAppContext):
                     return
                 provs_in = {}
                 for pk, pv in rp.items():
-                    if pk not in ("gemini", "anthropic", "openai", "ollama") or not isinstance(pv, dict):
+                    if pk not in ("ollama", "lmstudio", "gemini", "anthropic", "openai") or not isinstance(pv, dict):
                         self._send_json(400, {"ok": False, "error": f"Invalid provider entry '{pk}'."})
                         return
-                    entry_u: Dict[str, str] = {}
+                    allowed_subkeys = {"model", "base_url"} if pk in AI_LOCAL_PROVIDERS else {"model", "api_key", "clear_api_key"}
+                    extra_sub = sorted(set(pv.keys()) - allowed_subkeys)
+                    if extra_sub:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": f"Unsupported field(s) for provider '{pk}': {', '.join(extra_sub)}"},
+                        )
+                        return
+
+                    entry_u: Dict[str, Any] = {}
                     if "model" in pv:
-                        if not isinstance(pv["model"], str):
-                            self._send_json(400, {"ok": False, "error": f"Invalid model string for '{pk}'."})
+                        try:
+                            entry_u["model"] = _normalize_and_validate_ai_model(pk, pv["model"], required=False)
+                        except ValueError as ve:
+                            self._send_json(400, {"ok": False, "error": str(ve)})
                             return
-                        entry_u["model"] = _strip_control_and_bidi(pv["model"]).strip()[:120]
-                    if pk == "ollama" and "base_url" in pv:
-                        if not isinstance(pv["base_url"], str):
-                            self._send_json(400, {"ok": False, "error": "Invalid base_url for 'ollama'."})
-                            return
-                        bu = pv["base_url"].strip()
-                        if bu:
-                            parsed_ol = urllib.parse.urlparse(bu)
-                            if parsed_ol.scheme != "http" or parsed_ol.hostname not in ("127.0.0.1", "localhost"):
+
+                    if pk in AI_LOCAL_PROVIDERS:
+                        if "base_url" in pv:
+                            try:
+                                norm_bu, _, bu_port = _validate_local_loopback_url(pv["base_url"], pk)
+                            except ValueError as ve:
+                                self._send_json(400, {"ok": False, "error": str(ve)})
+                                return
+                            if ctx.bound_port and bu_port == ctx.bound_port:
                                 self._send_json(
                                     400,
-                                    {"ok": False, "error": "Ollama base_url must use loopback http on 127.0.0.1 or localhost."},
+                                    {"ok": False, "error": "Local AI base URL cannot point to PnL Journal's own server port."},
                                 )
                                 return
-                        entry_u["base_url"] = bu or DEFAULT_OLLAMA_LOOPBACK_URL
-                    elif pk != "ollama" and "api_key" in pv:
-                        if not isinstance(pv["api_key"], str):
-                            self._send_json(400, {"ok": False, "error": f"Invalid api_key for '{pk}'."})
+                            entry_u["base_url"] = norm_bu
+                    else:
+                        clear_flag = False
+                        if "clear_api_key" in pv:
+                            if type(pv["clear_api_key"]) is not bool:
+                                self._send_json(400, {"ok": False, "error": f"Expected strict boolean 'clear_api_key' for '{pk}'."})
+                                return
+                            clear_flag = pv["clear_api_key"]
+                        ak_clean = ""
+                        if "api_key" in pv:
+                            try:
+                                ak_clean = _validate_ai_api_key_for_save(pv["api_key"], pk)
+                            except ValueError as ve:
+                                self._send_json(400, {"ok": False, "error": str(ve)})
+                                return
+                        if clear_flag and ak_clean:
+                            self._send_json(
+                                400,
+                                {"ok": False, "error": f"Cannot both set and clear 'api_key' for '{pk}' in the same request."},
+                            )
                             return
-                        ak = pv["api_key"].strip()
-                        if ak and (not ak.isascii() or re.search(r"\s", ak)):
-                            self._send_json(400, {"ok": False, "error": f"API key for '{pk}' must be non-whitespace ASCII."})
-                            return
-                        entry_u["api_key"] = ak
+                        if clear_flag:
+                            entry_u["_clear_api_key"] = True
+                        elif ak_clean:
+                            entry_u["api_key"] = ak_clean
+                        # Blank api_key ("") is intentionally treated as a strict no-op so existing keys are preserved.
+
                     provs_in[pk] = entry_u
 
             def _ai_mutator(doc: Dict[str, Any]) -> None:
@@ -5853,6 +7029,10 @@ def make_request_handler(ctx: JournalAppContext):
                     ai_d["mask_dollars"] = body["mask_dollars"]
                 elif "mask_dollars" not in ai_d:
                     ai_d["mask_dollars"] = False
+                if "preview_before_send" in body:
+                    ai_d["preview_before_send"] = body["preview_before_send"]
+                elif "preview_before_send" not in ai_d:
+                    ai_d["preview_before_send"] = True
                 if cleaned_rules is not None:
                     ai_d["trading_rules"] = cleaned_rules
                 elif "trading_rules" not in ai_d:
@@ -5870,7 +7050,10 @@ def make_request_handler(ctx: JournalAppContext):
                         if not isinstance(cur_p, dict):
                             cur_p = {}
                         for uk, uv in p_upd.items():
-                            cur_p[uk] = uv
+                            if uk == "_clear_api_key":
+                                cur_p.pop("api_key", None)
+                            else:
+                                cur_p[uk] = uv
                         ex_provs[pk] = cur_p
                 ai_d["providers"] = ex_provs
                 doc["ai_review"] = ai_d
@@ -5903,10 +7086,15 @@ def make_request_handler(ctx: JournalAppContext):
             )
 
         def _handle_ai_review_action_post(self, path: str, body: Dict[str, Any]) -> None:
-            """Handles `/api/ai-review/prompt`, `/api/ai-reviews/save`, and `/api/ai-reviews/delete`
-            with strict privacy isolation (zero user text ever recorded in diagnostics or bug_buffer)."""
+            """Handles `/api/ai-review/prompt`, `/api/ai-review/local-models`, `/api/ai-review/generate`,
+            `/api/ai-reviews/save`, and `/api/ai-reviews/delete` with strict privacy isolation
+            (zero user text, zero raw API keys, and zero upstream error bodies ever logged or leaked)."""
             if ctx.jobs.is_closing() or ctx.jobs.is_updating():
                 self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+                return
+
+            if path == "/api/ai-review/generate":
+                self._handle_ai_review_generate_post(body)
                 return
 
             ai_cfg = ctx.read_ai_review_config()
@@ -5922,6 +7110,56 @@ def make_request_handler(ctx: JournalAppContext):
                 return
 
             try:
+                if path == "/api/ai-review/local-models":
+                    prov_in = str(body.get("provider") or "").strip().lower()
+                    if prov_in not in AI_LOCAL_PROVIDERS:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "Expected local provider ('ollama' or 'lmstudio')."},
+                        )
+                        return
+                    raw_bu = body.get("base_url")
+                    if raw_bu is None:
+                        raw_bu = (ai_cfg["providers"].get(prov_in) or {}).get("base_url") or _default_local_base_url(prov_in)
+                    norm_url, l_host, l_port = _validate_local_loopback_url(raw_bu, prov_in)
+                    if not ctx._ai_models_lock.acquire(blocking=False):
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "ai_models_fetch_in_flight",
+                                "error": "Already checking local models — please wait a moment.",
+                            },
+                        )
+                        return
+                    try:
+                        models_path = "/api/tags" if prov_in == "ollama" else "/v1/models"
+                        st_code, resp_bytes = ctx._ai_local_request_fn(
+                            l_host,
+                            l_port,
+                            "GET",
+                            models_path,
+                            None,
+                            AI_LOCAL_MODELS_TIMEOUT_SEC,
+                            MAX_AI_MODELS_RESPONSE_BYTES,
+                            ctx.bound_port,
+                        )
+                        if st_code != 200:
+                            raise _classify_ai_upstream_error(prov_in, st_code, resp_bytes, "")
+                        models = _parse_local_models_response(prov_in, resp_bytes)
+                    finally:
+                        ctx._ai_models_lock.release()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "provider": prov_in,
+                            "base_url": norm_url,
+                            "models": models,
+                        },
+                    )
+                    return
+
                 if path == "/api/ai-review/prompt":
                     scope_type = str(body.get("scope_type") or "session").strip().lower()
                     exclude_notes = body.get("exclude_notes") is True
@@ -5971,6 +7209,38 @@ def make_request_handler(ctx: JournalAppContext):
                         if isinstance(body.get("mask_dollars"), bool)
                         else bool(ai_cfg["mask_dollars"])
                     )
+                    prov_in = str(body.get("provider") or "manual").strip().lower()
+                    src_raw = body.get("source")
+                    if src_raw is None or src_raw == "":
+                        src_norm = "handoff"
+                    else:
+                        if not isinstance(src_raw, str):
+                            self._send_json(400, {"ok": False, "error": "Expected string 'source'."})
+                            return
+                        src_norm = src_raw.strip().lower()
+                        if src_norm not in ALLOWED_AI_SOURCES:
+                            self._send_json(400, {"ok": False, "error": "Invalid review 'source'."})
+                            return
+                        if rid_opt is None:
+                            if src_norm == "api" and prov_in not in AI_CLOUD_PROVIDERS:
+                                self._send_json(
+                                    400,
+                                    {"ok": False, "error": "Source 'api' requires a cloud provider ('gemini', 'anthropic', or 'openai')."},
+                                )
+                                return
+                            if src_norm == "local" and prov_in not in AI_LOCAL_PROVIDERS:
+                                self._send_json(
+                                    400,
+                                    {"ok": False, "error": "Source 'local' requires a local provider ('ollama' or 'lmstudio')."},
+                                )
+                                return
+
+                    meta_in = body.get("meta")
+                    if meta_in is not None and not isinstance(meta_in, dict):
+                        self._send_json(400, {"ok": False, "error": "Expected object for 'meta'."})
+                        return
+                    clean_meta = _sanitize_ai_review_meta(meta_in) if isinstance(meta_in, dict) else {}
+
                     saved = ctx.db.save_ai_review(
                         review_md=clean_md,
                         review_id=rid_opt,
@@ -5983,12 +7253,13 @@ def make_request_handler(ctx: JournalAppContext):
                         symbol=str(body.get("symbol") or "").strip() or None,
                         pnl_mode=str(body.get("pnl_mode") or "net"),
                         scratch_threshold=body.get("scratch_threshold", 0.0),
-                        source="handoff",
-                        provider=str(body.get("provider") or "manual"),
+                        source=src_norm,
+                        provider=prov_in,
                         model=str(body.get("model") or ""),
                         mask_dollars=mask_flag,
                         prompt_version=body.get("prompt_version", AI_PROMPT_SCHEMA_VERSION),
                         prompt_hash=str(body.get("prompt_hash") or ""),
+                        meta=clean_meta,
                     )
                     self._send_json(200, {"ok": True, "review": saved})
                     return
@@ -6004,6 +7275,18 @@ def make_request_handler(ctx: JournalAppContext):
                         return
                     self._send_json(200, {"ok": True, "deleted": True, "review_id": raw_rid})
                     return
+            except _AIProviderError as pe:
+                ctx.diagnostics.record(
+                    "WARN",
+                    "ai_review",
+                    "provider_error",
+                    {
+                        "route": _normalize_api_route_for_bug_signature(path),
+                        "error_code": pe.code,
+                        "upstream_status": pe.upstream_status,
+                    },
+                )
+                self._send_json(pe.http_status, {"ok": False, "code": pe.code, "error": pe.user_message})
             except JournalDBBusyError as busy_err:
                 self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
             except KeyError as ke:
@@ -6028,6 +7311,465 @@ def make_request_handler(ctx: JournalAppContext):
                 self._send_json(
                     500,
                     {"ok": False, "error": f"AI Review error ({type(exc).__name__}). No user data was transmitted."},
+                )
+
+        def _handle_ai_review_generate_post(self, body: Dict[str, Any]) -> None:
+            """1-click / preview-locked AI coaching generation with:
+            - Single strict config snapshot read (fail-closed if unreadable/corrupt)
+            - Atomic single-flight lock shared with shutdown/update/import jobs
+            - Server-built sanitized prompt (client never supplies prompt text)
+            - Destination (`expected_provider` + `expected_model`) + `expected_prompt_hash` lock
+            - Zero automatic cloud retries, strict allowlist/loopback transport, closed error mapping
+            - Post-spend non-destructive draft fallback if DB save fails for any reason."""
+            transmitted = False
+            act_prov = ""
+            try:
+                # 1. Single strict config read per request (zero fail-open redaction gap)
+                try:
+                    j_doc, ai_cfg, raw_secrets = ctx.read_ai_review_snapshot_strict_for_inference()
+                except (RuntimeError, ValueError, UnicodeDecodeError):
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "code": "corrupt_config",
+                            "error": "Could not read ~/pnl_journal_config.json cleanly — fix or restore config before generating.",
+                        },
+                    )
+                    return
+
+                if not ai_cfg["enabled"]:
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "code": "ai_review_disabled",
+                            "error": "AI Review is currently turned OFF — enable it in Settings > AI Review (Optional) first.",
+                        },
+                    )
+                    return
+
+                if "exclude_notes" in body and type(body["exclude_notes"]) is not bool:
+                    self._send_json(400, {"ok": False, "error": "Expected strict boolean for 'exclude_notes'."})
+                    return
+                exclude_notes = body.get("exclude_notes") is True
+
+                act_prov = str(ai_cfg["active_provider"] or "handoff")
+                if act_prov not in AI_LOCAL_PROVIDERS and act_prov not in AI_CLOUD_PROVIDERS:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "code": "ai_provider_not_configured",
+                            "error": "Thread Handoff mode is active — select a Local or Cloud provider in Settings > AI Review to use 1-click generation.",
+                        },
+                    )
+                    return
+
+                prov_cfg = ai_cfg["providers"].get(act_prov) or {}
+                try:
+                    cfg_model = _normalize_and_validate_ai_model(act_prov, prov_cfg.get("model"), required=True)
+                except ValueError as ve:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "code": "ai_provider_not_configured",
+                            "error": f"{ve} Configure a model in Settings > AI Review first.",
+                        },
+                    )
+                    return
+
+                api_key_strict = ""
+                local_host = ""
+                local_port = 0
+                if act_prov in AI_CLOUD_PROVIDERS:
+                    api_key_strict = _validate_ai_api_key_strict(raw_secrets.get(act_prov), act_prov)
+                else:
+                    if prov_cfg.get("base_url_error"):
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "code": "ai_provider_not_configured",
+                                "error": "Saved local AI base URL is invalid — fix it in Settings > AI Review.",
+                            },
+                        )
+                        return
+                    _, local_host, local_port = _validate_local_loopback_url(prov_cfg.get("base_url"), act_prov)
+
+                # Validate expected_provider / expected_model / expected_prompt_hash format before taking lock
+                exp_prov_raw = body.get("expected_provider")
+                exp_mod_raw = body.get("expected_model")
+                exp_hash_raw = body.get("expected_prompt_hash")
+                if exp_prov_raw is not None and not isinstance(exp_prov_raw, str):
+                    self._send_json(400, {"ok": False, "error": "Expected string 'expected_provider'."})
+                    return
+                if exp_mod_raw is not None and not isinstance(exp_mod_raw, str):
+                    self._send_json(400, {"ok": False, "error": "Expected string 'expected_model'."})
+                    return
+                if exp_hash_raw is not None and not isinstance(exp_hash_raw, str):
+                    self._send_json(400, {"ok": False, "error": "Expected string 'expected_prompt_hash'."})
+                    return
+
+                exp_prov = (exp_prov_raw or "").strip().lower()
+                exp_mod = (exp_mod_raw or "").strip()
+                exp_hash = (exp_hash_raw or "").strip().lower()
+                if exp_hash and not _AI_PROMPT_HASH_RE.fullmatch(exp_hash):
+                    self._send_json(400, {"ok": False, "error": "Invalid 'expected_prompt_hash' format."})
+                    return
+
+                # 2. Acquire single-flight lock (blocks double-click paid calls, rejects during import/sync/update/shutdown)
+                acquired, acq_reason, job_snap = ctx.jobs.begin_ai_generation()
+                if not acquired:
+                    if acq_reason == "ai_generation_in_flight":
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "ai_generation_in_flight",
+                                "error": "An AI review generation is already running — please wait for it to finish.",
+                            },
+                        )
+                        return
+                    if acq_reason == "job_running":
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "job_running",
+                                "error": "Wait for the active CSV import or broker sync job to finish before generating an AI review.",
+                                "job": job_snap,
+                            },
+                        )
+                        return
+                    self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+                    return
+
+                try:
+                    # 3. Build digest + sanitized prompt strictly server-side from our single config snapshot
+                    scope_type = str(body.get("scope_type") or "session").strip().lower()
+                    digest = ctx.db.build_behavioral_digest(
+                        scope_type=scope_type,
+                        trade_date_et=str(body.get("date") or "").strip() or None,
+                        symbol=str(body.get("symbol") or "").strip() or None,
+                        year=str(body.get("year") or "").strip() or None,
+                        date_from=str(body.get("from") or "").strip() or None,
+                        date_to=str(body.get("to") or "").strip() or None,
+                        pnl_mode=str(body.get("pnl_mode") or "net"),
+                        scratch_threshold=body.get("scratch_threshold", 0.0),
+                        account=str(body.get("account") or "").strip() or None,
+                    )
+                    known_sec, known_accts, canaries = ctx.collect_known_redaction_tokens(
+                        journal_doc_override=j_doc,
+                    )
+                    built = build_sanitized_ai_prompt(
+                        digest,
+                        trading_rules=ai_cfg["trading_rules"],
+                        mask_dollars=bool(ai_cfg["mask_dollars"]),
+                        exclude_notes=exclude_notes,
+                        known_secrets=known_sec,
+                        known_account_tokens=known_accts,
+                        canary_secrets=canaries,
+                    )
+
+                    if int(built["trade_count"]) <= 0:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "code": "ai_empty_scope",
+                                "error": "No closed trades found in this scope — select a session or date range with closed trades before generating an AI review.",
+                            },
+                        )
+                        return
+
+                    # 4. Destination + preview hash confirmation lock (prevents tab-switch cloud redirect & stale prompt sends)
+                    require_confirm = bool(ai_cfg["preview_before_send"])
+                    if require_confirm or exp_prov or exp_mod:
+                        exp_mod_norm = exp_mod
+                        if act_prov == "gemini" and exp_mod_norm.startswith("models/"):
+                            exp_mod_norm = exp_mod_norm[len("models/"):]
+                        if (exp_prov and exp_prov != act_prov) or (exp_mod and exp_mod_norm != cfg_model) or (
+                            require_confirm and (not exp_prov or not exp_mod)
+                        ):
+                            self._send_json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "code": "provider_changed",
+                                    "error": f"Active AI provider/model changed to {ai_cfg['active_provider_label']} ({cfg_model}) — confirm the updated destination before sending.",
+                                    "active_provider": act_prov,
+                                    "active_provider_label": ai_cfg["active_provider_label"],
+                                    "active_model": cfg_model,
+                                    "preview": built,
+                                },
+                            )
+                            return
+
+                    if require_confirm or exp_hash:
+                        if not exp_hash or not secrets.compare_digest(exp_hash, built["prompt_hash"]):
+                            self._send_json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "code": "prompt_changed",
+                                    "error": "Prompt content changed since preview (or has not been previewed yet) — review the updated sanitized prompt before sending.",
+                                    "preview": built,
+                                },
+                            )
+                            return
+
+                    # 5. Single-shot inference (ZERO automatic retries on cloud to prevent double-billing)
+                    t_start = time.monotonic()
+                    prompt_text = str(built["prompt_text"])
+                    approx_tokens = int(built["approx_tokens"])
+                    ollama_ctx_used: Optional[int] = None
+
+                    transmitted = True
+                    try:
+                        if act_prov == "gemini":
+                            req_payload = json.dumps(
+                                {"contents": [{"role": "user", "parts": [{"text": prompt_text}]}]},
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_cloud_post_fn(
+                                AI_CLOUD_PROVIDER_HOSTS["gemini"],
+                                f"/v1beta/models/{cfg_model}:generateContent",
+                                {"x-goog-api-key": api_key_strict},
+                                req_payload,
+                                AI_CLOUD_TIMEOUT_SEC,
+                            )
+                        elif act_prov == "anthropic":
+                            req_payload = json.dumps(
+                                {
+                                    "model": cfg_model,
+                                    "max_tokens": ANTHROPIC_MAX_TOKENS,
+                                    "messages": [{"role": "user", "content": prompt_text}],
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_cloud_post_fn(
+                                AI_CLOUD_PROVIDER_HOSTS["anthropic"],
+                                "/v1/messages",
+                                {
+                                    "x-api-key": api_key_strict,
+                                    "anthropic-version": ANTHROPIC_API_VERSION,
+                                },
+                                req_payload,
+                                AI_CLOUD_TIMEOUT_SEC,
+                            )
+                        elif act_prov == "openai":
+                            req_payload = json.dumps(
+                                {
+                                    "model": cfg_model,
+                                    "messages": [{"role": "user", "content": prompt_text}],
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_cloud_post_fn(
+                                AI_CLOUD_PROVIDER_HOSTS["openai"],
+                                "/v1/chat/completions",
+                                {"Authorization": f"Bearer {api_key_strict}"},
+                                req_payload,
+                                AI_CLOUD_TIMEOUT_SEC,
+                            )
+                        elif act_prov == "ollama":
+                            ollama_ctx_used = _compute_ollama_num_ctx(approx_tokens)
+                            req_payload = json.dumps(
+                                {
+                                    "model": cfg_model,
+                                    "messages": [{"role": "user", "content": prompt_text}],
+                                    "stream": False,
+                                    "options": {"num_ctx": ollama_ctx_used},
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_local_request_fn(
+                                local_host,
+                                local_port,
+                                "POST",
+                                "/api/chat",
+                                req_payload,
+                                AI_LOCAL_TIMEOUT_SEC,
+                                MAX_AI_HTTP_RESPONSE_BYTES,
+                                ctx.bound_port,
+                            )
+                        else:  # lmstudio
+                            req_payload = json.dumps(
+                                {
+                                    "model": cfg_model,
+                                    "messages": [{"role": "user", "content": prompt_text}],
+                                    "stream": False,
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_local_request_fn(
+                                local_host,
+                                local_port,
+                                "POST",
+                                "/v1/chat/completions",
+                                req_payload,
+                                AI_LOCAL_TIMEOUT_SEC,
+                                MAX_AI_HTTP_RESPONSE_BYTES,
+                                ctx.bound_port,
+                            )
+                    except _AIProviderError:
+                        raise
+                    except Exception:
+                        # Hard safety fence (B6): NEVER call str(exc) on transport exceptions
+                        raise _AIProviderError(
+                            "ai_transport_error",
+                            502,
+                            f"Request to {ai_cfg['active_provider_label']} failed due to a transport error.",
+                        )
+
+                    if st_code != 200:
+                        raise _classify_ai_upstream_error(act_prov, st_code, resp_bytes, cfg_model)
+
+                    extracted = _extract_ai_provider_reply(
+                        act_prov,
+                        resp_bytes,
+                        configured_model=cfg_model,
+                        approx_tokens=approx_tokens,
+                        ollama_num_ctx=ollama_ctx_used,
+                    )
+                    elapsed_ms = int(round((time.monotonic() - t_start) * 1000.0))
+                    meta_clean = dict(extracted["meta"])
+                    meta_clean["elapsed_ms"] = max(0, elapsed_ms)
+
+                    # 6. Persist using already-canonicalized digest scope; retry on DB busy;
+                    # NEVER discard a completed LLM reply on ANY post-spend DB error!
+                    c_scope = digest["scope"]
+                    source_tag = "local" if act_prov in AI_LOCAL_PROVIDERS else "api"
+                    saved_row: Optional[Dict[str, Any]] = None
+                    save_err_type = ""
+                    for attempt in range(3):
+                        try:
+                            saved_row = ctx.db.save_ai_review(
+                                review_md=extracted["review_md"],
+                                scope_type=c_scope["scope_type"],
+                                trade_date_et=c_scope["base_date"] or None,
+                                year=c_scope["year"] or None,
+                                date_from=c_scope["date_from"] or None,
+                                date_to=c_scope["date_to"] or None,
+                                account=c_scope["account_filter"] or None,
+                                symbol=c_scope["symbol_filter"] or None,
+                                pnl_mode=c_scope["pnl_mode"],
+                                scratch_threshold=c_scope["scratch_threshold"],
+                                source=source_tag,
+                                provider=act_prov,
+                                model=extracted["model"],
+                                mask_dollars=bool(ai_cfg["mask_dollars"]),
+                                prompt_version=int(built["prompt_version"]),
+                                prompt_hash=str(built["prompt_hash"]),
+                                meta=meta_clean,
+                                lock_timeout_sec=10.0,
+                            )
+                            break
+                        except JournalDBBusyError as busy_e:
+                            save_err_type = type(busy_e).__name__
+                            if attempt < 2:
+                                continue
+                            saved_row = None
+                        except Exception as save_exc:
+                            save_err_type = type(save_exc).__name__
+                            ctx.diagnostics.record(
+                                "ERROR",
+                                "ai_review",
+                                "post_generate_save_failed",
+                                {
+                                    "route": "/api/ai-review/generate",
+                                    "provider": act_prov,
+                                    "exc_type": save_err_type,
+                                },
+                            )
+                            saved_row = None
+                            break
+
+                    if saved_row is None:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "saved": False,
+                                "save_warning": (
+                                    "AI coaching review was generated, but saving to SQLite failed "
+                                    f"({save_err_type or 'database busy'}). Your generated review has been placed in the editor below — click Save Review once ready."
+                                ),
+                                "draft": {
+                                    "review_md": extracted["review_md"],
+                                    "source": source_tag,
+                                    "provider": act_prov,
+                                    "model": extracted["model"],
+                                    "mask_dollars": bool(ai_cfg["mask_dollars"]),
+                                    "prompt_version": int(built["prompt_version"]),
+                                    "prompt_hash": str(built["prompt_hash"]),
+                                    "scope": c_scope,
+                                    "meta": meta_clean,
+                                },
+                                "preview": built,
+                                "elapsed_ms": elapsed_ms,
+                            },
+                        )
+                        return
+
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "saved": True,
+                            "review": saved_row,
+                            "preview": built,
+                            "elapsed_ms": elapsed_ms,
+                        },
+                    )
+                    return
+                finally:
+                    ctx.jobs.finish_ai_generation()
+            except _AIProviderError as pe:
+                ctx.diagnostics.record(
+                    "WARN",
+                    "ai_review",
+                    "provider_error",
+                    {
+                        "route": "/api/ai-review/generate",
+                        "provider": act_prov or "unknown",
+                        "error_code": pe.code,
+                        "upstream_status": pe.upstream_status,
+                    },
+                )
+                self._send_json(pe.http_status, {"ok": False, "code": pe.code, "error": pe.user_message})
+            except ValueError as ve:
+                # Only reachable pre-send (e.g. invalid scope params from digest builder)
+                self._send_json(400, {"ok": False, "error": _redact_sensitive(str(ve))})
+            except Exception as exc:
+                ctx.diagnostics.record(
+                    "ERROR",
+                    "ai_review",
+                    "endpoint_error",
+                    {
+                        "route": "/api/ai-review/generate",
+                        "provider": act_prov or "unknown",
+                        "exc_type": type(exc).__name__,
+                        "stage": "post_send" if transmitted else "pre_send",
+                    },
+                )
+                ctx.bug_buffer.record_bug_signature(
+                    "http_5xx",
+                    type(exc).__name__,
+                    _extract_safe_app_location(exc.__traceback__),
+                    "/api/ai-review/generate",
+                    flush_now=True,
+                )
+                tail = (
+                    "The request had already been sent to the AI provider."
+                    if transmitted
+                    else "No user data was transmitted."
+                )
+                self._send_json(
+                    500,
+                    {"ok": False, "error": f"AI Review error ({type(exc).__name__}). {tail}"},
                 )
 
         def _handle_bootstrap(self, account: Optional[str] = None) -> None:
@@ -6090,8 +7832,13 @@ def make_request_handler(ctx: JournalAppContext):
                     "ai_review": {
                         "enabled": ai_cfg["enabled"],
                         "mask_dollars": ai_cfg["mask_dollars"],
+                        "preview_before_send": ai_cfg["preview_before_send"],
                         "has_trading_rules": ai_cfg["has_trading_rules"],
                         "active_provider": ai_cfg["active_provider"],
+                        "active_provider_label": ai_cfg["active_provider_label"],
+                        "active_provider_ready": ai_cfg["active_provider_ready"],
+                        "active_model": ai_cfg["active_model"],
+                        "active_provider_missing_reason": ai_cfg["active_provider_missing_reason"],
                     },
                     "last_rollback_notice": ctx.read_last_rollback_notice(),
                     "schwab": sc_st,
@@ -6713,17 +8460,52 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .side-short { color: #fca5a5; background: var(--red-bg); }
 
   /* Notes Form */
-  .note-field {
+  .note-field,
+  input[type="text"].note-field,
+  input[type="password"].note-field,
+  select.note-field,
+  textarea.note-field {
     width: 100%;
-    background: #0d1520;
-    border: 1px solid var(--border-subtle);
+    background: #0a111b;
+    border: 1px solid #263954;
     border-radius: 7px;
     padding: 9px 11px;
     color: var(--text-primary);
     margin-bottom: 10px;
     resize: vertical;
   }
-  .note-field:focus { border-color: var(--border-focus); }
+  .note-field:focus,
+  input[type="text"].note-field:focus,
+  input[type="password"].note-field:focus,
+  select.note-field:focus,
+  textarea.note-field:focus { border-color: var(--border-focus); }
+  .ai-model-chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .ai-model-chip {
+    background: var(--bg-control);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+  }
+  .ai-model-chip:hover {
+    border-color: rgba(125, 211, 252, 0.55);
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+  .ai-model-chip.active {
+    border-color: var(--border-focus);
+    color: var(--accent-sky);
+    background: rgba(56, 189, 248, 0.13);
+  }
 
   /* Detailed Stats Metrics Grid */
   .metrics-grid {
@@ -6987,6 +8769,31 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-radius: 8px;
     padding: 11px 13px;
   }
+  .ai-gen-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: rgba(56, 189, 248, 0.06);
+    border: 1px solid rgba(125, 211, 252, 0.28);
+    border-radius: 8px;
+    padding: 9px 12px;
+    margin-bottom: 11px;
+  }
+  .ai-confirm-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.38);
+    border-radius: 8px;
+    padding: 9px 12px;
+    margin-bottom: 11px;
+  }
+  .ai-confirm-bar.open { display: flex; }
   .ai-review-item {
     background: #0b131f;
     border: 1px solid rgba(56, 80, 110, 0.65);
@@ -7363,6 +9170,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div id="dayAiSavedList"></div>
         </div>
 
+        <!-- 1-Click Direct Generation Bar (Local Ollama/LM Studio or BYOK Cloud; coexists with Thread Handoff below) -->
+        <div class="ai-gen-bar" id="dayAiGenBar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1;">
+            <span class="settings-badge" id="dayAiEngineBadge">Thread Handoff</span>
+            <span id="dayAiEngineHint" style="font-size:11.5px;color:var(--text-secondary);"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <button class="btn" id="dayAiGenerateBtn" type="button" style="padding:5px 12px;font-size:12px;">Generate AI Review</button>
+          </div>
+        </div>
+
+        <div class="ai-confirm-bar" id="dayAiConfirmBar">
+          <div id="dayAiConfirmText" style="font-size:12px;color:var(--amber-fg);flex:1;min-width:220px;line-height:1.45;"></div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <button class="btn btn-subtle" id="dayAiCancelSendBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Cancel</button>
+            <button class="btn" id="dayAiConfirmSendBtn" type="button" style="padding:5px 12px;font-size:12px;">Confirm &amp; Send</button>
+          </div>
+        </div>
+
         <div class="ai-handoff-grid">
           <!-- Step 1: Preview & Copy Sanitized Behavioral Prompt -->
           <div class="ai-subcard">
@@ -7473,6 +9299,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <summary id="statsAiOtherSavedSummary" style="cursor:pointer;font-size:12px;font-weight:700;color:var(--text-secondary);user-select:none;">Other Saved Range Reviews</summary>
           <div id="statsAiOtherSavedList" style="margin-top:10px;"></div>
         </details>
+
+        <!-- 1-Click Direct Generation Bar (Local Ollama/LM Studio or BYOK Cloud; coexists with Thread Handoff below) -->
+        <div class="ai-gen-bar" id="statsAiGenBar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1;">
+            <span class="settings-badge" id="statsAiEngineBadge">Thread Handoff</span>
+            <span id="statsAiEngineHint" style="font-size:11.5px;color:var(--text-secondary);"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <button class="btn" id="statsAiGenerateBtn" type="button" style="padding:5px 12px;font-size:12px;">Generate AI Review</button>
+          </div>
+        </div>
+
+        <div class="ai-confirm-bar" id="statsAiConfirmBar">
+          <div id="statsAiConfirmText" style="font-size:12px;color:var(--amber-fg);flex:1;min-width:220px;line-height:1.45;"></div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <button class="btn btn-subtle" id="statsAiCancelSendBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Cancel</button>
+            <button class="btn" id="statsAiConfirmSendBtn" type="button" style="padding:5px 12px;font-size:12px;">Confirm &amp; Send</button>
+          </div>
+        </div>
 
         <div class="ai-handoff-grid">
           <div class="ai-subcard">
@@ -7915,14 +9760,120 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- Pass 2 Drop-In Provider Architecture Slot (Zero External URLs in HTML) -->
-      <div id="aiPass2ProviderSlot" style="background:rgba(56,189,248,0.05);border:1px solid rgba(125,211,252,0.24);border-radius:8px;padding:10px 13px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
-          <span style="font-size:12.5px;font-weight:700;color:var(--text-primary);">Execution Engine</span>
+      <!-- Pass 2 Execution Engine & Provider Configuration (Zero External URLs in Static HTML) -->
+      <div id="aiPass2ProviderSlot" style="background:rgba(56,189,248,0.05);border:1px solid rgba(125,211,252,0.24);border-radius:8px;padding:11px 13px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <span style="font-size:12.5px;font-weight:700;color:var(--text-primary);">Execution Engine (1-Click Local / BYOK Cloud)</span>
           <span class="settings-badge ok" id="aiActiveProviderBadge">Thread Handoff (Zero Network)</span>
         </div>
-        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45;">
-          <strong>Pass 1 Active:</strong> 1-click Preview &amp; Copy Sanitized Prompt + Paste &amp; Save Review into your dedicated SQLite <code>ai_reviews</code> history (works with any Claude, Gemini, ChatGPT, or Local LLM chat thread with zero API keys). Optional 1-click BYOK &amp; Local Ollama loopback execution plugs directly into this slot in Pass 2.
+
+        <div style="display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:9px;">
+          <div>
+            <label for="aiProviderModeSel" class="ctrl-label" style="display:block;margin-bottom:4px;">Active AI Execution Mode</label>
+            <select id="aiProviderModeSel" class="note-field" style="margin-bottom:0;padding:6px 9px;font-size:12.5px;">
+              <option value="handoff">Thread Handoff Only (Copy / Paste — Zero Network)</option>
+              <option value="ollama">Local — Ollama (Loopback Only)</option>
+              <option value="lmstudio">Local — LM Studio / OpenAI-Compatible (Loopback Only)</option>
+              <option value="gemini">Cloud BYOK — Google Gemini</option>
+              <option value="anthropic">Cloud BYOK — Anthropic Claude</option>
+              <option value="openai">Cloud BYOK — OpenAI</option>
+            </select>
+          </div>
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12px;color:var(--text-primary);">
+            <input type="checkbox" id="aiPreviewBeforeSendChk" checked style="margin-top:2px;cursor:pointer;">
+            <div>
+              <div style="font-weight:600;">Preview sanitized prompt &amp; confirm before sending</div>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:1px;">
+                Locks the exact prompt hash, provider, and model before dispatching. Uncheck for instant 1-click generation.
+              </div>
+            </div>
+          </label>
+        </div>
+
+        <!-- Mode A: Thread Handoff Only -->
+        <div id="aiCfgHandoffPanel" style="font-size:11.5px;color:var(--text-muted);line-height:1.45;background:#0d1520;border:1px solid var(--border-subtle);border-radius:7px;padding:9px 11px;">
+          <strong>Zero Network Mode:</strong> Use 1-click Preview &amp; Copy Prompt + Paste &amp; Save Review inside your Session Review and Detailed Stats drawers with any external chat thread. Switch the dropdown above anytime to enable 1-click local or BYOK cloud generation.
+        </div>
+
+        <!-- Mode B: Local Ollama / LM Studio (Strictly Loopback) -->
+        <div id="aiCfgLocalPanel" style="display:none;background:#0d1520;border:1px solid var(--border-subtle);border-radius:7px;padding:10px 11px;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:8px;">
+            <div>
+              <label for="aiLocalBaseUrlInput" id="aiLocalBaseUrlLabel" class="ctrl-label" style="display:block;margin-bottom:4px;">Loopback Base URL</label>
+              <input type="text" id="aiLocalBaseUrlInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="off" spellcheck="false" placeholder="Loopback URL with port (127.0.0.1:11434)">
+            </div>
+            <div>
+              <label for="aiLocalModelInput" class="ctrl-label" style="display:block;margin-bottom:4px;">Local Model Name</label>
+              <input type="text" id="aiLocalModelInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="off" spellcheck="false" placeholder="e.g. llama3.1:8b or qwen2.5:14b">
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-subtle" id="aiFetchLocalModelsBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Fetch Local Models</button>
+              <span id="aiLocalModelsStatus" style="font-size:11px;color:var(--text-muted);"></span>
+            </div>
+            <button class="btn" id="aiSaveLocalProviderBtn" type="button" style="padding:5px 12px;font-size:12px;">Save Local Engine</button>
+          </div>
+
+          <div id="aiLocalModelsWrap" style="display:none;margin-bottom:7px;">
+            <label for="aiLocalModelsSel" class="ctrl-label" style="display:block;margin-bottom:3px;">Detected Local Models (Click to Select)</label>
+            <select id="aiLocalModelsSel" class="note-field num" style="margin-bottom:0;padding:5px 8px;font-size:12px;"></select>
+          </div>
+
+          <div style="font-size:11px;color:var(--text-muted);line-height:1.42;">
+            Strictly loopback-only (<code>127.0.0.1</code> / <code>localhost</code> with explicit port, zero redirects, zero external traffic). Models are fetched only when you click <strong>Fetch Local Models</strong>.
+          </div>
+        </div>
+
+        <!-- Mode C: BYOK Cloud APIs (Gemini, Anthropic, OpenAI) -->
+        <div id="aiCfgCloudPanel" style="display:none;background:#0d1520;border:1px solid var(--border-subtle);border-radius:7px;padding:10px 11px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+              <span class="settings-badge" id="aiCloudKeyStatusBadge">No Key Saved</span>
+              <span class="num" style="font-size:11px;color:var(--text-muted);">Allowlisted HTTPS host: <code id="aiCloudAllowlistHostText"></code></span>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:8px;">
+            <div>
+              <label for="aiCloudModelInput" class="ctrl-label" style="display:block;margin-bottom:4px;">Model ID (Pick Preset or Type Any)</label>
+              <input type="text" id="aiCloudModelInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="off" spellcheck="false" placeholder="Select preset or type model ID">
+              <div id="aiCloudPresetChips" class="ai-model-chip-row" aria-label="Quick-pick model presets"></div>
+            </div>
+            <div>
+              <label for="aiCloudApiKeyInput" class="ctrl-label" style="display:block;margin-bottom:4px;">API Key (Stored Locally)</label>
+              <input type="password" id="aiCloudApiKeyInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="new-password" placeholder="Enter API key">
+            </div>
+          </div>
+
+          <datalist id="aiModelsGeminiList">
+            <option value="gemini-2.5-flash"></option>
+            <option value="gemini-2.5-pro"></option>
+          </datalist>
+          <datalist id="aiModelsAnthropicList">
+            <option value="claude-sonnet-4-6"></option>
+            <option value="claude-opus-4-6"></option>
+            <option value="claude-haiku-4-5"></option>
+          </datalist>
+          <datalist id="aiModelsOpenaiList">
+            <option value="gpt-4.1-mini"></option>
+            <option value="gpt-4.1"></option>
+            <option value="gpt-5-mini"></option>
+            <option value="o4-mini"></option>
+          </datalist>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <button class="btn btn-danger-subtle" id="aiClearCloudKeyBtn" type="button" style="display:none;padding:4px 10px;font-size:11.5px;">Clear Saved Key</button>
+            <button class="btn" id="aiSaveCloudProviderBtn" type="button" style="padding:5px 12px;font-size:12px;margin-left:auto;">Save Cloud Engine</button>
+          </div>
+
+          <div id="aiCloudPrivacyNote" style="font-size:11px;color:var(--text-muted);line-height:1.45;">
+            Direct HTTPS to the official allowlisted host only (zero redirects, zero custom cloud URLs, zero automatic retries). Your key is saved in plain text inside <code>~/pnl_journal_config.json</code> in your OS user profile and is never returned in API responses or logs.
+          </div>
+          <div id="aiGeminiFreeTierNote" style="display:none;font-size:11px;color:var(--amber-fg);background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.28);border-radius:6px;padding:6px 8px;margin-top:7px;line-height:1.42;">
+            <strong>Gemini Free Tier Privacy Note:</strong> Under Google&#39;s unpaid Gemini API Free Tier, prompts may be used to improve Google products and reviewed by humans. Use a Paid Tier key, turn on Dollar Masking above, or use Local Ollama/LM Studio if privacy is critical.
+          </div>
         </div>
       </div>
     </div>
@@ -8152,12 +10103,28 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     aiReview: {
       enabled: false,
       mask_dollars: false,
+      preview_before_send: true,
       has_trading_rules: false,
       trading_rules: "",
       active_provider: "handoff",
+      active_provider_label: "Thread Handoff (Zero Network)",
+      active_provider_ready: false,
+      active_model: "",
+      active_provider_missing_reason: "",
+      providers: {
+        ollama: { model: "", base_url: "" },
+        lmstudio: { model: "", base_url: "" },
+        gemini: { model: "", has_api_key: false, api_key_masked: "" },
+        anthropic: { model: "", has_api_key: false, api_key_masked: "" },
+        openai: { model: "", has_api_key: false, api_key_masked: "" }
+      },
       config_error: ""
     },
     aiRulesDirty: false,
+    aiGenerating: false,
+    aiGenScope: "",
+    aiGenStartMs: 0,
+    aiGenTimer: null,
     aiDay: {
       open: false,
       userToggled: false,
@@ -8165,6 +10132,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       previewSnap: null,
       promptText: "",
       latchedSaveScope: null,
+      confirmPending: false,
+      confirmTarget: null,
+      pendingDraftMeta: null,
       reviews: [],
       editingId: null,
       confirmDeleteId: null
@@ -8176,6 +10146,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       previewSnap: null,
       promptText: "",
       latchedSaveScope: null,
+      confirmPending: false,
+      confirmTarget: null,
+      pendingDraftMeta: null,
       reviews: [],
       otherReviews: [],
       editingId: null,
@@ -8603,6 +10576,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const err = new Error((data && (data.error || data.message)) || ("HTTP " + resp.status));
       err.status = resp.status;
       err.code = (data && data.code) || null;
+      err.data = data;
       throw err;
     }
     return data;
@@ -9251,10 +11225,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     applyBrokerSyncToolbarVisibility(boot);
     if (boot.ai_review) {
-      state.aiReview.enabled = Boolean(boot.ai_review.enabled);
-      state.aiReview.mask_dollars = Boolean(boot.ai_review.mask_dollars);
-      state.aiReview.has_trading_rules = Boolean(boot.ai_review.has_trading_rules);
-      state.aiReview.active_provider = boot.ai_review.active_provider || "handoff";
+      applyAiReviewConfigToState(boot.ai_review);
     }
     syncAiReviewVisibility();
 
@@ -10474,11 +12445,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     // AI Review Pane
     const aiSnap = snap.ai_review || {};
-    state.aiReview.enabled = Boolean(aiSnap.enabled);
-    state.aiReview.mask_dollars = Boolean(aiSnap.mask_dollars);
-    state.aiReview.has_trading_rules = Boolean(aiSnap.has_trading_rules);
-    state.aiReview.active_provider = aiSnap.active_provider || "handoff";
-    state.aiReview.config_error = aiSnap.config_error || "";
+    applyAiReviewConfigToState(aiSnap);
     if (typeof aiSnap.trading_rules === "string" && !state.aiRulesDirty) {
       state.aiReview.trading_rules = aiSnap.trading_rules;
       const rulesEl = document.getElementById("aiTradingRulesInput");
@@ -10490,11 +12457,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (aiEnChk) aiEnChk.checked = state.aiReview.enabled;
     const aiMaskChk = document.getElementById("aiMaskDollarsChk");
     if (aiMaskChk) aiMaskChk.checked = state.aiReview.mask_dollars;
+    const aiPrevChk = document.getElementById("aiPreviewBeforeSendChk");
+    if (aiPrevChk) aiPrevChk.checked = state.aiReview.preview_before_send;
     const aiBadge = document.getElementById("aiSettingsStatusBadge");
     if (aiBadge) {
       aiBadge.className = state.aiReview.enabled ? "settings-badge ok" : "settings-badge";
       aiBadge.textContent = state.aiReview.enabled ? "Enabled" : "Off by Default";
     }
+    const provSel = document.getElementById("aiProviderModeSel");
+    if (provSel) provSel.value = state.aiReview.active_provider || "handoff";
+    renderAiProviderSettingsPanel(state.aiReview.active_provider || "handoff");
     syncAiReviewVisibility();
 
     if (snap.journal_config_error) {
@@ -10528,6 +12500,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("scRedirectInput").value = "";
     document.getElementById("wbAppKeyInput").value = "";
     document.getElementById("wbAppSecretInput").value = "";
+    const aiKeyIn = document.getElementById("aiCloudApiKeyInput");
+    if (aiKeyIn) aiKeyIn.value = "";
     const targetTab = preferredTab || state.brokerAlertTab || "general";
     switchSettingsTab(targetTab);
     renderRememberedFolderInSettings();
@@ -10560,6 +12534,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("scAppSecretInput").value = "";
     document.getElementById("scRedirectInput").value = "";
     document.getElementById("wbAppSecretInput").value = "";
+    const aiKeyClose = document.getElementById("aiCloudApiKeyInput");
+    if (aiKeyClose) aiKeyClose.value = "";
     syncAppInertState();
     if (restoreFocus && !state.serverStopped) {
       const btn = document.getElementById("openSettingsModalBtn");
@@ -11471,8 +13447,90 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
+  const AI_CLOUD_HOSTS_DISPLAY = {
+    gemini: "generativelanguage.googleapis.com",
+    anthropic: "api.anthropic.com",
+    openai: "api.openai.com"
+  };
+  const AI_CLOUD_DATALISTS = {
+    gemini: "aiModelsGeminiList",
+    anthropic: "aiModelsAnthropicList",
+    openai: "aiModelsOpenaiList"
+  };
+  const AI_CLOUD_MODEL_PRESETS = {
+    gemini: ["gemini-2.5-flash", "gemini-2.5-pro"],
+    anthropic: ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
+    openai: ["gpt-4.1-mini", "gpt-4.1", "gpt-5-mini", "o4-mini"]
+  };
+
+  function syncAiCloudPresetChipSelection() {
+    const host = document.getElementById("aiCloudPresetChips");
+    const modIn = document.getElementById("aiCloudModelInput");
+    if (!host || !modIn) return;
+    const cur = (modIn.value || "").trim();
+    host.querySelectorAll(".ai-model-chip").forEach(function(btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-model") === cur);
+    });
+  }
+
+  function renderAiCloudPresetChips(prov) {
+    const host = document.getElementById("aiCloudPresetChips");
+    const modIn = document.getElementById("aiCloudModelInput");
+    if (!host) return;
+    host.textContent = "";
+    const presets = AI_CLOUD_MODEL_PRESETS[prov] || [];
+    presets.forEach(function(mId) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "ai-model-chip";
+      chip.setAttribute("data-model", mId);
+      chip.textContent = mId;
+      chip.addEventListener("click", function() {
+        if (modIn) {
+          modIn.value = mId;
+          modIn.focus();
+        }
+        syncAiCloudPresetChipSelection();
+      });
+      host.appendChild(chip);
+    });
+    syncAiCloudPresetChipSelection();
+  }
+
+  function applyAiReviewConfigToState(src) {
+    if (!src || typeof src !== "object") return;
+    if ("enabled" in src) state.aiReview.enabled = Boolean(src.enabled);
+    if ("mask_dollars" in src) state.aiReview.mask_dollars = Boolean(src.mask_dollars);
+    if ("preview_before_send" in src) state.aiReview.preview_before_send = Boolean(src.preview_before_send);
+    if ("has_trading_rules" in src) state.aiReview.has_trading_rules = Boolean(src.has_trading_rules);
+    if ("active_provider" in src) state.aiReview.active_provider = src.active_provider || "handoff";
+    if ("active_provider_label" in src) state.aiReview.active_provider_label = src.active_provider_label || "Thread Handoff (Zero Network)";
+    if ("active_provider_ready" in src) state.aiReview.active_provider_ready = Boolean(src.active_provider_ready);
+    if ("active_model" in src) state.aiReview.active_model = src.active_model || "";
+    if ("active_provider_missing_reason" in src) state.aiReview.active_provider_missing_reason = src.active_provider_missing_reason || "";
+    if ("config_error" in src) state.aiReview.config_error = src.config_error || "";
+    if (src.providers && typeof src.providers === "object") {
+      state.aiReview.providers = Object.assign({}, state.aiReview.providers, src.providers);
+    }
+  }
+
+  function clearAiConfirmState(targetScope) {
+    const targets = targetScope === "session" ? ["session"] : (targetScope === "range" ? ["range"] : ["session", "range"]);
+    targets.forEach(function(sc) {
+      const slot = aiSlot(sc);
+      const pfx = aiPrefix(sc);
+      slot.confirmPending = false;
+      slot.confirmTarget = null;
+      const bar = document.getElementById(pfx + "AiConfirmBar");
+      const txt = document.getElementById(pfx + "AiConfirmText");
+      if (bar) bar.classList.remove("open");
+      if (txt) txt.textContent = "";
+    });
+  }
+
   function invalidateAiPromptPreviews(targetScope, customNotice) {
     const targets = targetScope === "session" ? ["session"] : (targetScope === "range" ? ["range"] : ["session", "range"]);
+    clearAiConfirmState(targetScope);
     targets.forEach(function(sc) {
       const slot = aiSlot(sc);
       const pfx = aiPrefix(sc);
@@ -11637,6 +13695,155 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     capEl.textContent = eff && eff.scope_label ? ("Target: " + eff.scope_label) : "";
   }
 
+  function syncAiEngineUi() {
+    const prov = state.aiReview.active_provider || "handoff";
+    const ready = Boolean(state.aiReview.active_provider_ready);
+    const label = state.aiReview.active_provider_label || "Thread Handoff (Zero Network)";
+    const model = state.aiReview.active_model || "";
+    const missing = state.aiReview.active_provider_missing_reason || "";
+    const isBusy = Boolean(state.aiGenerating);
+
+    const activeBadge = document.getElementById("aiActiveProviderBadge");
+    if (activeBadge) {
+      if (prov === "handoff") {
+        activeBadge.className = "settings-badge ok";
+        activeBadge.textContent = "Thread Handoff (Zero Network)";
+      } else if (ready) {
+        activeBadge.className = "settings-badge ok";
+        activeBadge.textContent = label + (model ? (" · " + model) : "");
+      } else {
+        activeBadge.className = "settings-badge warn";
+        activeBadge.textContent = label + " · Setup Needed";
+      }
+    }
+
+    ["session", "range"].forEach(function(sc) {
+      const pfx = aiPrefix(sc);
+      const badge = document.getElementById(pfx + "AiEngineBadge");
+      const hint = document.getElementById(pfx + "AiEngineHint");
+      const genBtn = document.getElementById(pfx + "AiGenerateBtn");
+      const confBtn = document.getElementById(pfx + "AiConfirmSendBtn");
+      const cancBtn = document.getElementById(pfx + "AiCancelSendBtn");
+
+      if (badge) {
+        if (prov === "handoff") {
+          badge.className = "settings-badge";
+          badge.textContent = "Thread Handoff";
+        } else if (ready) {
+          badge.className = "settings-badge ok";
+          badge.textContent = label + (model ? (" · " + model) : "");
+        } else {
+          badge.className = "settings-badge warn";
+          badge.textContent = label + " (Incomplete)";
+        }
+      }
+      if (hint) {
+        if (isBusy) {
+          const secs = Math.max(0, Math.floor((Date.now() - state.aiGenStartMs) / 1000));
+          hint.textContent =
+            state.aiGenScope === sc
+              ? ("Generating via " + label + (model ? (" (" + model + ")") : "") + "... " + secs + "s")
+              : "Another AI review generation is currently running...";
+        } else if (ready) {
+          hint.textContent = state.aiReview.preview_before_send
+            ? "Preview confirmation ON — click Generate to inspect prompt & destination before sending."
+            : "1-click direct generation ready (Thread Handoff Copy/Paste remains below).";
+        } else {
+          hint.textContent = missing || "Configure Local Ollama/LM Studio or a Cloud API key in AI Settings for 1-click generation.";
+        }
+      }
+      if (genBtn) {
+        genBtn.disabled = isBusy;
+        if (isBusy && state.aiGenScope === sc) {
+          genBtn.textContent = "Generating...";
+        } else if (ready) {
+          genBtn.textContent = "Generate AI Review";
+        } else {
+          genBtn.textContent = "Configure AI Provider";
+        }
+      }
+      if (confBtn) confBtn.disabled = isBusy;
+      if (cancBtn) cancBtn.disabled = isBusy;
+    });
+  }
+
+  function renderAiProviderSettingsPanel(selectedProv) {
+    const prov = selectedProv || state.aiReview.active_provider || "handoff";
+    const handoffP = document.getElementById("aiCfgHandoffPanel");
+    const localP = document.getElementById("aiCfgLocalPanel");
+    const cloudP = document.getElementById("aiCfgCloudPanel");
+    const keyInClear = document.getElementById("aiCloudApiKeyInput");
+    if (keyInClear) keyInClear.value = "";
+
+    const isLocal = prov === "ollama" || prov === "lmstudio";
+    const isCloud = prov === "gemini" || prov === "anthropic" || prov === "openai";
+    if (handoffP) handoffP.style.display = (!isLocal && !isCloud) ? "block" : "none";
+    if (localP) localP.style.display = isLocal ? "block" : "none";
+    if (cloudP) cloudP.style.display = isCloud ? "block" : "none";
+
+    const provs = state.aiReview.providers || {};
+    if (isLocal) {
+      const lp = provs[prov] || {};
+      const lblEl = document.getElementById("aiLocalBaseUrlLabel");
+      const urlIn = document.getElementById("aiLocalBaseUrlInput");
+      const modIn = document.getElementById("aiLocalModelInput");
+      const modWrap = document.getElementById("aiLocalModelsWrap");
+      const modSt = document.getElementById("aiLocalModelsStatus");
+      if (lblEl) {
+        lblEl.textContent = prov === "lmstudio" ? "LM Studio Loopback URL" : "Ollama Loopback URL";
+      }
+      if (urlIn) {
+        urlIn.value = lp.base_url || "";
+        urlIn.placeholder = prov === "lmstudio" ? "Loopback address (127.0.0.1:1234)" : "Loopback address (127.0.0.1:11434)";
+      }
+      if (modIn) {
+        modIn.value = lp.model || "";
+        modIn.placeholder = prov === "lmstudio" ? "e.g. qwen2.5-14b-instruct" : "e.g. llama3.1:8b or qwen2.5:14b";
+      }
+      if (modWrap) modWrap.style.display = "none";
+      if (modSt) modSt.textContent = "";
+    } else if (isCloud) {
+      const cp = provs[prov] || {};
+      const keyBadge = document.getElementById("aiCloudKeyStatusBadge");
+      const hostEl = document.getElementById("aiCloudAllowlistHostText");
+      const modIn = document.getElementById("aiCloudModelInput");
+      const keyIn = document.getElementById("aiCloudApiKeyInput");
+      const clearBtn = document.getElementById("aiClearCloudKeyBtn");
+      const gemNote = document.getElementById("aiGeminiFreeTierNote");
+      if (hostEl) hostEl.textContent = AI_CLOUD_HOSTS_DISPLAY[prov] || "";
+      if (modIn) {
+        modIn.setAttribute("list", AI_CLOUD_DATALISTS[prov] || "");
+        modIn.value = cp.model || "";
+      }
+      renderAiCloudPresetChips(prov);
+      if (keyIn) {
+        keyIn.value = "";
+        keyIn.placeholder = cp.has_api_key
+          ? ("Saved (" + (cp.api_key_masked || "****") + ") — blank keeps key")
+          : ("Enter " + formatProviderLabel(prov) + " API key");
+      }
+      if (keyBadge) {
+        if (cp.has_api_key && cp.api_key_valid !== false) {
+          keyBadge.className = "settings-badge ok";
+          keyBadge.textContent = "Key Saved (" + (cp.api_key_masked || "****") + ")";
+        } else if (cp.has_api_key && cp.api_key_valid === false) {
+          keyBadge.className = "settings-badge warn";
+          keyBadge.textContent = "Key Invalid — Re-enter";
+        } else {
+          keyBadge.className = "settings-badge";
+          keyBadge.textContent = "No Key Saved";
+        }
+      }
+      if (clearBtn) {
+        clearBtn.style.display = cp.has_api_key ? "inline-flex" : "none";
+      }
+      if (gemNote) {
+        gemNote.style.display = prov === "gemini" ? "block" : "none";
+      }
+    }
+    syncAiEngineUi();
+  }
+
   function syncAiReviewVisibility() {
     const on = Boolean(state.aiReview.enabled);
     const dayCard = document.getElementById("dayAiReviewCard");
@@ -11648,6 +13855,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const b = document.getElementById(id);
       if (b) b.textContent = privTxt;
     });
+    syncAiEngineUi();
   }
 
   // Strictly DOM-node Markdown formatter (zero `innerHTML`, zero `<a href>`, zero `<img>`)
@@ -11883,8 +14091,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const p = String(prov || "manual").toLowerCase();
     if (p === "claude" || p === "anthropic") return "Claude";
     if (p === "gemini") return "Gemini";
-    if (p === "chatgpt" || p === "openai") return "ChatGPT";
-    if (p === "local" || p === "ollama") return "Local LLM";
+    if (p === "chatgpt" || p === "openai") return "OpenAI";
+    if (p === "ollama") return "Ollama";
+    if (p === "lmstudio") return "LM Studio";
+    if (p === "local") return "Local LLM";
     return "Saved Review";
   }
 
@@ -11912,6 +14122,32 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     provBadge.className = "settings-badge ok";
     provBadge.textContent = formatProviderLabel(rev.provider);
     leftMeta.appendChild(provBadge);
+
+    if (rev.source === "local" || rev.source === "api") {
+      const srcBadge = document.createElement("span");
+      srcBadge.className = "settings-badge";
+      srcBadge.textContent = rev.source === "local" ? "Local" : "API";
+      leftMeta.appendChild(srcBadge);
+    }
+    if (rev.model) {
+      const modBadge = document.createElement("span");
+      modBadge.className = "settings-badge num";
+      modBadge.textContent = String(rev.model).slice(0, 64);
+      leftMeta.appendChild(modBadge);
+    }
+    if (rev.meta && rev.meta.context_warning) {
+      const ctxBadge = document.createElement("span");
+      ctxBadge.className = "settings-badge warn";
+      ctxBadge.textContent = "Context Check";
+      ctxBadge.title = "Ollama reported fewer evaluated prompt tokens than estimated — check model context length if output missed early rules.";
+      leftMeta.appendChild(ctxBadge);
+    }
+    if (rev.meta && rev.meta.truncated) {
+      const trBadge = document.createElement("span");
+      trBadge.className = "settings-badge warn";
+      trBadge.textContent = "Truncated";
+      leftMeta.appendChild(trBadge);
+    }
 
     if (showScopeBadge && rev.scope_label) {
       const scBadge = document.createElement("span");
@@ -12222,8 +14458,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         scope_type: scopeType,
         date: reqScope.date,
         year: reqScope.year,
-        from: srvScope.date_from || reqScope.from,
-        to: srvScope.date_to || reqScope.to,
+        from: reqScope.from,
+        to: reqScope.to,
         account: srvScope.account_filter || reqScope.account,
         symbol: srvScope.symbol_filter || reqScope.symbol,
         pnl_mode: srvScope.pnl_mode || reqScope.pnl_mode,
@@ -12231,7 +14467,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         scope_label: srvScope.scope_label || reqScope.scope_label,
         mask_dollars: Boolean(priv.mask_dollars),
         prompt_version: Number(res.prompt_version || 1),
-        prompt_hash: String(res.prompt_hash || "")
+        prompt_hash: String(res.prompt_hash || ""),
+        trade_count: Number(res.trade_count || 0),
+        approx_tokens: Number(res.approx_tokens || 0),
+        redaction_count: Number(priv.redaction_count || 0)
       };
       slot.previewSnap = snap;
       slot.promptText = String(res.prompt_text || "");
@@ -12239,6 +14478,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const pasteIn = document.getElementById(pfx + "AiPasteInput");
       if (!pasteIn || !pasteIn.value.trim()) {
         slot.latchedSaveScope = null;
+        slot.pendingDraftMeta = null;
       }
       updateAiTargetScopeCaption(scopeType);
 
@@ -12266,11 +14506,301 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           setAiDrawerMsg(scopeType, "Prompt generated — select the preview box and press Ctrl+C to copy.", "warn");
         }
       }
+      return res;
     } catch (e) {
       if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+      return null;
     } finally {
       if (prevBtn) prevBtn.disabled = false;
       if (copyBtn) copyBtn.disabled = false;
+    }
+  }
+
+  function applyPreviewPayloadToDrawer(scopeType, prevRes) {
+    if (!prevRes || typeof prevRes !== "object") return;
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const priv = prevRes.privacy_status || {};
+    const srvScope = prevRes.scope || {};
+    const curScope = buildFallbackAiScope(scopeType);
+    slot.previewSnap = {
+      scope_type: scopeType,
+      date: curScope.date,
+      year: curScope.year,
+      from: curScope.from,
+      to: curScope.to,
+      account: srvScope.account_filter || curScope.account,
+      symbol: srvScope.symbol_filter || curScope.symbol,
+      pnl_mode: srvScope.pnl_mode || curScope.pnl_mode,
+      scratch_threshold: Number(srvScope.scratch_threshold !== undefined ? srvScope.scratch_threshold : curScope.scratch_threshold),
+      scope_label: srvScope.scope_label || curScope.scope_label,
+      mask_dollars: Boolean(priv.mask_dollars),
+      prompt_version: Number(prevRes.prompt_version || 1),
+      prompt_hash: String(prevRes.prompt_hash || ""),
+      trade_count: Number(prevRes.trade_count || 0),
+      approx_tokens: Number(prevRes.approx_tokens || 0),
+      redaction_count: Number(priv.redaction_count || 0)
+    };
+    slot.promptText = String(prevRes.prompt_text || "");
+    const preEl = document.getElementById(pfx + "AiPromptPre");
+    if (preEl) preEl.textContent = slot.promptText;
+    const redEl = document.getElementById(pfx + "AiRedactionStatus");
+    if (redEl) {
+      const rCnt = Number(priv.redaction_count || 0);
+      const maskLbl = priv.mask_dollars ? "$-Masked" : "Raw $";
+      const noteLbl = priv.notes_excluded ? " · Notes excluded" : "";
+      redEl.textContent =
+        maskLbl + " · " + rCnt + (rCnt === 1 ? " redaction" : " redactions") + noteLbl + " · ~" + fmtInt(prevRes.approx_tokens || 0) + " tok";
+    }
+  }
+
+  function openAiConfirmBar(scopeType) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const snap = slot.previewSnap;
+    if (!snap || !snap.prompt_hash) return;
+    const prov = state.aiReview.active_provider || "handoff";
+    const lbl = state.aiReview.active_provider_label || prov;
+    const mod = state.aiReview.active_model || "";
+    slot.confirmPending = true;
+    slot.confirmTarget = {
+      provider: prov,
+      provider_label: lbl,
+      model: mod,
+      prompt_hash: snap.prompt_hash
+    };
+    const bar = document.getElementById(pfx + "AiConfirmBar");
+    const txt = document.getElementById(pfx + "AiConfirmText");
+    if (txt) {
+      const maskNote = snap.mask_dollars ? "$-Masked" : "Raw $";
+      const redN = Number(snap.redaction_count || 0);
+      const tokN = Number(snap.approx_tokens || 0);
+      let msg =
+        "Ready to send the sanitized prompt below (" +
+        maskNote +
+        ", " +
+        redN +
+        (redN === 1 ? " redaction" : " redactions") +
+        ", ~" +
+        fmtInt(tokN) +
+        " tokens) to " +
+        lbl +
+        " (" +
+        mod +
+        ").";
+      if (prov === "lmstudio") {
+        const minCtx = Math.max(4096, tokN + 2048);
+        msg += " LM Studio tip: needs loaded context \u2265 " + fmtInt(minCtx) + " tokens.";
+      }
+      txt.textContent = msg;
+    }
+    if (bar) bar.classList.add("open");
+    syncAiEngineUi();
+  }
+
+  function startAiGenerationUiLock(scopeType) {
+    state.aiGenerating = true;
+    state.aiGenScope = scopeType;
+    state.aiGenStartMs = Date.now();
+    if (state.aiGenTimer) clearInterval(state.aiGenTimer);
+    state.aiGenTimer = setInterval(function() {
+      syncAiEngineUi();
+    }, 1000);
+    syncAiEngineUi();
+  }
+
+  function stopAiGenerationUiLock() {
+    state.aiGenerating = false;
+    state.aiGenScope = "";
+    state.aiGenStartMs = 0;
+    if (state.aiGenTimer) {
+      clearInterval(state.aiGenTimer);
+      state.aiGenTimer = null;
+    }
+    syncAiEngineUi();
+  }
+
+  async function triggerAiReviewGenerateClick(scopeType) {
+    if (state.aiGenerating) return;
+    if (!state.aiReview.active_provider_ready) {
+      openSettingsModal("ai_review");
+      return;
+    }
+    setAiDrawerMsg(scopeType, "", "");
+    if (scopeType === "session" && state.dayNoteDirty) {
+      const flushed = await flushDayNote();
+      if (!flushed) {
+        setAiDrawerMsg("session", "Could not save your unsaved session note — fix note save before generating.", "err");
+        return;
+      }
+    }
+    if (state.aiReview.preview_before_send) {
+      const prevRes = await generateAiPromptPreview(scopeType, false);
+      if (!prevRes) return;
+      if (Number(prevRes.trade_count || 0) <= 0) {
+        clearAiConfirmState(scopeType);
+        setAiDrawerMsg(
+          scopeType,
+          "No closed trades found in this scope — select a session or date range with closed trades first.",
+          "warn"
+        );
+        return;
+      }
+      openAiConfirmBar(scopeType);
+      return;
+    }
+    await executeAiReviewGeneration(scopeType, false);
+  }
+
+  async function executeAiReviewGeneration(scopeType, isConfirmed) {
+    if (state.aiGenerating) return;
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    setAiDrawerMsg(scopeType, "", "");
+
+    if (scopeType === "session" && state.dayNoteDirty) {
+      const flushed = await flushDayNote();
+      if (!flushed) {
+        setAiDrawerMsg("session", "Could not save your unsaved session note — fix note save before generating.", "err");
+        return;
+      }
+    }
+
+    const reqScope = buildFallbackAiScope(scopeType);
+    if (scopeType === "session" && !reqScope.date) {
+      setAiDrawerMsg("session", "Select a trading session date first.", "warn");
+      return;
+    }
+    const exclChk = document.getElementById(pfx + "AiExcludeNotesChk");
+    const excludeNotes = Boolean(exclChk && exclChk.checked);
+
+    const payload = {
+      scope_type: scopeType,
+      date: reqScope.date,
+      year: reqScope.year,
+      from: reqScope.from,
+      to: reqScope.to,
+      account: reqScope.account,
+      symbol: reqScope.symbol,
+      pnl_mode: reqScope.pnl_mode,
+      scratch_threshold: reqScope.scratch_threshold,
+      exclude_notes: excludeNotes,
+      expected_provider: (isConfirmed && slot.confirmTarget) ? slot.confirmTarget.provider : (state.aiReview.active_provider || ""),
+      expected_model: (isConfirmed && slot.confirmTarget) ? slot.confirmTarget.model : (state.aiReview.active_model || "")
+    };
+    if (isConfirmed && slot.confirmTarget) {
+      payload.expected_prompt_hash = slot.confirmTarget.prompt_hash;
+    } else if (state.aiReview.preview_before_send) {
+      payload.expected_prompt_hash = (slot.previewSnap && slot.previewSnap.prompt_hash) || "";
+    }
+
+    startAiGenerationUiLock(scopeType);
+    try {
+      const res = await apiCall("/api/ai-review/generate", "POST", payload);
+      clearAiConfirmState(scopeType);
+      const stillOnScope = previewMatchesActiveView(scopeType, reqScope);
+      const elapsedSec = ((Number(res.elapsed_ms || 0)) / 1000).toFixed(1);
+
+      if (res.saved === false && res.draft) {
+        const d = res.draft;
+        const pasteIn = document.getElementById(pfx + "AiPasteInput");
+        const canPlaceInEditor = stillOnScope || !pasteIn || !pasteIn.value.trim();
+        if (canPlaceInEditor) {
+          if (pasteIn) pasteIn.value = d.review_md || "";
+          slot.pendingDraftMeta = {
+            source: d.source || "handoff",
+            provider: d.provider || "manual",
+            model: d.model || "",
+            mask_dollars: Boolean(d.mask_dollars),
+            prompt_version: Number(d.prompt_version || 1),
+            prompt_hash: String(d.prompt_hash || ""),
+            meta: (d.meta && typeof d.meta === "object") ? d.meta : {}
+          };
+          slot.latchedSaveScope = Object.assign({}, reqScope, {
+            scope_label: (d.scope && d.scope.scope_label) || reqScope.scope_label,
+            mask_dollars: Boolean(d.mask_dollars),
+            prompt_version: Number(d.prompt_version || 1),
+            prompt_hash: String(d.prompt_hash || "")
+          });
+          updateAiTargetScopeCaption(scopeType);
+        }
+        if (stillOnScope) {
+          setAiDrawerMsg(scopeType, res.save_warning || "Review generated — click Save Review below to store it.", "warn");
+        } else if (canPlaceInEditor) {
+          showStatus(
+            "AI review for " +
+              ((d.scope && d.scope.scope_label) || reqScope.scope_label || scopeType) +
+              " could not auto-save to SQLite — it is waiting in the AI Review editor; open the drawer and click Save Review.",
+            "warn"
+          );
+        } else {
+          showStatus(
+            "AI review for " +
+              ((d.scope && d.scope.scope_label) || reqScope.scope_label || scopeType) +
+              " could not auto-save (editor already had unsaved text).",
+            "warn"
+          );
+        }
+        return;
+      }
+
+      if (res.preview && stillOnScope) {
+        applyPreviewPayloadToDrawer(scopeType, res.preview);
+      }
+
+      const savedRev = res.review || {};
+      const revMeta = savedRev.meta || {};
+      const provLbl = formatProviderLabel(savedRev.provider || state.aiReview.active_provider);
+      const modLbl = savedRev.model ? (" (" + savedRev.model + ")") : "";
+      let okMsg = "Generated & saved coaching review via " + provLbl + modLbl + " in " + elapsedSec + "s.";
+      let tone = "ok";
+      if (revMeta.context_warning) {
+        okMsg += " Note: Ollama evaluated fewer prompt tokens than estimated — consider a larger model context if early rules look skipped.";
+        tone = "warn";
+      } else if (revMeta.truncated) {
+        okMsg += " Note: Provider output hit its token limit and may be truncated.";
+        tone = "warn";
+      }
+
+      if (stillOnScope) {
+        setAiDrawerMsg(scopeType, okMsg, tone);
+        await loadAiReviewsForScope(scopeType);
+      } else {
+        showStatus("AI coaching review saved for " + (savedRev.scope_label || reqScope.scope_label) + ".", "ok");
+      }
+    } catch (e) {
+      if (e && e.isOffline) return;
+      const errCode = e && e.code;
+      const errData = (e && e.data) || {};
+      const stillOnScope = previewMatchesActiveView(scopeType, reqScope);
+      if (errCode === "provider_changed") {
+        if (errData.active_provider) state.aiReview.active_provider = errData.active_provider;
+        if (errData.active_provider_label) state.aiReview.active_provider_label = errData.active_provider_label;
+        if (errData.active_model !== undefined) state.aiReview.active_model = errData.active_model;
+        if (stillOnScope && errData.preview) {
+          applyPreviewPayloadToDrawer(scopeType, errData.preview);
+          openAiConfirmBar(scopeType);
+        } else {
+          clearAiConfirmState(scopeType);
+        }
+        setAiDrawerMsg(scopeType, e.message, "warn");
+      } else if (errCode === "prompt_changed") {
+        if (stillOnScope && errData.preview) {
+          applyPreviewPayloadToDrawer(scopeType, errData.preview);
+          openAiConfirmBar(scopeType);
+        } else {
+          clearAiConfirmState(scopeType);
+        }
+        setAiDrawerMsg(scopeType, e.message, "warn");
+      } else {
+        if (stillOnScope) {
+          setAiDrawerMsg(scopeType, (e && e.message) || "AI review generation failed.", "err");
+        } else {
+          showStatus("AI review failed: " + ((e && e.message) || "Unknown error"), "err");
+        }
+      }
+    } finally {
+      stopAiGenerationUiLock();
     }
   }
 
@@ -12294,6 +14824,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     if (saveBtn) saveBtn.disabled = true;
     setAiDrawerMsg(scopeType, "Saving coaching review...", "");
+    const draftMeta = slot.pendingDraftMeta;
     try {
       await apiCall("/api/ai-reviews/save", "POST", {
         scope_type: effScope.scope_type,
@@ -12305,15 +14836,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         symbol: effScope.symbol,
         pnl_mode: effScope.pnl_mode,
         scratch_threshold: effScope.scratch_threshold,
-        provider: provSel ? provSel.value : "manual",
-        mask_dollars: Boolean(effScope.mask_dollars),
-        prompt_version: Number(effScope.prompt_version || 1),
-        prompt_hash: String(effScope.prompt_hash || ""),
+        source: draftMeta ? draftMeta.source : "handoff",
+        provider: draftMeta ? draftMeta.provider : (provSel ? provSel.value : "manual"),
+        model: draftMeta ? (draftMeta.model || "") : "",
+        mask_dollars: Boolean(draftMeta ? draftMeta.mask_dollars : effScope.mask_dollars),
+        prompt_version: Number(draftMeta ? draftMeta.prompt_version : (effScope.prompt_version || 1)),
+        prompt_hash: String(draftMeta ? draftMeta.prompt_hash : (effScope.prompt_hash || "")),
+        meta: (draftMeta && draftMeta.meta) ? draftMeta.meta : {},
         review_md: rawMd
       });
       // Clear textarea & latched scope ONLY after HTTP 200 save succeeds
       if (pasteIn) pasteIn.value = "";
       slot.latchedSaveScope = null;
+      slot.pendingDraftMeta = null;
       updateAiTargetScopeCaption(scopeType);
       setAiDrawerMsg(scopeType, "Saved AI coaching review (" + (effScope.scope_label || effScope.scope_type) + ").", "ok");
       await loadAiReviewsForScope(scopeType);
@@ -12335,7 +14870,18 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById(pfx + "OpenAiSettingsBtn").addEventListener("click", function() {
       openSettingsModal("ai_review");
     });
+    document.getElementById(pfx + "AiGenerateBtn").addEventListener("click", function() {
+      triggerAiReviewGenerateClick(scType);
+    });
+    document.getElementById(pfx + "AiConfirmSendBtn").addEventListener("click", function() {
+      executeAiReviewGeneration(scType, true);
+    });
+    document.getElementById(pfx + "AiCancelSendBtn").addEventListener("click", function() {
+      clearAiConfirmState(scType);
+      setAiDrawerMsg(scType, "Cancelled AI send — prompt stays in the preview box if you want to copy it manually.", "warn");
+    });
     document.getElementById(pfx + "AiPreviewBtn").addEventListener("click", function() {
+      clearAiConfirmState(scType);
       generateAiPromptPreview(scType, false);
     });
     document.getElementById(pfx + "AiCopyBtn").addEventListener("click", async function() {
@@ -12355,6 +14901,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     });
     document.getElementById(pfx + "AiExcludeNotesChk").addEventListener("change", function() {
+      clearAiConfirmState(scType);
       if (slot.previewSnap) {
         generateAiPromptPreview(scType, false);
       }
@@ -12363,6 +14910,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     pasteEl.addEventListener("input", function() {
       if (!pasteEl.value.trim()) {
         slot.latchedSaveScope = null;
+        slot.pendingDraftMeta = null;
       } else if (!slot.latchedSaveScope) {
         const baseSnap = (slot.previewSnap && previewMatchesActiveView(scType, slot.previewSnap))
           ? slot.previewSnap
@@ -12432,8 +14980,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     try {
       const res = await apiCall("/api/settings/ai-review", "POST", { enabled: desired });
       if (res && res.ai_review) {
-        state.aiReview.enabled = Boolean(res.ai_review.enabled);
-        state.aiReview.mask_dollars = Boolean(res.ai_review.mask_dollars);
+        applyAiReviewConfigToState(res.ai_review);
       } else {
         state.aiReview.enabled = desired;
       }
@@ -12470,7 +15017,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     chk.disabled = true;
     try {
       const res = await apiCall("/api/settings/ai-review", "POST", { mask_dollars: desired });
-      state.aiReview.mask_dollars = Boolean(res && res.ai_review ? res.ai_review.mask_dollars : desired);
+      if (res && res.ai_review) {
+        applyAiReviewConfigToState(res.ai_review);
+      } else {
+        state.aiReview.mask_dollars = desired;
+      }
       invalidateAiPromptPreviews(
         "both",
         'Privacy mode updated — click "Preview Prompt" (or "Copy Prompt") to rebuild with ' +
@@ -12488,6 +15039,228 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
       chk.disabled = false;
+    }
+  });
+
+  document.getElementById("aiPreviewBeforeSendChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/ai-review", "POST", { preview_before_send: desired });
+      if (res && res.ai_review) {
+        applyAiReviewConfigToState(res.ai_review);
+      } else {
+        state.aiReview.preview_before_send = desired;
+      }
+      clearAiConfirmState("both");
+      syncAiEngineUi();
+      setSettingsModalMsg(
+        state.aiReview.preview_before_send
+          ? "Preview confirmation enabled — you will inspect the exact prompt & provider before sending."
+          : "Preview confirmation disabled — Generate AI Review will run in 1 click.",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  document.getElementById("aiProviderModeSel").addEventListener("change", async function(ev) {
+    const sel = ev.target;
+    const chosen = sel.value || "handoff";
+    renderAiProviderSettingsPanel(chosen);
+    if (chosen === "handoff") {
+      sel.disabled = true;
+      try {
+        const res = await apiCall("/api/settings/ai-review", "POST", { active_provider: "handoff" });
+        if (res && res.ai_review) applyAiReviewConfigToState(res.ai_review);
+        clearAiConfirmState("both");
+        renderAiProviderSettingsPanel("handoff");
+        setSettingsModalMsg("Switched AI Execution Engine to Thread Handoff Only (Zero Network).", "ok");
+      } catch (e) {
+        sel.value = state.aiReview.active_provider || "handoff";
+        renderAiProviderSettingsPanel(sel.value);
+        if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+      } finally {
+        sel.disabled = false;
+      }
+    }
+  });
+
+  document.getElementById("aiFetchLocalModelsBtn").addEventListener("click", async function() {
+    const prov = document.getElementById("aiProviderModeSel").value;
+    if (prov !== "ollama" && prov !== "lmstudio") return;
+    const btn = document.getElementById("aiFetchLocalModelsBtn");
+    const urlIn = document.getElementById("aiLocalBaseUrlInput");
+    const modSt = document.getElementById("aiLocalModelsStatus");
+    const modWrap = document.getElementById("aiLocalModelsWrap");
+    const modSel = document.getElementById("aiLocalModelsSel");
+    const modIn = document.getElementById("aiLocalModelInput");
+
+    btn.disabled = true;
+    if (modSt) modSt.textContent = "Checking local loopback...";
+    try {
+      const res = await apiCall("/api/ai-review/local-models", "POST", {
+        provider: prov,
+        base_url: urlIn ? urlIn.value.trim() : ""
+      });
+      if (document.getElementById("aiProviderModeSel").value !== prov) return;
+      const models = Array.isArray(res.models) ? res.models : [];
+      if (urlIn && res.base_url) urlIn.value = res.base_url;
+      if (modSel) {
+        modSel.textContent = "";
+        models.forEach(function(mName) {
+          const opt = document.createElement("option");
+          opt.value = mName;
+          opt.textContent = mName;
+          modSel.appendChild(opt);
+        });
+      }
+      if (models.length > 0) {
+        if (modWrap) modWrap.style.display = "block";
+        if (modIn && !modIn.value.trim()) modIn.value = models[0];
+        if (modSel && modIn && modIn.value.trim() && models.indexOf(modIn.value.trim()) >= 0) {
+          modSel.value = modIn.value.trim();
+        }
+        if (modSt) modSt.textContent = "Found " + models.length + (models.length === 1 ? " model" : " models") + ".";
+        setSettingsModalMsg("Loaded " + models.length + " local model(s) from " + formatProviderLabel(prov) + ".", "ok");
+      } else {
+        if (modWrap) modWrap.style.display = "none";
+        if (modSt) modSt.textContent = "Connected, but no models reported.";
+        setSettingsModalMsg(
+          prov === "ollama"
+            ? "Connected to Ollama, but no models are installed yet (run `ollama pull` first)."
+            : "Connected to LM Studio, but no models are currently loaded.",
+          "warn"
+        );
+      }
+    } catch (e) {
+      if (document.getElementById("aiProviderModeSel").value !== prov) return;
+      if (modWrap) modWrap.style.display = "none";
+      if (modSt) modSt.textContent = "Offline / unavailable";
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("aiLocalModelsSel").addEventListener("change", function(ev) {
+    const modIn = document.getElementById("aiLocalModelInput");
+    if (modIn && ev.target && ev.target.value) {
+      modIn.value = ev.target.value;
+    }
+  });
+
+  document.getElementById("aiSaveLocalProviderBtn").addEventListener("click", async function() {
+    const prov = document.getElementById("aiProviderModeSel").value;
+    if (prov !== "ollama" && prov !== "lmstudio") return;
+    const btn = document.getElementById("aiSaveLocalProviderBtn");
+    const urlIn = document.getElementById("aiLocalBaseUrlInput");
+    const modIn = document.getElementById("aiLocalModelInput");
+    btn.disabled = true;
+    try {
+      const provPayload = {};
+      provPayload[prov] = {
+        base_url: urlIn ? urlIn.value.trim() : "",
+        model: modIn ? modIn.value.trim() : ""
+      };
+      const res = await apiCall("/api/settings/ai-review", "POST", {
+        active_provider: prov,
+        providers: provPayload
+      });
+      if (res && res.ai_review) applyAiReviewConfigToState(res.ai_review);
+      clearAiConfirmState("both");
+      renderAiProviderSettingsPanel(prov);
+      if (state.aiReview.active_provider_ready) {
+        setSettingsModalMsg(
+          "Saved " + formatProviderLabel(prov) + " local execution engine (" + state.aiReview.active_model + ").",
+          "ok"
+        );
+      } else {
+        setSettingsModalMsg(
+          "Saved partial " + formatProviderLabel(prov) + " settings — " + (state.aiReview.active_provider_missing_reason || "enter a model name to finish setup."),
+          "warn"
+        );
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("aiCloudModelInput").addEventListener("input", function() {
+    syncAiCloudPresetChipSelection();
+  });
+
+  document.getElementById("aiSaveCloudProviderBtn").addEventListener("click", async function() {
+    const prov = document.getElementById("aiProviderModeSel").value;
+    if (prov !== "gemini" && prov !== "anthropic" && prov !== "openai") return;
+    const btn = document.getElementById("aiSaveCloudProviderBtn");
+    const modIn = document.getElementById("aiCloudModelInput");
+    const keyIn = document.getElementById("aiCloudApiKeyInput");
+    btn.disabled = true;
+    try {
+      const entry = {
+        model: modIn ? modIn.value.trim() : ""
+      };
+      const rawKey = keyIn ? keyIn.value : "";
+      if (rawKey.trim()) {
+        entry.api_key = rawKey;
+      }
+      const provPayload = {};
+      provPayload[prov] = entry;
+      const res = await apiCall("/api/settings/ai-review", "POST", {
+        active_provider: prov,
+        providers: provPayload
+      });
+      if (keyIn) keyIn.value = "";
+      if (res && res.ai_review) applyAiReviewConfigToState(res.ai_review);
+      clearAiConfirmState("both");
+      renderAiProviderSettingsPanel(prov);
+      if (state.aiReview.active_provider_ready) {
+        setSettingsModalMsg(
+          "Saved " + formatProviderLabel(prov) + " BYOK engine (" + state.aiReview.active_model + ").",
+          "ok"
+        );
+      } else {
+        setSettingsModalMsg(
+          "Saved partial " + formatProviderLabel(prov) + " settings — " + (state.aiReview.active_provider_missing_reason || "finish setup before generating."),
+          "warn"
+        );
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("aiClearCloudKeyBtn").addEventListener("click", async function() {
+    const prov = document.getElementById("aiProviderModeSel").value;
+    if (prov !== "gemini" && prov !== "anthropic" && prov !== "openai") return;
+    const btn = document.getElementById("aiClearCloudKeyBtn");
+    const keyIn = document.getElementById("aiCloudApiKeyInput");
+    btn.disabled = true;
+    try {
+      const provPayload = {};
+      provPayload[prov] = { clear_api_key: true };
+      const res = await apiCall("/api/settings/ai-review", "POST", {
+        providers: provPayload
+      });
+      if (keyIn) keyIn.value = "";
+      if (res && res.ai_review) applyAiReviewConfigToState(res.ai_review);
+      clearAiConfirmState("both");
+      renderAiProviderSettingsPanel(prov);
+      setSettingsModalMsg("Cleared saved " + formatProviderLabel(prov) + " API key.", "ok");
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -13134,6 +15907,10 @@ def create_journal_server(
     update_fetch_fn: Optional[Callable[[str, int, float], Tuple[int, bytes]]] = None,
     update_spawn_fn: Optional[Callable[[int, str, str, str], Any]] = None,
     bug_report_post_fn: Optional[Callable[[str, bytes], int]] = None,
+    ai_cloud_post_fn: Optional[Callable[[str, str, Dict[str, str], bytes, float], Tuple[int, bytes]]] = None,
+    ai_local_request_fn: Optional[
+        Callable[[str, int, str, str, Optional[bytes], float, int, int], Tuple[int, bytes]]
+    ] = None,
 ) -> Tuple[ExclusiveThreadingHTTPServer, JournalAppContext]:
     """Binds `127.0.0.1` under `SO_EXCLUSIVEADDRUSE` FIRST (acting as an atomic OS mutex
     before `JournalDB` opens or migrates), then initializes `JournalDB` and activates `listen()`.
@@ -13196,6 +15973,8 @@ def create_journal_server(
             update_fetch_fn=update_fetch_fn,
             update_spawn_fn=update_spawn_fn,
             bug_report_post_fn=bug_report_post_fn,
+            ai_cloud_post_fn=ai_cloud_post_fn,
+            ai_local_request_fn=ai_local_request_fn,
         )
         ctx.bound_port = actual_port
         bound_srv.RequestHandlerClass = make_request_handler(ctx)
