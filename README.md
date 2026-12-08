@@ -39,7 +39,8 @@ python journal_server.py --db demo.db
 
 ### Everyday Personal Use
 - **Windows (Silent Background Launcher):** Double-click **`Launch_Journal.bat`**. It automatically locates Python 3.9+ (even if not on `PATH`, or offers a transparent `[Y/N]` official Windows `winget` per-user Python 3.14 install on fresh PCs), starts a windowless background server on `http://127.0.0.1:8765/` backed by `~/pnl_journal.db`, and opens your browser.
-  - To stop the background server from a terminal: `Launch_Journal.bat --stop` (or `python journal_server.py --stop`).
+  - **Smart Reload:** Re-running `Launch_Journal.bat` after updating local code automatically reloads an idle background worker onto the latest files without interrupting active imports, broker syncs, or AI review generations.
+  - **Stopping the Server:** Click the 2-click **Quit Server** button in the topbar (which flushes unsaved session notes/rules first and lets your open tab wake up automatically on restart), or run `Launch_Journal.bat --stop` / `python journal_server.py --stop` from a terminal.
 - **macOS / Linux / Windows CLI:**
   ```bash
   python3 journal_server.py
@@ -63,6 +64,14 @@ python journal_server.py --db demo.db
   - Works 100% offline in CSV-only mode out of the box with zero token prompts.
   - Optional **Schwab Sync** tab: connect your own Schwab Individual Developer App Key & Secret via 2-step loopback OAuth 2.0 (saved locally to `~/pnl_journal_schwab_token.json` with automatic 7-day access-token refresh).
   - Optional **Webull Sync** tab: connect your Webull OpenAPI App Key & Secret with pure-stdlib HMAC-SHA256 account discovery (saved locally to `~/pnl_journal_config.json`).
+- **Optional Hybrid AI Coaching Review (`Settings > AI Review`, Strictly OFF by Default):**
+  - Disabled out of the box (`0` background calls; all AI buttons and drawers remain hidden across Session Review and Detailed Stats until explicitly enabled).
+  - Define your personal **My Trading Rules** playbook, review per-session or filtered date-range execution, and save/edit coaching reviews locally inside SQLite rendered through a strict DOM-only Markdown viewer (zero `innerHTML` or clickable external links).
+  - **Three Execution Modes:**
+    - **Thread Handoff (Zero Network):** 1-click **Preview & Copy Prompt** + **Paste & Save Review** for any external chat thread.
+    - **100% Local Loopback LLMs:** Direct `127.0.0.1` / `localhost` integration with **Ollama** and **LM Studio / OpenAI-Compatible** servers, including 1-click **Fetch Local Models**.
+    - **BYOK Cloud APIs:** Direct allowlisted-HTTPS adapters for **Google Gemini**, **Anthropic Claude**, and **OpenAI** (zero redirects, zero custom cloud URLs), with 1-click **Fetch Available Models**, quick-pick model presets, and preview-hash confirmation before sending.
+  - **Built-In Privacy & `$`-Masking:** Automatically strips account numbers/suffixes, file paths, OS usernames, and broker secrets before preview, with an optional **Mask Raw Dollar Amounts** mode (replaces structured dollars with empirical `R`-multiples, `%` moves, and relative sizing, plus scrubs `$`/`USD` figures in notes) and per-prompt note exclusion.
 
 ---
 
@@ -70,7 +79,7 @@ python journal_server.py --db demo.db
 
 - **100% Local Data Ownership:** All user files live strictly in your OS home folder (`~/`), outside the repository:
   - `~/pnl_journal.db` — SQLite database in `WAL` mode (seamlessly falls back to `~/enforcer_journal.db` if an older local database is already present).
-  - `~/pnl_journal_config.json` — optional standalone broker & preference settings (`0600` creation permissions).
+  - `~/pnl_journal_config.json` — optional standalone broker, AI Review (including plain-text local BYOK API keys, never echoed in API responses or logs), & preference settings (`0600` creation permissions).
   - `~/pnl_journal_schwab_token.json` — optional standalone Schwab OAuth token.
   - `~/pnl_journal.log` — secret-redacted, size-capped (`256 KB`) local server log.
   - `~/pnl_journal_diagnostics.jsonl` — strictly confidential local-only structured diagnostic log (`512 KB` rolling cap) for local AI bug sweeps; physically fenced off so the outbound bug reporter never opens or transmits it.
@@ -81,6 +90,10 @@ python journal_server.py --db demo.db
 - **Privacy-First Opt-In Auto-Updater (`Settings > General`):**
   - **Strictly OFF by default (`"auto_check_updates": false`):** PnL Journal makes **zero** outbound calls to GitHub unless you explicitly enable update checks or click **Check for Updates Now**.
   - **Trust & Rollback Model:** Update checks run server-side over HTTPS against `DBCodez/pnl-journal` GitHub Releases (never relaxing browser CSP). Installing an update verifies `SHA256SUMS.txt` digests against an explicit runtime file allowlist (never touching `*.db`, configs, or tokens), runs an isolated `--self-check` boot test before swapping, saves `.prev` backups with automatic startup rollback, and is automatically disabled inside `.git` developer checkouts so `git pull` workflows stay clean.
+- **Optional BYOK AI Key Storage & Gemini Free Tier Privacy Note (`Settings > AI Review`):**
+  - **Strictly OFF by default:** Zero AI network traffic occurs unless you opt in and explicitly click **Fetch Available Models** or **Generate AI Review**.
+  - **Local Plain-Text Storage:** Optional BYOK Cloud API keys (Gemini, Anthropic, OpenAI) are saved in plain text inside `~/pnl_journal_config.json` in your OS user profile (`0600` creation permissions on POSIX) and are never returned in API responses or written to server logs.
+  - **Gemini Free Tier Note:** Under Google's unpaid Gemini API Free Tier, prompts may be used to improve Google products and reviewed by humans. Use a Paid Tier API key, turn on **Mask Raw Dollar Amounts**, use **Thread Handoff**, or run **Local Ollama / LM Studio** (`127.0.0.1`) if privacy is critical.
 
 ---
 

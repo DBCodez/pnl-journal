@@ -9,6 +9,27 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.2.0] - 2026-12-08
+
+### Friendly Summary
+- **Optional Hybrid AI Coaching Review (`Settings > AI Review`, OFF by Default):** All AI drawers stay hidden with zero background calls until enabled; grades sessions and filtered date ranges against your personal **My Trading Rules** playbook.
+- **Three Flexible AI Modes:** Zero-network **Thread Handoff** (1-click Copy Prompt + Paste & Save Markdown), **100% Local Loopback LLMs** (`127.0.0.1` Ollama & LM Studio with `Fetch Local Models`), or **BYOK Cloud APIs** (Gemini, Claude, OpenAI with `Fetch Available Models`).
+- **Privacy-First Sanitization & `$`-Masking:** Automatically strips account numbers/suffixes, file paths, usernames, and secrets before preview, with optional **Mask Raw Dollar Amounts** (`R`-multiples & `%` ratios), per-prompt note exclusion, and preview-hash send confirmation.
+- **Topbar `Quit Server` & `Launch_Journal.bat` Smart Reload:** Cleanly stop the background server from the topbar (with unsaved-draft protection and automatic tab wake-up on restart), plus automatic idle worker reload whenever local application files change.
+
+### Detailed Summary
+- **Hybrid AI Coaching Review Pass 1 — Prompt Engine, Sanitization & Persistence (`journal_db.py`, `journal_server.py`):**
+  - Added strictly opt-in (`"enabled": false`) `ai_review` settings pane, `My Trading Rules` playbook (up to 8,000 chars), and `ai_reviews` SQLite table while preserving `SCHEMA_VERSION = 2` and `UPDATABLE_FILES` for clean `v2.1.1 -> v2.2.0` OTA upgrades and `.prev` rollbacks.
+  - Built deterministic session & filtered-stats prompt builders (`POST /api/ai-review/prompt`) with automatic PII/account/path/secret redaction, optional `$`-masking (empirical `R`-multiples, `%` price moves, relative sizing, and note currency scrubbing), and per-prompt note exclusion.
+  - Added Thread Handoff copy/paste workflow and a strict DOM-node Markdown viewer (zero `innerHTML`, zero clickable links/images) for saving, editing, and deleting coaching reviews across Session Review and Detailed Stats.
+- **Hybrid AI Coaching Review Pass 2 — Local Loopback, BYOK Cloud & Live Model Discovery (`journal_server.py`):**
+  - Added loopback-only (`127.0.0.1` / `localhost` with explicit port, zero redirects) Ollama and LM Studio / OpenAI-compatible inference engines with 1-click `Fetch Local Models` (`POST /api/ai-review/local-models`).
+  - Added direct allowlisted-HTTPS BYOK Cloud adapters for Google Gemini, Anthropic Claude, and OpenAI (zero redirects, zero custom cloud URLs, zero automatic retries), preview-locked prompt hash confirmation, refreshed quick-pick presets, and live `Fetch Available Models` (`POST /api/ai-review/cloud-models`).
+  - Added negative-only cross-provider API key prefix guards, plain-text local key storage inside `~/pnl_journal_config.json` (`0600` creation permissions, never echoed in API responses or logs), and an inline Google Gemini unpaid Free Tier privacy notice.
+- **Topbar `Quit Server` & `Launch_Journal.bat` Smart Reload (`journal_server.py`):**
+  - Added a 2-click armed `Quit Server` topbar button that flushes dirty session notes/rules before shutdown (with `Quit Anyway?` force fallback), marks `/api/ping` with `"closing": true` during teardown, and transitions tabs into a clean stopped state that wakes up automatically on restart.
+  - Added `_BOOT_BUILD_ID` SHA-256 content fingerprinting across the three runtime Python modules so re-launching `Launch_Journal.bat` automatically reloads an idle same-version background worker when local files change while never interrupting active imports, syncs, or AI generations (`409`).
+
 ## [2.1.1] - 2026-12-07
 
 ### Friendly Summary

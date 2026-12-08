@@ -200,11 +200,14 @@ def _redact_sensitive(text: str, extra_secrets: Iterable[str] = ()) -> str:
         flags=re.IGNORECASE,
     )
     s = re.sub(
-        r"""(["']?(?:x-app-key|x-signature|app_secret|app_key)["']?\s*[:=]\s*["']?)[^\s,;\"'&}]+""",
+        r"""(["']?(?:x-app-key|x-signature|app_secret|app_key|x-api-key|x-goog-api-key|anthropic-api-key|openai_api_key|api_key)["']?\s*[:=]\s*["']?)[^\s,;\"'&}]+""",
         r"\1[REDACTED]",
         s,
         flags=re.IGNORECASE,
     )
+    s = re.sub(r"([?&]key=)[^&\s\"']+", r"\1[REDACTED]", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "[API_KEY_REDACTED]", s)
+    s = re.sub(r"\bAIza[A-Za-z0-9_-]{20,}\b", "[API_KEY_REDACTED]", s)
     s = re.sub(r"\b[A-Fa-f0-9]{32,128}\b", "[HASH_REDACTED]", s)
     return s
 

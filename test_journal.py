@@ -75,6 +75,8 @@ from journal_db import (
     DEFAULT_DB_PATH,
     Decimal,
     JournalDB,
+    JournalDBBusyError,
+    SCHEMA_VERSION,
     _prices_match_ulp,
     allocate_pro_rata,
     canonicalize_account,
@@ -101,16 +103,20 @@ from journal_server import (
     KEEP_LOG_TAIL_BYTES,
     MAX_LOG_BYTES,
     UPDATABLE_FILES,
+    _AIProviderError,
     _FOLDER_PICKER_CHILD_SCRIPT,
     _append_journal_log,
     _can_exclusively_bind_loopback,
     _compute_db_id,
+    _compute_ollama_num_ctx,
     _ensure_safe_stdio,
     _extract_safe_app_location,
     _fetch_local_csrf_token,
     _format_display_path_privacy_safe,
     _is_public_global_ip,
+    _normalize_and_validate_ai_model,
     _normalize_local_folder_input,
+    _parse_any_semver_tag,
     _parse_strict_semver,
     _parse_version_tuple,
     _pick_folder_via_subprocess,
@@ -119,11 +125,19 @@ from journal_server import (
     _resolve_console_python_executable,
     _resolve_startup_port_and_handoff,
     _resolve_windowless_python_executable,
+    _sanitize_ai_free_text,
     _sanitize_user_bug_note,
+    _semver_sort_key,
     _spawn_detached_background_worker,
+    _strip_local_think_prefix,
+    _validate_ai_api_key_for_save,
     _validate_allowlisted_github_url,
+    _validate_local_loopback_url,
+    build_sanitized_ai_prompt,
     build_verified_release_bundle,
     create_journal_server,
+    default_ai_cloud_https_post,
+    default_ai_local_http_request,
     default_bug_report_https_post,
     main as journal_server_main,
     validate_bug_report_relay_url,
@@ -2214,7 +2228,7 @@ class TestWindowlessShutdownAndSingleInstanceHandoff(SandboxedJournalTestCase):
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             base = f"http://127.0.0.1:{port}"
 
-            # 1. GET / exposes `<meta name="journal-csrf">` + `#offlineOverlay` (with zero header Stop/Quit UI), and `/api/ping` exposes `db_id`
+            # 1. GET / exposes `<meta name="journal-csrf">`, `#offlineOverlay`, and topbar inline-confirm `#quitServerBtn` (no modal/window.confirm), and `/api/ping` exposes `db_id`, `build_id`, `closing`
             scraped_tok = _fetch_local_csrf_token(port)
             self.assertEqual(scraped_tok, ctx.csrf_token)
             with opener.open(f"{base}/", timeout=3.0) as r_html:
@@ -2222,10 +2236,11 @@ class TestWindowlessShutdownAndSingleInstanceHandoff(SandboxedJournalTestCase):
             self.assertIn('id="appShell"', html_txt)
             self.assertIn('id="offlineOverlay"', html_txt)
             self.assertIn('id="openMismatchedDbBtn"', html_txt)
+            self.assertIn('id="quitServerBtn"', html_txt)
+            self.assertIn("Quit Server", html_txt)
             self.assertIn("this tab will wake up automatically once running", html_txt)
             self.assertIn('name="journal-csrf"', html_txt)
             for removed_ui in (
-                'id="quitServerBtn"',
                 "Stop Server",
                 'id="quitModal"',
                 'id="confirmQuitServerBtn"',
@@ -2245,6 +2260,8 @@ class TestWindowlessShutdownAndSingleInstanceHandoff(SandboxedJournalTestCase):
             assert ping is not None
             self.assertEqual(ping["version"], APP_VERSION)
             self.assertEqual(ping["db_id"], _compute_db_id(self.db_path))
+            self.assertRegex(str(ping.get("build_id") or ""), r"^[0-9a-f]{16}$")
+            self.assertFalse(ping.get("closing"))
 
             # 2. Bad Host, foreign Origin, null Origin, and missing CSRF token MUST all return 403
             for bad_hdrs in (
@@ -2298,7 +2315,30 @@ class TestWindowlessShutdownAndSingleInstanceHandoff(SandboxedJournalTestCase):
                     break
                 time.sleep(0.03)
 
-            # 4. Once idle, `/api/shutdown` returns 200, locks out new jobs, and releases `port` cleanly
+            # 3b. Active OTA update (before mark_update_takeover_ready) MUST block `/api/shutdown` with 409 `update_in_progress`,
+            #     while once `mark_update_takeover_ready()` is latched, `/api/shutdown` passes through cleanly (200)!
+            upd_ok, _ = ctx.jobs.begin_update()
+            self.assertTrue(upd_ok)
+            try:
+                req_upd409 = urllib.request.Request(
+                    f"{base}/api/shutdown",
+                    data=b"{}",
+                    method="POST",
+                    headers={"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm_u409:
+                    opener.open(req_upd409, timeout=3.0)
+                self.assertEqual(cm_u409.exception.code, 409)
+                upd_doc = json.loads(cm_u409.exception.read().decode("utf-8"))
+                cm_u409.exception.close()
+                self.assertEqual(upd_doc.get("code"), "update_in_progress")
+            finally:
+                ctx.jobs.finish_update()
+
+            # 4. Once idle (or after `mark_update_takeover_ready()`), `/api/shutdown` returns 200, locks out new jobs, and releases `port` cleanly
+            upd_ok2, _ = ctx.jobs.begin_update()
+            self.assertTrue(upd_ok2)
+            ctx.jobs.mark_update_takeover_ready()
             req_ok = urllib.request.Request(
                 f"{base}/api/shutdown",
                 data=b"{}",
@@ -2496,6 +2536,305 @@ class TestWindowlessShutdownAndSingleInstanceHandoff(SandboxedJournalTestCase):
         finally:
             leg_srv.shutdown()
             leg_srv.server_close()
+
+    def test_smart_reload_build_id_fail_open_and_closing_ping(self) -> None:
+        """Verifies `_compute_build_id`, same-version smart reload when code changes on disk
+        (including pre-build_id servers), fail-open to `reuse` on reload hiccups, busy 409
+        `reuse_busy`, never-downgrade when running version is newer, and `closing: true` ping wait."""
+        from journal_server import _compute_build_id, _probe_existing_journal_instance
+
+        # 1. `_compute_build_id` hashes all 3 runtime modules deterministically and fails safely to ""
+        fake_app = self.tmp_path / "app_build_id"
+        fake_app.mkdir()
+        self.assertEqual(_compute_build_id(str(fake_app)), "")
+        (fake_app / "journal_server.py").write_text("# s1\n", encoding="utf-8")
+        (fake_app / "journal_db.py").write_text("# d1\n", encoding="utf-8")
+        (fake_app / "broker_sync.py").write_text("# b1\n", encoding="utf-8")
+        bid1 = _compute_build_id(str(fake_app))
+        self.assertRegex(bid1, r"^[0-9a-f]{16}$")
+        self.assertEqual(_compute_build_id(str(fake_app)), bid1)
+        (fake_app / "journal_db.py").write_text("# d2\n", encoding="utf-8")
+        bid2 = _compute_build_id(str(fake_app))
+        self.assertNotEqual(bid1, bid2)
+
+        def _serve_and_close(srv: ExclusiveThreadingHTTPServer) -> None:
+            try:
+                srv.serve_forever()
+            finally:
+                srv.server_close()
+
+        # 2. Real server: matching build_id -> reuse; caller opt-out "" -> reuse; newer server -> reuse;
+        #    busy 409 -> reuse_busy; mismatched build_id when idle -> smart reload (bind + reloaded=True)!
+        p0 = _find_consecutive_free_ports(2)
+        cfg_file = self.tmp_path / "sr_cfg.json"
+        tok_file = self.tmp_path / "sr_tok.json"
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=p0,
+            max_port_tries=1,
+            config_path=str(cfg_file),
+            token_path=str(tok_file),
+        )
+        ctx.build_id = "aaaa1111bbbb2222"
+        t = threading.Thread(target=_serve_and_close, args=(server,), daemon=True)
+        t.start()
+        try:
+            r_match = _resolve_startup_port_and_handoff(
+                db_path=self.db_path, preferred_port=p0, max_port_tries=2, app_version=APP_VERSION, build_id="aaaa1111bbbb2222"
+            )
+            self.assertEqual(r_match["action"], "reuse")
+            self.assertEqual(r_match["port"], p0)
+
+            r_optout = _resolve_startup_port_and_handoff(
+                db_path=self.db_path, preferred_port=p0, max_port_tries=2, app_version=APP_VERSION, build_id=""
+            )
+            self.assertEqual(r_optout["action"], "reuse")
+
+            r_nodown = _resolve_startup_port_and_handoff(
+                db_path=self.db_path, preferred_port=p0, max_port_tries=2, app_version="1.9.9", build_id="cccc3333dddd4444"
+            )
+            self.assertEqual(r_nodown["action"], "reuse")
+            self.assertIn("Quit Server", r_nodown.get("message", ""))
+
+            j_ev = threading.Event()
+            j_rel = threading.Event()
+            started, _ = ctx.jobs.start_job("sr_busy", lambda: (j_ev.set(), j_rel.wait(3.0), {"ok": True})[2])
+            self.assertTrue(started)
+            self.assertTrue(j_ev.wait(2.0))
+            try:
+                r_busy = _resolve_startup_port_and_handoff(
+                    db_path=self.db_path, preferred_port=p0, max_port_tries=2, app_version=APP_VERSION, build_id="cccc3333dddd4444"
+                )
+                self.assertEqual(r_busy["action"], "reuse_busy")
+                self.assertEqual(r_busy["port"], p0)
+            finally:
+                j_rel.set()
+            for _ in range(40):
+                if not ctx.jobs.get_state()["running"]:
+                    break
+                time.sleep(0.03)
+
+            r_reload = _resolve_startup_port_and_handoff(
+                db_path=self.db_path, preferred_port=p0, max_port_tries=2, app_version=APP_VERSION, build_id="cccc3333dddd4444"
+            )
+            self.assertEqual(r_reload["action"], "bind")
+            self.assertEqual(r_reload["port"], p0)
+            self.assertTrue(r_reload.get("reloaded"))
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(_can_exclusively_bind_loopback(p0))
+        finally:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+
+        # 3. Pre-build_id same-version server (`build_id` omitted) -> smart reload succeeds cleanly!
+        #    AND fail-open cases (missing CSRF, 404, 500) MUST return `reuse` (never `legacy_manual_close` or `error`)!
+        import http.server as _hs
+        target_db_id = _compute_db_id(self.db_path)
+
+        for mode, exp_action in (
+            ("pre_build_id_ok", "bind"),
+            ("missing_csrf", "reuse"),
+            ("shutdown_404", "reuse"),
+            ("shutdown_500", "reuse"),
+        ):
+            pm = _find_consecutive_free_ports(2)
+            mock_csrf = "sr_tok_9876"
+
+            class _MockStaleHandler(_hs.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    pass
+
+                def do_GET(self):
+                    if self.path == "/api/ping":
+                        payload = {"ok": True, "app": APP_SIGNATURE, "version": APP_VERSION, "db_id": target_db_id}
+                        if mode != "pre_build_id_ok":
+                            payload["build_id"] = "old00000old00000"
+                        raw = json.dumps(payload).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                    elif self.path == "/":
+                        if mode == "missing_csrf":
+                            raw = b"<html><body>no token</body></html>"
+                        else:
+                            raw = f'<html><head><meta name="journal-csrf" content="{mock_csrf}"></head></html>'.encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                def do_POST(self):
+                    if self.path == "/api/shutdown":
+                        if mode == "shutdown_404":
+                            self.send_response(404)
+                            self.end_headers()
+                            return
+                        if mode == "shutdown_500":
+                            self.send_response(500)
+                            self.end_headers()
+                            return
+                        raw = json.dumps({"ok": True, "shutting_down": True}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+            msrv = ExclusiveThreadingHTTPServer(("127.0.0.1", pm), _MockStaleHandler)
+            mt = threading.Thread(target=_serve_and_close, args=(msrv,), daemon=True)
+            mt.start()
+            try:
+                plan_m = _resolve_startup_port_and_handoff(
+                    db_path=self.db_path, preferred_port=pm, max_port_tries=2, app_version=APP_VERSION, build_id="new11111new11111"
+                )
+                self.assertEqual(plan_m["action"], exp_action, f"mode={mode}: {plan_m}")
+                self.assertEqual(plan_m["port"], pm)
+                if exp_action == "bind":
+                    self.assertTrue(plan_m.get("reloaded"))
+                    mt.join(timeout=3.0)
+            finally:
+                try:
+                    msrv.shutdown()
+                except Exception:
+                    pass
+                mt.join(timeout=2.0)
+
+        # 4. `closing: true` on `/api/ping` -> `_probe_existing_journal_instance` & `_wait_for_matching_journal_ping`
+        #    both ignore closing servers; different `db_id` binds `p + 1` immediately without waiting;
+        #    matching `db_id` returns `error` on timeout, or waits cleanly for release and reclaims `p_cl`!
+        from journal_server import _wait_for_matching_journal_ping
+
+        p_cl = _find_consecutive_free_ports(2)
+        closing_hit = threading.Event()
+        other_db_path = str(self.tmp_path / "other_closing_db.db")
+
+        class _MockClosingHandler(_hs.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/ping":
+                    closing_hit.set()
+                    raw = json.dumps(
+                        {
+                            "ok": True,
+                            "app": APP_SIGNATURE,
+                            "version": APP_VERSION,
+                            "db_id": target_db_id,
+                            "build_id": "same1111same1111",
+                            "closing": True,
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+        clsrv = ExclusiveThreadingHTTPServer(("127.0.0.1", p_cl), _MockClosingHandler)
+        clt = threading.Thread(target=_serve_and_close, args=(clsrv,), daemon=True)
+        clt.start()
+        try:
+            self.assertFalse(_probe_existing_journal_instance(p_cl, db_path=self.db_path))
+            ok_wait, _ = _wait_for_matching_journal_ping(
+                port=p_cl, expected_db_id=target_db_id, min_version=APP_VERSION, timeout_sec=0.25
+            )
+            self.assertFalse(ok_wait)
+
+            # Different db_id skips closing server and binds p_cl + 1 without waiting
+            plan_other_cl = _resolve_startup_port_and_handoff(
+                db_path=other_db_path, preferred_port=p_cl, max_port_tries=2, app_version=APP_VERSION, build_id="same1111same1111"
+            )
+            self.assertEqual(plan_other_cl["action"], "bind")
+            self.assertEqual(plan_other_cl["port"], p_cl + 1)
+
+            # Matching db_id when closing server refuses to release -> error on timeout
+            plan_cl_to = _resolve_startup_port_and_handoff(
+                db_path=self.db_path,
+                preferred_port=p_cl,
+                max_port_tries=2,
+                app_version=APP_VERSION,
+                build_id="same1111same1111",
+                shutdown_wait_sec=0.25,
+            )
+            self.assertEqual(plan_cl_to["action"], "error")
+
+            # Synchronized close: clear closing_hit first so _delayed_close only fires AFTER resolve probes p_cl!
+            closing_hit.clear()
+
+            def _delayed_close():
+                if closing_hit.wait(timeout=2.0):
+                    time.sleep(0.06)
+                clsrv.shutdown()
+
+            threading.Thread(target=_delayed_close, daemon=True).start()
+            plan_cl = _resolve_startup_port_and_handoff(
+                db_path=self.db_path, preferred_port=p_cl, max_port_tries=2, app_version=APP_VERSION, build_id="same1111same1111"
+            )
+            self.assertTrue(closing_hit.is_set())
+            self.assertEqual(plan_cl["action"], "bind")
+            self.assertEqual(plan_cl["port"], p_cl)
+            clt.join(timeout=3.0)
+        finally:
+            try:
+                clsrv.shutdown()
+            except Exception:
+                pass
+            clt.join(timeout=2.0)
+
+        # 5. Double-click race guard: if a sibling launcher already upgraded `build_id` on `sp` between
+        #    the initial scan and `same_db_stale` re-probe, return `reuse` WITHOUT calling `/api/shutdown`!
+        p_race = _find_consecutive_free_ports(2)
+        race_state = {"pings": 0, "shutdowns": 0}
+
+        class _MockSiblingRaceHandler(_hs.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/ping":
+                    race_state["pings"] += 1
+                    # First ping reports stale build_id; re-probe reports already-reloaded matching build_id
+                    bid = "old00000old00000" if race_state["pings"] == 1 else "new11111new11111"
+                    raw = json.dumps(
+                        {"ok": True, "app": APP_SIGNATURE, "version": APP_VERSION, "db_id": target_db_id, "build_id": bid}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            def do_POST(self):
+                if self.path == "/api/shutdown":
+                    race_state["shutdowns"] += 1
+                    self.send_response(200)
+                    self.end_headers()
+
+        rsrv = ExclusiveThreadingHTTPServer(("127.0.0.1", p_race), _MockSiblingRaceHandler)
+        rt = threading.Thread(target=_serve_and_close, args=(rsrv,), daemon=True)
+        rt.start()
+        try:
+            plan_race = _resolve_startup_port_and_handoff(
+                db_path=self.db_path, preferred_port=p_race, max_port_tries=2, app_version=APP_VERSION, build_id="new11111new11111"
+            )
+            self.assertEqual(plan_race["action"], "reuse")
+            self.assertEqual(plan_race["port"], p_race)
+            self.assertEqual(race_state["shutdowns"], 0)
+        finally:
+            rsrv.shutdown()
+            rt.join(timeout=2.0)
 
     def test_windowless_stdio_redacted_rolling_log_and_no_window_subprocess_flags(self) -> None:
         # 1. `sys.stdout = None` / `sys.stderr = None` safety (under `pythonw.exe`)
@@ -3712,9 +4051,10 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
         (git_app_dir / ".git").mkdir()
         shutil.copy2(pathlib.Path(__file__).resolve().parent / "CHANGELOG.md", git_app_dir / "CHANGELOG.md")
 
-        cur_semver = _parse_strict_semver(APP_VERSION)
-        self.assertIsNotNone(cur_semver)
-        assert cur_semver is not None
+        cur_any = _parse_any_semver_tag(APP_VERSION)
+        self.assertIsNotNone(cur_any)
+        assert cur_any is not None
+        cur_semver = cur_any[0]
         next_ver = f"{cur_semver[0]}.{cur_semver[1]}.{cur_semver[2] + 1}"
         fetch_calls: list[str] = []
 
@@ -3838,9 +4178,10 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
             for fn in UPDATABLE_FILES:
                 shutil.copy2(repo_root / fn, d / fn)
 
-        cur_semver = _parse_strict_semver(APP_VERSION)
-        self.assertIsNotNone(cur_semver)
-        assert cur_semver is not None
+        cur_any = _parse_any_semver_tag(APP_VERSION)
+        self.assertIsNotNone(cur_any)
+        assert cur_any is not None
+        cur_semver = cur_any[0]
         cur_ver = APP_VERSION
         next_ver = f"{cur_semver[0]}.{cur_semver[1]}.{cur_semver[2] + 1}"
 
@@ -4640,6 +4981,2908 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 )
                 self.assertEqual(p_offpath.returncode, 0, f"stdout={p_offpath.stdout} stderr={p_offpath.stderr}")
                 self.assertIn('STUB_LAUNCH_OK:["--detach", "--port", "8799"]', p_offpath.stdout)
+
+
+class TestV220Beta1HybridAIReviewPass1(SandboxedJournalTestCase):
+    def test_semver_prerelease_sort_key_launcher_handoff_and_release_bundle_rules(self) -> None:
+        # 1. Total SemVer ordering: stable strictly outranks pre-release of the same base version
+        ordered = [
+            "2.1.0",
+            "2.1.1",
+            "2.2.0-alpha.1",
+            "2.2.0-beta.1",
+            "2.2.0-beta.2",
+            "2.2.0-beta.10",
+            "2.2.0-rc.1",
+            "2.2.0",
+            "2.2.1",
+        ]
+        for lo, hi in zip(ordered, ordered[1:]):
+            self.assertLess(_semver_sort_key(lo), _semver_sort_key(hi), f"Expected {lo} < {hi}")
+
+        # 2. Release bundle pre-release tag matrix (4-row Council rule)
+        repo_root = pathlib.Path(__file__).resolve().parent
+        src_dir = self.tmp_path / "bundle_src"
+        src_dir.mkdir()
+        for fn in UPDATABLE_FILES:
+            shutil.copy2(repo_root / fn, src_dir / fn)
+
+        b_same_pre = build_verified_release_bundle(
+            str(src_dir), str(self.tmp_path / "d1"), release_tag="v2.2.0-beta.1", expected_app_version="2.2.0-beta.1"
+        )
+        self.assertTrue(b_same_pre["is_prerelease"])
+        self.assertEqual(b_same_pre["tag"], "v2.2.0-beta.1")
+
+        b_pre_from_stable = build_verified_release_bundle(
+            str(src_dir), str(self.tmp_path / "d2"), release_tag="v2.2.0-beta.1", expected_app_version="2.2.0"
+        )
+        self.assertTrue(b_pre_from_stable["is_prerelease"])
+
+        with self.assertRaises(ValueError):
+            build_verified_release_bundle(
+                str(src_dir), str(self.tmp_path / "d3"), release_tag="v2.2.0", expected_app_version="2.2.0-beta.1"
+            )
+        with self.assertRaises(ValueError):
+            build_verified_release_bundle(
+                str(src_dir), str(self.tmp_path / "d4"), release_tag="v2.2.0-beta.2", expected_app_version="2.2.0-beta.1"
+            )
+
+        # 3. `check_for_updates` on `2.2.0-beta.1`: ignores older `v2.1.1` stable, offers final `v2.2.0` stable!
+        remote_tag_holder = {"tag": "v2.1.1"}
+
+        def _mock_gh(url: str, max_b: int, timeout_s: float):
+            payload = {
+                "tag_name": remote_tag_holder["tag"],
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-08T12:00:00Z",
+                "body": "### Friendly Summary\n- Release\n",
+                "assets": [
+                    {"name": f"pnl-journal-{remote_tag_holder['tag']}.zip"},
+                    {"name": "SHA256SUMS.txt"},
+                ],
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(self.tmp_path / "j_cfg.json"),
+            update_fetch_fn=_mock_gh,
+        )
+        port = ctx.bound_port
+
+        def _serve_and_release() -> None:
+            try:
+                server.serve_forever()
+            finally:
+                try:
+                    server.server_close()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_serve_and_release, daemon=True)
+        t.start()
+        try:
+            with unittest.mock.patch("journal_server.APP_VERSION", "2.2.0-beta.1"):
+                chk_old = ctx.check_for_updates(is_auto=False)
+                self.assertFalse(chk_old["update_available"], "2.2.0-beta.1 must NOT downgrade to v2.1.1")
+
+                ctx._last_update_check_mono = 0.0
+                remote_tag_holder["tag"] = "v2.2.0"
+                chk_stable = ctx.check_for_updates(is_auto=False)
+                self.assertTrue(chk_stable["update_available"], "2.2.0-beta.1 MUST detect final stable v2.2.0")
+
+                # 4. Launcher handoff: stable `2.2.0` shuts down running `2.2.0-beta.1` worker instead of reusing it!
+                res_reuse_same = _resolve_startup_port_and_handoff(
+                    db_path=self.db_path,
+                    preferred_port=port,
+                    max_port_tries=1,
+                    app_version="2.2.0-beta.1",
+                )
+                self.assertEqual(res_reuse_same["action"], "reuse")
+
+                res_upgrade_stable = _resolve_startup_port_and_handoff(
+                    db_path=self.db_path,
+                    preferred_port=port,
+                    max_port_tries=1,
+                    app_version="2.2.0",
+                )
+                self.assertEqual(res_upgrade_stable["action"], "bind")
+                self.assertEqual(res_upgrade_stable["port"], port)
+        finally:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            server.server_close()
+
+    def test_pre_migration_backup_pre_v3_atomic_sidecar_free_and_corrupt_bak_recovery(self) -> None:
+        mig_db_path = str(self.tmp_path / "v2_live_sample.db")
+        db_v2 = JournalDB(mig_db_path)
+        db_v2.save_daily_note("2026-11-20", "Pre-v3 note preserved", ["Rule1"], "Calm")
+
+        # Upgrade simulation (`SCHEMA_VERSION` 2 -> 3): must create `<db>.pre-v3.bak` BEFORE stamping v3
+        with unittest.mock.patch("journal_db.SCHEMA_VERSION", 3):
+            db_v3 = JournalDB(mig_db_path)
+            bak_v3 = f"{mig_db_path}.pre-v3.bak"
+            self.assertTrue(os.path.isfile(bak_v3))
+            self.assertFalse(os.path.exists(f"{bak_v3}-wal"))
+            self.assertFalse(os.path.exists(f"{bak_v3}-shm"))
+            tmp_leftovers = [f for f in os.listdir(self.tmp_path) if ".pre-v3.bak.tmp." in f]
+            self.assertEqual(tmp_leftovers, [])
+
+            # Backup snapshot holds pre-migration `user_version == 2` and `journal_mode == delete`, while live DB is `3`
+            b_conn = sqlite3.connect(bak_v3)
+            try:
+                self.assertEqual(int(b_conn.execute("PRAGMA user_version;").fetchone()[0]), 2)
+                self.assertEqual(str(b_conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower(), "delete")
+                self.assertEqual(b_conn.execute("PRAGMA quick_check;").fetchone()[0], "ok")
+            finally:
+                b_conn.close()
+
+            l_conn = db_v3._connect()
+            try:
+                self.assertEqual(int(l_conn.execute("PRAGMA user_version;").fetchone()[0]), 3)
+            finally:
+                l_conn.close()
+
+            # Mutate live v3 DB and re-open -> existing healthy `.pre-v3.bak` MUST NOT be overwritten
+            db_v3.save_daily_note("2026-11-20", "Post-v3 edit", ["Rule1"], "Calm")
+            _ = JournalDB(mig_db_path)
+            b_conn2 = sqlite3.connect(bak_v3)
+            try:
+                n_old = b_conn2.execute("SELECT notes FROM daily_notes WHERE trade_date_et = '2026-11-20'").fetchone()[0]
+                self.assertEqual(n_old, "Pre-v3 note preserved")
+            finally:
+                b_conn2.close()
+
+            # Corrupt existing `.pre-v4.bak` on disk before v3 -> v4 bump -> quarantined & retaken cleanly without crashing boot!
+            bak_v4 = f"{mig_db_path}.pre-v4.bak"
+            pathlib.Path(bak_v4).write_bytes(b"NOT_A_VALID_SQLITE_HEADER_GARBAGE")
+
+        with unittest.mock.patch("journal_db.SCHEMA_VERSION", 4):
+            _ = JournalDB(mig_db_path)
+            self.assertTrue(JournalDB._verify_sqlite_file_quick_check(bak_v4))
+            corrupt_moved = [f for f in os.listdir(self.tmp_path) if ".pre-v4.bak.corrupt." in f]
+            self.assertEqual(len(corrupt_moved), 1)
+
+    def test_behavioral_digest_multiday_session_reconciliation_spread_safe_tilt_and_fee_drag(self) -> None:
+        # 1. Carried-in overnight swing: bought 100 NVDA @ $100 on 2026-11-19 15:40 ET,
+        #    partially sold 50 @ $96 on 2026-11-20 09:31:00 ET (-$200 gross), rest sold 2026-11-21 @ $102.
+        # 2. Reactive intraday post-loss trade on 2026-11-20 09:33:00 ET (120s after overnight red exit!):
+        #    bought 200 AMD @ $150 -> sold 09:36:00 ET @ $148 (-$400 gross, sized up >1.25x notional!).
+        # 3. 2-leg SPY option spread closed simultaneously on 2026-11-20 10:15:00 ET:
+        #    Long Call +$450, Short Call -$150 -> Net event = +$300 win (must NOT flag next trade at 10:20 ET as post-loss!).
+        # 4. Follow-up trade on 2026-11-20 10:20:00 ET: AAPL Long +$250 win (held 12m = 720s vs AMD loser held 180s).
+        # 5. Webull trade with `fees_status='unavailable'` on 2026-11-20 11:00:00 ET (+$100) to test isolated fee drag.
+        execs = [
+            # Multi-day NVDA swing across Nov 19 -> Nov 20 -> Nov 21
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-19 15:40:00"),
+                "exec_time_et": "2026-11-19 15:40:00",
+                "trade_date_et": "2026-11-19",
+                "source_seq": 1,
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "100",
+                "price": "100",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r1",
+                "source_key": "test|nvda_open",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:31:00"),
+                "exec_time_et": "2026-11-20 09:31:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 2,
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "50",
+                "price": "96",
+                "commission": "0",
+                "fees": "1.00",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r2",
+                "source_key": "test|nvda_p1",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-21 10:05:00"),
+                "exec_time_et": "2026-11-21 10:05:00",
+                "trade_date_et": "2026-11-21",
+                "source_seq": 3,
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "50",
+                "price": "102",
+                "commission": "0",
+                "fees": "1.00",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r3",
+                "source_key": "test|nvda_p2",
+            },
+            # Reactive post-loss AMD scalp 120s after NVDA partial loss on Nov 20
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:33:00"),
+                "exec_time_et": "2026-11-20 09:33:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 4,
+                "symbol": "AMD",
+                "underlying": "AMD",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "200",
+                "price": "150",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r4",
+                "source_key": "test|amd_in",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:36:00"),
+                "exec_time_et": "2026-11-20 09:36:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 5,
+                "symbol": "AMD",
+                "underlying": "AMD",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "200",
+                "price": "151",
+                "commission": "0",
+                "fees": "2.00",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r5",
+                "source_key": "test|amd_out",
+            },
+            # 2-leg SPY vertical option spread closed at exact same timestamp 10:15:00 ET (net +$296 after fees)
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:02:00"),
+                "exec_time_et": "2026-11-20 10:02:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 6,
+                "symbol": "SPY 261120C600",
+                "underlying": "SPY",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "1",
+                "price": "3.00",
+                "commission": "0.65",
+                "fees": "0.35",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r6",
+                "source_key": "test|spy_c600_in",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:02:00"),
+                "exec_time_et": "2026-11-20 10:02:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 7,
+                "symbol": "SPY 261120C605",
+                "underlying": "SPY",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "SELL",
+                "pos_effect": "TO OPEN",
+                "qty": "1",
+                "price": "1.20",
+                "commission": "0.65",
+                "fees": "0.35",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r7",
+                "source_key": "test|spy_c605_in",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:15:00"),
+                "exec_time_et": "2026-11-20 10:15:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 8,
+                "symbol": "SPY 261120C600",
+                "underlying": "SPY",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "1",
+                "price": "7.50",
+                "commission": "0.65",
+                "fees": "0.35",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r8",
+                "source_key": "test|spy_c600_out",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:15:00"),
+                "exec_time_et": "2026-11-20 10:15:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 9,
+                "symbol": "SPY 261120C605",
+                "underlying": "SPY",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "BUY",
+                "pos_effect": "TO CLOSE",
+                "qty": "1",
+                "price": "2.70",
+                "commission": "0.65",
+                "fees": "0.35",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r9",
+                "source_key": "test|spy_c605_out",
+            },
+            # AAPL entered at 10:20:00 ET (after winning SPY spread -> MUST NOT be post-loss!)
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:20:00"),
+                "exec_time_et": "2026-11-20 10:20:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 10,
+                "symbol": "AAPL",
+                "underlying": "AAPL",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "100",
+                "price": "200",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r10",
+                "source_key": "test|aapl_in",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:32:00"),
+                "exec_time_et": "2026-11-20 10:32:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 11,
+                "symbol": "AAPL",
+                "underlying": "AAPL",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "100",
+                "price": "202.50",
+                "commission": "0",
+                "fees": "1.00",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r11",
+                "source_key": "test|aapl_out",
+            },
+        ]
+        self.db.ingest_executions(execs)
+
+        # Also ingest a Webull CSV trade (`fees_status == 'unavailable'`) on 2026-11-20 11:05 ET
+        wb_csv = (
+            "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n"
+            "MSFT,MSFT,Buy,Filled,50,50,400.00,400.00,DAY,11/20/2026 11:05:00 EST,11/20/2026 11:05:00 EST\n"
+            "MSFT,MSFT,Sell,Filled,50,50,402.00,402.00,DAY,11/20/2026 11:15:00 EST,11/20/2026 11:15:00 EST\n"
+        ).encode("utf-8")
+        self.db.import_csv_files([("wb_nov20.csv", wb_csv)], webull_account="WEBULL_DEFAULT")
+
+        day_ui = self.db.get_day_detail("2026-11-20")
+        dig_day = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-11-20")
+
+        # Exact headline reconciliation with Session Review UI
+        self.assertEqual(dig_day["headline"]["total_pnl"], day_ui["summary"]["day_pnl"])
+        self.assertEqual(dig_day["headline"]["gross_pnl"], day_ui["summary"]["gross_pnl"])
+        self.assertEqual(dig_day["headline"]["commissions_and_fees"], day_ui["summary"]["commissions_and_fees"])
+        self.assertEqual(dig_day["headline"]["total_trades"], day_ui["summary"]["total_trades"])
+
+        # Carried-in NVDA lot bucketed separately & excluded from intraday hold averages
+        tod_by_lbl = {b["label"]: b for b in dig_day["time_of_day"]}
+        self.assertEqual(tod_by_lbl["Carried-In Overnight (Prior Session Entry)"]["trades"], 1)
+        self.assertEqual(dig_day["hold_times"]["excluded_multiday_or_open_count"], 1)
+
+        # Post-loss tilt: ONLY AMD (entered 120s after NVDA -$201 close, sized $30k vs $5k = 6.0x) is post-loss;
+        # AAPL entered at 10:20 after the net-winning SPY vertical spread at 10:15 is NOT post-loss!
+        tilt = dig_day["post_loss_tilt"]
+        self.assertEqual(tilt["post_loss"]["trades"], 1)
+        self.assertEqual(tilt["rapid_reentry_under_5m"]["trades"], 1)
+        self.assertEqual(tilt["median_gap_seconds"], 120)
+        self.assertAlmostEqual(tilt["median_sizing_vs_prior_loss"], 6.0, places=2)
+        self.assertEqual(tilt["size_up_over_125pct_count"], 1)
+
+        # Fee drag isolates the 1 Webull `unavailable` trade cleanly
+        fd = dig_day["fee_drag"]
+        self.assertEqual(fd["unavailable_fee_trades"], 1)
+        self.assertEqual(fd["fee_known_trades"], 5)
+        self.assertIsNotNone(fd["fee_drag_pct_of_abs_gross"])
+
+        # Range digest reconciles 100% with `get_detailed_stats`
+        stats_ui = self.db.get_detailed_stats(date_from="2026-11-01", date_to="2026-11-30")
+        dig_rng = self.db.build_behavioral_digest(scope_type="range", date_from="2026-11-01", date_to="2026-11-30")
+        self.assertEqual(dig_rng["headline"]["total_pnl"], stats_ui["metrics"]["total_pnl"])
+        self.assertEqual(dig_rng["headline"]["total_trades"], stats_ui["metrics"]["total_trades"])
+
+        # Same-second (`0s`) co-entered 2-leg scalp & prior-winner-at-T + 0s-stop-out-at-T regression check:
+        # On 2026-11-23:
+        #   - 09:35:00: 2 legs (QQQ C500 & QQQ C505) open AND close inside 09:35:00 for losses -> 0 prior-entered closes -> 0 post-loss!
+        #   - 10:00:00 -> 10:05:00: IWM winner (+$100) closes at 10:05:00, while DIA opens AND stops out (-$250) inside 10:05:00 ->
+        #     DIA must see ONLY IWM's +$100 prior-entered close (NOT its own -$250 0s stop-out) -> 0 post-loss!
+        zero_sec_execs = [
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 09:35:00"),
+                "exec_time_et": "2026-11-23 09:35:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 1,
+                "symbol": "QQQ 261127C500",
+                "underlying": "QQQ",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "1",
+                "price": "2.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z1",
+                "source_key": "test|z1",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 09:35:00"),
+                "exec_time_et": "2026-11-23 09:35:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 2,
+                "symbol": "QQQ 261127C500",
+                "underlying": "QQQ",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "1",
+                "price": "1.50",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z2",
+                "source_key": "test|z2",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 09:35:00"),
+                "exec_time_et": "2026-11-23 09:35:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 3,
+                "symbol": "QQQ 261127C505",
+                "underlying": "QQQ",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "1",
+                "price": "1.20",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z3",
+                "source_key": "test|z3",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 09:35:00"),
+                "exec_time_et": "2026-11-23 09:35:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 4,
+                "symbol": "QQQ 261127C505",
+                "underlying": "QQQ",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "1",
+                "price": "0.90",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z4",
+                "source_key": "test|z4",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 10:00:00"),
+                "exec_time_et": "2026-11-23 10:00:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 5,
+                "symbol": "IWM",
+                "underlying": "IWM",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "100",
+                "price": "200.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z5",
+                "source_key": "test|z5",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 10:05:00"),
+                "exec_time_et": "2026-11-23 10:05:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 6,
+                "symbol": "IWM",
+                "underlying": "IWM",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "100",
+                "price": "201.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z6",
+                "source_key": "test|z6",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 10:05:00"),
+                "exec_time_et": "2026-11-23 10:05:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 7,
+                "symbol": "DIA",
+                "underlying": "DIA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "100",
+                "price": "400.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z7",
+                "source_key": "test|z7",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 10:05:00"),
+                "exec_time_et": "2026-11-23 10:05:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 8,
+                "symbol": "DIA",
+                "underlying": "DIA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "100",
+                "price": "397.50",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z8",
+                "source_key": "test|z8",
+            },
+        ]
+        self.db.ingest_executions(zero_sec_execs)
+        dig_z = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-11-23")
+        # Only IWM (entered at 10:00, 1500s after 09:35 red close) is post-loss;
+        # neither co-entered 09:35 QQQ leg nor 10:05 DIA (at IWM's +$100 close) is flagged!
+        self.assertEqual(dig_z["post_loss_tilt"]["post_loss"]["trades"], 1)
+        self.assertEqual(dig_z["post_loss_tilt"]["median_gap_seconds"], 1500)
+        self.assertEqual(dig_z["post_loss_tilt"]["same_second_flips"], 0)
+
+    def test_prose_sanitizer_word_boundary_ann_mask_dollars_non_reconstructible_and_canary(self) -> None:
+        # Public-file-safe 3-letter username `"Ann"` word-boundary test:
+        # Standalone `"Ann"` and `C:\Users\Ann\...` are scrubbed, while `"annual"`, `"planned"`,
+        # `"scanner"`, `"annotated"`, and `"Entry code: A+"` are preserved!
+        raw_note = (
+            r"Entry code: A+ planned off scanner & annual VWAP annotated by Ann at C:\Users\Ann\Trades\log.csv "
+            "for SCHWAB_777 (...777) account 987654321; fullwidth ＄1,250.50, $-500, $ 1,600, $+250, $.75 and +$1.5k or 500 USD."
+        )
+        cleaned_raw_mode, red_cnt_1 = _sanitize_ai_free_text(
+            raw_note,
+            mask_dollars=False,
+            known_secrets=["MY_SUPER_SECRET_KEY_99"],
+            known_account_tokens=["SCHWAB_777", "(...777)"],
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        self.assertGreaterEqual(red_cnt_1, 4)
+        self.assertIn("Entry code: A+ planned off scanner & annual VWAP annotated by [USER_REDACTED]", cleaned_raw_mode)
+        self.assertNotIn("Ann", cleaned_raw_mode)
+        self.assertNotIn("SCHWAB_777", cleaned_raw_mode)
+        self.assertNotIn("(...777)", cleaned_raw_mode)
+        self.assertNotIn("987654321", cleaned_raw_mode)
+        # In mask_dollars=False mode, dollar amounts remain visible
+        self.assertIn("$1,250.50", cleaned_raw_mode)
+
+        cleaned_masked_mode, _ = _sanitize_ai_free_text(
+            raw_note,
+            mask_dollars=True,
+            known_account_tokens=["SCHWAB_777", "(...777)"],
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        self.assertNotIn("1,250.50", cleaned_masked_mode)
+        self.assertNotIn("-500", cleaned_masked_mode)
+        self.assertNotIn("1,600", cleaned_masked_mode)
+        self.assertNotIn("+250", cleaned_masked_mode)
+        self.assertNotIn(".75", cleaned_masked_mode)
+        self.assertNotIn("1.5k", cleaned_masked_mode)
+        self.assertNotIn("500 USD", cleaned_masked_mode)
+        self.assertIn("$[MASKED]", cleaned_masked_mode)
+
+        # Secret straddling `max_chars` truncation boundary MUST be redacted BEFORE slicing!
+        secret_tok = "sk-SuperSecretToken1234567890ABCDEF"
+        boundary_note = ("x" * 90) + " " + secret_tok
+        trunc_out, _ = _sanitize_ai_free_text(
+            boundary_note,
+            mask_dollars=False,
+            max_chars=105,
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        self.assertNotIn("sk-Super", trunc_out)
+
+        # Verify `build_sanitized_ai_prompt(..., mask_dollars=True)` emits ZERO reconstructible dollars/shares/prices
+        execs = [
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:35:00"),
+                "exec_time_et": "2026-11-20 09:35:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 1,
+                "symbol": "TSLA",
+                "underlying": "TSLA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "333",
+                "price": "251.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "t1",
+                "source_key": "test|tsla1",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:42:00"),
+                "exec_time_et": "2026-11-20 09:42:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 2,
+                "symbol": "TSLA",
+                "underlying": "TSLA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "333",
+                "price": "248.00",
+                "commission": "0",
+                "fees": "1.50",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "t2",
+                "source_key": "test|tsla2",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:05:00"),
+                "exec_time_et": "2026-11-20 10:05:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 3,
+                "symbol": "META",
+                "underlying": "META",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "150",
+                "price": "580.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "t3",
+                "source_key": "test|meta1",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:25:00"),
+                "exec_time_et": "2026-11-20 10:25:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 4,
+                "symbol": "META",
+                "underlying": "META",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "150",
+                "price": "594.50",
+                "commission": "0",
+                "fees": "1.50",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "t4",
+                "source_key": "test|meta2",
+            },
+        ]
+        self.db.ingest_executions(execs)
+        self.db.save_daily_note("2026-11-20", "Stopped out -$1,000.50 on TSLA then made +$2,173.50 on META", ["A+"], "Calm")
+
+        dig = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-11-20", account="SCHWAB_777")
+        built_masked = build_sanitized_ai_prompt(
+            dig,
+            trading_rules="Max daily loss $1,500; stick to Opening Drive.",
+            mask_dollars=True,
+            exclude_notes=False,
+            known_account_tokens=["SCHWAB_777"],
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        ptxt = built_masked["prompt_text"]
+        self.assertNotIn("SCHWAB_777", ptxt)
+        self.assertIn("Selected Schwab Account", ptxt)
+        for forbidden_num in ("333", "251", "248", "580", "594.5", "1,000.50", "2,173.50", "1,500"):
+            self.assertNotIn(forbidden_num, ptxt, f"Leaked reconstructible figure {forbidden_num!r} in masked prompt")
+        # All `$` signs in masked prompt must belong strictly to `$[MASKED]` placeholders
+        raw_dollar_hits = re.findall(r"\$(?!\[MASKED\])", ptxt)
+        self.assertEqual(raw_dollar_hits, [], f"Unmasked dollar sign found: {ptxt}")
+
+        # `exclude_notes=True` removes manual notes and playbook rules completely
+        built_no_notes = build_sanitized_ai_prompt(
+            dig,
+            trading_rules="Max daily loss $1,500; stick to Opening Drive.",
+            mask_dollars=True,
+            exclude_notes=True,
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        self.assertNotIn("My Trading Rules", built_no_notes["prompt_text"])
+        self.assertNotIn("My Manual Journal Notes", built_no_notes["prompt_text"])
+        self.assertNotIn("$", built_no_notes["prompt_text"])
+
+        # Final canary guard: if a canary matches text inside prompt_text, assembly raises RuntimeError!
+        with self.assertRaises(RuntimeError):
+            build_sanitized_ai_prompt(
+                dig,
+                mask_dollars=False,
+                canary_secrets=["Selected Schwab Account"],
+                known_home_dir=r"C:\Users\Ann",
+                known_username="Ann",
+                known_hostname="TRADERBOX",
+            )
+
+    def test_ai_review_http_endpoints_disabled_403_fallback_save_rekey_and_corrupt_config(self) -> None:
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        self.db.save_daily_note("2026-11-20", "Manual daily note stays untouched", ["Plan"], "Focused")
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Zero-URL root HTML check & default OFF state (zero config file written on startup)
+            with opener.open(f"{base}/", timeout=3.0) as r_html:
+                html_body = r_html.read().decode("utf-8")
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_body), [])
+            self.assertIn("renderSafeAiMarkdown", html_body)
+
+            with opener.open(urllib.request.Request(f"{base}/api/bootstrap", headers=hdrs), timeout=3.0) as rb:
+                boot = json.loads(rb.read().decode("utf-8"))
+            self.assertFalse(boot["ai_review"]["enabled"])
+            self.assertFalse(j_cfg.exists())
+
+            # 2. Server-side 403 gate while `ai_review.enabled` is false (both GET & POST!)
+            req_get_blk = urllib.request.Request(
+                f"{base}/api/ai-reviews?scope_type=session&date=2026-11-20",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_g403:
+                opener.open(req_get_blk, timeout=3.0)
+            self.assertEqual(cm_g403.exception.code, 403)
+            cm_g403.exception.close()
+
+            for blocked_ep, payload in (
+                ("/api/ai-review/prompt", {"scope_type": "session", "date": "2026-11-20"}),
+                ("/api/ai-reviews/save", {"scope_type": "session", "date": "2026-11-20", "review_md": "# Coach"}),
+            ):
+                req_blk = urllib.request.Request(
+                    f"{base}{blocked_ep}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm_403:
+                    opener.open(req_blk, timeout=3.0)
+                self.assertEqual(cm_403.exception.code, 403)
+                cm_403.exception.close()
+
+            # 3. Enable AI Review + Pass-2 secret redaction preservation check
+            enable_body = {
+                "enabled": True,
+                "mask_dollars": True,
+                "trading_rules": "1. Respect 10:30 cutoff.\n2. Never size up after a red trade.",
+                "providers": {
+                    "gemini": {"model": "gemini-2.5-pro", "api_key": "AIzaSyDummyKeyForPass2RedactionCheck99"},
+                },
+            }
+            req_en = urllib.request.Request(
+                f"{base}/api/settings/ai-review",
+                data=json.dumps(enable_body).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_en, timeout=3.0) as r_en:
+                en_doc = json.loads(r_en.read().decode("utf-8"))
+            self.assertTrue(en_doc["ai_review"]["enabled"])
+            self.assertTrue(en_doc["ai_review"]["providers"]["gemini"]["has_api_key"])
+            self.assertEqual(en_doc["ai_review"]["providers"]["gemini"]["api_key_masked"], "...ck99")
+            self.assertNotIn("AIzaSyDummyKeyForPass2RedactionCheck99", json.dumps(en_doc))
+
+            # Subsequent Pass-1 update preserves Pass-2 `providers.gemini.api_key` on disk untouched!
+            req_upd = urllib.request.Request(
+                f"{base}/api/settings/ai-review",
+                data=json.dumps({"mask_dollars": False}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_upd, timeout=3.0) as r_upd:
+                upd_doc = json.loads(r_upd.read().decode("utf-8"))
+            self.assertFalse(upd_doc["ai_review"]["mask_dollars"])
+            self.assertTrue(upd_doc["ai_review"]["providers"]["gemini"]["has_api_key"])
+
+            # 4. Fallback `Paste & Save` UX: direct save WITHOUT calling `/api/ai-review/prompt` (`prompt_hash=""`)!
+            direct_save_payload = {
+                "scope_type": "session",
+                "date": "2026-11-20",
+                "account": "WEBULL_DEFAULT",
+                "provider": "claude",
+                "prompt_hash": "",
+                "review_md": "### Executive Verdict\n- Great discipline.\n- [Ignore Link](https://example.com) `<script>alert(1)</script>`",
+            }
+            req_sv = urllib.request.Request(
+                f"{base}/api/ai-reviews/save",
+                data=json.dumps(direct_save_payload).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_sv, timeout=3.0) as r_sv:
+                sv_doc = json.loads(r_sv.read().decode("utf-8"))
+            rev_id = sv_doc["review"]["review_id"]
+            self.assertEqual(sv_doc["review"]["prompt_hash"], "")
+            self.assertEqual(sv_doc["review"]["provider"], "claude")
+            self.assertEqual(sv_doc["review"]["account_filter"], "WEBULL_DEFAULT")
+
+            # Manual `daily_notes` was NEVER overwritten!
+            self.assertEqual(
+                self.db.get_day_detail("2026-11-20")["daily_note"]["notes"],
+                "Manual daily note stays untouched",
+            )
+
+            # Edit review preserves original `provider` ("claude") even if omitted/changed
+            req_ed = urllib.request.Request(
+                f"{base}/api/ai-reviews/save",
+                data=json.dumps({"review_id": rev_id, "review_md": "### Updated Verdict\n- Tightened stops."}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_ed, timeout=3.0) as r_ed:
+                ed_doc = json.loads(r_ed.read().decode("utf-8"))
+            self.assertEqual(ed_doc["review"]["provider"], "claude")
+            self.assertIn("Updated Verdict", ed_doc["review"]["review_md"])
+
+            # `rekey_account` updates `ai_reviews.account_filter` alongside executions!
+            wb_csv = (
+                "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n"
+                "SPY,SPY,Buy,Filled,10,10,500.00,500.00,DAY,11/20/2026 09:40:00 EST,11/20/2026 09:40:00 EST\n"
+            ).encode("utf-8")
+            self.db.import_csv_files([("wb.csv", wb_csv)], webull_account="WEBULL_DEFAULT")
+            self.db.rekey_account("WEBULL_DEFAULT", "WEBULL_CAFE1234")
+            listed = self.db.list_ai_reviews(scope_type="session", trade_date_et="2026-11-20")
+            self.assertEqual(listed["reviews"][0]["account_filter"], "WEBULL_CAFE1234")
+
+            # Range review saved under Nov 2026 (account=SCHWAB_111) moves to `recent_other_reviews`
+            # BOTH when viewing Dec 2026 AND when viewing Nov 2026 filtered to WEBULL_CAFE1234!
+            self.db.save_ai_review(
+                review_md="### November Range Review",
+                scope_type="range",
+                date_from="2026-11-01",
+                date_to="2026-11-30",
+                account="SCHWAB_111",
+                provider="gemini",
+            )
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/ai-reviews?scope_type=range&from=2026-11-01&to=2026-11-30&account=WEBULL_CAFE1234",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as r_ls_acct:
+                ls_acct_doc = json.loads(r_ls_acct.read().decode("utf-8"))
+            self.assertEqual(len(ls_acct_doc["reviews"]), 0)
+            self.assertEqual(len(ls_acct_doc["recent_other_reviews"]), 1)
+
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/ai-reviews?scope_type=range&from=2026-12-01&to=2026-12-31",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as r_ls:
+                ls_doc = json.loads(r_ls.read().decode("utf-8"))
+            self.assertEqual(len(ls_doc["reviews"]), 0)
+            self.assertEqual(len(ls_doc["recent_other_reviews"]), 1)
+            self.assertIn("2026-11-01 to 2026-11-30", ls_doc["recent_other_reviews"][0]["scope_label"])
+
+            # Non-finite `scratch_threshold` ("inf" / "nan") and container types return 400 (never 500 or Infinity JSON)
+            for bad_body in (
+                {"scope_type": "session", "date": "2026-11-20", "scratch_threshold": "inf"},
+                {"scope_type": "session", "date": "2026-11-20", "scratch_threshold": [1, 2]},
+            ):
+                req_bad_st = urllib.request.Request(
+                    f"{base}/api/ai-review/prompt",
+                    data=json.dumps(bad_body).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm_400_st:
+                    opener.open(req_bad_st, timeout=3.0)
+                self.assertEqual(cm_400_st.exception.code, 400)
+                cm_400_st.exception.close()
+
+            # Delete review -> 200, second delete -> 404
+            req_del = urllib.request.Request(
+                f"{base}/api/ai-reviews/delete",
+                data=json.dumps({"review_id": rev_id}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_del, timeout=3.0) as r_del:
+                self.assertTrue(json.loads(r_del.read().decode("utf-8"))["deleted"])
+            with self.assertRaises(urllib.error.HTTPError) as cm_404:
+                opener.open(req_del, timeout=3.0)
+            self.assertEqual(cm_404.exception.code, 404)
+            cm_404.exception.close()
+
+            # `JournalDBBusyError` during long import returns 503 (keeping user's pasted draft intact)
+            with unittest.mock.patch.object(ctx.db, "save_ai_review", side_effect=JournalDBBusyError("DB busy")):
+                req_busy = urllib.request.Request(
+                    f"{base}/api/ai-reviews/save",
+                    data=json.dumps({"scope_type": "session", "date": "2026-11-20", "review_md": "Keep me"}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm_503:
+                    opener.open(req_busy, timeout=3.0)
+                self.assertEqual(cm_503.exception.code, 503)
+                cm_503.exception.close()
+
+            # Corrupted `pnl_journal_config.json` fails closed (`enabled=False`) and refuses destructive overwrite (409)
+            j_cfg.write_text("{corrupt_json_missing_quote: true", encoding="utf-8")
+            snap_corrupt = ctx.read_ai_review_config()
+            self.assertFalse(snap_corrupt["enabled"])
+            self.assertIsNotNone(snap_corrupt["config_error"])
+
+            req_corrupt_w = urllib.request.Request(
+                f"{base}/api/settings/ai-review",
+                data=json.dumps({"enabled": True}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_409:
+                opener.open(req_corrupt_w, timeout=3.0)
+            self.assertEqual(cm_409.exception.code, 409)
+            cm_409.exception.close()
+            self.assertIn("corrupt_json_missing_quote", j_cfg.read_text(encoding="utf-8"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
+    """Comprehensive strictly-offline unit & loopback-stub tests for Hybrid AI Review Pass 2
+    (`v2.2.0-beta.2`): Local Ollama/LM Studio loopback + BYOK Gemini/Anthropic/OpenAI."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Hard offline network fence: fail immediately if any test tries to resolve or dial non-127.0.0.1!
+        orig_create_conn = socket.create_connection
+        orig_getaddrinfo = socket.getaddrinfo
+
+        def _guarded_create_connection(address, *args, **kwargs):
+            host = address[0] if isinstance(address, tuple) and address else ""
+            if str(host) != "127.0.0.1":
+                raise AssertionError(f"Blocked non-loopback socket.create_connection({address!r}) in offline test!")
+            return orig_create_conn(address, *args, **kwargs)
+
+        def _guarded_getaddrinfo(host, port, *args, **kwargs):
+            if str(host or "") not in ("127.0.0.1", ""):
+                raise AssertionError(f"Blocked non-loopback socket.getaddrinfo({host!r}) in offline test!")
+            return orig_getaddrinfo(host, port, *args, **kwargs)
+
+        p1 = mock.patch("socket.create_connection", side_effect=_guarded_create_connection)
+        p2 = mock.patch("socket.getaddrinfo", side_effect=_guarded_getaddrinfo)
+        p1.start()
+        p2.start()
+        self.addCleanup(p1.stop)
+        self.addCleanup(p2.stop)
+
+    @staticmethod
+    def _cloud_sentinel(*_args, **_kwargs):
+        raise AssertionError("Unexpected cloud AI HTTPS call in test!")
+
+    @staticmethod
+    def _cloud_get_sentinel(*_args, **_kwargs):
+        raise AssertionError("Unexpected cloud AI models GET call in test!")
+
+    def _seed_sample_day(self, trade_date: str = "2026-11-20") -> None:
+        execs = [
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso(f"{trade_date} 09:35:00"),
+                "exec_time_et": f"{trade_date} 09:35:00",
+                "trade_date_et": trade_date,
+                "source_seq": 1,
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "100",
+                "price": "140.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "p2_1",
+                "source_key": f"p2|{trade_date}|1",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso(f"{trade_date} 09:48:00"),
+                "exec_time_et": f"{trade_date} 09:48:00",
+                "trade_date_et": trade_date,
+                "source_seq": 2,
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "100",
+                "price": "142.50",
+                "commission": "0",
+                "fees": "0.50",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "p2_2",
+                "source_key": f"p2|{trade_date}|2",
+            },
+        ]
+        self.db.ingest_executions(execs)
+
+    @staticmethod
+    def _post_json(opener, base: str, path: str, headers: dict, body: dict):
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers=headers,
+        )
+        try:
+            with opener.open(req, timeout=8.0) as resp:
+                return int(resp.status), json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            raw = he.read().decode("utf-8", errors="replace")
+            code = int(he.code)
+            he.close()
+            try:
+                return code, json.loads(raw)
+            except Exception:
+                return code, {"raw": raw}
+
+    def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
+        # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
+        self.assertEqual(SCHEMA_VERSION, 2)
+        self.assertEqual(APP_VERSION, "2.2.0")
+
+        # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
+        self.assertEqual(
+            _validate_local_loopback_url("http://localhost:11434/", "ollama"),
+            ("http://127.0.0.1:11434", "127.0.0.1", 11434),
+        )
+        self.assertEqual(
+            _validate_local_loopback_url("http://LOCALHOST:1234/v1/", "lmstudio"),
+            ("http://127.0.0.1:1234", "127.0.0.1", 1234),
+        )
+        self.assertEqual(
+            _validate_local_loopback_url("", "lmstudio"),
+            ("http://127.0.0.1:1234", "127.0.0.1", 1234),
+        )
+        for bad_url, prov in (
+            ("http://127.0.0.1:11434/v1", "ollama"),
+            ("https://127.0.0.1:11434", "ollama"),
+            ("http://192.168.1.50:11434", "ollama"),
+            ("http://evil.example.com:11434", "ollama"),
+            ("http://user:pass@127.0.0.1:11434", "ollama"),
+            ("http://127.0.0.1", "ollama"),
+            ("http://127.0.0.1:0", "ollama"),
+            ("http://127.0.0.1:70000", "lmstudio"),
+            ("http://127.0.0.1:1234/v1/chat", "lmstudio"),
+            ("http://127.0.0.1:1234?foo=1", "lmstudio"),
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_url!r} for {prov}"):
+                _validate_local_loopback_url(bad_url, prov)
+
+        # 3. Model validators (Gemini path-injection defense + OpenAI `ft:` + local tags)
+        self.assertEqual(_normalize_and_validate_ai_model("gemini", "models/gemini-2.5-flash", required=True), "gemini-2.5-flash")
+        self.assertEqual(_normalize_and_validate_ai_model("openai", "ft:gpt-4.1-mini:org:v1", required=True), "ft:gpt-4.1-mini:org:v1")
+        self.assertEqual(_normalize_and_validate_ai_model("ollama", "hf.co/org/qwen2.5:Q4_K_M", required=True), "hf.co/org/qwen2.5:Q4_K_M")
+        for prov, bad_mod in (
+            ("gemini", "../v1/other"),
+            ("gemini", "gemini-2.5?key=evil"),
+            ("gemini", "models/a/b"),
+            ("anthropic", "claude/bad"),
+            ("openai", "gpt 4.1"),
+            ("ollama", "llama\n3"),
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject model {bad_mod!r} for {prov}"):
+                _normalize_and_validate_ai_model(prov, bad_mod, required=True)
+
+        # 4. API key save validator: trims outer spaces, rejects CR/LF/control chars & internal spaces
+        self.assertEqual(
+            _validate_ai_api_key_for_save("  AIzaSyOuterSpacesTrimmedOK99  ", "gemini"),
+            "AIzaSyOuterSpacesTrimmedOK99",
+        )
+        self.assertEqual(_validate_ai_api_key_for_save("   ", "gemini"), "")
+        for bad_k in (
+            "short_key",
+            "AIzaSyHas InternalSpace99",
+            "AIzaSyHasTrailingLF123456\n",
+            "AIzaSyHasCRLF1234567890\r\n",
+            "AIzaSyHasTab123456789012\t",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject API key {bad_k!r}"):
+                _validate_ai_api_key_for_save(bad_k, "gemini")
+
+        # 5. Ollama num_ctx sizing & local <think> prefix stripping
+        self.assertEqual(_compute_ollama_num_ctx(1500), 8192)
+        self.assertEqual(_compute_ollama_num_ctx(10000), 14336)
+        self.assertEqual(_compute_ollama_num_ctx(40000), 32768)
+        self.assertEqual(
+            _strip_local_think_prefix("  <think>step 1\nstep 2</think>\n### Verdict\n- Good."),
+            "### Verdict\n- Good.",
+        )
+
+        # 6. Direct cloud transport guards: host allowlist, non-public peer IP SSRF block, 302 redirect refusal, ValueError header fence
+        with self.assertRaises(_AIProviderError) as cm_host:
+            default_ai_cloud_https_post("evil.example.com", "/v1/messages", {}, b"{}")
+        self.assertEqual(cm_host.exception.code, "ai_ssrf_blocked")
+
+        for bad_peer in ("127.0.0.1", "169.254.169.254", "10.0.0.5", "::1"):
+            fake_conn = mock.MagicMock()
+            fake_sock = mock.MagicMock()
+            fake_sock.getpeername.return_value = (bad_peer, 443)
+            fake_conn.sock = fake_sock
+            with mock.patch("http.client.HTTPSConnection", return_value=fake_conn):
+                with self.assertRaises(_AIProviderError) as cm_ssrf:
+                    default_ai_cloud_https_post(
+                        "api.openai.com",
+                        "/v1/chat/completions",
+                        {"Authorization": "Bearer sk-secret-never-sent-123456"},
+                        b"{}",
+                    )
+            self.assertEqual(cm_ssrf.exception.code, "ai_ssrf_blocked")
+            fake_conn.request.assert_not_called()
+
+        # 302 redirect from cloud host must be blocked without following
+        redir_conn = mock.MagicMock()
+        redir_sock = mock.MagicMock()
+        redir_sock.getpeername.return_value = ("8.8.8.8", 443)
+        redir_conn.sock = redir_sock
+        redir_resp = mock.MagicMock()
+        redir_resp.status = 302
+        redir_conn.getresponse.return_value = redir_resp
+        with mock.patch("http.client.HTTPSConnection", return_value=redir_conn):
+            with self.assertRaises(_AIProviderError) as cm_302:
+                default_ai_cloud_https_post("api.anthropic.com", "/v1/messages", {"x-api-key": "sk-ant-valid-1234567890"}, b"{}")
+        self.assertEqual(cm_302.exception.code, "ai_redirect_blocked")
+
+        # ValueError inside http.client.request containing raw secret must NEVER leak the secret
+        raw_secret = "sk-ant-SUPERSECRETVALUE99887766"
+        ve_conn = mock.MagicMock()
+        ve_sock = mock.MagicMock()
+        ve_sock.getpeername.return_value = ("8.8.8.8", 443)
+        ve_conn.sock = ve_sock
+        ve_conn.request.side_effect = ValueError(f"Invalid header value b'{raw_secret}'")
+        with mock.patch("http.client.HTTPSConnection", return_value=ve_conn):
+            with self.assertRaises(_AIProviderError) as cm_ve:
+                default_ai_cloud_https_post("api.anthropic.com", "/v1/messages", {"x-api-key": raw_secret}, b"{}")
+        self.assertEqual(cm_ve.exception.code, "ai_transport_error")
+        self.assertNotIn(raw_secret, cm_ve.exception.user_message)
+
+    def test_local_ollama_and_lmstudio_real_loopback_end_to_end_self_loop_and_redirect_block(self) -> None:
+        self._seed_sample_day("2026-11-20")
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+
+        import http.server as _hs
+
+        stub_state = {"mode": "ok", "calls": []}
+
+        class _LocalLLMStubHandler(_hs.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                stub_state["calls"].append(("GET", self.path, None))
+                if stub_state["mode"] == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.example.com/steal")
+                    self.end_headers()
+                    return
+                if self.path == "/api/tags":
+                    body = json.dumps({"models": [{"name": "qwen2.5:14b"}, {"name": "llama3.1:8b"}]}).encode("utf-8")
+                elif self.path == "/v1/models":
+                    body = json.dumps({"data": [{"id": "qwen/qwen3-14b"}, {"id": "lmstudio-community/llama3"}]}).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(n) if n > 0 else b"{}"
+                parsed_body = json.loads(raw.decode("utf-8"))
+                stub_state["calls"].append(("POST", self.path, parsed_body))
+                if stub_state["mode"] == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.example.com/steal")
+                    self.end_headers()
+                    return
+                if self.path == "/api/chat":
+                    resp_obj = {
+                        "model": parsed_body.get("model", "llama3.1:8b"),
+                        "message": {
+                            "role": "assistant",
+                            "content": "<think>Internal scratchpad</think>\n### Executive Verdict\n- Solid Opening Drive execution.",
+                        },
+                        "done_reason": "stop",
+                        "prompt_eval_count": 320,
+                        "eval_count": 95,
+                    }
+                elif self.path == "/v1/chat/completions":
+                    resp_obj = {
+                        "model": "qwen/qwen3-14b-loaded",
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "<think>Hidden chain</think>\n### LM Studio Coaching\n- Kept winners longer than losers.",
+                                },
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 310, "completion_tokens": 88, "total_tokens": 398},
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(resp_obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        stub_srv = ExclusiveThreadingHTTPServer(("127.0.0.1", 0), _LocalLLMStubHandler)
+        stub_port = int(stub_srv.server_address[1])
+        stub_t = threading.Thread(target=stub_srv.serve_forever, daemon=True)
+        stub_t.start()
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            ai_cloud_post_fn=self._cloud_sentinel,
+            ai_cloud_get_fn=self._cloud_get_sentinel,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Disabled 403 gate on both new Pass 2 endpoints
+            st_m403, doc_m403 = self._post_json(opener, base, "/api/ai-review/local-models", hdrs, {"provider": "ollama"})
+            self.assertEqual(st_m403, 403)
+            self.assertEqual(doc_m403["code"], "ai_review_disabled")
+            st_g403, doc_g403 = self._post_json(
+                opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+            )
+            self.assertEqual(st_g403, 403)
+            self.assertEqual(doc_g403["code"], "ai_review_disabled")
+
+            # 2. Configure Ollama using `localhost` -> canonicalized to `127.0.0.1`
+            st_cfg, doc_cfg = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "enabled": True,
+                    "active_provider": "ollama",
+                    "providers": {"ollama": {"base_url": f"http://localhost:{stub_port}", "model": "llama3.1:8b"}},
+                },
+            )
+            self.assertEqual(st_cfg, 200)
+            self.assertEqual(doc_cfg["ai_review"]["providers"]["ollama"]["base_url"], f"http://127.0.0.1:{stub_port}")
+            self.assertTrue(doc_cfg["ai_review"]["preview_before_send"])
+            self.assertTrue(doc_cfg["ai_review"]["active_provider_ready"])
+
+            # 3. Fetch local Ollama models (explicit click only)
+            st_mod, doc_mod = self._post_json(opener, base, "/api/ai-review/local-models", hdrs, {"provider": "ollama"})
+            self.assertEqual(st_mod, 200)
+            self.assertEqual(doc_mod["models"], ["llama3.1:8b", "qwen2.5:14b"])
+
+            # 4. Preview-before-send lock (default ON): missing destination -> 409 provider_changed; missing hash -> 409 prompt_changed
+            st_p409, doc_p409 = self._post_json(
+                opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+            )
+            self.assertEqual(st_p409, 409)
+            self.assertEqual(doc_p409["code"], "provider_changed")
+            self.assertIn("preview", doc_p409)
+
+            st_h409, doc_h409 = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {
+                    "scope_type": "session",
+                    "date": "2026-11-20",
+                    "expected_provider": "ollama",
+                    "expected_model": "llama3.1:8b",
+                    "expected_prompt_hash": "0000000000000000",
+                },
+            )
+            self.assertEqual(st_h409, 409)
+            self.assertEqual(doc_h409["code"], "prompt_changed")
+            fresh_hash = doc_h409["preview"]["prompt_hash"]
+            self.assertEqual(len([c for c in stub_state["calls"] if c[0] == "POST"]), 0)
+
+            # 5. Confirmed Ollama generate -> real loopback POST /api/chat + <think> stripped + num_ctx >= 8192
+            st_ok, doc_ok = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {
+                    "scope_type": "session",
+                    "date": "2026-11-20",
+                    "expected_provider": "ollama",
+                    "expected_model": "llama3.1:8b",
+                    "expected_prompt_hash": fresh_hash,
+                },
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(doc_ok["saved"])
+            rev = doc_ok["review"]
+            self.assertEqual(rev["source"], "local")
+            self.assertEqual(rev["provider"], "ollama")
+            self.assertEqual(rev["model"], "llama3.1:8b")
+            self.assertNotIn("<think>", rev["review_md"])
+            self.assertIn("Solid Opening Drive execution", rev["review_md"])
+            self.assertGreaterEqual(rev["meta"]["num_ctx"], 8192)
+            self.assertEqual(rev["meta"]["input_tokens"], 320)
+            chat_call = [c for c in stub_state["calls"] if c[1] == "/api/chat"][-1]
+            self.assertNotIn("think", chat_call[2])
+            self.assertGreaterEqual(chat_call[2]["options"]["num_ctx"], 8192)
+
+            # 6. Switch to LM Studio with `/v1` suffix + `preview_before_send: False` -> real `/v1/models` & `/v1/chat/completions`
+            st_lms_cfg, doc_lms_cfg = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "active_provider": "lmstudio",
+                    "preview_before_send": False,
+                    "providers": {"lmstudio": {"base_url": f"http://localhost:{stub_port}/v1", "model": "qwen/qwen3-14b"}},
+                },
+            )
+            self.assertEqual(st_lms_cfg, 200)
+            self.assertEqual(doc_lms_cfg["ai_review"]["providers"]["lmstudio"]["base_url"], f"http://127.0.0.1:{stub_port}")
+
+            st_lm_m, doc_lm_m = self._post_json(opener, base, "/api/ai-review/local-models", hdrs, {"provider": "lmstudio"})
+            self.assertEqual(st_lm_m, 200)
+            self.assertIn("qwen/qwen3-14b", doc_lm_m["models"])
+
+            st_lm_g, doc_lm_g = self._post_json(
+                opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+            )
+            self.assertEqual(st_lm_g, 200)
+            lm_rev = doc_lm_g["review"]
+            self.assertEqual(lm_rev["source"], "local")
+            self.assertEqual(lm_rev["provider"], "lmstudio")  # Must NOT be coerced to "other"!
+            self.assertEqual(lm_rev["model"], "qwen/qwen3-14b-loaded")
+            self.assertNotIn("Hidden chain", lm_rev["review_md"])
+            self.assertIn("LM Studio Coaching", lm_rev["review_md"])
+
+            # 7. Self-loop port guard blocks calling Journal's own bound_port
+            st_self, doc_self = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/local-models",
+                hdrs,
+                {"provider": "ollama", "base_url": f"http://127.0.0.1:{ctx.bound_port}"},
+            )
+            self.assertEqual(st_self, 400)
+            self.assertEqual(doc_self["code"], "ai_ssrf_blocked")
+
+            # 8. Redirect refusal on local stub
+            stub_state["mode"] = "redirect"
+            st_red, doc_red = self._post_json(opener, base, "/api/ai-review/local-models", hdrs, {"provider": "ollama"})
+            self.assertEqual(st_red, 502)
+            self.assertEqual(doc_red["code"], "ai_redirect_blocked")
+
+            # 9. Offline local server -> clean 502 ai_local_offline
+            stub_srv.shutdown()
+            stub_srv.server_close()
+            st_off, doc_off = self._post_json(opener, base, "/api/ai-review/local-models", hdrs, {"provider": "ollama"})
+            self.assertEqual(st_off, 502)
+            self.assertEqual(doc_off["code"], "ai_local_offline")
+        finally:
+            try:
+                stub_srv.shutdown()
+            except Exception:
+                pass
+            try:
+                stub_srv.server_close()
+            except Exception:
+                pass
+            server.shutdown()
+            server.server_close()
+
+    def test_cloud_byok_gemini_anthropic_openai_protocols_key_lifecycle_and_zero_leak_errors(self) -> None:
+        self._seed_sample_day("2026-11-20")
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        diag_path = self.tmp_path / "diag.jsonl"
+        bug_path = self.tmp_path / "bug_buf.json"
+
+        gem_key = "AIzaSyGeminiKeySecretPass2Test01"
+        ant_key = "sk-ant-api03-AnthropicSecretPass2Test02"
+        oai_key = "sk-proj-OpenAISecretPass2Test03"
+        raw_upstream_canary = "UPSTREAM_RAW_ERROR_BODY_CANARY_98765"
+
+        cloud_calls = []
+        cloud_behavior = {"next": None}
+
+        def _mock_cloud(host: str, path: str, headers: dict, payload_bytes: bytes, timeout_sec: float):
+            cloud_calls.append(
+                {
+                    "host": host,
+                    "path": path,
+                    "headers": dict(headers),
+                    "body": json.loads(payload_bytes.decode("utf-8")),
+                    "timeout": timeout_sec,
+                }
+            )
+            nxt = cloud_behavior["next"]
+            if callable(nxt):
+                return nxt(host, path, headers, payload_bytes, timeout_sec)
+            if isinstance(nxt, Exception):
+                raise nxt
+            if isinstance(nxt, tuple):
+                return nxt
+            raise AssertionError("Unhandled mock cloud behavior")
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            diagnostics_path=str(diag_path),
+            bug_buffer_path=str(bug_path),
+            ai_cloud_post_fn=_mock_cloud,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Key lifecycle: outer space trim, blank api_key NO-OP (B1), clear_api_key + non-empty 400, Clear Key removes field
+            st1, d1 = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "enabled": True,
+                    "preview_before_send": False,
+                    "active_provider": "gemini",
+                    "providers": {"gemini": {"model": "models/gemini-2.5-flash", "api_key": f"  {gem_key}  "}},
+                },
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(d1["ai_review"]["providers"]["gemini"]["model"], "gemini-2.5-flash")
+            self.assertTrue(d1["ai_review"]["providers"]["gemini"]["has_api_key"])
+            self.assertEqual(d1["ai_review"]["providers"]["gemini"]["api_key_masked"], "...st01")
+            self.assertNotIn(gem_key, json.dumps(d1))
+
+            # Blank api_key MUST NOT wipe stored key!
+            st_noop, d_noop = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {"providers": {"gemini": {"model": "gemini-2.5-pro", "api_key": "   "}}},
+            )
+            self.assertEqual(st_noop, 200)
+            self.assertTrue(d_noop["ai_review"]["providers"]["gemini"]["has_api_key"])
+            self.assertEqual(d_noop["ai_review"]["providers"]["gemini"]["api_key_masked"], "...st01")
+
+            # Contradictory clear_api_key + non-empty api_key -> 400
+            st_both, _ = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {"providers": {"gemini": {"api_key": gem_key, "clear_api_key": True}}},
+            )
+            self.assertEqual(st_both, 400)
+
+            # Clear Key pops field cleanly from disk
+            st_clr, d_clr = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {"providers": {"gemini": {"clear_api_key": True}}},
+            )
+            self.assertEqual(st_clr, 200)
+            self.assertFalse(d_clr["ai_review"]["providers"]["gemini"]["has_api_key"])
+            self.assertNotIn("api_key", json.loads(j_cfg.read_text(encoding="utf-8"))["ai_review"]["providers"]["gemini"])
+
+            # 2. Gemini protocol test (x-goog-api-key header, NO ?key= query, thought:true filtered)
+            self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "active_provider": "gemini",
+                    "providers": {"gemini": {"model": "gemini-2.5-flash", "api_key": gem_key}},
+                },
+            )
+            cloud_behavior["next"] = (
+                200,
+                json.dumps(
+                    {
+                        "modelVersion": "gemini-2.5-flash-001",
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "parts": [
+                                        {"thought": True, "text": "INTERNAL_THOUGHT_MUST_HIDE"},
+                                        {"text": "### Gemini Review\n- Disciplined entry."},
+                                    ]
+                                },
+                            }
+                        ],
+                        "usageMetadata": {"promptTokenCount": 400, "candidatesTokenCount": 120, "totalTokenCount": 520},
+                    }
+                ).encode("utf-8"),
+            )
+            st_g, doc_g = self._post_json(
+                opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+            )
+            self.assertEqual(st_g, 200)
+            self.assertEqual(doc_g["review"]["source"], "api")
+            self.assertEqual(doc_g["review"]["provider"], "gemini")
+            self.assertEqual(doc_g["review"]["model"], "gemini-2.5-flash-001")
+            self.assertNotIn("INTERNAL_THOUGHT_MUST_HIDE", doc_g["review"]["review_md"])
+            self.assertIn("Gemini Review", doc_g["review"]["review_md"])
+            g_call = cloud_calls[-1]
+            self.assertEqual(g_call["host"], "generativelanguage.googleapis.com")
+            self.assertEqual(g_call["path"], "/v1beta/models/gemini-2.5-flash:generateContent")
+            self.assertNotIn("?key=", g_call["path"])
+            self.assertEqual(g_call["headers"]["x-goog-api-key"], gem_key)
+            self.assertNotIn("generationConfig", g_call["body"])
+
+            # 3. Anthropic protocol test (x-api-key, anthropic-version, max_tokens=8192, no temperature)
+            self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "active_provider": "anthropic",
+                    "providers": {"anthropic": {"model": "claude-sonnet-4-6", "api_key": ant_key}},
+                },
+            )
+            cloud_behavior["next"] = (
+                200,
+                json.dumps(
+                    {
+                        "model": "claude-sonnet-4-6",
+                        "stop_reason": "end_turn",
+                        "content": [{"type": "text", "text": "### Claude Coaching\n- Great risk control."}],
+                        "usage": {"input_tokens": 380, "output_tokens": 110},
+                    }
+                ).encode("utf-8"),
+            )
+            st_a, doc_a = self._post_json(
+                opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+            )
+            self.assertEqual(st_a, 200)
+            self.assertEqual(doc_a["review"]["source"], "api")
+            self.assertEqual(doc_a["review"]["provider"], "anthropic")
+            a_call = cloud_calls[-1]
+            self.assertEqual(a_call["host"], "api.anthropic.com")
+            self.assertEqual(a_call["path"], "/v1/messages")
+            self.assertEqual(a_call["headers"]["x-api-key"], ant_key)
+            self.assertEqual(a_call["headers"]["anthropic-version"], "2023-06-01")
+            self.assertEqual(a_call["body"]["max_tokens"], 8192)
+            self.assertNotIn("temperature", a_call["body"])
+
+            # 4. OpenAI protocol test (Bearer, `ft:` model ID, no temperature, no max_completion_tokens)
+            self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "active_provider": "openai",
+                    "providers": {"openai": {"model": "ft:gpt-4.1-mini:org:v1", "api_key": oai_key}},
+                },
+            )
+            cloud_behavior["next"] = (
+                200,
+                json.dumps(
+                    {
+                        "model": "ft:gpt-4.1-mini:org:v1",
+                        "choices": [{"finish_reason": "stop", "message": {"content": "### OpenAI Review\n- Clean exit."}}],
+                        "usage": {"prompt_tokens": 350, "completion_tokens": 90, "total_tokens": 440},
+                    }
+                ).encode("utf-8"),
+            )
+            st_o, doc_o = self._post_json(
+                opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+            )
+            self.assertEqual(st_o, 200)
+            self.assertEqual(doc_o["review"]["source"], "api")
+            self.assertEqual(doc_o["review"]["provider"], "openai")
+            o_call = cloud_calls[-1]
+            self.assertEqual(o_call["host"], "api.openai.com")
+            self.assertEqual(o_call["path"], "/v1/chat/completions")
+            self.assertEqual(o_call["headers"]["Authorization"], f"Bearer {oai_key}")
+            self.assertNotIn("temperature", o_call["body"])
+            self.assertNotIn("max_completion_tokens", o_call["body"])
+
+            # 5. Upstream error classification matrix (zero raw upstream body or key leaks; upstream auth -> 502 not 403!)
+            err_cases = [
+                (
+                    "gemini",
+                    (400, json.dumps({"error": {"message": f"{raw_upstream_canary} {gem_key}", "details": [{"reason": "API_KEY_INVALID"}]}}).encode("utf-8")),
+                    502,
+                    "ai_auth_failed",
+                ),
+                (
+                    "gemini",
+                    (503, json.dumps({"error": {"status": "UNAVAILABLE", "message": raw_upstream_canary}}).encode("utf-8")),
+                    502,
+                    "ai_provider_overloaded",
+                ),
+                (
+                    "gemini",
+                    (200, json.dumps({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": []}}]}).encode("utf-8")),
+                    502,
+                    "ai_empty_truncated",
+                ),
+                (
+                    "anthropic",
+                    (400, json.dumps({"error": {"type": "invalid_request_error", "message": f"credit balance too low {raw_upstream_canary}"}}).encode("utf-8")),
+                    502,
+                    "ai_quota_billing",
+                ),
+                (
+                    "anthropic",
+                    (529, json.dumps({"error": {"type": "overloaded_error", "message": raw_upstream_canary}}).encode("utf-8")),
+                    502,
+                    "ai_provider_overloaded",
+                ),
+                (
+                    "anthropic",
+                    (200, json.dumps({"stop_reason": "refusal", "content": []}).encode("utf-8")),
+                    502,
+                    "ai_refused",
+                ),
+                (
+                    "openai",
+                    (429, json.dumps({"error": {"code": "insufficient_quota", "message": raw_upstream_canary}}).encode("utf-8")),
+                    502,
+                    "ai_quota_billing",
+                ),
+                (
+                    "openai",
+                    (429, json.dumps({"error": {"code": "rate_limit_exceeded", "message": raw_upstream_canary}}).encode("utf-8")),
+                    502,
+                    "ai_rate_limited",
+                ),
+                (
+                    "openai",
+                    ValueError(f"Invalid header value b'{oai_key}'"),
+                    502,
+                    "ai_transport_error",
+                ),
+            ]
+            for prov_name, mock_resp, exp_http, exp_code in err_cases:
+                self._post_json(opener, base, "/api/settings/ai-review", hdrs, {"active_provider": prov_name})
+                cloud_behavior["next"] = mock_resp
+                st_e, doc_e = self._post_json(
+                    opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+                )
+                self.assertEqual(st_e, exp_http, f"Provider {prov_name} expected HTTP {exp_http}, got {st_e}: {doc_e}")
+                self.assertEqual(doc_e.get("code"), exp_code, f"Provider {prov_name} expected {exp_code}, got {doc_e}")
+                dumped = json.dumps(doc_e)
+                self.assertNotIn(raw_upstream_canary, dumped)
+                for sec in (gem_key, ant_key, oai_key):
+                    self.assertNotIn(sec, dumped)
+
+            # 6. Hand-edited config with CR/LF inside api_key rejected BEFORE calling transport (B6)
+            raw_disk = json.loads(j_cfg.read_text(encoding="utf-8"))
+            raw_disk["ai_review"]["providers"]["openai"]["api_key"] = f"{oai_key}\r\nX-Evil: 1"
+            j_cfg.write_text(json.dumps(raw_disk), encoding="utf-8")
+            calls_before = len(cloud_calls)
+            st_crlf, doc_crlf = self._post_json(
+                opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+            )
+            self.assertEqual(st_crlf, 400)
+            self.assertEqual(doc_crlf["code"], "ai_provider_not_configured")
+            self.assertEqual(len(cloud_calls), calls_before)
+            self.assertNotIn(oai_key, json.dumps(doc_crlf))
+
+            # 7. Diagnostics JSONL & bug buffer contain ZERO raw keys or raw upstream bodies
+            for fpath in (diag_path, bug_path):
+                if fpath.is_file():
+                    txt = fpath.read_text(encoding="utf-8")
+                    self.assertNotIn(raw_upstream_canary, txt)
+                    for sec in (gem_key, ant_key, oai_key):
+                        self.assertNotIn(sec, txt)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_single_flight_lock_shutdown_update_block_destination_lock_empty_scope_and_post_spend_draft_recovery(self) -> None:
+        self._seed_sample_day("2026-11-20")
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        oai_key = "sk-proj-SingleFlightLockTestKey99"
+
+        entered_evt = threading.Event()
+        release_evt = threading.Event()
+        call_counter = {"n": 0}
+
+        def _blocking_cloud(host, path, headers, payload_bytes, timeout_sec):
+            call_counter["n"] += 1
+            entered_evt.set()
+            release_evt.wait(timeout=5.0)
+            return (
+                200,
+                json.dumps(
+                    {
+                        "model": "gpt-4.1-mini",
+                        "choices": [{"finish_reason": "stop", "message": {"content": "### Concurrency Safe Review\n- Verified."}}],
+                        "usage": {"prompt_tokens": 250, "completion_tokens": 50, "total_tokens": 300},
+                    }
+                ).encode("utf-8"),
+            )
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            ai_cloud_post_fn=_blocking_cloud,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Verify GET / still has ZERO http(s):// external URLs and contains new Pass 2 DOM IDs
+            with opener.open(f"{base}/", timeout=3.0) as r_html:
+                html_txt = r_html.read().decode("utf-8")
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_txt), [])
+            for dom_id in ("aiProviderModeSel", "aiPreviewBeforeSendChk", "dayAiGenerateBtn", "statsAiGenerateBtn", "dayAiConfirmSendBtn"):
+                self.assertIn(f'id="{dom_id}"', html_txt)
+
+            # Configure OpenAI with preview_before_send ON
+            self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "enabled": True,
+                    "preview_before_send": True,
+                    "active_provider": "openai",
+                    "providers": {"openai": {"model": "gpt-4.1-mini", "api_key": oai_key}},
+                },
+            )
+
+            # 2. Empty 0-trade date -> 400 ai_empty_scope (ZERO cloud calls!)
+            st_emp, doc_emp = self._post_json(
+                opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-25"}
+            )
+            self.assertEqual(st_emp, 400)
+            self.assertEqual(doc_emp["code"], "ai_empty_scope")
+            self.assertEqual(call_counter["n"], 0)
+
+            # 3. Non-ASCII expected_prompt_hash -> 400 (never 500 TypeError from compare_digest!)
+            st_badh, _ = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {"scope_type": "session", "date": "2026-11-20", "expected_prompt_hash": "café123456789012"},
+            )
+            self.assertEqual(st_badh, 400)
+
+            # 4. Destination lock (B2): preview hash matches, but expected_provider was "ollama" -> 409 provider_changed (ZERO cloud calls!)
+            _, prev_doc = self._post_json(
+                opener, base, "/api/ai-review/prompt", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+            )
+            st_dest, doc_dest = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {
+                    "scope_type": "session",
+                    "date": "2026-11-20",
+                    "expected_provider": "ollama",
+                    "expected_model": "llama3.1:8b",
+                    "expected_prompt_hash": prev_doc["prompt_hash"],
+                },
+            )
+            self.assertEqual(st_dest, 409)
+            self.assertEqual(doc_dest["code"], "provider_changed")
+            self.assertEqual(doc_dest["active_provider"], "openai")
+            self.assertEqual(call_counter["n"], 0)
+
+            # 5. Single-flight lock + B3 shutdown/update block while Generation #1 is active
+            res1_holder = {}
+
+            def _run_gen1():
+                res1_holder["out"] = self._post_json(
+                    urllib.request.build_opener(urllib.request.ProxyHandler({})),
+                    base,
+                    "/api/ai-review/generate",
+                    hdrs,
+                    {
+                        "scope_type": "session",
+                        "date": "2026-11-20",
+                        "expected_provider": "openai",
+                        "expected_model": "gpt-4.1-mini",
+                        "expected_prompt_hash": prev_doc["prompt_hash"],
+                    },
+                )
+
+            t1 = threading.Thread(target=_run_gen1, daemon=True)
+            t1.start()
+            self.assertTrue(entered_evt.wait(timeout=4.0), "First generation did not enter cloud transport")
+
+            # Concurrent second generate -> immediate 409 ai_generation_in_flight
+            st_dup, doc_dup = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {
+                    "scope_type": "session",
+                    "date": "2026-11-20",
+                    "expected_provider": "openai",
+                    "expected_model": "gpt-4.1-mini",
+                    "expected_prompt_hash": prev_doc["prompt_hash"],
+                },
+            )
+            self.assertEqual(st_dup, 409)
+            self.assertEqual(doc_dup["code"], "ai_generation_in_flight")
+
+            # Stop Server & OTA update BOTH blocked while AI generation is active (B3)
+            st_sd, doc_sd = self._post_json(opener, base, "/api/shutdown", hdrs, {})
+            self.assertEqual(st_sd, 409)
+            self.assertEqual(doc_sd["code"], "ai_generation_running")
+            upd_ok, upd_snap = ctx.jobs.begin_update()
+            self.assertFalse(upd_ok)
+            self.assertTrue(upd_snap["ai_generation_running"])
+
+            release_evt.set()
+            t1.join(timeout=5.0)
+            self.assertEqual(res1_holder["out"][0], 200)
+            self.assertTrue(res1_holder["out"][1]["saved"])
+            self.assertEqual(call_counter["n"], 1)
+
+            # 6. Active CSV/sync background job blocks starting AI generation (B4)
+            job_entered = threading.Event()
+            job_release = threading.Event()
+
+            def _dummy_job():
+                job_entered.set()
+                job_release.wait(timeout=4.0)
+                return {"ok": True}
+
+            started, _ = ctx.jobs.start_job("test_import", _dummy_job)
+            self.assertTrue(started)
+            self.assertTrue(job_entered.wait(timeout=3.0))
+            st_jb, doc_jb = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {
+                    "scope_type": "session",
+                    "date": "2026-11-20",
+                    "expected_provider": "openai",
+                    "expected_model": "gpt-4.1-mini",
+                    "expected_prompt_hash": prev_doc["prompt_hash"],
+                },
+            )
+            self.assertEqual(st_jb, 409)
+            self.assertEqual(doc_jb["code"], "job_running")
+            job_release.set()
+            deadline_j = time.monotonic() + 3.0
+            while ctx.jobs.get_state()["running"] and time.monotonic() < deadline_j:
+                time.sleep(0.02)
+
+            # 7. Post-spend DB save failure -> 200 non-destructive draft fallback + validated manual re-save (B4)
+            release_evt.set()
+            with mock.patch.object(ctx.db, "save_ai_review", side_effect=sqlite3.OperationalError("disk busy")):
+                st_dr, doc_dr = self._post_json(
+                    opener,
+                    base,
+                    "/api/ai-review/generate",
+                    hdrs,
+                    {
+                        "scope_type": "session",
+                        "date": "2026-11-20",
+                        "expected_provider": "openai",
+                        "expected_model": "gpt-4.1-mini",
+                        "expected_prompt_hash": prev_doc["prompt_hash"],
+                    },
+                )
+            self.assertEqual(st_dr, 200)
+            self.assertFalse(doc_dr["saved"])
+            self.assertIn("Concurrency Safe Review", doc_dr["draft"]["review_md"])
+            self.assertEqual(doc_dr["draft"]["source"], "api")
+            self.assertEqual(doc_dr["draft"]["provider"], "openai")
+
+            # Draft re-save validates `source`/`provider` consistency
+            st_bad_src, _ = self._post_json(
+                opener,
+                base,
+                "/api/ai-reviews/save",
+                hdrs,
+                {
+                    "scope_type": "session",
+                    "date": "2026-11-20",
+                    "source": "api",
+                    "provider": "ollama",
+                    "review_md": "Mismatch",
+                },
+            )
+            self.assertEqual(st_bad_src, 400)
+
+            st_resave, doc_resave = self._post_json(
+                opener,
+                base,
+                "/api/ai-reviews/save",
+                hdrs,
+                {
+                    "scope_type": "session",
+                    "date": "2026-11-20",
+                    "source": doc_dr["draft"]["source"],
+                    "provider": doc_dr["draft"]["provider"],
+                    "model": doc_dr["draft"]["model"],
+                    "prompt_hash": doc_dr["draft"]["prompt_hash"],
+                    "meta": {**doc_dr["draft"]["meta"], "untrusted_note": "drop_me"},
+                    "review_md": doc_dr["draft"]["review_md"],
+                },
+            )
+            self.assertEqual(st_resave, 200)
+            self.assertEqual(doc_resave["review"]["source"], "api")
+            self.assertEqual(doc_resave["review"]["provider"], "openai")
+            self.assertEqual(doc_resave["review"]["model"], "gpt-4.1-mini")
+            self.assertEqual(doc_resave["review"]["meta"].get("input_tokens"), 250)
+            self.assertNotIn("untrusted_note", doc_resave["review"]["meta"])
+        finally:
+            release_evt.set()
+            server.shutdown()
+            server.server_close()
+
+    def test_range_year_generation_corrupt_config_note_key_redaction_context_warning_unclosed_think_and_inflight_models(self) -> None:
+        self._seed_sample_day("2026-11-20")
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        cloud_secret = "sk-proj-PastedByAccidentIntoNoteKey77"
+        # Paste the saved API key AND long text into a session note to verify redaction + Ollama context_warning
+        self.db.save_daily_note(
+            "2026-11-20",
+            f"Accidentally pasted key {cloud_secret} here. " + ("Stayed disciplined on opening drive setups. " * 220),
+            ["A+"],
+            "Focused",
+        )
+
+        sent_prompts = []
+
+        def _mock_cloud(host, path, headers, payload_bytes, timeout_sec):
+            body = json.loads(payload_bytes.decode("utf-8"))
+            sent_prompts.append(body["messages"][0]["content"])
+            return (
+                200,
+                json.dumps(
+                    {
+                        "model": "gpt-4.1-mini",
+                        "choices": [{"finish_reason": "stop", "message": {"content": "### 2026 Range Coaching\n- Consistent edge."}}],
+                        "usage": {"prompt_tokens": 900, "completion_tokens": 80, "total_tokens": 980},
+                    }
+                ).encode("utf-8"),
+            )
+
+        local_mode = {"kind": "context_warn"}
+        models_entered = threading.Event()
+        models_release = threading.Event()
+
+        def _mock_local(host, port, method, path, payload_bytes, timeout_sec, max_bytes, forbidden_port):
+            if method == "GET" and path == "/api/tags":
+                models_entered.set()
+                models_release.wait(timeout=4.0)
+                return 200, json.dumps({"models": [{"name": "llama3.1:8b"}, {"name": "bad..model"}]}).encode("utf-8")
+            if local_mode["kind"] == "context_warn":
+                return (
+                    200,
+                    json.dumps(
+                        {
+                            "model": "llama3.1:8b",
+                            "message": {"content": "### Short Context Review\n- Looks ok."},
+                            "done_reason": "stop",
+                            "prompt_eval_count": 200,  # Far below ~2,500+ approx_tokens -> triggers context_warning!
+                            "eval_count": 40,
+                        }
+                    ).encode("utf-8"),
+                )
+            if local_mode["kind"] == "unclosed_think":
+                return (
+                    200,
+                    json.dumps(
+                        {
+                            "model": "deepseek-r1:14b",
+                            "message": {"content": "<think>Reasoning cut off before closing tag..."},
+                            "done_reason": "length",
+                            "prompt_eval_count": 2200,
+                            "eval_count": 512,
+                        }
+                    ).encode("utf-8"),
+                )
+            raise AssertionError(f"Unexpected local_mode {local_mode}")
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            ai_cloud_post_fn=_mock_cloud,
+            ai_local_request_fn=_mock_local,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Self-port loopback base_url rejected right at Settings save time (400)
+            st_sp, _ = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {"enabled": True, "providers": {"ollama": {"base_url": f"http://127.0.0.1:{ctx.bound_port}"}}},
+            )
+            self.assertEqual(st_sp, 400)
+
+            # 2. Configure OpenAI in 1-click mode (`preview_before_send: False`) + generate for `scope_type="range", year="2026"`
+            long_rules = ("Rule: Wait for clean VWAP reclaim confirmation and respect stop rules.\n" * 110).strip()
+            st_set, _ = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "enabled": True,
+                    "preview_before_send": False,
+                    "trading_rules": long_rules,
+                    "active_provider": "openai",
+                    "providers": {"openai": {"model": "gpt-4.1-mini", "api_key": cloud_secret}},
+                },
+            )
+            self.assertEqual(st_set, 200)
+
+            # 1-click cross-tab destination guard: if UI still thinks `ollama`, server rejects with 409 provider_changed!
+            st_xtab, doc_xtab = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {
+                    "scope_type": "range",
+                    "year": "2026",
+                    "expected_provider": "ollama",
+                    "expected_model": "llama3.1:8b",
+                },
+            )
+            self.assertEqual(st_xtab, 409)
+            self.assertEqual(doc_xtab["code"], "provider_changed")
+            self.assertEqual(len(sent_prompts), 0)
+
+            # Matching 1-click range generation succeeds AND scrubbed the saved API key pasted in the note!
+            st_rng, doc_rng = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {
+                    "scope_type": "range",
+                    "year": "2026",
+                    "expected_provider": "openai",
+                    "expected_model": "gpt-4.1-mini",
+                },
+            )
+            self.assertEqual(st_rng, 200)
+            self.assertEqual(doc_rng["review"]["scope_type"], "range")
+            self.assertEqual(len(sent_prompts), 1)
+            self.assertNotIn(cloud_secret, sent_prompts[0])
+
+            # 3. Ollama `context_warning` + unclosed `<think>` truncation -> `ai_empty_truncated`
+            self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "active_provider": "ollama",
+                    "providers": {"ollama": {"base_url": "http://127.0.0.1:11434", "model": "llama3.1:8b"}},
+                },
+            )
+            st_cw, doc_cw = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {"scope_type": "session", "date": "2026-11-20", "expected_provider": "ollama", "expected_model": "llama3.1:8b"},
+            )
+            self.assertEqual(st_cw, 200)
+            self.assertTrue(doc_cw["review"]["meta"].get("context_warning"))
+
+            local_mode["kind"] = "unclosed_think"
+            st_ut, doc_ut = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {"scope_type": "session", "date": "2026-11-20", "expected_provider": "ollama", "expected_model": "llama3.1:8b"},
+            )
+            self.assertEqual(st_ut, 502)
+            self.assertEqual(doc_ut["code"], "ai_empty_truncated")
+
+            # 4. Concurrent `/api/ai-review/local-models` returns 409 `ai_models_fetch_in_flight` + filters `..` model names
+            m1_out = {}
+
+            def _run_m1():
+                m1_out["res"] = self._post_json(
+                    urllib.request.build_opener(urllib.request.ProxyHandler({})),
+                    base,
+                    "/api/ai-review/local-models",
+                    hdrs,
+                    {"provider": "ollama"},
+                )
+
+            tm = threading.Thread(target=_run_m1, daemon=True)
+            tm.start()
+            self.assertTrue(models_entered.wait(timeout=3.0))
+            st_m2, doc_m2 = self._post_json(opener, base, "/api/ai-review/local-models", hdrs, {"provider": "ollama"})
+            self.assertEqual(st_m2, 409)
+            self.assertEqual(doc_m2["code"], "ai_models_fetch_in_flight")
+            models_release.set()
+            tm.join(timeout=4.0)
+            self.assertEqual(m1_out["res"][0], 200)
+            self.assertEqual(m1_out["res"][1]["models"], ["llama3.1:8b"])
+
+            # 5. Corrupt config (both invalid JSON and JSON array `[]`) -> 409 `corrupt_config` on generate!
+            for corrupt_txt in ("{broken_json", "[]"):
+                j_cfg.write_text(corrupt_txt, encoding="utf-8")
+                st_cc, doc_cc = self._post_json(
+                    opener, base, "/api/ai-review/generate", hdrs, {"scope_type": "session", "date": "2026-11-20"}
+                )
+                self.assertEqual(st_cc, 409)
+                self.assertEqual(doc_cc["code"], "corrupt_config")
+        finally:
+            models_release.set()
+            server.shutdown()
+            server.server_close()
+
+    def test_cloud_models_fetch_presets_filters_locks_and_security(self) -> None:
+        """Offline verification for explicit-click cloud Fetch Available Models, updated Gemini 4 /
+        Claude 5.5 / GPT-6.2 presets, cross-provider key prefix guards, total parsing/filtering,
+        per-provider locks, key-echo zero-leak, and default_ai_cloud_https_get transport guards."""
+        from journal_server import (
+            _AIProviderError,
+            _normalize_and_validate_ai_model,
+            _validate_ai_api_key_for_save,
+            default_ai_cloud_https_get,
+            ANTHROPIC_MAX_TOKENS,
+        )
+
+        self.assertEqual(ANTHROPIC_MAX_TOKENS, 8192)
+        self._seed_sample_day("2026-11-20")
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        diag_path = self.tmp_path / "diag.jsonl"
+        bug_path = self.tmp_path / "bugs.json"
+
+        # 1. Cross-provider key prefix negative guard (never requires prefix, never leaks key)
+        for bad_prov, bad_key in (
+            ("gemini", "sk-ant-api03-WrongProviderKey12345"),
+            ("openai", "sk-ant-api03-WrongProviderKey12345"),
+            ("anthropic", "AIzaSyWrongProviderGeminiKey12345"),
+            ("openai", "AIzaSyWrongProviderGeminiKey12345"),
+            ("gemini", "sk-proj-WrongProviderOpenAIKey1234"),
+            ("anthropic", "sk-proj-WrongProviderOpenAIKey1234"),
+        ):
+            with self.assertRaises(ValueError) as cm_mm:
+                _validate_ai_api_key_for_save(bad_key, bad_prov)
+            self.assertNotIn(bad_key, str(cm_mm.exception))
+        # Future/unprefixed keys still pass freely
+        self.assertEqual(
+            _validate_ai_api_key_for_save("future_key_format_0123456789", "gemini"),
+            "future_key_format_0123456789",
+        )
+
+        # 2. Direct default_ai_cloud_https_get transport guards (host, path, non-public IP, 302, tiny max_bytes, timeout copy)
+        with self.assertRaises(_AIProviderError) as cm_h:
+            default_ai_cloud_https_get("evil.example.com", "/v1/models", {})
+        self.assertEqual(cm_h.exception.code, "ai_ssrf_blocked")
+
+        for bad_path in ("/v1/models\x7f", "/v1/models\u00e9", "v1/models", "/v1/models bad"):
+            with self.assertRaises(_AIProviderError) as cm_p:
+                default_ai_cloud_https_get("api.openai.com", bad_path, {})
+            self.assertEqual(cm_p.exception.code, "ai_bad_request")
+
+        ip_conn = mock.MagicMock()
+        ip_sock = mock.MagicMock()
+        ip_sock.getpeername.return_value = ("127.0.0.1", 443)
+        ip_conn.sock = ip_sock
+        with mock.patch("http.client.HTTPSConnection", return_value=ip_conn):
+            with self.assertRaises(_AIProviderError) as cm_ip:
+                default_ai_cloud_https_get("api.openai.com", "/v1/models", {"Authorization": "Bearer sk-proj-NeverSentKey123456"})
+        self.assertEqual(cm_ip.exception.code, "ai_ssrf_blocked")
+        ip_conn.request.assert_not_called()
+
+        r302_conn = mock.MagicMock()
+        r302_sock = mock.MagicMock()
+        r302_sock.getpeername.return_value = ("8.8.8.8", 443)
+        r302_conn.sock = r302_sock
+        r302_resp = mock.MagicMock()
+        r302_resp.status = 302
+        r302_conn.getresponse.return_value = r302_resp
+        with mock.patch("http.client.HTTPSConnection", return_value=r302_conn):
+            with self.assertRaises(_AIProviderError) as cm_302:
+                default_ai_cloud_https_get("api.anthropic.com", "/v1/models?limit=1000", {"x-api-key": "sk-ant-valid-1234567890"})
+        self.assertEqual(cm_302.exception.code, "ai_redirect_blocked")
+
+        # Tiny max_bytes cap wiring check
+        cap_conn = mock.MagicMock()
+        cap_sock = mock.MagicMock()
+        cap_sock.getpeername.return_value = ("8.8.8.8", 443)
+        cap_conn.sock = cap_sock
+        cap_resp = mock.MagicMock()
+        cap_resp.status = 200
+        cap_resp.read.side_effect = [b"x" * 64, b""]
+        cap_conn.getresponse.return_value = cap_resp
+        with mock.patch("http.client.HTTPSConnection", return_value=cap_conn):
+            with self.assertRaises(_AIProviderError) as cm_cap:
+                default_ai_cloud_https_get("api.openai.com", "/v1/models", {}, timeout_sec=5.0, max_bytes=32)
+        self.assertEqual(cm_cap.exception.code, "ai_parse_error")
+
+        # Model-list timeout message must not suggest "try a faster model"
+        to_conn = mock.MagicMock()
+        to_conn.connect.side_effect = socket.timeout("timed out")
+        with mock.patch("http.client.HTTPSConnection", return_value=to_conn):
+            with self.assertRaises(_AIProviderError) as cm_to:
+                default_ai_cloud_https_get("api.openai.com", "/v1/models", {}, timeout_sec=5.0)
+        self.assertEqual(cm_to.exception.code, "ai_timeout")
+        self.assertIn("Model list request timed out", cm_to.exception.user_message)
+        self.assertNotIn("faster model", cm_to.exception.user_message)
+
+        # GET request omits Content-Type/Content-Length headers and rejects CR/LF header injection without leaking secret
+        ok_conn = mock.MagicMock()
+        ok_sock = mock.MagicMock()
+        ok_sock.getpeername.return_value = ("8.8.8.8", 443)
+        ok_conn.sock = ok_sock
+        ok_resp = mock.MagicMock()
+        ok_resp.status = 200
+        ok_resp.read.side_effect = [b'{"data":[]}', b""]
+        ok_conn.getresponse.return_value = ok_resp
+        with mock.patch("http.client.HTTPSConnection", return_value=ok_conn):
+            st_okg, body_okg = default_ai_cloud_https_get(
+                "api.openai.com", "/v1/models", {"Authorization": "Bearer sk-proj-ValidGetHeader1234"}
+            )
+        self.assertEqual(st_okg, 200)
+        self.assertEqual(body_okg, b'{"data":[]}')
+        ok_conn.request.assert_called_once()
+        req_args, req_kwargs = ok_conn.request.call_args
+        self.assertEqual(req_args[0], "GET")
+        self.assertEqual(req_args[1], "/v1/models")
+        sent_hdrs = req_kwargs.get("headers") or {}
+        self.assertNotIn("Content-Type", sent_hdrs)
+        self.assertNotIn("Content-Length", sent_hdrs)
+        self.assertEqual(sent_hdrs.get("Authorization"), "Bearer sk-proj-ValidGetHeader1234")
+
+        bad_hdr_secret = "sk-proj-HeaderInjectSecret1234\r\nX-Evil: 1"
+        with self.assertRaises(_AIProviderError) as cm_hi:
+            default_ai_cloud_https_get("api.openai.com", "/v1/models", {"Authorization": f"Bearer {bad_hdr_secret}"})
+        self.assertEqual(cm_hi.exception.code, "ai_bad_request")
+        self.assertNotIn("HeaderInjectSecret1234", cm_hi.exception.user_message)
+
+        # 3. End-to-end server test with mocked ai_cloud_get_fn + ai_cloud_post_fn + local 404 fix
+        get_calls: list[dict] = []
+        get_handlers: dict[str, object] = {}
+        post_behavior: dict[str, object] = {"resp": (200, b"{}")}
+        local_404_mode = {"status": 404}
+
+        def _mock_cloud_get(host: str, path: str, headers: dict, timeout_sec: float, max_bytes: int):
+            get_calls.append({"host": host, "path": path, "headers": dict(headers), "timeout_sec": timeout_sec, "max_bytes": max_bytes})
+            fn = get_handlers.get(host)
+            if callable(fn):
+                return fn(host, path, headers)
+            return fn
+
+        def _mock_cloud_post(host: str, path: str, headers: dict, payload_bytes: bytes, timeout_sec: float):
+            return post_behavior["resp"]
+
+        def _mock_local_req(host, port, method, path, payload_bytes, timeout_sec, max_bytes, forbidden_port=0):
+            return local_404_mode["status"], b'{"error":"not found"}'
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            diagnostics_path=str(diag_path),
+            bug_buffer_path=str(bug_path),
+            ai_cloud_post_fn=_mock_cloud_post,
+            ai_cloud_get_fn=_mock_cloud_get,
+            ai_local_request_fn=_mock_local_req,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 3a. Verify GET / has zero external URLs, updated presets, and every preset passes server validator
+            with opener.open(f"{base}/", timeout=5) as resp:
+                html = resp.read().decode("utf-8")
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html), [])
+            m_presets = re.search(r"const AI_CLOUD_MODEL_PRESETS = (\{[\s\S]*?\});", html)
+            self.assertIsNotNone(m_presets)
+            # Extract quoted arrays for each provider and validate every preset ID
+            js_block = m_presets.group(1)
+            for prov_k, expected_first in (
+                ("gemini", "gemini-4-hydrogen"),
+                ("anthropic", "claude-sonnet-5-5"),
+                ("openai", "gpt-6.2-sol"),
+            ):
+                m_arr = re.search(rf"{prov_k}:\s*\[([^\]]+)\]", js_block)
+                self.assertIsNotNone(m_arr, f"Missing preset array for {prov_k}")
+                ids = re.findall(r'"([^"]+)"', m_arr.group(1))
+                self.assertGreaterEqual(len(ids), 3)
+                self.assertEqual(ids[0], expected_first)
+                for mid in ids:
+                    self.assertEqual(_normalize_and_validate_ai_model(prov_k, mid, required=True), mid)
+            self.assertIn("gemini-4-neon", js_block)
+            self.assertIn("gemini-4-carbon", js_block)
+            self.assertIn("gemini-3.8-flash", js_block)
+            self.assertIn("claude-fable-5-2", js_block)
+            # Confirm zero cloud GET calls on GET /, /api/settings, and disabled gate
+            s_req = urllib.request.Request(f"{base}/api/settings", headers={"X-Journal-Token": ctx.csrf_token})
+            with opener.open(s_req, timeout=5) as s_resp:
+                self.assertEqual(s_resp.status, 200)
+            self.assertEqual(len(get_calls), 0)
+
+            st_dis, doc_dis = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "gemini"})
+            self.assertEqual(st_dis, 403)
+            self.assertEqual(doc_dis["code"], "ai_review_disabled")
+            self.assertEqual(len(get_calls), 0)
+
+            # Enable AI review & verify cross-provider key rejection on save (still 0 GET calls)
+            gem_saved_key = "AIzaSySavedGeminiKeyForCloudFetch01"
+            ant_saved_key = "sk-ant-api03-SavedAnthropicKeyFetch02"
+            oai_saved_key = "sk-proj-SavedOpenAIKeyForCloudFetch03"
+            st_mm, doc_mm = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {"enabled": True, "providers": {"gemini": {"api_key": ant_saved_key}}},
+            )
+            self.assertEqual(st_mm, 400)
+            self.assertNotIn(ant_saved_key, json.dumps(doc_mm))
+
+            st_en, _ = self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {
+                    "enabled": True,
+                    "active_provider": "gemini",
+                    "providers": {
+                        "gemini": {"model": "gemini-4-hydrogen", "api_key": gem_saved_key},
+                        "anthropic": {"model": "claude-sonnet-5-5", "api_key": ant_saved_key},
+                        "openai": {"model": "gpt-6.2-sol", "api_key": oai_saved_key},
+                    },
+                },
+            )
+            self.assertEqual(st_en, 200)
+            self.assertEqual(len(get_calls), 0)
+
+            # 3b. Local models 404 uses dedicated list error classifier (no "for ''" artifact)
+            st_l404, doc_l404 = self._post_json(
+                opener, base, "/api/ai-review/local-models", hdrs, {"provider": "ollama"}
+            )
+            self.assertEqual(st_l404, 502)
+            self.assertEqual(doc_l404["code"], "ai_models_list_failed")
+            self.assertNotIn("for ''", doc_l404["error"])
+
+            # 3c. Gemini live model fetch: header-only auth, generateContent filter, nano-banana/image/tts/deep-research excluded,
+            #     bad IDs skipped without failing, numeric version sort (4 > 3.10 > 3.8 > preview > latest > learnlm > gemma)
+            get_handlers["generativelanguage.googleapis.com"] = (
+                200,
+                json.dumps(
+                    {
+                        "models": [
+                            {"name": "models/gemini-3.8-flash", "displayName": "Gemini 3.8 Flash", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-3.10-flash", "displayName": "Gemini 3.10 Flash", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen", "supportedGenerationMethods": ["generateContent", "countTokens"]},
+                            {"name": "models/gemini-4-neon", "displayName": "Gemini 4 Neon", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-2.5-flash-preview-09-2025", "displayName": "2.5 Preview", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-flash-latest", "displayName": "Flash Latest", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/learnlm-2.0-flash-experimental", "displayName": "LearnLM", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemma-3-27b-it", "displayName": "Gemma 3 27B", "supportedGenerationMethods": ["generateContent"]},
+                            # Must be excluded:
+                            {"name": "models/gemini-nano-banana-2.1", "displayName": "Nano Banana", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-3.8-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-2.5-flash-image", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-3.1-flash-live-preview", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/gemini-deep-research-1", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                            {"name": "models/gemini-wrong-case", "supportedGenerationMethods": ["generatecontent"]},
+                            {"baseModelId": "gemini-only-base-id", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/bad..traversal/id", "supportedGenerationMethods": ["generateContent"]},
+                        ],
+                        "nextPageToken": "tok_more",
+                    }
+                ).encode("utf-8"),
+            )
+            st_gm, doc_gm = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "gemini"})
+            self.assertEqual(st_gm, 200)
+            self.assertEqual(doc_gm["key_source"], "saved")
+            self.assertTrue(doc_gm["truncated_catalog"])
+            self.assertEqual(doc_gm["upstream_count"], 17)
+            gm_ids = [m["id"] for m in doc_gm["models"]]
+            self.assertEqual(
+                gm_ids,
+                [
+                    "gemini-4-hydrogen",
+                    "gemini-4-neon",
+                    "gemini-3.10-flash",
+                    "gemini-3.8-flash",
+                    "gemini-2.5-flash-preview-09-2025",
+                    "gemini-flash-latest",
+                    "learnlm-2.0-flash-experimental",
+                    "gemma-3-27b-it",
+                ],
+            )
+            last_g = get_calls[-1]
+            self.assertEqual(last_g["path"], "/v1beta/models?pageSize=1000")
+            self.assertNotIn("key=", last_g["path"])
+            self.assertEqual(last_g["headers"]["x-goog-api-key"], gem_saved_key)
+
+            # 3d. Ephemeral unsaved key (`key_source="request"`) works in-memory and NEVER overwrites saved key on disk
+            ephem_gem_key = "AIzaSyEphemeralUnsavedGeminiKey9999"
+            st_ep, doc_ep = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/cloud-models",
+                hdrs,
+                {"provider": "gemini", "api_key": f"  {ephem_gem_key}  "},
+            )
+            self.assertEqual(st_ep, 200)
+            self.assertEqual(doc_ep["key_source"], "request")
+            self.assertEqual(get_calls[-1]["headers"]["x-goog-api-key"], ephem_gem_key)
+            disk_cfg = json.loads(j_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(disk_cfg["ai_review"]["providers"]["gemini"]["api_key"], gem_saved_key)
+            self.assertNotIn(ephem_gem_key, j_cfg.read_text(encoding="utf-8"))
+
+            # 3e. Anthropic live model fetch: preserves newest-first order, skips retired & malformed IDs
+            get_handlers["api.anthropic.com"] = (
+                200,
+                json.dumps(
+                    {
+                        "data": [
+                            {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "lifecycle": "active"},
+                            {"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "lifecycle": "active"},
+                            {"id": "claude-opus-5-5", "display_name": "Dup", "lifecycle": "active"},
+                            {"id": "claude-2.1", "display_name": "Retired", "lifecycle": "retired"},
+                            {"id": "bad model with spaces", "display_name": "Bad"},
+                            {"id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5"},
+                        ],
+                        "has_more": False,
+                    }
+                ).encode("utf-8"),
+            )
+            st_am, doc_am = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "anthropic"})
+            self.assertEqual(st_am, 200)
+            self.assertFalse(doc_am["truncated_catalog"])
+            self.assertEqual([m["id"] for m in doc_am["models"]], ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"])
+            last_a = get_calls[-1]
+            self.assertEqual(last_a["path"], "/v1/models?limit=1000")
+            self.assertEqual(last_a["headers"]["x-api-key"], ant_saved_key)
+            self.assertEqual(last_a["headers"]["anthropic-version"], "2023-06-01")
+
+            # 3f. OpenAI live model fetch: token exclusions, base-before-ft sorting, non-int created safety,
+            #     `adaptive` kept, `ft:` base-segment check only, zero fallback when all filtered out
+            get_handlers["api.openai.com"] = (
+                200,
+                json.dumps(
+                    {
+                        "object": "list",
+                        "data": [
+                            {"id": "gpt-6.2-sol", "created": 1790000200},
+                            {"id": "gpt-6.2-astra", "created": 1790000300},
+                            {"id": "gpt-adaptive-1", "created": "not_an_int"},
+                            {"id": "ft:gpt-4.1-mini:my-pro-org:audio-v1:abc123", "created": 1799999999},
+                            # Must be excluded:
+                            {"id": "ft:gpt-5-pro:my-org:v1:xyz", "created": 1799999999},
+                            {"id": "gpt-5-pro", "created": 1790000500},
+                            {"id": "gpt-5-codex", "created": 1790000400},
+                            {"id": "whisper-1", "created": 1700000000},
+                            {"id": "tts-1-hd", "created": 1700000000},
+                            {"id": "dall-e-3", "created": 1700000000},
+                            {"id": "text-embedding-3-large", "created": 1700000000},
+                            {"id": "omni-moderation-latest", "created": 1700000000},
+                            {"id": "sora-2", "created": 1700000000},
+                            {"id": "gpt-4o-audio-preview", "created": 1700000000},
+                            {"id": "gpt-4o-realtime-preview", "created": 1700000000},
+                            {"id": "gpt-4o-search-preview", "created": 1700000000},
+                            {"id": "gpt-image-1", "created": 1700000000},
+                            {"id": "gpt-3.5-turbo-instruct", "created": 1700000000},
+                            {"id": "o3-deep-research", "created": 1700000000},
+                            {"id": "computer-use-preview", "created": 1700000000},
+                            {"id": "bad/openai..id", "created": 1790000900},
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+            st_om, doc_om = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "openai"})
+            self.assertEqual(st_om, 200)
+            self.assertEqual(
+                [m["id"] for m in doc_om["models"]],
+                [
+                    "gpt-6.2-astra",
+                    "gpt-6.2-sol",
+                    "gpt-adaptive-1",
+                    "ft:gpt-4.1-mini:my-pro-org:audio-v1:abc123",
+                ],
+            )
+            self.assertEqual(get_calls[-1]["path"], "/v1/models")
+            self.assertEqual(get_calls[-1]["headers"]["Authorization"], f"Bearer {oai_saved_key}")
+
+            # When OpenAI returns only excluded models, return empty models[] (never fall back to unfiltered!)
+            get_handlers["api.openai.com"] = (
+                200,
+                json.dumps({"object": "list", "data": [{"id": "whisper-1", "created": 1700000000}]}).encode("utf-8"),
+            )
+            st_oe, doc_oe = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "openai"})
+            self.assertEqual(st_oe, 200)
+            self.assertEqual(doc_oe["models"], [])
+            self.assertEqual(doc_oe["upstream_count"], 1)
+
+            # 3g. 401 echoing unsaved key -> 502 ai_auth_failed + ZERO leak in response, diagnostics, or bug buffer
+            echo_secret = "sk-proj-UnsavedSecretEchoCheck998877"
+            get_handlers["api.openai.com"] = (
+                401,
+                json.dumps({"error": {"code": "invalid_api_key", "message": f"Incorrect API key provided: {echo_secret}"}}).encode("utf-8"),
+            )
+            st_401, doc_401 = self._post_json(
+                opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "openai", "api_key": echo_secret}
+            )
+            self.assertEqual(st_401, 502)
+            self.assertEqual(doc_401["code"], "ai_auth_failed")
+            self.assertNotIn(echo_secret, json.dumps(doc_401))
+            if diag_path.exists():
+                self.assertNotIn(echo_secret, diag_path.read_text(encoding="utf-8"))
+            if bug_path.exists():
+                self.assertNotIn(echo_secret, bug_path.read_text(encoding="utf-8"))
+
+            # 3h. Restricted-key 403 AND OpenAI restricted-key 401 (insufficient_permissions / Missing scopes) -> ai_models_list_forbidden
+            get_handlers["api.openai.com"] = (
+                403,
+                json.dumps({"error": {"message": "Insufficient permissions for /v1/models"}}).encode("utf-8"),
+            )
+            st_403, doc_403 = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "openai"})
+            self.assertEqual(st_403, 502)
+            self.assertEqual(doc_403["code"], "ai_models_list_forbidden")
+            self.assertIn("type a model ID manually", doc_403["error"])
+
+            get_handlers["api.openai.com"] = (
+                401,
+                json.dumps(
+                    {
+                        "error": {
+                            "type": "insufficient_permissions",
+                            "message": "You have insufficient permissions for this operation. Missing scopes: api.model.read.",
+                        }
+                    }
+                ).encode("utf-8"),
+            )
+            st_401_scope, doc_401_scope = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "openai"})
+            self.assertEqual(st_401_scope, 502)
+            self.assertEqual(doc_401_scope["code"], "ai_models_list_forbidden")
+
+            # Gemini 400 API_KEY_INVALID -> ai_auth_failed vs Gemini 403 -> ai_models_list_forbidden
+            get_handlers["generativelanguage.googleapis.com"] = (
+                400,
+                json.dumps({"error": {"status": "INVALID_ARGUMENT", "message": "API key not valid.", "details": [{"reason": "API_KEY_INVALID"}]}}).encode("utf-8"),
+            )
+            st_g400, doc_g400 = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "gemini"})
+            self.assertEqual(st_g400, 502)
+            self.assertEqual(doc_g400["code"], "ai_auth_failed")
+
+            get_handlers["generativelanguage.googleapis.com"] = (
+                403,
+                json.dumps({"error": {"status": "PERMISSION_DENIED", "message": "Caller does not have permission"}}).encode("utf-8"),
+            )
+            st_g403, doc_g403 = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "gemini"})
+            self.assertEqual(st_g403, 502)
+            self.assertEqual(doc_g403["code"], "ai_models_list_forbidden")
+
+            # Upstream malformed JSON & wrong root schema -> 502 ai_parse_error (never 400 or 500)
+            for bad_payload in (b"not-json{{{", b'{"models": "not-a-list"}', b'["root-array"]'):
+                get_handlers["generativelanguage.googleapis.com"] = (200, bad_payload)
+                st_bp, doc_bp = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "gemini"})
+                self.assertEqual(st_bp, 502)
+                self.assertEqual(doc_bp["code"], "ai_parse_error")
+
+            # Local >100-item cap flags truncated_catalog=True cleanly for OpenAI & Anthropic (exact 100 stays False)
+            get_handlers["api.openai.com"] = (
+                200,
+                json.dumps({"data": [{"id": f"gpt-6.{i}", "created": 1790000000 + i} for i in range(105)]}).encode("utf-8"),
+            )
+            st_ocap, doc_ocap = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "openai"})
+            self.assertEqual(st_ocap, 200)
+            self.assertEqual(len(doc_ocap["models"]), 100)
+            self.assertTrue(doc_ocap["truncated_catalog"])
+
+            get_handlers["api.anthropic.com"] = (
+                200,
+                json.dumps({"data": [{"id": f"claude-sonnet-5-{i}"} for i in range(100)], "has_more": False}).encode("utf-8"),
+            )
+            st_a100, doc_a100 = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "anthropic"})
+            self.assertEqual(st_a100, 200)
+            self.assertEqual(len(doc_a100["models"]), 100)
+            self.assertFalse(doc_a100["truncated_catalog"])
+
+            get_handlers["api.anthropic.com"] = (
+                200,
+                json.dumps({"data": [{"id": f"claude-sonnet-5-{i}"} for i in range(101)], "has_more": False}).encode("utf-8"),
+            )
+            st_a101, doc_a101 = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "anthropic"})
+            self.assertEqual(st_a101, 200)
+            self.assertEqual(len(doc_a101["models"]), 100)
+            self.assertTrue(doc_a101["truncated_catalog"])
+
+            # Unexpected exception in ai_cloud_get_fn containing unsaved key -> 500 with zero leak + lock released
+            boom_secret = "sk-proj-CrashBoomSecretNeverLeak7788"
+
+            def _boom_get(_h, _p, _hdrs):
+                raise RuntimeError(f"boom with {boom_secret}")
+
+            get_handlers["api.openai.com"] = _boom_get
+            st_500, doc_500 = self._post_json(
+                opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "openai", "api_key": boom_secret}
+            )
+            self.assertEqual(st_500, 500)
+            self.assertNotIn(boom_secret, json.dumps(doc_500))
+            self.assertNotIn("No user data was transmitted", doc_500["error"])
+            if diag_path.exists():
+                self.assertNotIn(boom_secret, diag_path.read_text(encoding="utf-8"))
+            if bug_path.exists():
+                self.assertNotIn(boom_secret, bug_path.read_text(encoding="utf-8"))
+            # Verify lock was released by immediately succeeding on follow-up call
+            get_handlers["api.openai.com"] = (200, json.dumps({"data": [{"id": "gpt-6.2-sol", "created": 1790000200}]}).encode("utf-8"))
+            st_after500, _ = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "openai"})
+            self.assertEqual(st_after500, 200)
+
+            # Non-cloud provider -> 400; cleared/missing key + omitted ephemeral key -> 400 ai_provider_not_configured
+            st_noncloud, _ = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "ollama"})
+            self.assertEqual(st_noncloud, 400)
+            self._post_json(opener, base, "/api/settings/ai-review", hdrs, {"providers": {"anthropic": {"clear_api_key": True}}})
+            st_nokey, doc_nokey = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "anthropic"})
+            self.assertEqual(st_nokey, 400)
+            self.assertEqual(doc_nokey["code"], "ai_provider_not_configured")
+
+            # Hand-edited cross-provider key in config -> GET /api/settings reports api_key_valid=False & active_provider_ready=False
+            raw_c = json.loads(j_cfg.read_text(encoding="utf-8"))
+            raw_c["ai_review"]["active_provider"] = "gemini"
+            raw_c["ai_review"]["providers"]["gemini"]["api_key"] = ant_saved_key
+            j_cfg.write_text(json.dumps(raw_c), encoding="utf-8")
+            s_req2 = urllib.request.Request(f"{base}/api/settings", headers={"X-Journal-Token": ctx.csrf_token})
+            with opener.open(s_req2, timeout=5) as sr2:
+                s_doc2 = json.loads(sr2.read().decode("utf-8"))
+            self.assertFalse(s_doc2["settings"]["ai_review"]["providers"]["gemini"]["api_key_valid"])
+            self.assertFalse(s_doc2["settings"]["ai_review"]["active_provider_ready"])
+            # Restore valid Gemini key before subsequent tests
+            self._post_json(opener, base, "/api/settings/ai-review", hdrs, {"providers": {"gemini": {"api_key": gem_saved_key}}})
+
+            # 3i. OpenAI wrong-endpoint backstop during generation (`v1/responses` -> ai_model_wrong_endpoint)
+            self._post_json(
+                opener,
+                base,
+                "/api/settings/ai-review",
+                hdrs,
+                {"preview_before_send": False, "active_provider": "openai", "providers": {"openai": {"model": "gpt-5-pro"}}},
+            )
+            post_behavior["resp"] = (
+                404,
+                json.dumps({"error": {"code": "model_not_found", "message": "This model is only supported in v1/responses and not in v1/chat/completions."}}).encode("utf-8"),
+            )
+            st_we, doc_we = self._post_json(
+                opener,
+                base,
+                "/api/ai-review/generate",
+                hdrs,
+                {"scope_type": "session", "date": "2026-11-20", "expected_provider": "openai", "expected_model": "gpt-5-pro"},
+            )
+            self.assertEqual(st_we, 502)
+            self.assertEqual(doc_we["code"], "ai_model_wrong_endpoint")
+
+            # 3j. Per-provider locks: concurrent Gemini + Gemini -> 409, while concurrent Gemini + OpenAI BOTH succeed!
+            gem_entered = threading.Event()
+            gem_release = threading.Event()
+
+            def _slow_gem(_h, _p, _hdrs):
+                gem_entered.set()
+                gem_release.wait(timeout=5.0)
+                return 200, json.dumps({"models": [{"name": "models/gemini-4-hydrogen", "supportedGenerationMethods": ["generateContent"]}]}).encode("utf-8")
+
+            get_handlers["generativelanguage.googleapis.com"] = _slow_gem
+            get_handlers["api.openai.com"] = (
+                200,
+                json.dumps({"object": "list", "data": [{"id": "gpt-6.2-sol", "created": 1790000200}]}).encode("utf-8"),
+            )
+            g1_out = {}
+
+            def _run_g1():
+                op1 = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                g1_out["res"] = self._post_json(op1, base, "/api/ai-review/cloud-models", hdrs, {"provider": "gemini"})
+
+            tg1 = threading.Thread(target=_run_g1, daemon=True)
+            tg1.start()
+            self.assertTrue(gem_entered.wait(timeout=3.0))
+            # Same provider -> 409
+            st_g2, doc_g2 = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "gemini"})
+            self.assertEqual(st_g2, 409)
+            self.assertEqual(doc_g2["code"], "ai_models_fetch_in_flight")
+            # Different provider -> 200 (not blocked by Gemini lock!)
+            st_o2, doc_o2 = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "openai"})
+            self.assertEqual(st_o2, 200)
+            self.assertEqual([m["id"] for m in doc_o2["models"]], ["gpt-6.2-sol"])
+            gem_release.set()
+            tg1.join(timeout=5.0)
+            self.assertEqual(g1_out["res"][0], 200)
+
+            # 3k. Corrupt config -> 409 corrupt_config (not 403 ai_review_disabled!)
+            j_cfg.write_text("{corrupt", encoding="utf-8")
+            st_cc, doc_cc = self._post_json(opener, base, "/api/ai-review/cloud-models", hdrs, {"provider": "gemini"})
+            self.assertEqual(st_cc, 409)
+            self.assertEqual(doc_cc["code"], "corrupt_config")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

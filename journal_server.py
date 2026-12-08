@@ -52,6 +52,31 @@ import zipfile
 #   - Takeover CLI:   `pythonw journal_server.py --detach --no-browser --port P --db DB --log-file LOG --complete-update-takeover`
 
 _MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+_BUILD_ID_FILES: Tuple[str, ...] = ("journal_server.py", "journal_db.py", "broker_sync.py")
+
+
+def _compute_build_id(app_dir: str) -> str:
+    """Computes an opaque 16-hex-char SHA-256 build fingerprint over the raw bytes of the
+    three runtime Python modules in `app_dir` (content-only, single read per file, fail-safe
+    returning `""` on any error so read-only or transient-replace paths never break boot)."""
+    try:
+        h = hashlib.sha256()
+        for fname in _BUILD_ID_FILES:
+            fpath = os.path.join(app_dir, fname)
+            with open(fpath, "rb") as fh:
+                raw = fh.read()
+            h.update(fname.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(str(len(raw)).encode("ascii"))
+            h.update(b"\x00")
+            h.update(raw)
+            h.update(b"\x00")
+        return h.hexdigest()[:16]
+    except Exception:
+        return ""
+
+
+_BOOT_BUILD_ID = _compute_build_id(_MODULE_DIR)
 
 GITHUB_REPO_OWNER = "DBCodez"
 GITHUB_REPO_NAME = "pnl-journal"
@@ -252,8 +277,13 @@ try:
         validate_schwab_callback_url,
     )
     from journal_db import (
+        AI_PROMPT_SCHEMA_VERSION,
+        ALLOWED_AI_PROVIDERS,
+        ALLOWED_AI_SOURCES,
         DEFAULT_DB_PATH,
         JournalDB,
+        JournalDBBusyError,
+        MAX_AI_REVIEW_CHARS,
         SCHEMA_VERSION,
         canonicalize_account,
         now_et_date_str,
@@ -273,9 +303,51 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
+DEFAULT_LMSTUDIO_LOOPBACK_URL = "http://127.0.0.1:1234"
+MAX_TRADING_RULES_CHARS = 8_000
+ALLOWED_AI_CONFIG_PROVIDERS = frozenset({"handoff", "ollama", "lmstudio", "gemini", "anthropic", "openai"})
+AI_LOCAL_PROVIDERS = frozenset({"ollama", "lmstudio"})
+AI_CLOUD_PROVIDERS = frozenset({"gemini", "anthropic", "openai"})
+AI_CLOUD_PROVIDER_HOSTS: Dict[str, str] = {
+    "gemini": "generativelanguage.googleapis.com",
+    "anthropic": "api.anthropic.com",
+    "openai": "api.openai.com",
+}
+_ALLOWED_AI_CLOUD_HOSTS = frozenset(AI_CLOUD_PROVIDER_HOSTS.values())
+AI_CLOUD_TIMEOUT_SEC = 180.0
+AI_CLOUD_MODELS_TIMEOUT_SEC = 12.0
+AI_LOCAL_TIMEOUT_SEC = 300.0
+AI_LOCAL_MODELS_TIMEOUT_SEC = 5.0
+MAX_AI_HTTP_RESPONSE_BYTES = 1_048_576
+MAX_AI_MODELS_RESPONSE_BYTES = 262_144
+MAX_AI_CLOUD_MODELS_RESPONSE_BYTES = 1_048_576
+AI_CLOUD_MODELS_PATHS: Dict[str, str] = {
+    "gemini": "/v1beta/models?pageSize=1000",
+    "anthropic": "/v1/models?limit=1000",
+    "openai": "/v1/models",
+}
+ANTHROPIC_API_VERSION = "2023-06-01"
+ANTHROPIC_MAX_TOKENS = 8192
+_AI_API_KEY_RE = re.compile(r"^[\x21-\x7e]{16,512}$")
+_AI_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+_AI_ANTHROPIC_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+_AI_OPENAI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
+_AI_LOCAL_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}$")
+_AI_LOOPBACK_URL_RE = re.compile(r"^http://(127\.0\.0\.1|localhost):(\d{1,5})(/v1)?/?$", re.IGNORECASE)
+_AI_PROMPT_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+_AI_THINK_BLOCK_RE = re.compile(r"^\s*<think>[\s\S]*?</think>\s*", re.IGNORECASE)
+_AI_PROVIDER_DISPLAY_LABELS: Dict[str, str] = {
+    "handoff": "Thread Handoff (Zero Network)",
+    "ollama": "Ollama (Local)",
+    "lmstudio": "LM Studio / OpenAI-Compatible (Local)",
+    "gemini": "Gemini (Cloud BYOK)",
+    "anthropic": "Claude (Cloud BYOK)",
+    "openai": "OpenAI (Cloud BYOK)",
+}
 DEFAULT_LOG_PATH = os.path.join(os.path.expanduser("~"), "pnl_journal.log")
 MAX_LOG_BYTES = 262_144
 KEEP_LOG_TAIL_BYTES = 131_072
@@ -406,6 +478,37 @@ def _parse_strict_semver(ver_str: Any) -> Optional[Tuple[int, int, int]]:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
+def _parse_any_semver_tag(ver_str: Any) -> Optional[Tuple[Tuple[int, int, int], str]]:
+    """Parses either a stable (`v2.2.0`) or pre-release (`v2.2.0-beta.1`) ASCII SemVer string
+    into `((major, minor, patch), prerelease_suffix)`."""
+    if not isinstance(ver_str, str):
+        return None
+    s = ver_str.strip()
+    if not s or not s.isascii():
+        return None
+    m = _STRICT_ANY_SEMVER_TAG_RE.fullmatch(s)
+    if not m:
+        return None
+    return ((int(m.group(1)), int(m.group(2)), int(m.group(3))), m.group(4) or "")
+
+
+def _semver_sort_key(ver_str: Any) -> Tuple[int, int, int, int, Tuple[Tuple[int, Any], ...]]:
+    """SemVer 2.0.0 §11 total-order key where stable `(X, Y, Z, 1, ())` strictly outranks
+    any pre-release `(X, Y, Z, 0, (...))` of the same base version (`2.1.1 < 2.2.0-beta.1 < 2.2.0`)."""
+    parsed = _parse_any_semver_tag(ver_str)
+    if parsed is not None:
+        (maj, min_v, pat), pre = parsed
+        if not pre:
+            return (maj, min_v, pat, 1, ())
+        pre_tokens = tuple(
+            (0, int(tok)) if tok.isdigit() else (1, tok)
+            for tok in pre.split(".")
+        )
+        return (maj, min_v, pat, 0, pre_tokens)
+    base = _parse_version_tuple(ver_str)
+    return (base[0], base[1], base[2], 1, ())
+
+
 # ==============================================================================
 # Single-Flight Background Job Runner (Non-Blocking CSV Import, Sync & Update Latch)
 # ==============================================================================
@@ -416,6 +519,7 @@ class SingleFlightJobManager:
         self._closing = False
         self._updating = False
         self._update_takeover_ready = False
+        self._ai_gen_active = False
         self._on_error_log = on_error_log
         self._state: Dict[str, Any] = {
             "job_id": 0,
@@ -432,6 +536,7 @@ class SingleFlightJobManager:
         with self._lock:
             snap = dict(self._state)
             snap["updating"] = self._updating
+            snap["ai_generation_running"] = self._ai_gen_active
             return snap
 
     def is_closing(self) -> bool:
@@ -442,18 +547,45 @@ class SingleFlightJobManager:
         with self._lock:
             return self._updating
 
-    def begin_update(self) -> Tuple[bool, Dict[str, Any]]:
-        """Atomically latches exclusive OTA update mode so no new CSV import or broker sync
-        can start mid-update and block port-8765 takeover with a `409 job_running` response."""
+    def is_ai_generation_running(self) -> bool:
         with self._lock:
-            if self._closing or self._updating or self._state["running"]:
+            return self._ai_gen_active
+
+    def begin_ai_generation(self) -> Tuple[bool, str, Dict[str, Any]]:
+        """Atomically latches exclusive AI inference mode under the same lock as shutdown/update/jobs,
+        preventing double-click duplicate paid calls and blocking shutdown/update mid-flight."""
+        with self._lock:
+            snap = dict(self._state)
+            snap["updating"] = self._updating
+            snap["ai_generation_running"] = self._ai_gen_active
+            if self._closing or self._updating:
+                return False, "server_closing_or_updating", snap
+            if self._state["running"]:
+                return False, "job_running", snap
+            if self._ai_gen_active:
+                return False, "ai_generation_in_flight", snap
+            self._ai_gen_active = True
+            snap["ai_generation_running"] = True
+            return True, "ok", snap
+
+    def finish_ai_generation(self) -> None:
+        with self._lock:
+            self._ai_gen_active = False
+
+    def begin_update(self) -> Tuple[bool, Dict[str, Any]]:
+        """Atomically latches exclusive OTA update mode so no new CSV import, broker sync, or AI
+        generation can collide with port-8765 takeover."""
+        with self._lock:
+            if self._closing or self._updating or self._state["running"] or self._ai_gen_active:
                 snap = dict(self._state)
                 snap["updating"] = self._updating
+                snap["ai_generation_running"] = self._ai_gen_active
                 return False, snap
             self._updating = True
             self._update_takeover_ready = False
             snap = dict(self._state)
             snap["updating"] = True
+            snap["ai_generation_running"] = False
             return True, snap
 
     def mark_update_takeover_ready(self) -> None:
@@ -467,16 +599,18 @@ class SingleFlightJobManager:
             self._update_takeover_ready = False
 
     def begin_shutdown(self) -> Tuple[bool, Dict[str, Any]]:
-        """Atomically latches shutdown mode if no background job is active (or if an in-app
-        update has finished swapping files and explicitly marked `_update_takeover_ready`)."""
+        """Atomically latches shutdown mode if no background job or AI review generation is active
+        (or if an in-app update has finished swapping files and marked `_update_takeover_ready`)."""
         with self._lock:
-            if self._state["running"] or (self._updating and not self._update_takeover_ready):
+            if self._state["running"] or self._ai_gen_active or (self._updating and not self._update_takeover_ready):
                 snap = dict(self._state)
                 snap["updating"] = self._updating
+                snap["ai_generation_running"] = self._ai_gen_active
                 return False, snap
             self._closing = True
             snap = dict(self._state)
             snap["updating"] = self._updating
+            snap["ai_generation_running"] = False
             return True, snap
 
     def start_job(self, kind: str, fn: Callable[[], Dict[str, Any]]) -> Tuple[bool, Dict[str, Any]]:
@@ -484,6 +618,7 @@ class SingleFlightJobManager:
             if self._closing or self._updating or self._state["running"]:
                 snap = dict(self._state)
                 snap["updating"] = self._updating
+                snap["ai_generation_running"] = self._ai_gen_active
                 return False, snap
             job_id = int(self._state["job_id"]) + 1
             self._state = {
@@ -497,6 +632,8 @@ class SingleFlightJobManager:
                 "error": None,
             }
             snap = dict(self._state)
+            snap["updating"] = self._updating
+            snap["ai_generation_running"] = self._ai_gen_active
 
         def _worker() -> None:
             try:
@@ -1011,6 +1148,7 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/bootstrap",
         "/api/settings",
         "/api/settings/preferences",
+        "/api/settings/ai-review",
         "/api/settings/mode",
         "/api/settings/schwab/save",
         "/api/settings/schwab/auth-url",
@@ -1018,6 +1156,13 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/settings/schwab/disconnect",
         "/api/settings/webull/save",
         "/api/settings/webull/disconnect",
+        "/api/ai-review/prompt",
+        "/api/ai-review/generate",
+        "/api/ai-review/local-models",
+        "/api/ai-review/cloud-models",
+        "/api/ai-reviews",
+        "/api/ai-reviews/save",
+        "/api/ai-reviews/delete",
         "/api/calendar",
         "/api/day/:date",
         "/api/day/:date/notes",
@@ -1214,9 +1359,19 @@ def build_verified_release_bundle(
     prerelease_suffix = m_tag.group(4) or ""
     norm_tag = f"v{base_ver}-{prerelease_suffix}" if prerelease_suffix else f"v{base_ver}"
 
-    if base_ver != eff_ver:
+    eff_parsed = _parse_any_semver_tag(eff_ver)
+    if eff_parsed is None:
+        raise ValueError(f"Invalid expected_app_version '{eff_ver}' in journal_server.py.")
+    eff_base = f"{eff_parsed[0][0]}.{eff_parsed[0][1]}.{eff_parsed[0][2]}"
+    eff_pre = eff_parsed[1]
+
+    if base_ver != eff_base:
         raise ValueError(
             f"Release tag base version '{base_ver}' does not match APP_VERSION '{eff_ver}' in journal_server.py."
+        )
+    if eff_pre and prerelease_suffix != eff_pre:
+        raise ValueError(
+            f"Release tag '{norm_tag}' cannot be built from pre-release APP_VERSION '{eff_ver}' unless pre-release suffixes match."
         )
 
     os.makedirs(out_dir, exist_ok=True)
@@ -1255,7 +1410,9 @@ def build_verified_release_bundle(
     sums_lines = [f"{zip_sha}  {zip_name}"] + [f"{f_sha}  {fname}" for fname, _, f_sha in prepared_files]
     sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
 
-    cl_info = parse_local_changelog_latest(app_dir, target_version=base_ver)
+    cl_info = parse_local_changelog_latest(app_dir, target_version=norm_tag)
+    if not cl_info.get("section_markdown") and prerelease_suffix:
+        cl_info = parse_local_changelog_latest(app_dir, target_version=base_ver)
     notes_md = cl_info.get("section_markdown") or f"### Friendly Summary\n- PnL Journal {norm_tag} release.\n"
     notes_bytes = (notes_md.strip() + "\n").encode("utf-8")
 
@@ -2033,6 +2190,1942 @@ def _sanitize_user_bug_note(
     return s.strip(), redactions
 
 
+_AI_PROSE_SECRET_KV_RE = re.compile(
+    r"""(["']?(?:refresh_token|access_token|id_token|client_secret|client_id|x-app-key|x-signature|app_secret|app_key|x-api-key|x-goog-api-key|anthropic-api-key|openai_api_key|api_key)["']?\s*[:=]\s*["']?)[^\s,;\"'&}]+""",
+    re.IGNORECASE,
+)
+_AI_PROSE_BEARER_RE = re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE)
+_AI_PROSE_SK_KEY_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})\b")
+_AI_PROSE_ACCT_NUMBER_RE = re.compile(r"\b[0-9]{8,}\b")
+_AI_PROSE_DOLLAR_SHORTHAND_RE = re.compile(
+    r"(?:[+-]?\s*\$\s*[+-]?\s*(?:[0-9][0-9,]*(?:\.[0-9]+)?|\.[0-9]+)\s*[kKmM]?(?![A-Za-z0-9])|\b[+-]?[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:usd|dollars?|bucks)\b)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_ai_free_text(
+    raw_text: Any,
+    *,
+    mask_dollars: bool = False,
+    known_secrets: Sequence[str] = (),
+    known_account_tokens: Sequence[str] = (),
+    max_chars: int = 1200,
+    known_home_dir: Optional[str] = None,
+    known_username: Optional[str] = None,
+    known_hostname: Optional[str] = None,
+) -> Tuple[str, int]:
+    """Prose-safe free-text scrubber for user Trading Rules, Daily Notes, and Trade Notes:
+      1. NFKC normalizes FIRST (converts fullwidth `＄` -> `$`) and strips control/bidi chars.
+      2. Scrubs exact known secrets, account keys/labels, OS paths, `\\b` word-boundary OS username &
+         hostname (`len >= 3`, preserving words like 'annual'/'median'), emails, query URLs, and 8+ digit IDs
+         BEFORE truncating to `max_chars` (never slicing a secret in half before matching).
+      3. Preserves normal trading prose like 'Entry code: A+' or '142.50 VWAP' (when `mask_dollars=False`).
+      4. When `mask_dollars=True`, scrubs `$` amounts (`+$1,250.50`, `$1.2k`, `500 USD`) to `$[MASKED]`."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return "", 0
+    s = unicodedata.normalize("NFKC", raw_text)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = _strip_control_and_bidi(s, allow_newlines=True).strip()
+    if not s:
+        return "", 0
+    redactions = 0
+
+    def _sub_count(pattern: re.Pattern[str], repl: str, text: str) -> str:
+        nonlocal redactions
+        new_txt, n = pattern.subn(repl, text)
+        redactions += n
+        return new_txt
+
+    # 1. Exact known secrets (longest first)
+    seen_sec: set[str] = set()
+    for sec in sorted((str(x or "").strip() for x in known_secrets), key=len, reverse=True):
+        if len(sec) >= 5 and sec not in seen_sec:
+            seen_sec.add(sec)
+            s = _sub_count(re.compile(re.escape(sec)), "[SECRET_REDACTED]", s)
+            enc = urllib.parse.quote(sec, safe="")
+            if enc != sec and len(enc) >= 5:
+                s = _sub_count(re.compile(re.escape(enc)), "[SECRET_REDACTED]", s)
+
+    # 2. Exact canonical account keys & masked suffix labels (case-insensitive, longest first)
+    seen_acct: set[str] = set()
+    for acct_tok in sorted((str(x or "").strip() for x in known_account_tokens), key=len, reverse=True):
+        low_tok = acct_tok.lower()
+        if len(acct_tok) >= 5 and low_tok not in seen_acct and low_tok not in ("schwab", "webull", "all accounts"):
+            seen_acct.add(low_tok)
+            if re.match(r"^[A-Za-z0-9_]+$", acct_tok):
+                pat = re.compile(rf"\b{re.escape(acct_tok)}\b", re.IGNORECASE)
+            else:
+                pat = re.compile(re.escape(acct_tok), re.IGNORECASE)
+            s = _sub_count(pat, "[ACCT_REDACTED]", s)
+
+    # 3. OS home paths, Windows/POSIX user paths, UNC shares
+    home_raw = os.path.abspath(known_home_dir or os.path.expanduser("~"))
+    for home_variant in sorted({home_raw, home_raw.replace("\\", "/"), home_raw.replace("/", "\\")}, key=len, reverse=True):
+        hv = home_variant.strip()
+        if len(hv) >= 4:
+            s = _sub_count(re.compile(re.escape(hv), re.IGNORECASE), "~", s)
+
+    s = _sub_count(_NOTE_WIN_USER_PATH_RE, "~/[PATH_REDACTED]", s)
+    s = _sub_count(_NOTE_POSIX_USER_PATH_RE, "~/[PATH_REDACTED]", s)
+    s = _sub_count(_NOTE_UNC_PATH_RE, "[UNC_PATH_REDACTED]", s)
+
+    # 4. Strict word-boundary OS username & hostname (`len >= 3`)
+    uname = str(known_username if known_username is not None else os.path.basename(home_raw)).strip()
+    if len(uname) >= 3:
+        s = _sub_count(re.compile(rf"\b{re.escape(uname)}\b", re.IGNORECASE), "[USER_REDACTED]", s)
+
+    hname = str(known_hostname if known_hostname is not None else socket.gethostname()).strip()
+    if len(hname) >= 3 and hname.lower() != "localhost":
+        s = _sub_count(re.compile(rf"\b{re.escape(hname)}\b", re.IGNORECASE), "[HOST_REDACTED]", s)
+
+    # 5. Prose-safe token / key / email / query-URL / 8+ digit account-number patterns
+    s = _sub_count(_AI_PROSE_BEARER_RE, "[SECRET_REDACTED]", s)
+    s = _sub_count(_AI_PROSE_SK_KEY_RE, "[SECRET_REDACTED]", s)
+    s = _sub_count(_AI_PROSE_SECRET_KV_RE, r"\1[SECRET_REDACTED]", s)
+    s = _sub_count(_NOTE_QUERY_URL_RE, "[URL_REDACTED]", s)
+    s = _sub_count(_NOTE_EMAIL_RE, "[EMAIL_REDACTED]", s)
+    s = _sub_count(_AI_PROSE_ACCT_NUMBER_RE, "[ID_REDACTED]", s)
+
+    # 6. Dollar masking in free text when `mask_dollars=True`
+    if mask_dollars:
+        s = _sub_count(_AI_PROSE_DOLLAR_SHORTHAND_RE, "$[MASKED]", s)
+
+    s = s.strip()
+    if len(s) > max_chars:
+        s = s[: max(1, max_chars - 1)].rstrip() + "…"
+    return s, redactions
+
+
+def _fmt_hold_compact_py(seconds: Optional[int]) -> str:
+    if seconds is None:
+        return "multi-day/open"
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        m, rem = divmod(s, 60)
+        return f"{m}m {rem}s" if rem else f"{m}m"
+    h, rem = divmod(s, 3600)
+    m = rem // 60
+    return f"{h}h {m}m" if m else f"{h}h"
+
+
+def _fmt_money_py(val: Optional[float], signed: bool = True) -> str:
+    if val is None:
+        return "N/A"
+    v = float(val)
+    abs_s = f"{abs(v):,.2f}"
+    if v < -1e-9:
+        return f"-${abs_s}"
+    if v > 1e-9 and signed:
+        return f"+${abs_s}"
+    return f"${abs_s}"
+
+
+def _fmt_r_multiple_py(val: Optional[float], unit_r: Optional[float], unit_sym: str, signed: bool = True) -> str:
+    if val is None or unit_r is None or unit_r <= 0 or not unit_sym:
+        return "N/A"
+    ratio = float(val) / float(unit_r)
+    if abs(ratio) < 0.005:
+        return f"0.00{unit_sym}"
+    if ratio > 0 and signed:
+        return f"+{ratio:.2f}{unit_sym}"
+    return f"{ratio:.2f}{unit_sym}"
+
+
+def build_sanitized_ai_prompt(
+    digest: Dict[str, Any],
+    *,
+    trading_rules: str = "",
+    mask_dollars: bool = False,
+    exclude_notes: bool = False,
+    known_secrets: Sequence[str] = (),
+    known_account_tokens: Sequence[str] = (),
+    canary_secrets: Sequence[str] = (),
+    known_home_dir: Optional[str] = None,
+    known_username: Optional[str] = None,
+    known_hostname: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Assembles the structured Behavioral Coaching Digest prompt from typed Python stats +
+    prose-sanitized free-text fields, enforcing non-reconstructible `mask_dollars` formatting
+    and running a final zero-secret canary check."""
+    scope = digest["scope"]
+    h = digest["headline"]
+    ur = digest["unit_r"]
+    unit_val: Optional[float] = ur.get("value")
+    unit_sym: str = str(ur.get("symbol") or "")
+    unit_lbl: str = str(ur.get("label") or "")
+
+    total_redactions = 0
+
+    def _clean_prose(txt: str, cap: int) -> str:
+        nonlocal total_redactions
+        if exclude_notes:
+            return ""
+        cleaned, cnt = _sanitize_ai_free_text(
+            txt,
+            mask_dollars=mask_dollars,
+            known_secrets=known_secrets,
+            known_account_tokens=known_account_tokens,
+            max_chars=cap,
+            known_home_dir=known_home_dir,
+            known_username=known_username,
+            known_hostname=known_hostname,
+        )
+        total_redactions += cnt
+        return cleaned
+
+    def _fmt_pnl(val: Optional[float], signed: bool = True) -> str:
+        if mask_dollars:
+            return _fmt_r_multiple_py(val, unit_val, unit_sym, signed=signed)
+        money_s = _fmt_money_py(val, signed=signed)
+        if unit_val and unit_sym and val is not None:
+            return f"{money_s} ({_fmt_r_multiple_py(val, unit_val, unit_sym, signed=signed)})"
+        return money_s
+
+    lines: List[str] = []
+    lines.append("# Trading Execution & Behavioral Coaching Review Request")
+    lines.append("")
+    lines.append(
+        "You are an objective, evidence-driven trading execution & behavioral coach. "
+        "Grade my execution strictly against my playbook rules (if provided) and the pre-computed "
+        "behavioral statistics below. Do not invent trades or speculate on market news outside this data."
+    )
+    lines.append(
+        "Structure your response in concise Markdown with: "
+        "(1) **Executive Verdict & Rule Adherence**, "
+        "(2) **What Worked (2–3 Concrete Edges)**, "
+        "(3) **Behavioral Leaks & Tilt / Hold / Timing Diagnosis (2–3 Concrete Findings)**, and "
+        "(4) **Next-Session Action Plan (1–2 Measurable Rules)**."
+    )
+    lines.append("")
+
+    # Playbook section
+    rules_clean = _clean_prose(trading_rules, MAX_TRADING_RULES_CHARS)
+    if rules_clean:
+        lines.append("## My Trading Rules (Playbook)")
+        lines.append(rules_clean)
+        lines.append("")
+
+    # Scope & Headline Summary
+    mode_tag = "Gross P&L" if scope["pnl_mode"] == "gross" else "Net P&L"
+    pf_s = "∞" if h.get("profit_factor_infinite") else (
+        f"{h['profit_factor']:.2f}" if h.get("profit_factor") is not None else "N/A"
+    )
+    lines.append(f"## Scope & Headline Summary ({scope['scope_label']} · {mode_tag})")
+    if mask_dollars:
+        lines.append(f"- **Privacy Mode:** Dollar Amounts Masked — Relative Ratios Only ({unit_lbl})")
+    elif unit_val and unit_sym:
+        lines.append(
+            f"- **Empirical Risk Unit:** {_fmt_money_py(unit_val, signed=False)} = 1.00{unit_sym} ({unit_lbl})"
+        )
+    lines.append(
+        f"- **Trades:** {h['total_trades']} ({h['wins']}W / {h['losses']}L / {h['scratches']}S · "
+        f"Win Rate: {h['win_rate']:.1f}% · Profit Factor: {pf_s})"
+    )
+    lines.append(
+        f"- **Headline Result ({mode_tag}):** {_fmt_pnl(h['total_pnl'], signed=True)} "
+        f"| Trading Days: {h['trading_days']} ({h['winning_days']}W / {h['losing_days']}L"
+        + (f" · Avg Day: {_fmt_pnl(h['avg_daily_pnl'], signed=True)}" if h["trading_days"] > 1 else "")
+        + ")"
+    )
+    if h.get("sqn") is not None or h.get("max_consecutive_wins") is not None:
+        sqn_part = f"SQN: {h['sqn']:.2f}" if h.get("sqn") is not None else "SQN: N/A (n<2)"
+        strk_part = (
+            f"Max Streaks: {h['max_consecutive_wins']}W / {h['max_consecutive_losses']}L"
+            if h.get("max_consecutive_wins") is not None
+            else ""
+        )
+        lines.append(f"- **Consistency:** {sqn_part}" + (f" · {strk_part}" if strk_part else ""))
+    lines.append("")
+
+    # Time-of-Day Buckets
+    lines.append("## Time-of-Day Performance (US Eastern Entry Windows)")
+    active_tod = [b for b in digest["time_of_day"] if b["trades"] > 0]
+    if not active_tod:
+        lines.append("- No trades recorded in this scope.")
+    else:
+        for b in active_tod:
+            pf_b = "∞" if b["profit_factor_infinite"] else (
+                f"{b['profit_factor']:.2f}" if b["profit_factor"] is not None else "N/A"
+            )
+            lines.append(
+                f"- **{b['label']}:** {b['trades']} trades ({b['wins']}W/{b['losses']}L, "
+                f"WR {b['win_rate']:.1f}%, PF {pf_b}) -> Total: {_fmt_pnl(b['pnl'])} "
+                f"(Avg: {_fmt_pnl(b['avg_pnl'])})"
+            )
+    lines.append("")
+
+    # Post-Loss Tilt Check
+    tilt = digest["post_loss_tilt"]
+    pl = tilt["post_loss"]
+    base = tilt["baseline_non_post_loss"]
+    rapid = tilt["rapid_reentry_under_5m"]
+    lines.append("## Same-Day Post-Loss Tilt & Sizing Check")
+    if pl["trades"] == 0:
+        lines.append("- **Post-Loss Entries:** 0 intraday trades taken after a realized red close.")
+    else:
+        pl_wr = f"{pl['win_rate']:.1f}%" if pl["win_rate"] is not None else "N/A"
+        base_wr = f"{base['win_rate']:.1f}%" if base["win_rate"] is not None else "N/A"
+        sample_note = "" if tilt["sufficient_sample"] else " *(small sample n<5 — treat rate delta cautiously)*"
+        lines.append(
+            f"- **Trades After a Same-Day Loss:** n={pl['trades']} ({pl['wins']}W/{pl['losses']}L, WR {pl_wr}, "
+            f"P&L {_fmt_pnl(pl['pnl'])}) vs. Baseline Non-Post-Loss n={base['trades']} (WR {base_wr}){sample_note}"
+        )
+        gap_parts: List[str] = []
+        if tilt["median_gap_seconds"] is not None:
+            gap_parts.append(f"Median cooldown gap: {_fmt_hold_compact_py(tilt['median_gap_seconds'])}")
+            gap_parts.append(f"Fastest re-entry: {_fmt_hold_compact_py(tilt['min_gap_seconds'])}")
+        if rapid["trades"] > 0:
+            r_wr = f"{rapid['win_rate']:.1f}%" if rapid["win_rate"] is not None else "N/A"
+            gap_parts.append(
+                f"Rapid re-entries (<5m): n={rapid['trades']} (WR {r_wr}, P&L {_fmt_pnl(rapid['pnl'])})"
+            )
+        if tilt["same_second_flips"] > 0:
+            gap_parts.append(f"Same-second flips (0s gap): {tilt['same_second_flips']}")
+        if gap_parts:
+            lines.append("- **Cooldown Timing:** " + " · ".join(gap_parts))
+
+        sz_parts: List[str] = []
+        if tilt["median_sizing_vs_prior_loss"] is not None:
+            sz_parts.append(
+                f"Median total entry notional vs prior loss (same asset type): {tilt['median_sizing_vs_prior_loss']:.2f}x "
+                f"(Max: {tilt['max_sizing_vs_prior_loss']:.2f}x)"
+            )
+        if tilt["median_sizing_vs_scope_median"] is not None:
+            sz_parts.append(f"vs scope median notional: {tilt['median_sizing_vs_scope_median']:.2f}x")
+        if tilt["size_up_over_125pct_count"] > 0:
+            sz_parts.append(f"Size-ups >1.25x right after a loss: {tilt['size_up_over_125pct_count']} trade(s)")
+        if sz_parts:
+            lines.append("- **Post-Loss Sizing:** " + " · ".join(sz_parts))
+    lines.append("")
+
+    # Winner vs. Loser Hold Times
+    ht = digest["hold_times"]
+    lines.append("## Winner vs. Loser Hold Duration")
+    lines.append(
+        f"- **Winners (n={ht['win_count']}):** Median {_fmt_hold_compact_py(ht['median_win_seconds'])} "
+        f"· Mean {_fmt_hold_compact_py(ht['avg_win_seconds'])}"
+    )
+    lines.append(
+        f"- **Losers (n={ht['loss_count']}):** Median {_fmt_hold_compact_py(ht['median_loss_seconds'])} "
+        f"· Mean {_fmt_hold_compact_py(ht['avg_loss_seconds'])}"
+    )
+    if ht["loss_to_win_median_ratio"] is not None or ht["loss_to_win_mean_ratio"] is not None:
+        med_r = f"{ht['loss_to_win_median_ratio']:.2f}x" if ht["loss_to_win_median_ratio"] is not None else "N/A"
+        mean_r = f"{ht['loss_to_win_mean_ratio']:.2f}x" if ht["loss_to_win_mean_ratio"] is not None else "N/A"
+        lines.append(f"- **Loser / Winner Hold Ratio:** {med_r} (median) · {mean_r} (mean)")
+    if ht["excluded_multiday_or_open_count"] > 0:
+        lines.append(
+            f"- *Note:* Excluded {ht['excluded_multiday_or_open_count']} multi-day/partial lot trade(s) from intraday hold averages."
+        )
+    lines.append("")
+
+    # Commission & Fee Drag
+    fd = digest["fee_drag"]
+    lines.append("## Commission & Fee Drag")
+    if fd["fee_known_trades"] > 0:
+        drag_s = (
+            f" ({fd['fee_drag_pct_of_abs_gross']:.1f}% of |Gross P&L|)"
+            if fd["fee_drag_pct_of_abs_gross"] is not None
+            else ""
+        )
+        lines.append(
+            f"- **Fee-Tracked Trades (n={fd['fee_known_trades']}):** Gross {_fmt_pnl(fd['known_gross_pnl'])} "
+            f"-> Fees {_fmt_pnl(-abs(fd['known_fees_total']), signed=True) if mask_dollars else _fmt_money_py(fd['known_fees_total'], signed=False)}{drag_s} "
+            f"-> Net {_fmt_pnl(fd['known_net_pnl'])}"
+            + (
+                f" (Avg fee/trade: {_fmt_r_multiple_py(fd['avg_fee_per_known_trade'], unit_val, unit_sym, signed=False) if mask_dollars else _fmt_money_py(fd['avg_fee_per_known_trade'], signed=False)})"
+                if fd["avg_fee_per_known_trade"] is not None
+                else ""
+            )
+        )
+    if fd["unavailable_fee_trades"] > 0:
+        lines.append(
+            f"- **Untracked Fees:** {fd['unavailable_fee_trades']} Webull trade(s) report fees as N/A (gross == net on those rows)."
+        )
+    if fd["provisional_fee_trades"] > 0:
+        lines.append(f"- **Provisional Fees:** {fd['provisional_fee_trades']} trade(s) have unsettled provisional fees.")
+    lines.append("")
+
+    def _format_trade_bullet(tr: Dict[str, Any]) -> str:
+        t_in = tr["entry_time_et"].split(" ")[1] if (scope["scope_type"] == "session" and not tr["carried_in"] and " " in tr["entry_time_et"]) else tr["entry_time_et"]
+        t_out = tr["exit_time_et"].split(" ")[1] if (scope["scope_type"] == "session" and " " in tr["exit_time_et"]) else (tr["exit_time_et"] or "OPEN")
+        hold_s = "carried-in/partial" if (scope["scope_type"] == "session" and tr["is_partial_multiday"]) else _fmt_hold_compact_py(tr["hold_seconds"])
+        if mask_dollars:
+            mv_s = f"{tr['price_move_pct']:+.2f}% move" if tr["price_move_pct"] is not None else "move N/A"
+            sz_s = f", Size {tr['rel_notional_vs_median']:.2f}x med" if tr["rel_notional_vs_median"] is not None else ""
+            res_s = _fmt_r_multiple_py(tr["pnl"], unit_val, unit_sym, signed=True)
+            if res_s == "N/A":
+                res_s = tr["outcome"]
+            core = f"**{tr['symbol']}** ({tr['side']}) | {t_in} -> {t_out} ET ({hold_s}) | {mv_s}{sz_s} | Result: **{res_s}**"
+        else:
+            qty_f = float(tr["shares"] or 0.0)
+            qty_s = f"{int(qty_f):,}" if qty_f.is_integer() else f"{qty_f:,.4f}".rstrip("0").rstrip(".")
+            unit_noun = "ct" if tr["asset_type"] == "OPTION" else "sh"
+            ex_p = f"${tr['avg_exit']:,.4f}".rstrip("0").rstrip(".") if tr["avg_exit"] is not None else "OPEN"
+            en_p = f"${tr['avg_entry']:,.4f}".rstrip("0").rstrip(".")
+            core = (
+                f"**{tr['symbol']}** ({tr['side']}, {qty_s} {unit_noun}) | {t_in} -> {t_out} ET ({hold_s}) | "
+                f"{en_p} -> {ex_p} | P&L: **{_fmt_pnl(tr['pnl'])}**"
+            )
+        if not exclude_notes:
+            tag_items = [_clean_prose(str(tg), 40) for tg in (tr.get("tags") or [])]
+            tag_items = [x for x in tag_items if x]
+            note_s = _clean_prose(str(tr.get("notes") or ""), 220)
+            extras: List[str] = []
+            if tag_items:
+                extras.append("Tags: " + ", ".join(tag_items[:6]))
+            if note_s:
+                extras.append(f'Note: "{note_s}"')
+            if extras:
+                core += " — " + " | ".join(extras)
+        return f"- {core}"
+
+    # Chronological session tape (<= 12 trades) + Top Best/Worst
+    if digest["chronological_tape"]:
+        lines.append(f"## Chronological Session Trade Tape ({len(digest['chronological_tape'])} Trades)")
+        for tr in digest["chronological_tape"]:
+            lines.append(_format_trade_bullet(tr))
+        lines.append("")
+
+    if digest["top_best_trades"] or digest["top_worst_trades"]:
+        lines.append("## Best & Worst Outlier Trades")
+        if digest["top_best_trades"]:
+            lines.append("### Top Winners")
+            for tr in digest["top_best_trades"]:
+                lines.append(_format_trade_bullet(tr))
+        if digest["top_worst_trades"]:
+            lines.append("### Top Losers")
+            for tr in digest["top_worst_trades"]:
+                lines.append(_format_trade_bullet(tr))
+        lines.append("")
+
+    if scope["scope_type"] == "range" and (digest["top_tickers_best"] or digest["top_tickers_worst"]):
+        lines.append("## Top Best & Worst Symbols in Range")
+        if digest["top_tickers_best"]:
+            b_syms = [
+                f"**{tk['symbol'] if 'symbol' in tk else tk['label']}** ({tk['trades']}t, WR {tk['win_rate']:.1f}%, {_fmt_pnl(tk.get('pnl', tk.get('display_pnl', 0.0)))})"
+                for tk in digest["top_tickers_best"]
+            ]
+            lines.append("- **Best Tickers:** " + " · ".join(b_syms))
+        if digest["top_tickers_worst"]:
+            w_syms = [
+                f"**{tk['symbol'] if 'symbol' in tk else tk['label']}** ({tk['trades']}t, WR {tk['win_rate']:.1f}%, {_fmt_pnl(tk.get('pnl', tk.get('display_pnl', 0.0)))})"
+                for tk in digest["top_tickers_worst"]
+            ]
+            lines.append("- **Worst Tickers:** " + " · ".join(w_syms))
+        lines.append("")
+
+    # User Session Notes
+    if not exclude_notes and digest["session_notes"]:
+        cleaned_day_notes: List[str] = []
+        for sn in digest["session_notes"]:
+            n_txt = _clean_prose(str(sn.get("notes") or ""), 450)
+            m_txt = _clean_prose(str(sn.get("mood_discipline") or ""), 80)
+            tg_list = [_clean_prose(str(t), 40) for t in (sn.get("tags") or [])]
+            tg_list = [x for x in tg_list if x]
+            parts_n: List[str] = []
+            if m_txt:
+                parts_n.append(f"Mood/Discipline: {m_txt}")
+            if tg_list:
+                parts_n.append("Tags: " + ", ".join(tg_list[:8]))
+            if n_txt:
+                parts_n.append(n_txt)
+            if parts_n:
+                cleaned_day_notes.append(f"- **{sn['date']}:** " + " | ".join(parts_n))
+        if cleaned_day_notes:
+            lines.append("## My Manual Journal Notes")
+            lines.extend(cleaned_day_notes)
+            lines.append("")
+
+    prompt_text = "\n".join(lines).strip() + "\n"
+
+    # Final hard safety canary check: refuse output if any known credential/raw account ID survived
+    for canary in canary_secrets:
+        c_s = str(canary or "").strip()
+        if len(c_s) >= 6 and c_s in prompt_text:
+            raise RuntimeError("Safety canary blocked prompt assembly due to unredacted credential match.")
+
+    prompt_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+    return {
+        "prompt_text": prompt_text,
+        "prompt_hash": prompt_sha[:16],
+        "prompt_version": int(digest["prompt_version"]),
+        "scope": scope,
+        "trade_count": int(h["total_trades"]),
+        "char_count": len(prompt_text),
+        "approx_tokens": max(1, (len(prompt_text) + 3) // 4),
+        "privacy_status": {
+            "pii_stripped": True,
+            "redaction_count": total_redactions,
+            "mask_dollars": bool(mask_dollars),
+            "notes_excluded": bool(exclude_notes),
+            "unit_r_label": unit_lbl,
+        },
+    }
+
+
+# ==============================================================================
+# Pass 2 Hybrid AI Inference Engine (Loopback Ollama/LM Studio + Allowlisted BYOK)
+# ==============================================================================
+
+class _AIProviderError(RuntimeError):
+    """Closed, privacy-safe AI inference error carrying zero API keys or raw upstream bodies."""
+
+    def __init__(self, code: str, http_status: int, user_message: str, upstream_status: int = 0) -> None:
+        super().__init__(user_message)
+        self.code = str(code)
+        self.http_status = int(http_status)
+        self.user_message = str(user_message)
+        self.upstream_status = int(upstream_status or 0)
+
+
+def _is_loopback_ip(ip_str: str) -> bool:
+    raw = str(ip_str or "").strip()
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback)
+
+
+def _default_local_base_url(provider: str) -> str:
+    return DEFAULT_LMSTUDIO_LOOPBACK_URL if provider == "lmstudio" else DEFAULT_OLLAMA_LOOPBACK_URL
+
+
+def _validate_local_loopback_url(raw_url: Any, provider: str) -> Tuple[str, str, int]:
+    """Strictly validates and canonicalizes a local Ollama / LM Studio loopback URL using a single
+    `fullmatch` regex (`127.0.0.1` or `localhost` + explicit port 1..65535; `/v1` suffix permitted
+    and stripped for `lmstudio` only). Always canonicalizes `localhost` -> `127.0.0.1` to eliminate
+    Windows `::1`-first refused-connect delays and DNS lookups."""
+    if provider not in AI_LOCAL_PROVIDERS:
+        raise ValueError(f"Unsupported local AI provider: {provider!r}")
+    if raw_url is None:
+        raw_s = ""
+    elif not isinstance(raw_url, str):
+        raise ValueError(f"Invalid base_url for '{provider}'.")
+    else:
+        raw_s = raw_url.strip()
+
+    if not raw_s:
+        def_url = _default_local_base_url(provider)
+        def_port = 1234 if provider == "lmstudio" else 11434
+        return def_url, "127.0.0.1", def_port
+
+    if not raw_s.isascii():
+        raise ValueError("Local base URL must contain ASCII characters only.")
+    m = _AI_LOOPBACK_URL_RE.fullmatch(raw_s)
+    if not m:
+        raise ValueError(
+            "Local base URL must use http://127.0.0.1:<port> or http://localhost:<port> "
+            "with an explicit port (and no credentials, query, or extra path)."
+        )
+    v1_suffix = m.group(3)
+    if v1_suffix and provider != "lmstudio":
+        raise ValueError("Ollama base URL must not include a /v1 path suffix.")
+    port = int(m.group(2))
+    if port < 1 or port > 65535:
+        raise ValueError("Local base URL port must be between 1 and 65535.")
+    return f"http://127.0.0.1:{port}", "127.0.0.1", port
+
+
+def _normalize_and_validate_ai_model(provider: str, raw_model: Any, *, required: bool = False) -> str:
+    if raw_model is None:
+        s = ""
+    elif not isinstance(raw_model, str):
+        raise ValueError(f"Invalid model string for '{provider}'.")
+    else:
+        s = raw_model.strip()
+
+    if not s:
+        if required:
+            raise ValueError(f"Model name is required for '{provider}'.")
+        return ""
+
+    if not s.isascii() or _strip_control_and_bidi(s) != s or ".." in s:
+        raise ValueError(f"Invalid model identifier for '{provider}'.")
+
+    if provider == "gemini":
+        if s.startswith("models/"):
+            s = s[len("models/"):]
+        if not s or not _AI_GEMINI_MODEL_RE.fullmatch(s):
+            raise ValueError("Invalid Gemini model identifier.")
+        return s
+    if provider == "anthropic":
+        if not _AI_ANTHROPIC_MODEL_RE.fullmatch(s):
+            raise ValueError("Invalid Anthropic model identifier.")
+        return s
+    if provider == "openai":
+        if not _AI_OPENAI_MODEL_RE.fullmatch(s):
+            raise ValueError("Invalid OpenAI model identifier.")
+        return s
+    if provider in AI_LOCAL_PROVIDERS:
+        if not _AI_LOCAL_MODEL_RE.fullmatch(s):
+            raise ValueError(f"Invalid local model identifier for '{provider}'.")
+        return s
+    raise ValueError(f"Unsupported AI provider: {provider!r}")
+
+
+def _check_ai_api_key_provider_mismatch(clean_key: str, provider: str) -> None:
+    """Negative-only cross-provider key prefix guard (never requires a prefix so future key
+    formats always pass, and never embeds the secret value in error messages)."""
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    if clean_key.startswith("sk-ant-") and provider != "anthropic":
+        raise ValueError(
+            f"That looks like an Anthropic (Claude) API key ('sk-ant-...'), not a {lbl} key."
+        )
+    if clean_key.startswith("AIza") and provider != "gemini":
+        raise ValueError(
+            f"That looks like a Google Gemini API key ('AIza...'), not a {lbl} key."
+        )
+    if clean_key.startswith("sk-proj-") and provider != "openai":
+        raise ValueError(
+            f"That looks like an OpenAI API key ('sk-proj-...'), not a {lbl} key."
+        )
+
+
+def _validate_ai_api_key_for_save(raw_key: Any, provider: str) -> str:
+    """Validates a BYOK cloud API key on `POST /api/settings/ai-review` and ephemeral
+    `POST /api/ai-review/cloud-models`:
+    - Rejects any control characters (including CR/LF/TAB) BEFORE trimming outer spaces.
+    - Trims leading/trailing ASCII spaces so an accidental copied space does not fail save.
+    - Returns `""` for blank input (treated as a strict no-op by the settings mutator).
+    - Enforces `^[\\x21-\\x7e]{16,512}$` (rejects internal spaces or non-ASCII) and blocks
+      obvious cross-provider key pastes without ever embedding the key in error text."""
+    if not isinstance(raw_key, str):
+        raise ValueError(f"Invalid api_key for '{provider}'.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_key):
+        raise ValueError(f"API key for '{provider}' must not contain control characters or newlines.")
+    trimmed = raw_key.strip(" ")
+    if not trimmed:
+        return ""
+    if not _AI_API_KEY_RE.fullmatch(trimmed):
+        raise ValueError(
+            f"API key for '{provider}' must be 16–512 printable ASCII characters with no internal spaces."
+        )
+    _check_ai_api_key_provider_mismatch(trimmed, provider)
+    return trimmed
+
+
+def _validate_ai_api_key_strict(raw_key: Any, provider: str) -> str:
+    """Strict read-for-inference validation (no trimming): rejects missing keys, hand-edited
+    whitespace/control characters, or mismatched provider prefixes BEFORE building HTTP headers."""
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    if not isinstance(raw_key, str) or not raw_key or not _AI_API_KEY_RE.fullmatch(raw_key):
+        raise _AIProviderError(
+            "ai_provider_not_configured",
+            400,
+            f"Saved API key for {lbl} is missing or invalid — re-enter it in Settings > AI Review.",
+        )
+    try:
+        _check_ai_api_key_provider_mismatch(raw_key, provider)
+    except ValueError as ve:
+        raise _AIProviderError("ai_provider_not_configured", 400, str(ve))
+    return raw_key
+
+
+def _safe_int_opt(val: Any) -> Optional[int]:
+    if type(val) is int and val >= 0:
+        return val
+    return None
+
+
+def _sanitize_ai_review_meta(raw_meta: Any) -> Dict[str, Any]:
+    """Whitelists closed telemetry fields (`int` counters + `bool` flags only) so saved
+    `ai_reviews.meta_json` never stores untrusted strings or exceeds SQLite's 16 KB cap."""
+    if not isinstance(raw_meta, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for ik in ("elapsed_ms", "input_tokens", "output_tokens", "total_tokens", "num_ctx"):
+        iv = _safe_int_opt(raw_meta.get(ik))
+        if iv is not None:
+            out[ik] = iv
+    for bk in ("truncated", "context_warning"):
+        if type(raw_meta.get(bk)) is bool and raw_meta[bk]:
+            out[bk] = True
+    return out
+
+
+def _compute_ollama_num_ctx(approx_tokens: int) -> int:
+    """Sizes Ollama `options.num_ctx` from prompt estimate + output reserve, rounded to a
+    2048-token step and clamped to [8192, 32768] so long range prompts are not silently truncated."""
+    raw = max(0, int(approx_tokens)) + 4096
+    rounded = ((raw + 2047) // 2048) * 2048
+    return max(8192, min(32768, rounded))
+
+
+def _strip_local_think_prefix(text: str) -> str:
+    s = str(text or "")
+    while True:
+        nxt = _AI_THINK_BLOCK_RE.sub("", s, count=1)
+        if nxt == s:
+            break
+        s = nxt
+    return s.strip()
+
+
+def _read_http_response_bounded(
+    conn: http.client.HTTPConnection,
+    resp: http.client.HTTPResponse,
+    *,
+    deadline: float,
+    max_bytes: int,
+    provider_label: str,
+) -> bytes:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise _AIProviderError(
+                "ai_timeout",
+                504,
+                f"Request to {provider_label} timed out before completing.",
+            )
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(max(0.2, rem))
+            except OSError:
+                pass
+        piece = resp.read(32_768)
+        if not piece:
+            break
+        total += len(piece)
+        if total > max_bytes:
+            raise _AIProviderError(
+                "ai_parse_error",
+                502,
+                f"Response from {provider_label} exceeded the safety size limit.",
+            )
+        chunks.append(piece)
+    return b"".join(chunks)
+
+
+def _ai_cloud_https_request(
+    method: str,
+    host: str,
+    path: str,
+    headers: Dict[str, str],
+    payload_bytes: Optional[bytes],
+    timeout_sec: float,
+    max_bytes: int,
+    timeout_context: str = "generation",
+) -> Tuple[int, bytes]:
+    """Direct stdlib `http.client.HTTPSConnection` GET/POST strictly against server-allowlisted
+    cloud AI hosts: zero redirects, zero proxy env vars, post-connect global-IP verification
+    BEFORE sending any header or prompt byte, wall-clock deadline, hard response byte cap,
+    and zero raw exception or header-value leaks."""
+    method_u = str(method or "").strip().upper()
+    if method_u not in ("GET", "POST"):
+        raise _AIProviderError("ai_bad_request", 400, "Unsupported cloud AI HTTP method.")
+    host_norm = str(host or "").strip().lower()
+    if host_norm not in _ALLOWED_AI_CLOUD_HOSTS:
+        raise _AIProviderError("ai_ssrf_blocked", 502, "Blocked non-allowlisted cloud AI destination.")
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or not path.isascii()
+        or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in path)
+    ):
+        raise _AIProviderError("ai_bad_request", 400, "Invalid cloud AI request path.")
+
+    total_timeout = max(1.0, float(timeout_sec))
+    deadline = time.monotonic() + total_timeout
+    conn: Optional[http.client.HTTPSConnection] = None
+    try:
+        safe_headers: Dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": f"PnL-Journal/{APP_VERSION}",
+            "Connection": "close",
+        }
+        body_b: Optional[bytes] = None
+        if method_u == "POST":
+            body_b = payload_bytes if payload_bytes is not None else b""
+            safe_headers["Content-Type"] = "application/json; charset=utf-8"
+            safe_headers["Content-Length"] = str(len(body_b))
+        for hk, hv in (headers or {}).items():
+            hk_s = str(hk or "")
+            hv_s = str(hv or "")
+            if (
+                not hk_s
+                or not hk_s.isascii()
+                or not hv_s.isascii()
+                or any(ord(c) < 0x20 or ord(c) == 0x7F for c in hk_s)
+                or any(ord(c) < 0x20 or ord(c) == 0x7F for c in hv_s)
+            ):
+                raise _AIProviderError("ai_bad_request", 400, "Invalid AI request header configuration.")
+            safe_headers[hk_s] = hv_s
+
+        conn = http.client.HTTPSConnection(
+            host_norm,
+            port=443,
+            timeout=min(15.0, total_timeout),
+            context=ssl.create_default_context(),
+        )
+        conn.connect()
+        sock = conn.sock
+        if sock is None:
+            raise _AIProviderError("ai_network_error", 502, "Could not establish TLS connection to AI provider.")
+        peer = sock.getpeername()
+        peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        if not _is_public_global_ip(peer_ip):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise _AIProviderError("ai_ssrf_blocked", 502, "Blocked non-public network destination for cloud AI.")
+
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise _AIProviderError("ai_timeout", 504, "Cloud AI request timed out during connection.")
+        sock.settimeout(max(0.5, rem))
+        if method_u == "POST":
+            conn.request("POST", path, body=body_b, headers=safe_headers)
+        else:
+            conn.request("GET", path, headers=safe_headers)
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if 300 <= status < 400:
+            raise _AIProviderError(
+                "ai_redirect_blocked",
+                502,
+                "Blocked unexpected HTTP redirect from cloud AI provider.",
+                upstream_status=status,
+            )
+        body = _read_http_response_bounded(
+            conn,
+            resp,
+            deadline=deadline,
+            max_bytes=max(1, int(max_bytes)),
+            provider_label="cloud AI provider",
+        )
+        return status, body
+    except _AIProviderError:
+        raise
+    except (socket.timeout, TimeoutError):
+        if timeout_context == "models":
+            t_msg = (
+                f"Model list request timed out after {int(round(total_timeout))}s — "
+                "check your internet connection and try again."
+            )
+        else:
+            t_msg = (
+                f"Cloud AI request timed out after {int(round(total_timeout))}s — "
+                "check your connection or try a faster model."
+            )
+        raise _AIProviderError("ai_timeout", 504, t_msg)
+    except ssl.SSLError:
+        raise _AIProviderError(
+            "ai_network_error",
+            502,
+            "TLS certificate verification failed when contacting cloud AI provider.",
+        )
+    except (OSError, http.client.HTTPException):
+        raise _AIProviderError(
+            "ai_network_error",
+            502,
+            "Could not reach cloud AI provider over HTTPS — check your internet connection.",
+        )
+    except Exception:
+        raise _AIProviderError(
+            "ai_transport_error",
+            502,
+            "Cloud AI request failed before receiving a valid response.",
+        )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def default_ai_cloud_https_post(
+    host: str,
+    path: str,
+    headers: Dict[str, str],
+    payload_bytes: bytes,
+    timeout_sec: float = AI_CLOUD_TIMEOUT_SEC,
+) -> Tuple[int, bytes]:
+    """Direct stdlib HTTPS POST against server-allowlisted cloud AI hosts."""
+    return _ai_cloud_https_request(
+        "POST",
+        host,
+        path,
+        headers,
+        payload_bytes,
+        timeout_sec=timeout_sec,
+        max_bytes=MAX_AI_HTTP_RESPONSE_BYTES,
+        timeout_context="generation",
+    )
+
+
+def default_ai_cloud_https_get(
+    host: str,
+    path: str,
+    headers: Dict[str, str],
+    timeout_sec: float = AI_CLOUD_MODELS_TIMEOUT_SEC,
+    max_bytes: int = MAX_AI_CLOUD_MODELS_RESPONSE_BYTES,
+) -> Tuple[int, bytes]:
+    """Direct stdlib HTTPS GET against server-allowlisted cloud AI hosts (explicit-click model list)."""
+    return _ai_cloud_https_request(
+        "GET",
+        host,
+        path,
+        headers,
+        None,
+        timeout_sec=timeout_sec,
+        max_bytes=max_bytes,
+        timeout_context="models",
+    )
+
+
+def default_ai_local_http_request(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    payload_bytes: Optional[bytes],
+    timeout_sec: float,
+    max_bytes: int,
+    forbidden_port: int = 0,
+) -> Tuple[int, bytes]:
+    """Direct stdlib `http.client.HTTPConnection` strictly to literal `127.0.0.1:<port>` with
+    self-port loop guard, zero proxies, zero redirects, post-connect loopback verification,
+    wall-clock deadline, and hard byte cap."""
+    host_norm = str(host or "").strip()
+    port_i = int(port)
+    method_u = str(method or "GET").upper()
+    if host_norm != "127.0.0.1" or port_i < 1 or port_i > 65535 or method_u not in ("GET", "POST"):
+        raise _AIProviderError("ai_ssrf_blocked", 400, "Local AI requests are strictly restricted to 127.0.0.1.")
+    if forbidden_port and port_i == int(forbidden_port):
+        raise _AIProviderError(
+            "ai_ssrf_blocked",
+            400,
+            "Local AI base URL cannot point to PnL Journal's own server port.",
+        )
+    if not isinstance(path, str) or not path.startswith("/") or any(c.isspace() or ord(c) < 0x20 for c in path):
+        raise _AIProviderError("ai_bad_request", 400, "Invalid local AI request path.")
+
+    total_timeout = max(1.0, float(timeout_sec))
+    deadline = time.monotonic() + total_timeout
+    conn = http.client.HTTPConnection(
+        host_norm,
+        port=port_i,
+        timeout=min(5.0, total_timeout),
+    )
+    try:
+        conn.connect()
+        sock = conn.sock
+        if sock is None:
+            raise _AIProviderError(
+                "ai_local_offline",
+                502,
+                f"Could not connect to local AI server at http://127.0.0.1:{port_i} — make sure it is running locally.",
+            )
+        peer = sock.getpeername()
+        peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        if not _is_loopback_ip(peer_ip):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise _AIProviderError("ai_ssrf_blocked", 502, "Blocked non-loopback peer IP on local AI request.")
+
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise _AIProviderError("ai_timeout", 504, "Local AI request timed out during connection.")
+        sock.settimeout(max(0.5, rem))
+
+        hdrs: Dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": f"PnL-Journal/{APP_VERSION}",
+            "Connection": "close",
+        }
+        if method_u == "POST":
+            body_b = payload_bytes or b"{}"
+            hdrs["Content-Type"] = "application/json; charset=utf-8"
+            hdrs["Content-Length"] = str(len(body_b))
+            conn.request("POST", path, body=body_b, headers=hdrs)
+        else:
+            conn.request("GET", path, headers=hdrs)
+
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if 300 <= status < 400:
+            raise _AIProviderError(
+                "ai_redirect_blocked",
+                502,
+                "Blocked unexpected HTTP redirect from local AI server.",
+                upstream_status=status,
+            )
+        body = _read_http_response_bounded(
+            conn,
+            resp,
+            deadline=deadline,
+            max_bytes=max(1024, int(max_bytes)),
+            provider_label="local AI server",
+        )
+        return status, body
+    except _AIProviderError:
+        raise
+    except (socket.timeout, TimeoutError):
+        raise _AIProviderError(
+            "ai_timeout",
+            504,
+            f"Local AI request timed out after {int(round(total_timeout))}s — model may still be loading or context is large.",
+        )
+    except (ConnectionRefusedError, OSError):
+        raise _AIProviderError(
+            "ai_local_offline",
+            502,
+            f"Could not connect to local AI server at http://127.0.0.1:{port_i} — make sure Ollama or LM Studio is running.",
+        )
+    except http.client.HTTPException:
+        raise _AIProviderError(
+            "ai_transport_error",
+            502,
+            f"Local AI server at http://127.0.0.1:{port_i} returned an invalid HTTP response.",
+        )
+    except Exception:
+        raise _AIProviderError(
+            "ai_transport_error",
+            502,
+            "Local AI request failed before receiving a valid response.",
+        )
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _classify_ai_upstream_error(provider: str, status: int, body_bytes: bytes, model: str) -> _AIProviderError:
+    """Maps upstream provider HTTP error codes + closed machine fields into clean, privacy-safe
+    user guidance without ever echoing raw upstream error bodies or secrets."""
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    err_obj: Dict[str, Any] = {}
+    err_type = ""
+    err_code = ""
+    err_status = ""
+    err_msg_low = ""
+    err_reasons: set[str] = set()
+
+    try:
+        parsed = json.loads((body_bytes or b"")[:65_536].decode("utf-8", errors="replace"))
+        if isinstance(parsed, dict):
+            raw_e = parsed.get("error")
+            if isinstance(raw_e, dict):
+                err_obj = raw_e
+                err_type = str(raw_e.get("type") or "").strip().lower()
+                err_code = str(raw_e.get("code") or "").strip().lower()
+                err_status = str(raw_e.get("status") or "").strip().upper()
+                err_msg_low = str(raw_e.get("message") or "").strip().lower()
+                details = raw_e.get("details")
+                if isinstance(details, list):
+                    for d_item in details:
+                        if isinstance(d_item, dict) and d_item.get("reason"):
+                            err_reasons.add(str(d_item["reason"]).strip().upper())
+            elif isinstance(raw_e, str):
+                err_msg_low = raw_e.strip().lower()
+    except Exception:
+        pass
+
+    safe_mod = _strip_control_and_bidi(model or "").strip()[:80]
+
+    if provider == "gemini":
+        if status in (401, 403) or (status == 400 and ("API_KEY_INVALID" in err_reasons or "api key not valid" in err_msg_low)):
+            return _AIProviderError(
+                "ai_auth_failed",
+                502,
+                "Gemini rejected your API key — check or re-enter your Gemini key in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 404 or err_status == "NOT_FOUND":
+            return _AIProviderError(
+                "ai_model_not_found",
+                502,
+                f"Gemini model '{safe_mod}' was not found — verify the model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 429 or err_status == "RESOURCE_EXHAUSTED":
+            return _AIProviderError(
+                "ai_rate_limited",
+                502,
+                "Gemini rate limit or quota reached — check your API billing/quota or wait a moment and try again.",
+                upstream_status=status,
+            )
+        if status == 503 or err_status == "UNAVAILABLE":
+            return _AIProviderError(
+                "ai_provider_overloaded",
+                502,
+                "Gemini is temporarily overloaded — please try again in a moment.",
+                upstream_status=status,
+            )
+        if status in (400, 422):
+            return _AIProviderError(
+                "ai_bad_request",
+                502,
+                "Gemini rejected the request — verify the selected model name in Settings > AI Review.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_provider_unavailable",
+            502,
+            f"Gemini is temporarily unavailable (HTTP {status}) — please try again in a moment.",
+            upstream_status=status,
+        )
+
+    if provider == "anthropic":
+        if status in (401, 403) or err_type in ("authentication_error", "permission_error"):
+            return _AIProviderError(
+                "ai_auth_failed",
+                502,
+                "Anthropic rejected your API key — check or re-enter your Claude API key in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 400 and err_type == "invalid_request_error" and (
+            "credit" in err_msg_low or "billing" in err_msg_low or "balance" in err_msg_low
+        ):
+            return _AIProviderError(
+                "ai_quota_billing",
+                502,
+                "Anthropic reported insufficient API credit balance — check your Anthropic billing settings.",
+                upstream_status=status,
+            )
+        if status == 404 or err_type == "not_found_error":
+            return _AIProviderError(
+                "ai_model_not_found",
+                502,
+                f"Anthropic model '{safe_mod}' was not found — verify the model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 429 or err_type == "rate_limit_error":
+            return _AIProviderError(
+                "ai_rate_limited",
+                502,
+                "Anthropic rate limit reached — wait a moment and try again.",
+                upstream_status=status,
+            )
+        if status == 529 or err_type == "overloaded_error":
+            return _AIProviderError(
+                "ai_provider_overloaded",
+                502,
+                "Anthropic is temporarily overloaded — please try again in a moment.",
+                upstream_status=status,
+            )
+        if status in (400, 422):
+            return _AIProviderError(
+                "ai_bad_request",
+                502,
+                "Anthropic rejected the request — verify the selected Claude model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_provider_unavailable",
+            502,
+            f"Anthropic is temporarily unavailable (HTTP {status}) — please try again in a moment.",
+            upstream_status=status,
+        )
+
+    if provider == "openai":
+        if status in (401, 403) or err_code in ("invalid_api_key", "account_deactivated"):
+            return _AIProviderError(
+                "ai_auth_failed",
+                502,
+                "OpenAI rejected your API key — check or re-enter your OpenAI key in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 429:
+            if err_code == "insufficient_quota" or err_type == "insufficient_quota":
+                return _AIProviderError(
+                    "ai_quota_billing",
+                    502,
+                    "OpenAI reported insufficient API quota/billing — check your OpenAI billing settings.",
+                    upstream_status=status,
+                )
+            return _AIProviderError(
+                "ai_rate_limited",
+                502,
+                "OpenAI rate limit reached — wait a moment and try again.",
+                upstream_status=status,
+            )
+        if status in (400, 404) and (
+            "v1/responses" in err_msg_low
+            or "not a chat model" in err_msg_low
+            or "only supported in v1/responses" in err_msg_low
+        ):
+            return _AIProviderError(
+                "ai_model_wrong_endpoint",
+                502,
+                f"OpenAI model '{safe_mod}' is not supported on the Chat Completions endpoint — choose a standard chat model in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 404 or err_code == "model_not_found":
+            return _AIProviderError(
+                "ai_model_not_found",
+                502,
+                f"OpenAI model '{safe_mod}' was not found or is not available on your account — verify the model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 503:
+            return _AIProviderError(
+                "ai_provider_overloaded",
+                502,
+                "OpenAI is temporarily overloaded — please try again in a moment.",
+                upstream_status=status,
+            )
+        if status in (400, 422):
+            return _AIProviderError(
+                "ai_bad_request",
+                502,
+                "OpenAI rejected the request — verify the selected model ID in Settings > AI Review.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_provider_unavailable",
+            502,
+            f"OpenAI is temporarily unavailable (HTTP {status}) — please try again in a moment.",
+            upstream_status=status,
+        )
+
+    if provider == "ollama":
+        if status == 404:
+            if "not found" in err_msg_low and safe_mod:
+                return _AIProviderError(
+                    "ai_model_not_found",
+                    502,
+                    f"Ollama model '{safe_mod}' is not installed locally — run `ollama pull {safe_mod}` or pick an installed model in Settings > AI Review.",
+                    upstream_status=status,
+                )
+            return _AIProviderError(
+                "ai_model_not_found",
+                502,
+                f"Ollama returned HTTP 404 for '{safe_mod}' — verify Ollama is running on this port (if using LM Studio, select Local — LM Studio instead).",
+                upstream_status=status,
+            )
+        if status in (400, 422):
+            return _AIProviderError(
+                "ai_bad_request",
+                502,
+                "Ollama rejected the request — check the selected model name in Settings > AI Review.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_provider_unavailable",
+            502,
+            f"Local Ollama returned HTTP {status} — check that the model loaded cleanly.",
+            upstream_status=status,
+        )
+
+    # LM Studio / OpenAI-compatible local
+    if status == 404:
+        return _AIProviderError(
+            "ai_model_not_found",
+            502,
+            f"LM Studio returned HTTP 404 for '{safe_mod}' — ensure the local server is started and the model is loaded.",
+            upstream_status=status,
+        )
+    if status in (400, 422):
+        return _AIProviderError(
+            "ai_bad_request",
+            502,
+            "Local LM Studio rejected the request — verify a model is loaded and its context window fits this prompt.",
+            upstream_status=status,
+        )
+    return _AIProviderError(
+        "ai_provider_unavailable",
+        502,
+        f"{lbl} returned HTTP {status} — check your local model server.",
+        upstream_status=status,
+    )
+
+
+def _extract_ai_provider_reply(
+    provider: str,
+    body_bytes: bytes,
+    configured_model: str,
+    approx_tokens: int,
+    ollama_num_ctx: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Parses a 200 OK provider JSON body into `{"review_md", "model", "meta"}` with strict
+    schema guards, reasoning-part filtering, truncation/refusal detection, and integer-only meta."""
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    try:
+        data = json.loads((body_bytes or b"").decode("utf-8"))
+    except Exception:
+        raise _AIProviderError("ai_parse_error", 502, f"Received malformed JSON from {lbl}.")
+    if not isinstance(data, dict):
+        raise _AIProviderError("ai_parse_error", 502, f"Received unexpected JSON payload from {lbl}.")
+
+    text_out = ""
+    resolved_model = configured_model
+    meta: Dict[str, Any] = {}
+    truncated = False
+
+    if provider == "gemini":
+        pf = data.get("promptFeedback") if isinstance(data.get("promptFeedback"), dict) else {}
+        block_reason = str(pf.get("blockReason") or "").strip().upper()
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            if block_reason:
+                raise _AIProviderError(
+                    "ai_refused",
+                    502,
+                    "Gemini blocked or refused this request under safety filters — try adjusting notes or switching models.",
+                )
+            raise _AIProviderError(
+                "ai_empty_response",
+                502,
+                "Gemini returned an empty response — please try again or switch models.",
+            )
+        cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+        fin_reason = str(cand0.get("finishReason") or "").strip().upper()
+        content = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+        parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+        pieces: List[str] = []
+        for p in parts:
+            if isinstance(p, dict) and isinstance(p.get("text"), str) and p.get("thought") is not True:
+                pieces.append(p["text"])
+        text_out = "".join(pieces)
+        if fin_reason == "MAX_TOKENS":
+            truncated = True
+        if not text_out.strip():
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "Gemini hit its output/thinking token ceiling before writing the review — try again or use a faster model.",
+                )
+            if fin_reason in ("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII") or block_reason:
+                raise _AIProviderError(
+                    "ai_refused",
+                    502,
+                    "Gemini refused or safety-filtered this response — try adjusting notes or switching models.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "Gemini returned an empty response.")
+        um = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        in_tok = _safe_int_opt(um.get("promptTokenCount"))
+        out_tok = _safe_int_opt(um.get("candidatesTokenCount"))
+        tot_tok = _safe_int_opt(um.get("totalTokenCount"))
+        if in_tok is not None:
+            meta["input_tokens"] = in_tok
+        if out_tok is not None:
+            meta["output_tokens"] = out_tok
+        if tot_tok is not None:
+            meta["total_tokens"] = tot_tok
+        if isinstance(data.get("modelVersion"), str) and data["modelVersion"].strip():
+            resolved_model = data["modelVersion"].strip()
+
+    elif provider == "anthropic":
+        stop_reason = str(data.get("stop_reason") or "").strip().lower()
+        blocks = data.get("content") if isinstance(data.get("content"), list) else []
+        pieces = []
+        for blk in blocks:
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                pieces.append(blk["text"])
+        text_out = "".join(pieces)
+        if stop_reason == "max_tokens":
+            truncated = True
+        if not text_out.strip():
+            if stop_reason == "refusal":
+                raise _AIProviderError(
+                    "ai_refused",
+                    502,
+                    "Claude declined to generate a response for this request.",
+                )
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "Claude reached max_tokens before producing output — try again or shorten the date range.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "Claude returned an empty response.")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        in_tok = _safe_int_opt(usage.get("input_tokens"))
+        out_tok = _safe_int_opt(usage.get("output_tokens"))
+        if in_tok is not None:
+            meta["input_tokens"] = in_tok
+        if out_tok is not None:
+            meta["output_tokens"] = out_tok
+        if in_tok is not None and out_tok is not None:
+            meta["total_tokens"] = in_tok + out_tok
+        if isinstance(data.get("model"), str) and data["model"].strip():
+            resolved_model = data["model"].strip()
+
+    elif provider == "openai":
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise _AIProviderError("ai_empty_response", 502, "OpenAI returned an empty response.")
+        ch0 = choices[0]
+        msg = ch0.get("message") if isinstance(ch0.get("message"), dict) else {}
+        fin_reason = str(ch0.get("finish_reason") or "").strip().lower()
+        raw_content = msg.get("content")
+        text_out = raw_content if isinstance(raw_content, str) else ""
+        refusal_s = msg.get("refusal") if isinstance(msg.get("refusal"), str) else ""
+        if fin_reason == "length":
+            truncated = True
+        if not text_out.strip():
+            if refusal_s.strip() or fin_reason == "content_filter":
+                raise _AIProviderError(
+                    "ai_refused",
+                    502,
+                    "OpenAI refused or content-filtered this response.",
+                )
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "OpenAI reached its output/reasoning limit before producing text — try again or use a different model.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "OpenAI returned an empty response.")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        in_tok = _safe_int_opt(usage.get("prompt_tokens"))
+        out_tok = _safe_int_opt(usage.get("completion_tokens"))
+        tot_tok = _safe_int_opt(usage.get("total_tokens"))
+        if in_tok is not None:
+            meta["input_tokens"] = in_tok
+        if out_tok is not None:
+            meta["output_tokens"] = out_tok
+        if tot_tok is not None:
+            meta["total_tokens"] = tot_tok
+        if isinstance(data.get("model"), str) and data["model"].strip():
+            resolved_model = data["model"].strip()
+
+    elif provider == "ollama":
+        msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+        raw_content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+        text_out = _strip_local_think_prefix(raw_content)
+        done_reason = str(data.get("done_reason") or "").strip().lower()
+        if done_reason == "length":
+            truncated = True
+        if truncated and text_out.lstrip().lower().startswith("<think>") and "</think>" not in text_out.lower():
+            raise _AIProviderError(
+                "ai_empty_truncated",
+                502,
+                "Ollama hit its token limit mid-reasoning before writing a final coaching review — try a larger context or faster model.",
+            )
+        if not text_out.strip():
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "Ollama hit its token limit before writing a final answer — try a larger context or different model.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "Local Ollama returned an empty response.")
+        p_eval = _safe_int_opt(data.get("prompt_eval_count"))
+        e_cnt = _safe_int_opt(data.get("eval_count"))
+        if p_eval is not None:
+            meta["input_tokens"] = p_eval
+            if approx_tokens >= 2000 and p_eval > 0 and p_eval < int(approx_tokens * 0.55):
+                meta["context_warning"] = True
+        if e_cnt is not None:
+            meta["output_tokens"] = e_cnt
+        if p_eval is not None and e_cnt is not None:
+            meta["total_tokens"] = p_eval + e_cnt
+        if ollama_num_ctx is not None:
+            meta["num_ctx"] = int(ollama_num_ctx)
+        if isinstance(data.get("model"), str) and data["model"].strip():
+            resolved_model = data["model"].strip()
+
+    elif provider == "lmstudio":
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise _AIProviderError("ai_empty_response", 502, "Local LM Studio returned an empty response.")
+        ch0 = choices[0]
+        msg = ch0.get("message") if isinstance(ch0.get("message"), dict) else {}
+        fin_reason = str(ch0.get("finish_reason") or "").strip().lower()
+        raw_content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+        text_out = _strip_local_think_prefix(raw_content)
+        if fin_reason == "length":
+            truncated = True
+        if truncated and text_out.lstrip().lower().startswith("<think>") and "</think>" not in text_out.lower():
+            raise _AIProviderError(
+                "ai_empty_truncated",
+                502,
+                "LM Studio hit its token limit mid-reasoning before writing a final coaching review — increase context length in LM Studio.",
+            )
+        if not text_out.strip():
+            if truncated:
+                raise _AIProviderError(
+                    "ai_empty_truncated",
+                    502,
+                    "LM Studio hit its token limit before writing a final answer — increase context length in LM Studio.",
+                )
+            raise _AIProviderError("ai_empty_response", 502, "Local LM Studio returned an empty response.")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        in_tok = _safe_int_opt(usage.get("prompt_tokens"))
+        out_tok = _safe_int_opt(usage.get("completion_tokens"))
+        tot_tok = _safe_int_opt(usage.get("total_tokens"))
+        if in_tok is not None:
+            meta["input_tokens"] = in_tok
+        if out_tok is not None:
+            meta["output_tokens"] = out_tok
+        if tot_tok is not None:
+            meta["total_tokens"] = tot_tok
+        if isinstance(data.get("model"), str) and data["model"].strip():
+            resolved_model = data["model"].strip()
+    else:
+        raise _AIProviderError("ai_provider_not_configured", 400, "Unsupported AI provider.")
+
+    clean_md = _strip_control_and_bidi(text_out.replace("\r\n", "\n").replace("\r", "\n"), allow_newlines=True).strip()
+    if not clean_md:
+        raise _AIProviderError("ai_empty_response", 502, f"{lbl} returned an empty coaching review.")
+    if len(clean_md) > MAX_AI_REVIEW_CHARS:
+        suffix = "\n\n*(Response truncated to 100,000-character storage limit.)*"
+        clean_md = clean_md[: MAX_AI_REVIEW_CHARS - len(suffix)].rstrip() + suffix
+        truncated = True
+    if truncated:
+        meta["truncated"] = True
+
+    clean_model = _strip_control_and_bidi(str(resolved_model or configured_model or "")).strip()[:120]
+    return {
+        "review_md": clean_md,
+        "model": clean_model,
+        "meta": meta,
+    }
+
+
+_GEMINI_MODEL_VER_RE = re.compile(r"^(?:gemini|gemma|learnlm)-(\d{1,2})(?:\.(\d{1,2}))?(?=-|$)")
+_GEMINI_EXCLUDED_TOKENS = frozenset(
+    {"tts", "image", "imagen", "audio", "live", "embedding", "veo", "lyria", "aqa", "robotics", "banana"}
+)
+_GEMINI_EXCLUDED_SLUGS = ("nano-banana", "computer-use", "deep-research", "native-audio")
+_OPENAI_EXCLUDED_TOKENS = frozenset(
+    {
+        "whisper",
+        "tts",
+        "embedding",
+        "moderation",
+        "sora",
+        "babbage",
+        "davinci",
+        "curie",
+        "ada",
+        "cushman",
+        "transcribe",
+        "realtime",
+        "audio",
+        "image",
+        "instruct",
+        "diarize",
+        "codex",
+        "search",
+        "pro",
+    }
+)
+_OPENAI_EXCLUDED_SLUGS = ("dall-e", "computer-use", "deep-research")
+
+
+def _classify_ai_models_list_error(provider: str, status: int, body_bytes: bytes) -> _AIProviderError:
+    """Dedicated closed-field error classifier for local and cloud model-list endpoints.
+    Never echoes raw upstream error bodies or API keys, and distinguishes restricted-key
+    403 responses (cannot list models, but may still run inference) from 401 auth errors."""
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    err_type = ""
+    err_code = ""
+    err_status = ""
+    err_msg_low = ""
+    err_reasons: set[str] = set()
+
+    try:
+        parsed = json.loads((body_bytes or b"")[:65_536].decode("utf-8", errors="replace"))
+        if isinstance(parsed, dict):
+            raw_e = parsed.get("error")
+            if isinstance(raw_e, dict):
+                err_type = str(raw_e.get("type") or "").strip().lower()
+                err_code = str(raw_e.get("code") or "").strip().lower()
+                err_status = str(raw_e.get("status") or "").strip().upper()
+                err_msg_low = str(raw_e.get("message") or "").strip().lower()
+                details = raw_e.get("details")
+                if isinstance(details, list):
+                    for d_item in details:
+                        if isinstance(d_item, dict) and d_item.get("reason"):
+                            err_reasons.add(str(d_item["reason"]).strip().upper())
+            elif isinstance(raw_e, str):
+                err_msg_low = raw_e.strip().lower()
+    except Exception:
+        pass
+
+    if provider == "gemini":
+        if (
+            status == 401
+            or (status in (400, 403) and ("API_KEY_INVALID" in err_reasons or "api key not valid" in err_msg_low))
+        ):
+            return _AIProviderError(
+                "ai_auth_failed",
+                502,
+                "Gemini rejected your API key — check or re-enter your Gemini key in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 403:
+            return _AIProviderError(
+                "ai_models_list_forbidden",
+                502,
+                "Gemini key cannot list models (restricted key or permissions). You can still type a model ID manually.",
+                upstream_status=status,
+            )
+        if status == 429 or err_status == "RESOURCE_EXHAUSTED":
+            return _AIProviderError(
+                "ai_rate_limited",
+                502,
+                "Gemini rate limit or quota reached while listing models — wait a moment and try again.",
+                upstream_status=status,
+            )
+        if status == 503 or err_status == "UNAVAILABLE":
+            return _AIProviderError(
+                "ai_provider_overloaded",
+                502,
+                "Gemini is temporarily overloaded — please try again in a moment.",
+                upstream_status=status,
+            )
+        if status >= 500:
+            return _AIProviderError(
+                "ai_provider_unavailable",
+                502,
+                f"Gemini is temporarily unavailable (HTTP {status}) — please try again in a moment.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_models_list_failed",
+            502,
+            f"Could not fetch models from Gemini (HTTP {status}) — you can still type a model ID manually.",
+            upstream_status=status,
+        )
+
+    if provider == "anthropic":
+        if status == 401 or err_type == "authentication_error":
+            return _AIProviderError(
+                "ai_auth_failed",
+                502,
+                "Anthropic rejected your API key — check or re-enter your Claude API key in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 403 or err_type == "permission_error":
+            return _AIProviderError(
+                "ai_models_list_forbidden",
+                502,
+                "Anthropic key cannot list models (restricted key or permissions). You can still type a model ID manually.",
+                upstream_status=status,
+            )
+        if status == 429 or err_type == "rate_limit_error":
+            return _AIProviderError(
+                "ai_rate_limited",
+                502,
+                "Anthropic rate limit reached while listing models — wait a moment and try again.",
+                upstream_status=status,
+            )
+        if status == 529 or err_type == "overloaded_error":
+            return _AIProviderError(
+                "ai_provider_overloaded",
+                502,
+                "Anthropic is temporarily overloaded — please try again in a moment.",
+                upstream_status=status,
+            )
+        if status >= 500:
+            return _AIProviderError(
+                "ai_provider_unavailable",
+                502,
+                f"Anthropic is temporarily unavailable (HTTP {status}) — please try again in a moment.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_models_list_failed",
+            502,
+            f"Could not fetch models from Anthropic (HTTP {status}) — you can still type a model ID manually.",
+            upstream_status=status,
+        )
+
+    if provider == "openai":
+        if (
+            status in (401, 403)
+            and err_code not in ("invalid_api_key", "account_deactivated")
+            and (
+                err_type == "insufficient_permissions"
+                or "missing scopes" in err_msg_low
+                or "insufficient permissions" in err_msg_low
+            )
+        ):
+            return _AIProviderError(
+                "ai_models_list_forbidden",
+                502,
+                "OpenAI key cannot list models (restricted key missing Models read permission). You can still type a model ID manually.",
+                upstream_status=status,
+            )
+        if status == 401 or err_code in ("invalid_api_key", "account_deactivated"):
+            return _AIProviderError(
+                "ai_auth_failed",
+                502,
+                "OpenAI rejected your API key — check or re-enter your OpenAI key in Settings > AI Review.",
+                upstream_status=status,
+            )
+        if status == 403:
+            return _AIProviderError(
+                "ai_models_list_forbidden",
+                502,
+                "OpenAI key cannot list models (restricted key missing Models read permission). You can still type a model ID manually.",
+                upstream_status=status,
+            )
+        if status == 429:
+            return _AIProviderError(
+                "ai_rate_limited",
+                502,
+                "OpenAI rate limit reached while listing models — wait a moment and try again.",
+                upstream_status=status,
+            )
+        if status == 503:
+            return _AIProviderError(
+                "ai_provider_overloaded",
+                502,
+                "OpenAI is temporarily overloaded — please try again in a moment.",
+                upstream_status=status,
+            )
+        if status >= 500:
+            return _AIProviderError(
+                "ai_provider_unavailable",
+                502,
+                f"OpenAI is temporarily unavailable (HTTP {status}) — please try again in a moment.",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_models_list_failed",
+            502,
+            f"Could not fetch models from OpenAI (HTTP {status}) — you can still type a model ID manually.",
+            upstream_status=status,
+        )
+
+    if provider == "ollama":
+        if status == 404:
+            return _AIProviderError(
+                "ai_models_list_failed",
+                502,
+                "Ollama model-list endpoint (/api/tags) returned HTTP 404 — verify Ollama is running on this port (if using LM Studio, select Local — LM Studio instead).",
+                upstream_status=status,
+            )
+        return _AIProviderError(
+            "ai_models_list_failed",
+            502,
+            f"Local Ollama returned HTTP {status} while listing models — check that Ollama is running.",
+            upstream_status=status,
+        )
+
+    # LM Studio / OpenAI-compatible local
+    if status == 404:
+        return _AIProviderError(
+            "ai_models_list_failed",
+            502,
+            "LM Studio model-list endpoint (/v1/models) returned HTTP 404 — ensure the local server is started in LM Studio.",
+            upstream_status=status,
+        )
+    return _AIProviderError(
+        "ai_models_list_failed",
+        502,
+        f"{lbl} returned HTTP {status} while listing local models — check your local model server.",
+        upstream_status=status,
+    )
+
+
+def _gemini_model_sort_key(model_id: str) -> Tuple[int, int, int, int, int, str]:
+    low = model_id.lower()
+    tokens = set(t for t in re.split(r"[-._]+", low) if t)
+    if low.startswith("gemini-"):
+        family_rank = 0
+    elif low.startswith("learnlm-"):
+        family_rank = 1
+    elif low.startswith("gemma-"):
+        family_rank = 2
+    else:
+        family_rank = 3
+
+    m_ver = _GEMINI_MODEL_VER_RE.match(low)
+    if m_ver:
+        ver_major = int(m_ver.group(1))
+        ver_minor = int(m_ver.group(2) or 0)
+        is_versionless_latest = 0
+    else:
+        ver_major = 0
+        ver_minor = 0
+        is_versionless_latest = 1 if "latest" in tokens else 0
+
+    if "exp" in tokens or "experimental" in tokens:
+        stability_rank = 2
+    elif "preview" in tokens:
+        stability_rank = 1
+    else:
+        stability_rank = 0
+
+    return (family_rank, is_versionless_latest, -ver_major, -ver_minor, stability_rank, low)
+
+
+def _parse_cloud_models_response(provider: str, body_bytes: bytes) -> Dict[str, Any]:
+    """Total parser/filter/sorter for Gemini, Anthropic, and OpenAI model-list JSON bodies.
+    Per-item invalid IDs are skipped silently; only structural/JSON errors raise
+    `_AIProviderError("ai_parse_error", 502, ...)` (never raw `ValueError`)."""
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    try:
+        data = json.loads((body_bytes or b"").decode("utf-8"))
+    except Exception:
+        raise _AIProviderError("ai_parse_error", 502, f"Received invalid JSON while listing models from {lbl}.")
+    if not isinstance(data, dict):
+        raise _AIProviderError("ai_parse_error", 502, f"Unexpected model-list format from {lbl}.")
+
+    if provider == "gemini":
+        items = data.get("models")
+        if not isinstance(items, list):
+            raise _AIProviderError("ai_parse_error", 502, "Unexpected response format from Gemini models endpoint.")
+        seen_gem: Dict[str, str] = {}
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            methods = it.get("supportedGenerationMethods")
+            if not isinstance(methods, list) or not any(
+                isinstance(m, str) and m == "generateContent" for m in methods
+            ):
+                continue
+            raw_name = it.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            try:
+                clean_id = _normalize_and_validate_ai_model("gemini", raw_name, required=True)
+            except ValueError:
+                continue
+            low = clean_id.lower()
+            toks = set(t for t in re.split(r"[-._]+", low) if t)
+            if (toks & _GEMINI_EXCLUDED_TOKENS) or any(slug in low for slug in _GEMINI_EXCLUDED_SLUGS):
+                continue
+            dn_raw = it.get("displayName")
+            dn = _strip_control_and_bidi(dn_raw).strip()[:80] if isinstance(dn_raw, str) else ""
+            if clean_id not in seen_gem or (not seen_gem[clean_id] and dn):
+                seen_gem[clean_id] = dn
+        sorted_ids = sorted(seen_gem.keys(), key=_gemini_model_sort_key)[:100]
+        return {
+            "models": [{"id": mid, "display_name": seen_gem[mid]} for mid in sorted_ids],
+            "upstream_count": len(items),
+            "truncated_catalog": bool(data.get("nextPageToken")) or (len(seen_gem) > 100),
+        }
+
+    if provider == "anthropic":
+        items = data.get("data")
+        if not isinstance(items, list):
+            raise _AIProviderError("ai_parse_error", 502, "Unexpected response format from Anthropic models endpoint.")
+        ordered_ant: List[Dict[str, str]] = []
+        seen_ant: set[str] = set()
+        local_truncated = False
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            lc = it.get("lifecycle")
+            if isinstance(lc, str) and lc.strip().lower() == "retired":
+                continue
+            raw_id = it.get("id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                continue
+            try:
+                clean_id = _normalize_and_validate_ai_model("anthropic", raw_id, required=True)
+            except ValueError:
+                continue
+            if clean_id in seen_ant:
+                continue
+            seen_ant.add(clean_id)
+            if len(ordered_ant) >= 100:
+                local_truncated = True
+                break
+            dn_raw = it.get("display_name")
+            dn = _strip_control_and_bidi(dn_raw).strip()[:80] if isinstance(dn_raw, str) else ""
+            ordered_ant.append({"id": clean_id, "display_name": dn})
+        return {
+            "models": ordered_ant,
+            "upstream_count": len(items),
+            "truncated_catalog": bool(data.get("has_more")) or local_truncated,
+        }
+
+    if provider == "openai":
+        items = data.get("data")
+        if not isinstance(items, list):
+            raise _AIProviderError("ai_parse_error", 502, "Unexpected response format from OpenAI models endpoint.")
+        seen_oai: Dict[str, int] = {}
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            raw_id = it.get("id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                continue
+            try:
+                clean_id = _normalize_and_validate_ai_model("openai", raw_id, required=True)
+            except ValueError:
+                continue
+            is_ft = clean_id.startswith("ft:")
+            if is_ft:
+                parts = clean_id.split(":")
+                check_str = parts[1].lower() if len(parts) > 1 else ""
+            else:
+                check_str = clean_id.lower()
+            toks = set(t for t in re.split(r"[-._:]+", check_str) if t)
+            if (toks & _OPENAI_EXCLUDED_TOKENS) or any(slug in check_str for slug in _OPENAI_EXCLUDED_SLUGS):
+                continue
+            c_raw = it.get("created")
+            created_i = c_raw if type(c_raw) is int else 0
+            if clean_id not in seen_oai or created_i > seen_oai[clean_id]:
+                seen_oai[clean_id] = created_i
+        sorted_oai = sorted(
+            seen_oai.keys(),
+            key=lambda mid: (1 if mid.startswith("ft:") else 0, -seen_oai[mid], mid.lower()),
+        )[:100]
+        return {
+            "models": [{"id": mid, "display_name": ""} for mid in sorted_oai],
+            "upstream_count": len(items),
+            "truncated_catalog": len(seen_oai) > 100,
+        }
+
+    raise _AIProviderError("ai_bad_request", 400, "Unsupported cloud AI provider.")
+
+
+def _parse_local_models_response(provider: str, body_bytes: bytes) -> List[str]:
+    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(provider, provider)
+    try:
+        data = json.loads((body_bytes or b"").decode("utf-8"))
+    except Exception:
+        raise _AIProviderError("ai_parse_error", 502, f"Received invalid JSON while listing models from {lbl}.")
+    if not isinstance(data, dict):
+        raise _AIProviderError("ai_parse_error", 502, f"Unexpected model-list format from {lbl}.")
+
+    names: List[str] = []
+    if provider == "ollama":
+        items = data.get("models")
+        if not isinstance(items, list):
+            raise _AIProviderError(
+                "ai_parse_error",
+                502,
+                "Unexpected response from Ollama /api/tags (if using LM Studio, select Local — LM Studio instead).",
+            )
+        for it in items:
+            if isinstance(it, dict):
+                nm = _strip_control_and_bidi(str(it.get("name") or it.get("model") or "")).strip()[:120]
+                if nm and ".." not in nm and _AI_LOCAL_MODEL_RE.fullmatch(nm):
+                    names.append(nm)
+    else:
+        items = data.get("data")
+        if not isinstance(items, list):
+            raise _AIProviderError(
+                "ai_parse_error",
+                502,
+                "Unexpected response from LM Studio /v1/models.",
+            )
+        for it in items:
+            if isinstance(it, dict):
+                nm = _strip_control_and_bidi(str(it.get("id") or "")).strip()[:120]
+                if nm and ".." not in nm and _AI_LOCAL_MODEL_RE.fullmatch(nm):
+                    names.append(nm)
+
+    return sorted(set(names))[:100]
+
+
 def _is_public_global_ip(ip_str: str) -> bool:
     """Returns True ONLY for publicly routable global IPv4/IPv6 addresses (unwrapping IPv4-mapped
     IPv6 addresses and blocking loopback, RFC1918, link-local, multicast, reserved, and CGNAT)."""
@@ -2608,9 +4701,15 @@ class JournalAppContext:
         update_fetch_fn: Optional[Callable[[str, int, float], Tuple[int, bytes]]] = None,
         update_spawn_fn: Optional[Callable[[int, str, str, str], Any]] = None,
         bug_report_post_fn: Optional[Callable[[str, bytes], int]] = None,
+        ai_cloud_post_fn: Optional[Callable[[str, str, Dict[str, str], bytes, float], Tuple[int, bytes]]] = None,
+        ai_cloud_get_fn: Optional[Callable[[str, str, Dict[str, str], float, int], Tuple[int, bytes]]] = None,
+        ai_local_request_fn: Optional[
+            Callable[[str, int, str, str, Optional[bytes], float, int, int], Tuple[int, bytes]]
+        ] = None,
     ) -> None:
         self.db = db
         self.db_id = _compute_db_id(self.db.db_path)
+        self.build_id = _BOOT_BUILD_ID
         self.log_path = log_path
         self.app_dir = os.path.abspath(app_dir or _MODULE_DIR)
         dyn_home = os.path.expanduser("~")
@@ -2647,6 +4746,13 @@ class JournalAppContext:
             forbidden_paths=(self.enforcer_config_path, self.enforcer_token_path),
         )
         self._bug_report_post_fn = bug_report_post_fn or default_bug_report_https_post
+        self._ai_cloud_post_fn = ai_cloud_post_fn or default_ai_cloud_https_post
+        self._ai_cloud_get_fn = ai_cloud_get_fn or default_ai_cloud_https_get
+        self._ai_local_request_fn = ai_local_request_fn or default_ai_local_http_request
+        self._ai_models_lock = threading.Lock()
+        self._ai_cloud_models_locks: Dict[str, threading.Lock] = {
+            p: threading.Lock() for p in AI_CLOUD_PROVIDERS
+        }
 
         # Opt-in GitHub Release Updater state & injectable hooks
         self._update_fetch_fn = update_fetch_fn or default_github_https_fetch
@@ -3104,7 +5210,9 @@ class JournalAppContext:
 
         raw_tag = str(rel_doc.get("tag_name") or "").strip()
         remote_sem = _parse_strict_semver(raw_tag)
-        local_sem = _parse_strict_semver(APP_VERSION) or (2, 1, 0)
+        local_any = _parse_any_semver_tag(APP_VERSION)
+        local_sem = local_any[0] if local_any else (2, 1, 0)
+        local_is_pre = bool(local_any and local_any[1])
         if remote_sem is None:
             return {
                 "ok": True,
@@ -3124,7 +5232,7 @@ class JournalAppContext:
 
         latest_ver = f"{remote_sem[0]}.{remote_sem[1]}.{remote_sem[2]}"
         norm_tag = f"v{latest_ver}"
-        update_avail = bool(remote_sem > local_sem)
+        update_avail = bool(remote_sem > local_sem or (remote_sem == local_sem and local_is_pre))
 
         expected_zip_name = f"pnl-journal-{norm_tag}.zip"
         has_zip_asset = False
@@ -3238,12 +5346,21 @@ class JournalAppContext:
 
         latched, job_snap = self.jobs.begin_update()
         if not latched:
-            msg = (
-                "Server is shutting down."
-                if self.jobs.is_closing()
-                else "Wait for the active import, sync, or update operation to finish first."
-            )
-            return 409, {"ok": False, "code": "job_running", "error": msg, "job": job_snap}
+            if self.jobs.is_closing():
+                return 409, {"ok": False, "code": "job_running", "error": "Server is shutting down.", "job": job_snap}
+            if job_snap.get("ai_generation_running") and not job_snap.get("running"):
+                return 409, {
+                    "ok": False,
+                    "code": "ai_generation_running",
+                    "error": "Wait for the active AI coaching review generation to finish before installing an update.",
+                    "job": job_snap,
+                }
+            return 409, {
+                "ok": False,
+                "code": "job_running",
+                "error": "Wait for the active import, sync, or update operation to finish first.",
+                "job": job_snap,
+            }
 
         zip_url = str(cached["_zip_url"])
         sums_url = str(cached["_sums_url"])
@@ -3414,6 +5531,243 @@ class JournalAppContext:
 
         threading.Thread(target=_bg_daily_send, name="JournalDailyBugReport", daemon=True).start()
 
+    def _parse_ai_review_doc(
+        self,
+        doc: Dict[str, Any],
+        *,
+        include_raw_secrets: bool = False,
+    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        """Normalizes the `ai_review` block from an already-loaded config dict into a strictly
+        secret-redacted public config snapshot plus (optionally) a separate raw-key dict for
+        single-snapshot inference. Raw API keys are NEVER placed in the public snapshot."""
+        ai_raw = doc.get("ai_review")
+        if not isinstance(ai_raw, dict):
+            ai_raw = {}
+
+        enabled = ai_raw.get("enabled") is True
+        mask_dollars = ai_raw.get("mask_dollars") is True
+        preview_before_send = ai_raw.get("preview_before_send") is not False
+        raw_rules = ai_raw.get("trading_rules")
+        clean_rules = ""
+        if isinstance(raw_rules, str):
+            clean_rules = _strip_control_and_bidi(
+                raw_rules.replace("\r\n", "\n").replace("\r", "\n"),
+                allow_newlines=True,
+            ).strip()[:MAX_TRADING_RULES_CHARS]
+
+        act_prov = str(ai_raw.get("active_provider") or ai_raw.get("provider") or "handoff").strip().lower()
+        if act_prov not in ALLOWED_AI_CONFIG_PROVIDERS:
+            act_prov = "handoff"
+
+        raw_provs = ai_raw.get("providers") if isinstance(ai_raw.get("providers"), dict) else {}
+        out_provs: Dict[str, Dict[str, Any]] = {}
+        raw_secrets_out: Dict[str, str] = {}
+
+        for p_key in ("gemini", "anthropic", "openai"):
+            p_doc = raw_provs.get(p_key) if isinstance(raw_provs.get(p_key), dict) else {}
+            p_mod_raw = p_doc.get("model")
+            p_mod = _strip_control_and_bidi(str(p_mod_raw or "")).strip()[:120] if isinstance(p_mod_raw, str) else ""
+            raw_api_val = p_doc.get("api_key")
+            p_api = raw_api_val if isinstance(raw_api_val, str) else ""
+            has_key = bool(p_api.strip())
+            key_valid = bool(p_api and _AI_API_KEY_RE.fullmatch(p_api))
+            if key_valid:
+                try:
+                    _check_ai_api_key_provider_mismatch(p_api, p_key)
+                except ValueError:
+                    key_valid = False
+            out_provs[p_key] = {
+                "model": p_mod,
+                "has_api_key": has_key,
+                "api_key_masked": mask_key_tail(p_api.strip()) if has_key else "",
+                "api_key_valid": key_valid if has_key else False,
+            }
+            if include_raw_secrets and has_key:
+                raw_secrets_out[p_key] = p_api
+
+        for l_key in ("ollama", "lmstudio"):
+            l_doc = raw_provs.get(l_key) if isinstance(raw_provs.get(l_key), dict) else {}
+            l_mod_raw = l_doc.get("model")
+            l_mod = _strip_control_and_bidi(str(l_mod_raw or "")).strip()[:120] if isinstance(l_mod_raw, str) else ""
+            l_url_raw = l_doc.get("base_url")
+            l_url_err: Optional[str] = None
+            try:
+                norm_url, _, _ = _validate_local_loopback_url(l_url_raw, l_key)
+            except ValueError as ve:
+                norm_url = _default_local_base_url(l_key)
+                l_url_err = str(ve)
+            out_provs[l_key] = {
+                "model": l_mod,
+                "base_url": norm_url,
+                "base_url_error": l_url_err,
+            }
+
+        active_ready = False
+        active_model = ""
+        missing_reason = ""
+        active_label = _AI_PROVIDER_DISPLAY_LABELS.get(act_prov, act_prov)
+
+        if act_prov == "handoff":
+            missing_reason = "Thread Handoff mode is active — select a Local or Cloud provider in AI Settings to enable 1-click generation."
+        elif act_prov in AI_LOCAL_PROVIDERS:
+            lp = out_provs[act_prov]
+            active_model = lp["model"]
+            if lp.get("base_url_error"):
+                missing_reason = f"Local base URL in config is invalid — fix it in Settings > AI Review."
+            elif not active_model:
+                missing_reason = f"Select or enter a local model name for {active_label} in Settings > AI Review."
+            else:
+                try:
+                    active_model = _normalize_and_validate_ai_model(act_prov, active_model, required=True)
+                    active_ready = True
+                except ValueError:
+                    missing_reason = f"Configured model name for {active_label} is invalid — update it in Settings > AI Review."
+        elif act_prov in AI_CLOUD_PROVIDERS:
+            cp = out_provs[act_prov]
+            active_model = cp["model"]
+            if not cp["has_api_key"]:
+                missing_reason = f"Save a {active_label} API key in Settings > AI Review to enable 1-click generation."
+            elif not cp["api_key_valid"]:
+                missing_reason = f"Saved {active_label} API key has invalid characters — re-enter it in Settings > AI Review."
+            elif not active_model:
+                missing_reason = f"Enter or choose a model ID for {active_label} in Settings > AI Review."
+            else:
+                try:
+                    active_model = _normalize_and_validate_ai_model(act_prov, active_model, required=True)
+                    active_ready = True
+                except ValueError:
+                    missing_reason = f"Configured model ID for {active_label} is invalid — update it in Settings > AI Review."
+
+        public_cfg = {
+            "enabled": enabled,
+            "mask_dollars": mask_dollars,
+            "preview_before_send": preview_before_send,
+            "trading_rules": clean_rules,
+            "has_trading_rules": bool(clean_rules),
+            "active_provider": act_prov,
+            "active_provider_label": active_label,
+            "active_provider_ready": active_ready,
+            "active_model": active_model,
+            "active_provider_missing_reason": missing_reason,
+            "providers": out_provs,
+            "config_error": None,
+        }
+        return public_cfg, raw_secrets_out
+
+    def _default_ai_review_config(self, config_error: Optional[str] = None) -> Dict[str, Any]:
+        cfg, _ = self._parse_ai_review_doc({}, include_raw_secrets=False)
+        cfg["config_error"] = config_error
+        return cfg
+
+    def read_ai_review_config(self) -> Dict[str, Any]:
+        """Reads `ai_review` block from `~/pnl_journal_config.json` strictly fail-closed:
+        - Returns `enabled: False` defaults with ZERO disk writes when config is absent.
+        - Returns `enabled: False` + `config_error` (without crashing or wiping) if JSON is corrupt.
+        - Never exposes raw `api_key` values in returned dictionaries."""
+        if not os.path.isfile(self.journal_config_path):
+            return self._default_ai_review_config(config_error=None)
+        try:
+            doc = read_journal_config_strict(self.journal_config_path)
+        except Exception as exc:
+            return self._default_ai_review_config(config_error=_redact_sensitive(str(exc)))
+        cfg, _ = self._parse_ai_review_doc(doc, include_raw_secrets=False)
+        return cfg
+
+    def read_ai_review_snapshot_strict_for_inference(self) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str]]:
+        """Reads `~/pnl_journal_config.json` ONCE strictly for `/api/ai-review/generate` so
+        gating, provider/model/key selection, masking, rules, and redaction canaries all share
+        one atomic snapshot (raising `RuntimeError` if the config file is unreadable/corrupt)."""
+        doc = read_journal_config_strict(self.journal_config_path)
+        cfg, raw_secrets = self._parse_ai_review_doc(doc, include_raw_secrets=True)
+        return doc, cfg, raw_secrets
+
+    def collect_known_redaction_tokens(
+        self,
+        *,
+        journal_doc_override: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[str], List[str], List[str]]:
+        """Collects `(known_secrets, known_account_tokens, canary_secrets)` from local configs,
+        token files (read-only one-shot), and SQLite account catalog so free-text scrubbing and
+        the final prompt canary catch any accidental credential or account-ID paste.
+        When `journal_doc_override` is supplied (by `/api/ai-review/generate`), reuses that single
+        strictly-loaded snapshot instead of re-reading `journal_config_path`."""
+        secrets_set: set[str] = set()
+        canaries_set: set[str] = set()
+        acct_tokens_set: set[str] = set()
+
+        def _add_secret(val: Any, is_canary: bool = True) -> None:
+            s = str(val or "").strip()
+            if len(s) >= 5:
+                secrets_set.add(s)
+                if is_canary and len(s) >= 6:
+                    canaries_set.add(s)
+
+        def _scan_config_doc(c_doc: Dict[str, Any]) -> None:
+            brokers = c_doc.get("brokers") if isinstance(c_doc.get("brokers"), dict) else {}
+            for b_name in ("SCHWAB", "WEBULL"):
+                b_doc = brokers.get(b_name) if isinstance(brokers.get(b_name), dict) else {}
+                _add_secret(b_doc.get("app_key"), is_canary=True)
+                _add_secret(b_doc.get("app_secret"), is_canary=True)
+                _add_secret(b_doc.get("selected_account_id"), is_canary=True)
+                cached_a = b_doc.get("cached_accounts")
+                if isinstance(cached_a, list):
+                    for item in cached_a:
+                        if isinstance(item, dict):
+                            _add_secret(item.get("id"), is_canary=True)
+                            _add_secret(item.get("hashValue"), is_canary=True)
+                            if item.get("account"):
+                                acct_tokens_set.add(str(item["account"]).strip())
+                            if item.get("label"):
+                                acct_tokens_set.add(str(item["label"]).strip())
+            ai_d = c_doc.get("ai_review") if isinstance(c_doc.get("ai_review"), dict) else {}
+            _add_secret(ai_d.get("api_key"), is_canary=True)
+            provs = ai_d.get("providers") if isinstance(ai_d.get("providers"), dict) else {}
+            for p_doc in provs.values():
+                if isinstance(p_doc, dict):
+                    _add_secret(p_doc.get("api_key"), is_canary=True)
+
+        if journal_doc_override is not None:
+            _scan_config_doc(journal_doc_override)
+        elif self.journal_config_path and os.path.isfile(self.journal_config_path):
+            try:
+                _scan_config_doc(_read_json_one_shot(self.journal_config_path))
+            except Exception:
+                pass
+
+        if self.enforcer_config_path and os.path.isfile(self.enforcer_config_path):
+            try:
+                _scan_config_doc(_read_json_one_shot(self.enforcer_config_path))
+            except Exception:
+                pass
+
+        for tok_p in (self.journal_token_path, self.enforcer_token_path):
+            if tok_p and os.path.isfile(tok_p):
+                try:
+                    t_doc = _read_json_one_shot(tok_p)
+                except Exception:
+                    t_doc = {}
+                inner = t_doc.get("token") if isinstance(t_doc.get("token"), dict) else t_doc
+                if isinstance(inner, dict):
+                    _add_secret(inner.get("access_token"), is_canary=True)
+                    _add_secret(inner.get("refresh_token"), is_canary=True)
+
+        try:
+            catalog, _ = self.build_accounts_catalog()
+            for entry in catalog:
+                ak = str(entry.get("account") or "").strip()
+                al = str(entry.get("label") or "").strip()
+                if ak and ak not in ("ALL", "SCHWAB", "WEBULL"):
+                    acct_tokens_set.add(ak)
+                if al and al not in ("All Accounts", "All Schwab Accounts", "All Webull Accounts", "Schwab", "Webull"):
+                    acct_tokens_set.add(al)
+                    m_paren = re.search(r"\(([^)]+)\)", al)
+                    if m_paren and len(m_paren.group(0)) >= 5:
+                        acct_tokens_set.add(m_paren.group(0))
+        except Exception:
+            pass
+
+        return sorted(secrets_set), sorted(acct_tokens_set), sorted(canaries_set)
+
     def build_settings_snapshot(self) -> Dict[str, Any]:
         """Builds a secret-redacted settings state snapshot for `GET /api/settings`."""
         with self._settings_lock:
@@ -3437,6 +5791,7 @@ class JournalAppContext:
         upd_snap = self.get_update_status_snapshot()
         cached_chk = upd_snap["cached_check"]
         bug_summary = self.bug_buffer.get_summary_counts()
+        ai_cfg = self.read_ai_review_config()
 
         return {
             "app_version": APP_VERSION,
@@ -3454,6 +5809,7 @@ class JournalAppContext:
             "issues_url": GITHUB_ISSUES_NEW_URL,
             "support_url": SUPPORT_BUYMEACOFFEE_URL,
             "preferences": pref_bundle["preferences"],
+            "ai_review": ai_cfg,
             "updater": {
                 "git_checkout_detected": upd_snap["git_checkout_detected"],
                 "last_rollback_notice": upd_snap["last_rollback_notice"],
@@ -3641,7 +5997,14 @@ def make_request_handler(ctx: JournalAppContext):
             if path == "/api/ping":
                 self._send_json(
                     200,
-                    {"ok": True, "app": APP_SIGNATURE, "version": APP_VERSION, "db_id": ctx.db_id},
+                    {
+                        "ok": True,
+                        "app": APP_SIGNATURE,
+                        "version": APP_VERSION,
+                        "db_id": ctx.db_id,
+                        "build_id": ctx.build_id,
+                        "closing": ctx.jobs.is_closing(),
+                    },
                 )
                 return
 
@@ -3745,6 +6108,31 @@ def make_request_handler(ctx: JournalAppContext):
                         account=_q("account") or None,
                     )
                     self._send_json(200, {"ok": True, **data})
+                elif path == "/api/ai-reviews":
+                    ai_cfg_g = ctx.read_ai_review_config()
+                    if not ai_cfg_g["enabled"]:
+                        self._send_json(
+                            403,
+                            {
+                                "ok": False,
+                                "code": "ai_review_disabled",
+                                "error": "AI Review is currently turned OFF — enable it in Settings > AI Review (Optional) first.",
+                            },
+                        )
+                        return
+                    data = ctx.db.list_ai_reviews(
+                        scope_type=_q("scope_type", "session"),
+                        trade_date_et=_q("date") or None,
+                        year=_q("year") or None,
+                        date_from=_q("from") or None,
+                        date_to=_q("to") or None,
+                        account=_q("account") or None,
+                        symbol=_q("symbol") or None,
+                        pnl_mode=_q("pnl_mode", "net"),
+                        scratch_threshold=_q("scratch_threshold", "0"),  # type: ignore[arg-type]
+                        limit=_q("limit", "30"),  # type: ignore[arg-type]
+                    )
+                    self._send_json(200, {"ok": True, **data})
                 else:
                     self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
             except ValueError as ve:
@@ -3805,12 +6193,27 @@ def make_request_handler(ctx: JournalAppContext):
                 if path == "/api/shutdown":
                     accepted, snap = ctx.jobs.begin_shutdown()
                     if not accepted:
+                        is_ai_only = bool(snap.get("ai_generation_running")) and not bool(snap.get("running"))
+                        is_upd_only = (
+                            bool(snap.get("updating"))
+                            and not bool(snap.get("running"))
+                            and not bool(snap.get("ai_generation_running"))
+                        )
+                        if is_upd_only:
+                            err_code = "update_in_progress"
+                            err_msg = "Cannot shut down while an application update is actively running."
+                        elif is_ai_only:
+                            err_code = "ai_generation_running"
+                            err_msg = "Cannot shut down while an AI coaching review is actively generating."
+                        else:
+                            err_code = "job_running"
+                            err_msg = "Cannot shut down while a CSV import or broker sync job is actively running."
                         self._send_json(
                             409,
                             {
                                 "ok": False,
-                                "code": "job_running",
-                                "error": "Cannot shut down while a CSV import or broker sync job is actively running.",
+                                "code": err_code,
+                                "error": err_msg,
                                 "job": snap,
                             },
                         )
@@ -4402,6 +6805,16 @@ def make_request_handler(ctx: JournalAppContext):
                         },
                     )
 
+                elif path in (
+                    "/api/ai-review/prompt",
+                    "/api/ai-review/generate",
+                    "/api/ai-review/local-models",
+                    "/api/ai-review/cloud-models",
+                    "/api/ai-reviews/save",
+                    "/api/ai-reviews/delete",
+                ):
+                    self._handle_ai_review_action_post(path, body)
+
                 else:
                     self._send_json(404, {"ok": False, "error": f"Unknown POST endpoint: {path}"})
             except ValueError as ve:
@@ -4541,6 +6954,10 @@ def make_request_handler(ctx: JournalAppContext):
 
             if path == "/api/settings/preferences":
                 self._handle_preferences_post(body)
+                return
+
+            if path == "/api/settings/ai-review":
+                self._handle_ai_review_settings_post(body)
                 return
 
             # `/api/settings/schwab/exchange` is intentionally EXEMPT from `jobs.running` 409 lockout
@@ -5037,6 +7454,1013 @@ def make_request_handler(ctx: JournalAppContext):
                 if "WEBULL_DEFAULT" in existing and resolved_wb_acct not in existing and not other_wb_hex:
                     ctx.db.rekey_account("WEBULL_DEFAULT", resolved_wb_acct)
 
+        def _handle_ai_review_settings_post(self, body: Dict[str, Any]) -> None:
+            """Updates `ai_review` block in `~/pnl_journal_config.json` atomically without touching
+            broker adapters, treating blank `api_key` as a no-op (only explicit `clear_api_key: true`
+            removes a saved key), and failing closed if existing JSON is corrupt."""
+            allowed_keys = {
+                "enabled",
+                "mask_dollars",
+                "preview_before_send",
+                "trading_rules",
+                "active_provider",
+                "providers",
+            }
+            if not body or not set(body.keys()).issubset(allowed_keys):
+                unknown = sorted(set(body.keys()) - allowed_keys)
+                self._send_json(
+                    400,
+                    {"ok": False, "error": f"Unsupported ai_review key(s): {', '.join(unknown) or 'empty'}"},
+                )
+                return
+
+            for bk in ("enabled", "mask_dollars", "preview_before_send"):
+                if bk in body and type(body[bk]) is not bool:
+                    self._send_json(400, {"ok": False, "error": f"Expected strict boolean for '{bk}'."})
+                    return
+
+            cleaned_rules: Optional[str] = None
+            if "trading_rules" in body:
+                raw_r = body["trading_rules"]
+                if not isinstance(raw_r, str):
+                    self._send_json(400, {"ok": False, "error": "Expected string for 'trading_rules'."})
+                    return
+                norm_r = _strip_control_and_bidi(
+                    raw_r.replace("\r\n", "\n").replace("\r", "\n"),
+                    allow_newlines=True,
+                ).strip()
+                if len(norm_r) > MAX_TRADING_RULES_CHARS:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"Trading Rules exceed {MAX_TRADING_RULES_CHARS:,} character limit."},
+                    )
+                    return
+                cleaned_rules = norm_r
+
+            act_prov_in: Optional[str] = None
+            if "active_provider" in body:
+                ap = body["active_provider"]
+                if not isinstance(ap, str) or ap.strip().lower() not in ALLOWED_AI_CONFIG_PROVIDERS:
+                    self._send_json(400, {"ok": False, "error": "Invalid 'active_provider'."})
+                    return
+                act_prov_in = ap.strip().lower()
+
+            provs_in: Optional[Dict[str, Dict[str, Any]]] = None
+            if "providers" in body:
+                rp = body["providers"]
+                if not isinstance(rp, dict):
+                    self._send_json(400, {"ok": False, "error": "Expected object for 'providers'."})
+                    return
+                provs_in = {}
+                for pk, pv in rp.items():
+                    if pk not in ("ollama", "lmstudio", "gemini", "anthropic", "openai") or not isinstance(pv, dict):
+                        self._send_json(400, {"ok": False, "error": f"Invalid provider entry '{pk}'."})
+                        return
+                    allowed_subkeys = {"model", "base_url"} if pk in AI_LOCAL_PROVIDERS else {"model", "api_key", "clear_api_key"}
+                    extra_sub = sorted(set(pv.keys()) - allowed_subkeys)
+                    if extra_sub:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": f"Unsupported field(s) for provider '{pk}': {', '.join(extra_sub)}"},
+                        )
+                        return
+
+                    entry_u: Dict[str, Any] = {}
+                    if "model" in pv:
+                        try:
+                            entry_u["model"] = _normalize_and_validate_ai_model(pk, pv["model"], required=False)
+                        except ValueError as ve:
+                            self._send_json(400, {"ok": False, "error": str(ve)})
+                            return
+
+                    if pk in AI_LOCAL_PROVIDERS:
+                        if "base_url" in pv:
+                            try:
+                                norm_bu, _, bu_port = _validate_local_loopback_url(pv["base_url"], pk)
+                            except ValueError as ve:
+                                self._send_json(400, {"ok": False, "error": str(ve)})
+                                return
+                            if ctx.bound_port and bu_port == ctx.bound_port:
+                                self._send_json(
+                                    400,
+                                    {"ok": False, "error": "Local AI base URL cannot point to PnL Journal's own server port."},
+                                )
+                                return
+                            entry_u["base_url"] = norm_bu
+                    else:
+                        clear_flag = False
+                        if "clear_api_key" in pv:
+                            if type(pv["clear_api_key"]) is not bool:
+                                self._send_json(400, {"ok": False, "error": f"Expected strict boolean 'clear_api_key' for '{pk}'."})
+                                return
+                            clear_flag = pv["clear_api_key"]
+                        ak_clean = ""
+                        if "api_key" in pv:
+                            try:
+                                ak_clean = _validate_ai_api_key_for_save(pv["api_key"], pk)
+                            except ValueError as ve:
+                                self._send_json(400, {"ok": False, "error": str(ve)})
+                                return
+                        if clear_flag and ak_clean:
+                            self._send_json(
+                                400,
+                                {"ok": False, "error": f"Cannot both set and clear 'api_key' for '{pk}' in the same request."},
+                            )
+                            return
+                        if clear_flag:
+                            entry_u["_clear_api_key"] = True
+                        elif ak_clean:
+                            entry_u["api_key"] = ak_clean
+                        # Blank api_key ("") is intentionally treated as a strict no-op so existing keys are preserved.
+
+                    provs_in[pk] = entry_u
+
+            def _ai_mutator(doc: Dict[str, Any]) -> None:
+                ai_d = doc.get("ai_review")
+                if not isinstance(ai_d, dict):
+                    ai_d = {}
+                if "enabled" in body:
+                    ai_d["enabled"] = body["enabled"]
+                elif "enabled" not in ai_d:
+                    ai_d["enabled"] = False
+                if "mask_dollars" in body:
+                    ai_d["mask_dollars"] = body["mask_dollars"]
+                elif "mask_dollars" not in ai_d:
+                    ai_d["mask_dollars"] = False
+                if "preview_before_send" in body:
+                    ai_d["preview_before_send"] = body["preview_before_send"]
+                elif "preview_before_send" not in ai_d:
+                    ai_d["preview_before_send"] = True
+                if cleaned_rules is not None:
+                    ai_d["trading_rules"] = cleaned_rules
+                elif "trading_rules" not in ai_d:
+                    ai_d["trading_rules"] = ""
+                if act_prov_in is not None:
+                    ai_d["active_provider"] = act_prov_in
+                elif "active_provider" not in ai_d:
+                    ai_d["active_provider"] = "handoff"
+                ex_provs = ai_d.get("providers")
+                if not isinstance(ex_provs, dict):
+                    ex_provs = {}
+                if provs_in is not None:
+                    for pk, p_upd in provs_in.items():
+                        cur_p = ex_provs.get(pk)
+                        if not isinstance(cur_p, dict):
+                            cur_p = {}
+                        for uk, uv in p_upd.items():
+                            if uk == "_clear_api_key":
+                                cur_p.pop("api_key", None)
+                            else:
+                                cur_p[uk] = uv
+                        ex_provs[pk] = cur_p
+                ai_d["providers"] = ex_provs
+                doc["ai_review"] = ai_d
+
+            try:
+                update_journal_config(
+                    ctx.journal_config_path,
+                    _ai_mutator,
+                    extra_forbidden=ctx.forbidden_enforcer_paths,
+                )
+            except RuntimeError as rte:
+                self._send_json(
+                    409,
+                    {
+                        "ok": False,
+                        "code": "corrupt_config",
+                        "error": f"Refusing to overwrite unreadable ~/pnl_journal_config.json ({_redact_sensitive(str(rte))}).",
+                    },
+                )
+                return
+
+            ai_after = ctx.read_ai_review_config()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "message": "Saved AI Review settings.",
+                    "ai_review": ai_after,
+                },
+            )
+
+        def _handle_ai_review_action_post(self, path: str, body: Dict[str, Any]) -> None:
+            """Handles `/api/ai-review/prompt`, `/api/ai-review/local-models`, `/api/ai-review/generate`,
+            `/api/ai-reviews/save`, and `/api/ai-reviews/delete` with strict privacy isolation
+            (zero user text, zero raw API keys, and zero upstream error bodies ever logged or leaked)."""
+            if ctx.jobs.is_closing() or ctx.jobs.is_updating():
+                self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+                return
+
+            if path == "/api/ai-review/generate":
+                self._handle_ai_review_generate_post(body)
+                return
+            if path == "/api/ai-review/cloud-models":
+                self._handle_ai_review_cloud_models_post(body)
+                return
+
+            ai_cfg = ctx.read_ai_review_config()
+            if not ai_cfg["enabled"]:
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "code": "ai_review_disabled",
+                        "error": "AI Review is currently turned OFF — enable it in Settings > AI Review (Optional) first.",
+                    },
+                )
+                return
+
+            try:
+                if path == "/api/ai-review/local-models":
+                    prov_in = str(body.get("provider") or "").strip().lower()
+                    if prov_in not in AI_LOCAL_PROVIDERS:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "Expected local provider ('ollama' or 'lmstudio')."},
+                        )
+                        return
+                    raw_bu = body.get("base_url")
+                    if raw_bu is None:
+                        raw_bu = (ai_cfg["providers"].get(prov_in) or {}).get("base_url") or _default_local_base_url(prov_in)
+                    norm_url, l_host, l_port = _validate_local_loopback_url(raw_bu, prov_in)
+                    if not ctx._ai_models_lock.acquire(blocking=False):
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "ai_models_fetch_in_flight",
+                                "error": "Already checking local models — please wait a moment.",
+                            },
+                        )
+                        return
+                    try:
+                        models_path = "/api/tags" if prov_in == "ollama" else "/v1/models"
+                        st_code, resp_bytes = ctx._ai_local_request_fn(
+                            l_host,
+                            l_port,
+                            "GET",
+                            models_path,
+                            None,
+                            AI_LOCAL_MODELS_TIMEOUT_SEC,
+                            MAX_AI_MODELS_RESPONSE_BYTES,
+                            ctx.bound_port,
+                        )
+                        if st_code != 200:
+                            raise _classify_ai_models_list_error(prov_in, st_code, resp_bytes)
+                        models = _parse_local_models_response(prov_in, resp_bytes)
+                    finally:
+                        ctx._ai_models_lock.release()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "provider": prov_in,
+                            "base_url": norm_url,
+                            "models": models,
+                        },
+                    )
+                    return
+
+                if path == "/api/ai-review/prompt":
+                    scope_type = str(body.get("scope_type") or "session").strip().lower()
+                    exclude_notes = body.get("exclude_notes") is True
+                    if "exclude_notes" in body and type(body["exclude_notes"]) is not bool:
+                        self._send_json(400, {"ok": False, "error": "Expected strict boolean for 'exclude_notes'."})
+                        return
+                    digest = ctx.db.build_behavioral_digest(
+                        scope_type=scope_type,
+                        trade_date_et=str(body.get("date") or "").strip() or None,
+                        symbol=str(body.get("symbol") or "").strip() or None,
+                        year=str(body.get("year") or "").strip() or None,
+                        date_from=str(body.get("from") or "").strip() or None,
+                        date_to=str(body.get("to") or "").strip() or None,
+                        pnl_mode=str(body.get("pnl_mode") or "net"),
+                        scratch_threshold=body.get("scratch_threshold", 0.0),
+                        account=str(body.get("account") or "").strip() or None,
+                    )
+                    known_sec, known_accts, canaries = ctx.collect_known_redaction_tokens()
+                    built = build_sanitized_ai_prompt(
+                        digest,
+                        trading_rules=ai_cfg["trading_rules"],
+                        mask_dollars=bool(ai_cfg["mask_dollars"]),
+                        exclude_notes=exclude_notes,
+                        known_secrets=known_sec,
+                        known_account_tokens=known_accts,
+                        canary_secrets=canaries,
+                    )
+                    self._send_json(200, {"ok": True, **built})
+                    return
+
+                if path == "/api/ai-reviews/save":
+                    raw_rid = body.get("review_id")
+                    rid_opt: Optional[int] = None
+                    if raw_rid is not None and raw_rid != "":
+                        if isinstance(raw_rid, bool) or not isinstance(raw_rid, int) or raw_rid <= 0:
+                            self._send_json(400, {"ok": False, "error": "Invalid integer 'review_id'."})
+                            return
+                        rid_opt = raw_rid
+
+                    raw_md = body.get("review_md")
+                    if not isinstance(raw_md, str):
+                        self._send_json(400, {"ok": False, "error": "Expected string 'review_md'."})
+                        return
+                    clean_md = _strip_control_and_bidi(raw_md, allow_newlines=True).strip()
+                    mask_flag = (
+                        bool(body["mask_dollars"])
+                        if isinstance(body.get("mask_dollars"), bool)
+                        else bool(ai_cfg["mask_dollars"])
+                    )
+                    prov_in = str(body.get("provider") or "manual").strip().lower()
+                    src_raw = body.get("source")
+                    if src_raw is None or src_raw == "":
+                        src_norm = "handoff"
+                    else:
+                        if not isinstance(src_raw, str):
+                            self._send_json(400, {"ok": False, "error": "Expected string 'source'."})
+                            return
+                        src_norm = src_raw.strip().lower()
+                        if src_norm not in ALLOWED_AI_SOURCES:
+                            self._send_json(400, {"ok": False, "error": "Invalid review 'source'."})
+                            return
+                        if rid_opt is None:
+                            if src_norm == "api" and prov_in not in AI_CLOUD_PROVIDERS:
+                                self._send_json(
+                                    400,
+                                    {"ok": False, "error": "Source 'api' requires a cloud provider ('gemini', 'anthropic', or 'openai')."},
+                                )
+                                return
+                            if src_norm == "local" and prov_in not in AI_LOCAL_PROVIDERS:
+                                self._send_json(
+                                    400,
+                                    {"ok": False, "error": "Source 'local' requires a local provider ('ollama' or 'lmstudio')."},
+                                )
+                                return
+
+                    meta_in = body.get("meta")
+                    if meta_in is not None and not isinstance(meta_in, dict):
+                        self._send_json(400, {"ok": False, "error": "Expected object for 'meta'."})
+                        return
+                    clean_meta = _sanitize_ai_review_meta(meta_in) if isinstance(meta_in, dict) else {}
+
+                    saved = ctx.db.save_ai_review(
+                        review_md=clean_md,
+                        review_id=rid_opt,
+                        scope_type=str(body.get("scope_type") or "session"),
+                        trade_date_et=str(body.get("date") or "").strip() or None,
+                        year=str(body.get("year") or "").strip() or None,
+                        date_from=str(body.get("from") or "").strip() or None,
+                        date_to=str(body.get("to") or "").strip() or None,
+                        account=str(body.get("account") or "").strip() or None,
+                        symbol=str(body.get("symbol") or "").strip() or None,
+                        pnl_mode=str(body.get("pnl_mode") or "net"),
+                        scratch_threshold=body.get("scratch_threshold", 0.0),
+                        source=src_norm,
+                        provider=prov_in,
+                        model=str(body.get("model") or ""),
+                        mask_dollars=mask_flag,
+                        prompt_version=body.get("prompt_version", AI_PROMPT_SCHEMA_VERSION),
+                        prompt_hash=str(body.get("prompt_hash") or ""),
+                        meta=clean_meta,
+                    )
+                    self._send_json(200, {"ok": True, "review": saved})
+                    return
+
+                if path == "/api/ai-reviews/delete":
+                    raw_rid = body.get("review_id")
+                    if isinstance(raw_rid, bool) or not isinstance(raw_rid, int) or raw_rid <= 0:
+                        self._send_json(400, {"ok": False, "error": "Valid positive integer 'review_id' is required."})
+                        return
+                    deleted = ctx.db.delete_ai_review(raw_rid)
+                    if not deleted:
+                        self._send_json(404, {"ok": False, "error": f"AI review #{raw_rid} not found."})
+                        return
+                    self._send_json(200, {"ok": True, "deleted": True, "review_id": raw_rid})
+                    return
+            except _AIProviderError as pe:
+                ctx.diagnostics.record(
+                    "WARN",
+                    "ai_review",
+                    "provider_error",
+                    {
+                        "route": _normalize_api_route_for_bug_signature(path),
+                        "error_code": pe.code,
+                        "upstream_status": pe.upstream_status,
+                    },
+                )
+                self._send_json(pe.http_status, {"ok": False, "code": pe.code, "error": pe.user_message})
+            except JournalDBBusyError as busy_err:
+                self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+            except KeyError as ke:
+                self._send_json(404, {"ok": False, "error": str(ke.args[0]) if ke.args else "Review not found."})
+            except ValueError as ve:
+                self._send_json(400, {"ok": False, "error": _redact_sensitive(str(ve))})
+            except Exception as exc:
+                # Privacy invariant: log ONLY closed class/route identifiers — NEVER prompt/note/review text
+                ctx.diagnostics.record(
+                    "ERROR",
+                    "ai_review",
+                    "endpoint_error",
+                    {"route": _normalize_api_route_for_bug_signature(path), "exc_type": type(exc).__name__},
+                )
+                ctx.bug_buffer.record_bug_signature(
+                    "http_5xx",
+                    type(exc).__name__,
+                    _extract_safe_app_location(exc.__traceback__),
+                    path,
+                    flush_now=True,
+                )
+                self._send_json(
+                    500,
+                    {"ok": False, "error": f"AI Review error ({type(exc).__name__}). No user data was transmitted."},
+                )
+
+        def _handle_ai_review_cloud_models_post(self, body: Dict[str, Any]) -> None:
+            """Explicit-click cloud model listing (`POST /api/ai-review/cloud-models`):
+            - Single strict config read (409 `corrupt_config` on unreadable config, 403 if disabled)
+            - Accepts optional ephemeral `api_key` in memory only (never saved, returned, or logged)
+              or falls back to the saved key for `provider`
+            - Per-provider non-blocking lock, hardcoded constant paths, allowlisted HTTPS GET,
+              total parser (skips individual malformed IDs), and closed error mapping."""
+            try:
+                try:
+                    _, ai_cfg, raw_secrets = ctx.read_ai_review_snapshot_strict_for_inference()
+                except (RuntimeError, ValueError, UnicodeDecodeError):
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "code": "corrupt_config",
+                            "error": "Could not read ~/pnl_journal_config.json cleanly — fix or restore config before listing models.",
+                        },
+                    )
+                    return
+
+                if not ai_cfg["enabled"]:
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "code": "ai_review_disabled",
+                            "error": "AI Review is currently turned OFF — enable it in Settings > AI Review (Optional) first.",
+                        },
+                    )
+                    return
+
+                prov_in = str(body.get("provider") or "").strip().lower()
+                if prov_in not in AI_CLOUD_PROVIDERS:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "Expected cloud provider ('gemini', 'anthropic', or 'openai')."},
+                    )
+                    return
+
+                active_key = ""
+                key_source = "saved"
+                if "api_key" in body and body["api_key"] is not None:
+                    try:
+                        ephem = _validate_ai_api_key_for_save(body["api_key"], prov_in)
+                    except ValueError as ve:
+                        self._send_json(400, {"ok": False, "error": str(ve)})
+                        return
+                    if ephem:
+                        active_key = ephem
+                        key_source = "request"
+
+                if key_source != "request":
+                    saved_raw = raw_secrets.get(prov_in, "")
+                    active_key = _validate_ai_api_key_strict(saved_raw, prov_in)
+
+                lock = ctx._ai_cloud_models_locks[prov_in]
+                if not lock.acquire(blocking=False):
+                    lbl = _AI_PROVIDER_DISPLAY_LABELS.get(prov_in, prov_in)
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "code": "ai_models_fetch_in_flight",
+                            "error": f"Already checking available models for {lbl} — please wait a moment.",
+                        },
+                    )
+                    return
+                try:
+                    req_path = AI_CLOUD_MODELS_PATHS[prov_in]
+                    if prov_in == "gemini":
+                        req_hdrs = {"x-goog-api-key": active_key}
+                    elif prov_in == "anthropic":
+                        req_hdrs = {
+                            "x-api-key": active_key,
+                            "anthropic-version": ANTHROPIC_API_VERSION,
+                        }
+                    else:
+                        req_hdrs = {"Authorization": f"Bearer {active_key}"}
+
+                    st_code, resp_bytes = ctx._ai_cloud_get_fn(
+                        AI_CLOUD_PROVIDER_HOSTS[prov_in],
+                        req_path,
+                        req_hdrs,
+                        AI_CLOUD_MODELS_TIMEOUT_SEC,
+                        MAX_AI_CLOUD_MODELS_RESPONSE_BYTES,
+                    )
+                    if st_code != 200:
+                        raise _classify_ai_models_list_error(prov_in, st_code, resp_bytes)
+                    parsed = _parse_cloud_models_response(prov_in, resp_bytes)
+                finally:
+                    lock.release()
+
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "provider": prov_in,
+                        "models": parsed["models"],
+                        "upstream_count": parsed["upstream_count"],
+                        "truncated_catalog": parsed["truncated_catalog"],
+                        "key_source": key_source,
+                    },
+                )
+            except _AIProviderError as pe:
+                self._send_json(
+                    pe.http_status,
+                    {"ok": False, "code": pe.code, "error": pe.user_message},
+                )
+            except Exception as exc:
+                ctx.diagnostics.record(
+                    "ERROR",
+                    "ai_review",
+                    "cloud_models_error",
+                    {"route": "/api/ai-review/cloud-models", "exc_type": type(exc).__name__},
+                )
+                ctx.bug_buffer.record_bug_signature(
+                    "http_5xx",
+                    type(exc).__name__,
+                    _extract_safe_app_location(exc.__traceback__),
+                    "/api/ai-review/cloud-models",
+                    flush_now=True,
+                )
+                self._send_json(
+                    500,
+                    {"ok": False, "error": f"Model list request failed ({type(exc).__name__})."},
+                )
+
+        def _handle_ai_review_generate_post(self, body: Dict[str, Any]) -> None:
+            """1-click / preview-locked AI coaching generation with:
+            - Single strict config snapshot read (fail-closed if unreadable/corrupt)
+            - Atomic single-flight lock shared with shutdown/update/import jobs
+            - Server-built sanitized prompt (client never supplies prompt text)
+            - Destination (`expected_provider` + `expected_model`) + `expected_prompt_hash` lock
+            - Zero automatic cloud retries, strict allowlist/loopback transport, closed error mapping
+            - Post-spend non-destructive draft fallback if DB save fails for any reason."""
+            transmitted = False
+            act_prov = ""
+            try:
+                # 1. Single strict config read per request (zero fail-open redaction gap)
+                try:
+                    j_doc, ai_cfg, raw_secrets = ctx.read_ai_review_snapshot_strict_for_inference()
+                except (RuntimeError, ValueError, UnicodeDecodeError):
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "code": "corrupt_config",
+                            "error": "Could not read ~/pnl_journal_config.json cleanly — fix or restore config before generating.",
+                        },
+                    )
+                    return
+
+                if not ai_cfg["enabled"]:
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "code": "ai_review_disabled",
+                            "error": "AI Review is currently turned OFF — enable it in Settings > AI Review (Optional) first.",
+                        },
+                    )
+                    return
+
+                if "exclude_notes" in body and type(body["exclude_notes"]) is not bool:
+                    self._send_json(400, {"ok": False, "error": "Expected strict boolean for 'exclude_notes'."})
+                    return
+                exclude_notes = body.get("exclude_notes") is True
+
+                act_prov = str(ai_cfg["active_provider"] or "handoff")
+                if act_prov not in AI_LOCAL_PROVIDERS and act_prov not in AI_CLOUD_PROVIDERS:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "code": "ai_provider_not_configured",
+                            "error": "Thread Handoff mode is active — select a Local or Cloud provider in Settings > AI Review to use 1-click generation.",
+                        },
+                    )
+                    return
+
+                prov_cfg = ai_cfg["providers"].get(act_prov) or {}
+                try:
+                    cfg_model = _normalize_and_validate_ai_model(act_prov, prov_cfg.get("model"), required=True)
+                except ValueError as ve:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "code": "ai_provider_not_configured",
+                            "error": f"{ve} Configure a model in Settings > AI Review first.",
+                        },
+                    )
+                    return
+
+                api_key_strict = ""
+                local_host = ""
+                local_port = 0
+                if act_prov in AI_CLOUD_PROVIDERS:
+                    api_key_strict = _validate_ai_api_key_strict(raw_secrets.get(act_prov), act_prov)
+                else:
+                    if prov_cfg.get("base_url_error"):
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "code": "ai_provider_not_configured",
+                                "error": "Saved local AI base URL is invalid — fix it in Settings > AI Review.",
+                            },
+                        )
+                        return
+                    _, local_host, local_port = _validate_local_loopback_url(prov_cfg.get("base_url"), act_prov)
+
+                # Validate expected_provider / expected_model / expected_prompt_hash format before taking lock
+                exp_prov_raw = body.get("expected_provider")
+                exp_mod_raw = body.get("expected_model")
+                exp_hash_raw = body.get("expected_prompt_hash")
+                if exp_prov_raw is not None and not isinstance(exp_prov_raw, str):
+                    self._send_json(400, {"ok": False, "error": "Expected string 'expected_provider'."})
+                    return
+                if exp_mod_raw is not None and not isinstance(exp_mod_raw, str):
+                    self._send_json(400, {"ok": False, "error": "Expected string 'expected_model'."})
+                    return
+                if exp_hash_raw is not None and not isinstance(exp_hash_raw, str):
+                    self._send_json(400, {"ok": False, "error": "Expected string 'expected_prompt_hash'."})
+                    return
+
+                exp_prov = (exp_prov_raw or "").strip().lower()
+                exp_mod = (exp_mod_raw or "").strip()
+                exp_hash = (exp_hash_raw or "").strip().lower()
+                if exp_hash and not _AI_PROMPT_HASH_RE.fullmatch(exp_hash):
+                    self._send_json(400, {"ok": False, "error": "Invalid 'expected_prompt_hash' format."})
+                    return
+
+                # 2. Acquire single-flight lock (blocks double-click paid calls, rejects during import/sync/update/shutdown)
+                acquired, acq_reason, job_snap = ctx.jobs.begin_ai_generation()
+                if not acquired:
+                    if acq_reason == "ai_generation_in_flight":
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "ai_generation_in_flight",
+                                "error": "An AI review generation is already running — please wait for it to finish.",
+                            },
+                        )
+                        return
+                    if acq_reason == "job_running":
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "job_running",
+                                "error": "Wait for the active CSV import or broker sync job to finish before generating an AI review.",
+                                "job": job_snap,
+                            },
+                        )
+                        return
+                    self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+                    return
+
+                try:
+                    # 3. Build digest + sanitized prompt strictly server-side from our single config snapshot
+                    scope_type = str(body.get("scope_type") or "session").strip().lower()
+                    digest = ctx.db.build_behavioral_digest(
+                        scope_type=scope_type,
+                        trade_date_et=str(body.get("date") or "").strip() or None,
+                        symbol=str(body.get("symbol") or "").strip() or None,
+                        year=str(body.get("year") or "").strip() or None,
+                        date_from=str(body.get("from") or "").strip() or None,
+                        date_to=str(body.get("to") or "").strip() or None,
+                        pnl_mode=str(body.get("pnl_mode") or "net"),
+                        scratch_threshold=body.get("scratch_threshold", 0.0),
+                        account=str(body.get("account") or "").strip() or None,
+                    )
+                    known_sec, known_accts, canaries = ctx.collect_known_redaction_tokens(
+                        journal_doc_override=j_doc,
+                    )
+                    built = build_sanitized_ai_prompt(
+                        digest,
+                        trading_rules=ai_cfg["trading_rules"],
+                        mask_dollars=bool(ai_cfg["mask_dollars"]),
+                        exclude_notes=exclude_notes,
+                        known_secrets=known_sec,
+                        known_account_tokens=known_accts,
+                        canary_secrets=canaries,
+                    )
+
+                    if int(built["trade_count"]) <= 0:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "code": "ai_empty_scope",
+                                "error": "No closed trades found in this scope — select a session or date range with closed trades before generating an AI review.",
+                            },
+                        )
+                        return
+
+                    # 4. Destination + preview hash confirmation lock (prevents tab-switch cloud redirect & stale prompt sends)
+                    require_confirm = bool(ai_cfg["preview_before_send"])
+                    if require_confirm or exp_prov or exp_mod:
+                        exp_mod_norm = exp_mod
+                        if act_prov == "gemini" and exp_mod_norm.startswith("models/"):
+                            exp_mod_norm = exp_mod_norm[len("models/"):]
+                        if (exp_prov and exp_prov != act_prov) or (exp_mod and exp_mod_norm != cfg_model) or (
+                            require_confirm and (not exp_prov or not exp_mod)
+                        ):
+                            self._send_json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "code": "provider_changed",
+                                    "error": f"Active AI provider/model changed to {ai_cfg['active_provider_label']} ({cfg_model}) — confirm the updated destination before sending.",
+                                    "active_provider": act_prov,
+                                    "active_provider_label": ai_cfg["active_provider_label"],
+                                    "active_model": cfg_model,
+                                    "preview": built,
+                                },
+                            )
+                            return
+
+                    if require_confirm or exp_hash:
+                        if not exp_hash or not secrets.compare_digest(exp_hash, built["prompt_hash"]):
+                            self._send_json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "code": "prompt_changed",
+                                    "error": "Prompt content changed since preview (or has not been previewed yet) — review the updated sanitized prompt before sending.",
+                                    "preview": built,
+                                },
+                            )
+                            return
+
+                    # 5. Single-shot inference (ZERO automatic retries on cloud to prevent double-billing)
+                    t_start = time.monotonic()
+                    prompt_text = str(built["prompt_text"])
+                    approx_tokens = int(built["approx_tokens"])
+                    ollama_ctx_used: Optional[int] = None
+
+                    transmitted = True
+                    try:
+                        if act_prov == "gemini":
+                            req_payload = json.dumps(
+                                {"contents": [{"role": "user", "parts": [{"text": prompt_text}]}]},
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_cloud_post_fn(
+                                AI_CLOUD_PROVIDER_HOSTS["gemini"],
+                                f"/v1beta/models/{cfg_model}:generateContent",
+                                {"x-goog-api-key": api_key_strict},
+                                req_payload,
+                                AI_CLOUD_TIMEOUT_SEC,
+                            )
+                        elif act_prov == "anthropic":
+                            req_payload = json.dumps(
+                                {
+                                    "model": cfg_model,
+                                    "max_tokens": ANTHROPIC_MAX_TOKENS,
+                                    "messages": [{"role": "user", "content": prompt_text}],
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_cloud_post_fn(
+                                AI_CLOUD_PROVIDER_HOSTS["anthropic"],
+                                "/v1/messages",
+                                {
+                                    "x-api-key": api_key_strict,
+                                    "anthropic-version": ANTHROPIC_API_VERSION,
+                                },
+                                req_payload,
+                                AI_CLOUD_TIMEOUT_SEC,
+                            )
+                        elif act_prov == "openai":
+                            req_payload = json.dumps(
+                                {
+                                    "model": cfg_model,
+                                    "messages": [{"role": "user", "content": prompt_text}],
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_cloud_post_fn(
+                                AI_CLOUD_PROVIDER_HOSTS["openai"],
+                                "/v1/chat/completions",
+                                {"Authorization": f"Bearer {api_key_strict}"},
+                                req_payload,
+                                AI_CLOUD_TIMEOUT_SEC,
+                            )
+                        elif act_prov == "ollama":
+                            ollama_ctx_used = _compute_ollama_num_ctx(approx_tokens)
+                            req_payload = json.dumps(
+                                {
+                                    "model": cfg_model,
+                                    "messages": [{"role": "user", "content": prompt_text}],
+                                    "stream": False,
+                                    "options": {"num_ctx": ollama_ctx_used},
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_local_request_fn(
+                                local_host,
+                                local_port,
+                                "POST",
+                                "/api/chat",
+                                req_payload,
+                                AI_LOCAL_TIMEOUT_SEC,
+                                MAX_AI_HTTP_RESPONSE_BYTES,
+                                ctx.bound_port,
+                            )
+                        else:  # lmstudio
+                            req_payload = json.dumps(
+                                {
+                                    "model": cfg_model,
+                                    "messages": [{"role": "user", "content": prompt_text}],
+                                    "stream": False,
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            st_code, resp_bytes = ctx._ai_local_request_fn(
+                                local_host,
+                                local_port,
+                                "POST",
+                                "/v1/chat/completions",
+                                req_payload,
+                                AI_LOCAL_TIMEOUT_SEC,
+                                MAX_AI_HTTP_RESPONSE_BYTES,
+                                ctx.bound_port,
+                            )
+                    except _AIProviderError:
+                        raise
+                    except Exception:
+                        # Hard safety fence (B6): NEVER call str(exc) on transport exceptions
+                        raise _AIProviderError(
+                            "ai_transport_error",
+                            502,
+                            f"Request to {ai_cfg['active_provider_label']} failed due to a transport error.",
+                        )
+
+                    if st_code != 200:
+                        raise _classify_ai_upstream_error(act_prov, st_code, resp_bytes, cfg_model)
+
+                    extracted = _extract_ai_provider_reply(
+                        act_prov,
+                        resp_bytes,
+                        configured_model=cfg_model,
+                        approx_tokens=approx_tokens,
+                        ollama_num_ctx=ollama_ctx_used,
+                    )
+                    elapsed_ms = int(round((time.monotonic() - t_start) * 1000.0))
+                    meta_clean = dict(extracted["meta"])
+                    meta_clean["elapsed_ms"] = max(0, elapsed_ms)
+
+                    # 6. Persist using already-canonicalized digest scope; retry on DB busy;
+                    # NEVER discard a completed LLM reply on ANY post-spend DB error!
+                    c_scope = digest["scope"]
+                    source_tag = "local" if act_prov in AI_LOCAL_PROVIDERS else "api"
+                    saved_row: Optional[Dict[str, Any]] = None
+                    save_err_type = ""
+                    for attempt in range(3):
+                        try:
+                            saved_row = ctx.db.save_ai_review(
+                                review_md=extracted["review_md"],
+                                scope_type=c_scope["scope_type"],
+                                trade_date_et=c_scope["base_date"] or None,
+                                year=c_scope["year"] or None,
+                                date_from=c_scope["date_from"] or None,
+                                date_to=c_scope["date_to"] or None,
+                                account=c_scope["account_filter"] or None,
+                                symbol=c_scope["symbol_filter"] or None,
+                                pnl_mode=c_scope["pnl_mode"],
+                                scratch_threshold=c_scope["scratch_threshold"],
+                                source=source_tag,
+                                provider=act_prov,
+                                model=extracted["model"],
+                                mask_dollars=bool(ai_cfg["mask_dollars"]),
+                                prompt_version=int(built["prompt_version"]),
+                                prompt_hash=str(built["prompt_hash"]),
+                                meta=meta_clean,
+                                lock_timeout_sec=10.0,
+                            )
+                            break
+                        except JournalDBBusyError as busy_e:
+                            save_err_type = type(busy_e).__name__
+                            if attempt < 2:
+                                continue
+                            saved_row = None
+                        except Exception as save_exc:
+                            save_err_type = type(save_exc).__name__
+                            ctx.diagnostics.record(
+                                "ERROR",
+                                "ai_review",
+                                "post_generate_save_failed",
+                                {
+                                    "route": "/api/ai-review/generate",
+                                    "provider": act_prov,
+                                    "exc_type": save_err_type,
+                                },
+                            )
+                            saved_row = None
+                            break
+
+                    if saved_row is None:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "saved": False,
+                                "save_warning": (
+                                    "AI coaching review was generated, but saving to SQLite failed "
+                                    f"({save_err_type or 'database busy'}). Your generated review has been placed in the editor below — click Save Review once ready."
+                                ),
+                                "draft": {
+                                    "review_md": extracted["review_md"],
+                                    "source": source_tag,
+                                    "provider": act_prov,
+                                    "model": extracted["model"],
+                                    "mask_dollars": bool(ai_cfg["mask_dollars"]),
+                                    "prompt_version": int(built["prompt_version"]),
+                                    "prompt_hash": str(built["prompt_hash"]),
+                                    "scope": c_scope,
+                                    "meta": meta_clean,
+                                },
+                                "preview": built,
+                                "elapsed_ms": elapsed_ms,
+                            },
+                        )
+                        return
+
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "saved": True,
+                            "review": saved_row,
+                            "preview": built,
+                            "elapsed_ms": elapsed_ms,
+                        },
+                    )
+                    return
+                finally:
+                    ctx.jobs.finish_ai_generation()
+            except _AIProviderError as pe:
+                ctx.diagnostics.record(
+                    "WARN",
+                    "ai_review",
+                    "provider_error",
+                    {
+                        "route": "/api/ai-review/generate",
+                        "provider": act_prov or "unknown",
+                        "error_code": pe.code,
+                        "upstream_status": pe.upstream_status,
+                    },
+                )
+                self._send_json(pe.http_status, {"ok": False, "code": pe.code, "error": pe.user_message})
+            except ValueError as ve:
+                # Only reachable pre-send (e.g. invalid scope params from digest builder)
+                self._send_json(400, {"ok": False, "error": _redact_sensitive(str(ve))})
+            except Exception as exc:
+                ctx.diagnostics.record(
+                    "ERROR",
+                    "ai_review",
+                    "endpoint_error",
+                    {
+                        "route": "/api/ai-review/generate",
+                        "provider": act_prov or "unknown",
+                        "exc_type": type(exc).__name__,
+                        "stage": "post_send" if transmitted else "pre_send",
+                    },
+                )
+                ctx.bug_buffer.record_bug_signature(
+                    "http_5xx",
+                    type(exc).__name__,
+                    _extract_safe_app_location(exc.__traceback__),
+                    "/api/ai-review/generate",
+                    flush_now=True,
+                )
+                tail = (
+                    "The request had already been sent to the AI provider."
+                    if transmitted
+                    else "No user data was transmitted."
+                )
+                self._send_json(
+                    500,
+                    {"ok": False, "error": f"AI Review error ({type(exc).__name__}). {tail}"},
+                )
+
         def _handle_bootstrap(self, account: Optional[str] = None) -> None:
             mode_info = ctx.reload_adapters()
             active_dates = ctx.db.list_active_dates(account=account)
@@ -5070,6 +8494,7 @@ def make_request_handler(ctx: JournalAppContext):
                 or wb_st.get("ready")
             )
             pref_b = ctx.read_user_preferences_and_relay()
+            ai_cfg = ctx.read_ai_review_config()
             ctx.maybe_trigger_daily_auto_bug_report_async()
             self._send_json(
                 200,
@@ -5093,6 +8518,17 @@ def make_request_handler(ctx: JournalAppContext):
                     "broker_sync_configured": broker_sync_configured,
                     "auto_check_updates": pref_b["preferences"]["auto_check_updates"],
                     "hide_support_prompt": pref_b["preferences"]["hide_support_prompt"],
+                    "ai_review": {
+                        "enabled": ai_cfg["enabled"],
+                        "mask_dollars": ai_cfg["mask_dollars"],
+                        "preview_before_send": ai_cfg["preview_before_send"],
+                        "has_trading_rules": ai_cfg["has_trading_rules"],
+                        "active_provider": ai_cfg["active_provider"],
+                        "active_provider_label": ai_cfg["active_provider_label"],
+                        "active_provider_ready": ai_cfg["active_provider_ready"],
+                        "active_model": ai_cfg["active_model"],
+                        "active_provider_missing_reason": ai_cfg["active_provider_missing_reason"],
+                    },
                     "last_rollback_notice": ctx.read_last_rollback_notice(),
                     "schwab": sc_st,
                     "webull": wb_st,
@@ -5713,17 +9149,59 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .side-short { color: #fca5a5; background: var(--red-bg); }
 
   /* Notes Form */
-  .note-field {
+  .note-field,
+  input[type="text"].note-field,
+  input[type="password"].note-field,
+  select.note-field,
+  textarea.note-field {
     width: 100%;
-    background: #0d1520;
-    border: 1px solid var(--border-subtle);
+    background: #0a111b;
+    border: 1px solid #2e4668;
     border-radius: 7px;
     padding: 9px 11px;
     color: var(--text-primary);
+    outline: none;
     margin-bottom: 10px;
     resize: vertical;
   }
-  .note-field:focus { border-color: var(--border-focus); }
+  .note-field:focus,
+  input[type="text"].note-field:focus,
+  input[type="password"].note-field:focus,
+  select.note-field:focus,
+  textarea.note-field:focus { border-color: var(--border-focus); }
+  .note-field::placeholder {
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    opacity: 0.92;
+  }
+  .ai-model-chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .ai-model-chip {
+    background: var(--bg-control);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+  }
+  .ai-model-chip:hover {
+    border-color: rgba(125, 211, 252, 0.55);
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+  .ai-model-chip.active {
+    border-color: var(--border-focus);
+    color: var(--accent-sky);
+    background: rgba(56, 189, 248, 0.13);
+  }
 
   /* Detailed Stats Metrics Grid */
   .metrics-grid {
@@ -5811,7 +9289,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   /* Tabbed Settings Modal (Structured for Schwab, Webull, General + future AI Review tab) */
   .modal-settings {
-    width: 630px;
+    width: 680px;
     max-width: 94vw;
     max-height: 90vh;
     overflow-y: auto;
@@ -5885,6 +9363,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: rgba(239, 68, 68, 0.18);
     border-color: rgba(248, 113, 113, 0.55);
   }
+  .btn-quit-topbar {
+    min-width: 124px;
+    justify-content: center;
+  }
+  .btn-quit-topbar.armed {
+    background: rgba(239, 68, 68, 0.24);
+    border-color: rgba(248, 113, 113, 0.8);
+    color: #fecaca;
+    font-weight: 700;
+  }
+  .btn-quit-topbar.force-armed {
+    background: rgba(245, 158, 11, 0.22);
+    border-color: rgba(251, 191, 36, 0.82);
+    color: #fde68a;
+    font-weight: 700;
+  }
   .alert-dot {
     width: 7px;
     height: 7px;
@@ -5952,6 +9446,149 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     white-space: pre-wrap;
     word-break: break-word;
     margin: 6px 0 10px;
+  }
+
+  /* Hybrid AI Coaching Review Drawer & Safe DOM Markdown Styles */
+  .ai-drawer-card {
+    border-color: rgba(125, 211, 252, 0.28);
+    background: linear-gradient(180deg, rgba(16, 26, 40, 0.98) 0%, rgba(12, 20, 31, 0.98) 100%);
+  }
+  .ai-drawer-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .ai-drawer-body {
+    display: none;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .ai-drawer-body.open { display: block; }
+  .ai-handoff-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 960px) {
+    .ai-handoff-grid { grid-template-columns: 1fr; }
+  }
+  .ai-subcard {
+    background: #0b131f;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 11px 13px;
+  }
+  .ai-gen-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: rgba(56, 189, 248, 0.06);
+    border: 1px solid rgba(125, 211, 252, 0.28);
+    border-radius: 8px;
+    padding: 9px 12px;
+    margin-bottom: 11px;
+  }
+  .ai-confirm-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.38);
+    border-radius: 8px;
+    padding: 9px 12px;
+    margin-bottom: 11px;
+  }
+  .ai-confirm-bar.open { display: flex; }
+  .ai-review-item {
+    background: #0b131f;
+    border: 1px solid rgba(56, 80, 110, 0.65);
+    border-radius: 8px;
+    padding: 11px 14px;
+    margin-bottom: 10px;
+  }
+  .ai-review-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid rgba(31, 47, 69, 0.65);
+  }
+  .ai-md-body {
+    color: var(--text-primary);
+    font-size: 13px;
+    line-height: 1.58;
+    word-break: break-word;
+  }
+  .ai-md-body h3, .ai-md-body h4 {
+    margin: 10px 0 5px;
+    color: var(--accent-sky);
+    font-size: 13.5px;
+    font-weight: 700;
+  }
+  .ai-md-body h3:first-child, .ai-md-body h4:first-child { margin-top: 0; }
+  .ai-md-body p { margin: 0 0 8px; }
+  .ai-md-body p:last-child { margin-bottom: 0; }
+  .ai-md-body ul, .ai-md-body ol {
+    margin: 4px 0 9px;
+    padding-left: 20px;
+  }
+  .ai-md-body li { margin-bottom: 4px; }
+  .ai-md-body code {
+    font-family: Consolas, "SF Mono", Menlo, monospace;
+    font-size: 12px;
+    background: rgba(30, 46, 68, 0.72);
+    border-radius: 4px;
+    padding: 1px 5px;
+    color: #e2e8f0;
+  }
+  .ai-md-body pre {
+    background: #070c14;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 9px 11px;
+    overflow-x: auto;
+    margin: 6px 0 9px;
+  }
+  .ai-md-body pre code {
+    background: transparent;
+    padding: 0;
+  }
+  .ai-md-body blockquote {
+    margin: 6px 0 9px;
+    padding: 5px 10px;
+    border-left: 3px solid var(--accent-sky);
+    background: rgba(56, 189, 248, 0.06);
+    color: var(--text-secondary);
+  }
+  .ai-md-body hr {
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    margin: 10px 0;
+  }
+  .ai-md-body table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 6px 0 10px;
+    font-size: 12px;
+  }
+  .ai-md-body th, .ai-md-body td {
+    border: 1px solid var(--border-subtle);
+    padding: 5px 8px;
+    text-align: left;
+  }
+  .ai-md-body th {
+    background: rgba(30, 46, 68, 0.55);
+    color: var(--text-primary);
   }
 
   /* Full-Screen Offline / Server Stopped Overlay */
@@ -6052,6 +9689,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span>Settings</span>
           <span class="alert-dot" id="settingsAlertDot"></span>
         </button>
+
+        <button class="btn btn-danger-subtle btn-quit-topbar" id="quitServerBtn" type="button" title="Stop the local PnL Journal background server" aria-label="Quit Server">Quit Server</button>
       </div>
     </div>
 
@@ -6224,6 +9863,92 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- Optional Session AI Coaching Review Drawer (strictly hidden when ai_review.enabled is false) -->
+    <div class="card ai-drawer-card" id="dayAiReviewCard" style="display:none;">
+      <div class="ai-drawer-hdr">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-weight:700;font-size:13.5px;color:var(--text-primary);">AI Coaching Review</span>
+          <span class="settings-badge" id="dayAiScopeBadge">Session</span>
+          <span class="settings-badge ok" id="dayAiPrivacyBadge">PII Stripped</span>
+          <span class="num" id="dayAiSavedCountText" style="font-size:11.5px;color:var(--text-muted);">0 saved</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+          <button class="btn btn-subtle" id="dayOpenAiSettingsBtn" type="button" style="padding:4px 9px;font-size:11.5px;">AI Settings</button>
+          <button class="btn" id="dayAiToggleBtn" type="button" aria-expanded="false" aria-controls="dayAiDrawerBody" style="padding:4px 11px;font-size:12px;">Open AI Review</button>
+        </div>
+      </div>
+
+      <div class="ai-drawer-body" id="dayAiDrawerBody">
+        <div id="dayAiSavedWrap" style="display:none;margin-bottom:12px;">
+          <div class="ctrl-label" style="margin-bottom:6px;color:var(--accent-sky);">Saved Session Coaching Reviews</div>
+          <div id="dayAiSavedList"></div>
+        </div>
+
+        <!-- 1-Click Direct Generation Bar (Local Ollama/LM Studio or BYOK Cloud; coexists with Thread Handoff below) -->
+        <div class="ai-gen-bar" id="dayAiGenBar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1;">
+            <span class="settings-badge" id="dayAiEngineBadge">Thread Handoff</span>
+            <span id="dayAiEngineHint" style="font-size:11.5px;color:var(--text-secondary);"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <button class="btn" id="dayAiGenerateBtn" type="button" style="padding:5px 12px;font-size:12px;">Generate AI Review</button>
+          </div>
+        </div>
+
+        <div class="ai-confirm-bar" id="dayAiConfirmBar">
+          <div id="dayAiConfirmText" style="font-size:12px;color:var(--amber-fg);flex:1;min-width:220px;line-height:1.45;"></div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <button class="btn btn-subtle" id="dayAiCancelSendBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Cancel</button>
+            <button class="btn" id="dayAiConfirmSendBtn" type="button" style="padding:5px 12px;font-size:12px;">Confirm &amp; Send</button>
+          </div>
+        </div>
+
+        <div class="ai-handoff-grid">
+          <!-- Step 1: Preview & Copy Sanitized Behavioral Prompt -->
+          <div class="ai-subcard">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">1. Preview &amp; Copy Prompt</span>
+              <span class="num" id="dayAiRedactionStatus" style="font-size:11px;color:var(--accent-sky);">Click Preview to build</span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;" title="Omit your manual session/trade notes and Trading Rules text from this prompt">
+                <input type="checkbox" id="dayAiExcludeNotesChk" style="margin:0;cursor:pointer;">
+                <span>Exclude free-text notes &amp; rules</span>
+              </label>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button class="btn btn-subtle" id="dayAiPreviewBtn" type="button" style="padding:4px 9px;font-size:11.5px;">Preview Prompt</button>
+                <button class="btn" id="dayAiCopyBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Copy Prompt</button>
+              </div>
+            </div>
+            <pre class="json-preview-pre num" id="dayAiPromptPre" style="max-height:230px;margin:0;">Click "Preview Prompt" (or "Copy Prompt") to generate the sanitized Behavioral Coaching Digest for this session.</pre>
+          </div>
+
+          <!-- Step 2: Paste & Save Coaching Response -->
+          <div class="ai-subcard">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">2. Paste &amp; Save Review</span>
+              <span class="num" id="dayAiTargetScopeText" style="font-size:11px;color:var(--text-muted);"></span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="ctrl-label" style="font-size:11px;">Thread Source</span>
+                <select id="dayAiProviderSel" style="padding:3px 7px;font-size:11.5px;">
+                  <option value="claude">Claude</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="chatgpt">ChatGPT</option>
+                  <option value="local">Local LLM</option>
+                  <option value="manual">Manual / Other</option>
+                </select>
+              </div>
+              <button class="btn" id="dayAiSaveReviewBtn" type="button" style="padding:4px 11px;font-size:11.5px;">Save Review</button>
+            </div>
+            <textarea id="dayAiPasteInput" class="note-field" rows="8" style="margin-bottom:0;resize:vertical;font-size:12.5px;" placeholder="Paste the Markdown coaching response from your Claude, Gemini, ChatGPT, or Local LLM thread and click Save Review..."></textarea>
+          </div>
+        </div>
+        <div id="dayAiDrawerMsg" role="status" aria-live="polite" style="display:none;font-size:12px;border-radius:7px;padding:7px 10px;margin-top:9px;"></div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="sec-title">
         <span>Round-Trip Trades (Click Any Trade to Expand Raw Fills &amp; Trade Notes)</span>
@@ -6262,6 +9987,95 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="metrics-grid" id="statsMetricsGrid"></div>
+
+    <!-- Optional Filtered Range AI Coaching Review Drawer (strictly hidden when ai_review.enabled is false) -->
+    <div class="card ai-drawer-card" id="statsAiReviewCard" style="display:none;">
+      <div class="ai-drawer-hdr">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-weight:700;font-size:13.5px;color:var(--text-primary);">AI Range Coaching Review</span>
+          <span class="settings-badge" id="statsAiScopeBadge">All Dates</span>
+          <span class="settings-badge ok" id="statsAiPrivacyBadge">PII Stripped</span>
+          <span class="num" id="statsAiSavedCountText" style="font-size:11.5px;color:var(--text-muted);">0 saved</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+          <button class="btn btn-subtle" id="statsOpenAiSettingsBtn" type="button" style="padding:4px 9px;font-size:11.5px;">AI Settings</button>
+          <button class="btn" id="statsAiToggleBtn" type="button" aria-expanded="false" aria-controls="statsAiDrawerBody" style="padding:4px 11px;font-size:12px;">Open AI Review</button>
+        </div>
+      </div>
+
+      <div class="ai-drawer-body" id="statsAiDrawerBody">
+        <div id="statsAiSavedWrap" style="display:none;margin-bottom:12px;">
+          <div class="ctrl-label" style="margin-bottom:6px;color:var(--accent-sky);">Saved Reviews for Active Range</div>
+          <div id="statsAiSavedList"></div>
+        </div>
+
+        <details id="statsAiOtherSavedWrap" style="display:none;background:#0b131f;border:1px solid var(--border-subtle);border-radius:8px;padding:8px 12px;margin-bottom:12px;">
+          <summary id="statsAiOtherSavedSummary" style="cursor:pointer;font-size:12px;font-weight:700;color:var(--text-secondary);user-select:none;">Other Saved Range Reviews</summary>
+          <div id="statsAiOtherSavedList" style="margin-top:10px;"></div>
+        </details>
+
+        <!-- 1-Click Direct Generation Bar (Local Ollama/LM Studio or BYOK Cloud; coexists with Thread Handoff below) -->
+        <div class="ai-gen-bar" id="statsAiGenBar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1;">
+            <span class="settings-badge" id="statsAiEngineBadge">Thread Handoff</span>
+            <span id="statsAiEngineHint" style="font-size:11.5px;color:var(--text-secondary);"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <button class="btn" id="statsAiGenerateBtn" type="button" style="padding:5px 12px;font-size:12px;">Generate AI Review</button>
+          </div>
+        </div>
+
+        <div class="ai-confirm-bar" id="statsAiConfirmBar">
+          <div id="statsAiConfirmText" style="font-size:12px;color:var(--amber-fg);flex:1;min-width:220px;line-height:1.45;"></div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <button class="btn btn-subtle" id="statsAiCancelSendBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Cancel</button>
+            <button class="btn" id="statsAiConfirmSendBtn" type="button" style="padding:5px 12px;font-size:12px;">Confirm &amp; Send</button>
+          </div>
+        </div>
+
+        <div class="ai-handoff-grid">
+          <div class="ai-subcard">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">1. Preview &amp; Copy Range Prompt</span>
+              <span class="num" id="statsAiRedactionStatus" style="font-size:11px;color:var(--accent-sky);">Click Preview to build</span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;" title="Omit your manual session/trade notes and Trading Rules text from this prompt">
+                <input type="checkbox" id="statsAiExcludeNotesChk" style="margin:0;cursor:pointer;">
+                <span>Exclude free-text notes &amp; rules</span>
+              </label>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button class="btn btn-subtle" id="statsAiPreviewBtn" type="button" style="padding:4px 9px;font-size:11.5px;">Preview Prompt</button>
+                <button class="btn" id="statsAiCopyBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Copy Prompt</button>
+              </div>
+            </div>
+            <pre class="json-preview-pre num" id="statsAiPromptPre" style="max-height:230px;margin:0;">Click "Preview Prompt" (or "Copy Prompt") to generate the sanitized Behavioral Coaching Digest for the active filter range.</pre>
+          </div>
+
+          <div class="ai-subcard">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">2. Paste &amp; Save Range Review</span>
+              <span class="num" id="statsAiTargetScopeText" style="font-size:11px;color:var(--text-muted);"></span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="ctrl-label" style="font-size:11px;">Thread Source</span>
+                <select id="statsAiProviderSel" style="padding:3px 7px;font-size:11.5px;">
+                  <option value="claude">Claude</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="chatgpt">ChatGPT</option>
+                  <option value="local">Local LLM</option>
+                  <option value="manual">Manual / Other</option>
+                </select>
+              </div>
+              <button class="btn" id="statsAiSaveReviewBtn" type="button" style="padding:4px 11px;font-size:11.5px;">Save Review</button>
+            </div>
+            <textarea id="statsAiPasteInput" class="note-field" rows="8" style="margin-bottom:0;resize:vertical;font-size:12.5px;" placeholder="Paste the Markdown coaching response for this filtered date range and click Save Review..."></textarea>
+          </div>
+        </div>
+        <div id="statsAiDrawerMsg" role="status" aria-live="polite" style="display:none;font-size:12px;border-radius:7px;padding:7px 10px;margin-top:9px;"></div>
+      </div>
+    </div>
 
     <div class="card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
@@ -6392,6 +10206,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button type="button" class="subtab active" role="tab" aria-selected="true" data-stab="general" id="stabGeneralBtn">General &amp; Local CSV</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="schwab" id="stabSchwabBtn">Schwab Sync (Optional)</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="webull" id="stabWebullBtn">Webull Sync (Optional)</button>
+      <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="ai_review" id="stabAiReviewBtn">AI Review (Optional)</button>
     </div>
 
     <!-- SETTINGS PANE 1: SCHWAB STANDALONE OAUTH 2.0 -->
@@ -6604,6 +10419,175 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="btn btn-subtle" id="hideSupportForeverGenBtn" type="button" style="padding:3px 9px;font-size:11px;color:var(--text-muted);">
             Keep my $5 for commissions &mdash; hide forever
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- SETTINGS PANE 4: HYBRID AI COACHING REVIEW (STRICTLY OPT-IN, OFF BY DEFAULT) -->
+    <div class="settings-pane" id="spaneAiReview" data-spane="ai_review">
+      <div class="settings-status-card" id="aiSettingsStatusCard">
+        <div style="display:flex;align-items:center;gap:9px;flex:1;min-width:220px;">
+          <span class="settings-badge" id="aiSettingsStatusBadge">Off by Default</span>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:700;color:var(--text-primary);">
+            <input type="checkbox" id="aiReviewEnabledChk" style="margin:0;cursor:pointer;">
+            <span>Enable AI Coaching Review Drawers</span>
+          </label>
+        </div>
+      </div>
+      <div style="font-size:11.5px;color:var(--text-muted);line-height:1.48;margin:-6px 0 11px;">
+        When OFF, all AI buttons and drawers stay completely hidden across Session Review and Detailed Stats, and zero prompts or calls run.
+      </div>
+
+      <!-- Privacy & Dollar-Masking Controls -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 13px;margin-bottom:10px;">
+        <div style="font-size:12.5px;font-weight:700;color:var(--text-primary);margin-bottom:4px;">Privacy &amp; Redaction Controls</div>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45;margin-bottom:8px;">
+          Account numbers, masked suffixes (<code>...123</code>, <code>#A1B2</code>), OS file paths, local usernames/hostnames, and broker secrets are <strong>always</strong> stripped automatically before preview.
+        </div>
+        <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;color:var(--text-primary);">
+          <input type="checkbox" id="aiMaskDollarsChk" style="margin-top:2px;cursor:pointer;">
+          <div>
+            <div style="font-weight:600;">Mask Raw Dollar Amounts (Use Relative <code>R</code> &amp; <code>%</code> Ratios)</div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+              Replaces structured dollar P&amp;L, fees, share counts, and entry/exit prices with empirical <code>R</code>-multiples, <code>%</code> price moves, and relative sizing, and scrubs <code>$</code>/<code>USD</code> figures in notes. (You can also exclude free-text notes per prompt in the Preview drawer.)
+            </div>
+          </div>
+        </label>
+      </div>
+
+      <!-- My Trading Rules Playbook -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 13px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+          <label for="aiTradingRulesInput" style="font-size:12.5px;font-weight:700;color:var(--text-primary);">My Trading Rules (Playbook)</label>
+          <span class="num" id="aiRulesCharCount" style="font-size:11px;color:var(--text-muted);">0 / 8,000</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:7px;">
+          Included at the top of generated prompts so the AI grades your execution against your own setups, max loss rules, time cutoffs, and sizing limits.
+        </div>
+        <textarea id="aiTradingRulesInput" class="note-field" rows="5" maxlength="8000" style="margin-bottom:8px;resize:vertical;font-size:12.5px;" placeholder="Example:&#10;1. Only trade A+ Opening Drive or VWAP reclaim setups before 11:00 ET.&#10;2. Hard 15-minute cooldown after any -1R loss; never size up on the trade after a loss.&#10;3. Cut losers fast; never hold a red trade longer than my average winner."></textarea>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span id="aiRulesDirtyHint" style="font-size:11.5px;color:var(--text-muted);"></span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button class="btn btn-subtle" id="discardAiRulesBtn" type="button" style="display:none;padding:5px 10px;font-size:11.5px;">Discard</button>
+            <button class="btn" id="saveAiRulesBtn" type="button" style="padding:5px 12px;font-size:12px;">Save Playbook Rules</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pass 2 Execution Engine & Provider Configuration (Zero External URLs in Static HTML) -->
+      <div id="aiPass2ProviderSlot" style="background:rgba(56,189,248,0.05);border:1px solid rgba(125,211,252,0.24);border-radius:8px;padding:11px 13px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <span style="font-size:12.5px;font-weight:700;color:var(--text-primary);">Execution Engine (1-Click Local / BYOK Cloud)</span>
+          <span class="settings-badge ok" id="aiActiveProviderBadge">Thread Handoff (Zero Network)</span>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:9px;">
+          <div>
+            <label for="aiProviderModeSel" class="ctrl-label" style="display:block;margin-bottom:4px;">Active AI Execution Mode</label>
+            <select id="aiProviderModeSel" class="note-field" style="margin-bottom:0;padding:6px 9px;font-size:12.5px;">
+              <option value="handoff">Thread Handoff Only (Copy / Paste — Zero Network)</option>
+              <option value="ollama">Local — Ollama (Loopback Only)</option>
+              <option value="lmstudio">Local — LM Studio / OpenAI-Compatible (Loopback Only)</option>
+              <option value="gemini">Cloud BYOK — Google Gemini</option>
+              <option value="anthropic">Cloud BYOK — Anthropic Claude</option>
+              <option value="openai">Cloud BYOK — OpenAI</option>
+            </select>
+          </div>
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12px;color:var(--text-primary);">
+            <input type="checkbox" id="aiPreviewBeforeSendChk" checked style="margin-top:2px;cursor:pointer;">
+            <div>
+              <div style="font-weight:600;">Preview sanitized prompt &amp; confirm before sending</div>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:1px;">
+                Locks the exact prompt hash, provider, and model before dispatching. Uncheck for instant 1-click generation.
+              </div>
+            </div>
+          </label>
+        </div>
+
+        <!-- Mode A: Thread Handoff Only -->
+        <div id="aiCfgHandoffPanel" style="font-size:11.5px;color:var(--text-muted);line-height:1.45;background:#0d1520;border:1px solid var(--border-subtle);border-radius:7px;padding:9px 11px;">
+          <strong>Zero Network Mode:</strong> Use 1-click Preview &amp; Copy Prompt + Paste &amp; Save Review inside your Session Review and Detailed Stats drawers with any external chat thread. Switch the dropdown above anytime to enable 1-click local or BYOK cloud generation.
+        </div>
+
+        <!-- Mode B: Local Ollama / LM Studio (Strictly Loopback) -->
+        <div id="aiCfgLocalPanel" style="display:none;background:#0d1520;border:1px solid var(--border-subtle);border-radius:7px;padding:10px 11px;">
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:9px;margin-bottom:8px;">
+            <div>
+              <label for="aiLocalBaseUrlInput" id="aiLocalBaseUrlLabel" class="ctrl-label" style="display:block;margin-bottom:4px;">Loopback Base URL</label>
+              <input type="text" id="aiLocalBaseUrlInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="off" spellcheck="false" placeholder="Loopback URL with port (127.0.0.1:11434)">
+            </div>
+            <div>
+              <label for="aiLocalModelInput" class="ctrl-label" style="display:block;margin-bottom:4px;">Local Model Name</label>
+              <input type="text" id="aiLocalModelInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="off" spellcheck="false" placeholder="e.g. llama3.1:8b or qwen2.5:14b">
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-subtle" id="aiFetchLocalModelsBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Fetch Local Models</button>
+              <span id="aiLocalModelsStatus" style="font-size:11px;color:var(--text-muted);"></span>
+            </div>
+            <button class="btn" id="aiSaveLocalProviderBtn" type="button" style="padding:5px 12px;font-size:12px;">Save Local Engine</button>
+          </div>
+
+          <div id="aiLocalModelsWrap" style="display:none;margin-bottom:7px;">
+            <label for="aiLocalModelsSel" class="ctrl-label" style="display:block;margin-bottom:3px;">Detected Local Models (Click to Select)</label>
+            <select id="aiLocalModelsSel" class="note-field num" style="margin-bottom:0;padding:5px 8px;font-size:12px;"></select>
+          </div>
+
+          <div style="font-size:11px;color:var(--text-muted);line-height:1.42;">
+            Strictly loopback-only (<code>127.0.0.1</code> / <code>localhost</code> with explicit port, zero redirects, zero external traffic). Models are fetched only when you click <strong>Fetch Local Models</strong>.
+          </div>
+        </div>
+
+        <!-- Mode C: BYOK Cloud APIs (Gemini, Anthropic, OpenAI) -->
+        <div id="aiCfgCloudPanel" style="display:none;background:#0d1520;border:1px solid var(--border-subtle);border-radius:7px;padding:10px 11px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+              <span class="settings-badge" id="aiCloudKeyStatusBadge">No Key Saved</span>
+              <span class="num" style="font-size:11px;color:var(--text-muted);">Allowlisted HTTPS host: <code id="aiCloudAllowlistHostText"></code></span>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:9px;margin-bottom:8px;">
+            <div>
+              <label for="aiCloudModelInput" class="ctrl-label" style="display:block;margin-bottom:4px;">Model ID (Pick Preset or Type Any)</label>
+              <input type="text" id="aiCloudModelInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="off" spellcheck="false" placeholder="Select preset or type model ID">
+              <div id="aiCloudPresetChips" class="ai-model-chip-row" aria-label="Quick-pick model presets"></div>
+            </div>
+            <div>
+              <label for="aiCloudApiKeyInput" class="ctrl-label" style="display:block;margin-bottom:4px;">API Key (Stored Locally)</label>
+              <input type="password" id="aiCloudApiKeyInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="new-password" placeholder="Enter API key">
+            </div>
+          </div>
+
+          <datalist id="aiModelsGeminiList"></datalist>
+          <datalist id="aiModelsAnthropicList"></datalist>
+          <datalist id="aiModelsOpenaiList"></datalist>
+          <datalist id="aiModelsFetchedList"></datalist>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-subtle" id="aiFetchCloudModelsBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Fetch Available Models</button>
+              <span id="aiCloudModelsStatus" style="font-size:11px;color:var(--text-muted);"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto;">
+              <button class="btn btn-danger-subtle" id="aiClearCloudKeyBtn" type="button" style="display:none;padding:4px 10px;font-size:11.5px;">Clear Saved Key</button>
+              <button class="btn" id="aiSaveCloudProviderBtn" type="button" style="padding:5px 12px;font-size:12px;">Save Cloud Engine</button>
+            </div>
+          </div>
+
+          <div id="aiCloudModelsWrap" style="display:none;margin-bottom:8px;">
+            <label for="aiCloudModelsSel" class="ctrl-label" style="display:block;margin-bottom:3px;">Available Models for Your Key (Click to Select)</label>
+            <select id="aiCloudModelsSel" class="note-field num" style="margin-bottom:0;padding:5px 8px;font-size:12px;"></select>
+          </div>
+
+          <div id="aiCloudPrivacyNote" style="font-size:11px;color:var(--text-muted);line-height:1.45;">
+            Direct HTTPS to the official allowlisted host only (zero redirects, zero custom cloud URLs, zero automatic retries). Models are fetched only when you click <strong>Fetch Available Models</strong>. Your key is saved in plain text inside <code>~/pnl_journal_config.json</code> in your OS user profile and is never returned in API responses or logs.
+          </div>
+          <div id="aiGeminiFreeTierNote" style="display:none;font-size:11px;color:var(--amber-fg);background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.28);border-radius:6px;padding:6px 8px;margin-top:7px;line-height:1.42;">
+            <strong>Gemini Free Tier Privacy Note:</strong> Under Google&#39;s unpaid Gemini API Free Tier, prompts may be used to improve Google products and reviewed by humans. Use a Paid Tier key, turn on Dollar Masking above, or use Local Ollama/LM Studio if privacy is critical.
+          </div>
         </div>
       </div>
     </div>
@@ -6825,11 +10809,72 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     noteSavePromise: null,
     navActionSeq: 0,
     serverStopped: false,
+    quitBusy: false,
+    shuttingDown: false,
+    stoppedByUser: false,
+    quitArmMode: "",
+    quitArmedAtMs: 0,
+    quitArmTimer: null,
     updatingToVersion: "",
     latestUpdateInfo: null,
     activePreviewHash: "",
     activePreviewJson: "",
     hideSupportPrompt: false,
+    aiReview: {
+      enabled: false,
+      mask_dollars: false,
+      preview_before_send: true,
+      has_trading_rules: false,
+      trading_rules: "",
+      active_provider: "handoff",
+      active_provider_label: "Thread Handoff (Zero Network)",
+      active_provider_ready: false,
+      active_model: "",
+      active_provider_missing_reason: "",
+      providers: {
+        ollama: { model: "", base_url: "" },
+        lmstudio: { model: "", base_url: "" },
+        gemini: { model: "", has_api_key: false, api_key_masked: "" },
+        anthropic: { model: "", has_api_key: false, api_key_masked: "" },
+        openai: { model: "", has_api_key: false, api_key_masked: "" }
+      },
+      config_error: ""
+    },
+    aiRulesDirty: false,
+    aiCloudModelsFetchSeq: 0,
+    aiGenerating: false,
+    aiGenScope: "",
+    aiGenStartMs: 0,
+    aiGenTimer: null,
+    aiDay: {
+      open: false,
+      userToggled: false,
+      loadSeq: 0,
+      previewSnap: null,
+      promptText: "",
+      latchedSaveScope: null,
+      confirmPending: false,
+      confirmTarget: null,
+      pendingDraftMeta: null,
+      reviews: [],
+      editingId: null,
+      confirmDeleteId: null
+    },
+    aiStats: {
+      open: false,
+      userToggled: false,
+      loadSeq: 0,
+      previewSnap: null,
+      promptText: "",
+      latchedSaveScope: null,
+      confirmPending: false,
+      confirmTarget: null,
+      pendingDraftMeta: null,
+      reviews: [],
+      otherReviews: [],
+      editingId: null,
+      confirmDeleteId: null
+    },
     offlineSinceMs: 0,
     offlinePollTimer: null,
     offlineProbePromise: null,
@@ -7050,7 +11095,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
       if (!resp.ok) return null;
       const data = await resp.json();
-      if (data && data.ok && (data.app === APP_SIGNATURE || data.app === "enforcer-journal")) {
+      if (data && data.ok && data.closing !== true && (data.app === APP_SIGNATURE || data.app === "enforcer-journal")) {
         return data;
       }
       return null;
@@ -7082,6 +11127,106 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }, waitMs);
   }
 
+  function applyOfflineOverlayCopy(kind, hadDraft) {
+    const cardEl = document.getElementById("offlineCard");
+    const badge = document.getElementById("offlineBadge");
+    const titleEl = document.getElementById("offlineTitle");
+    const body1 = document.getElementById("offlineBodyPrimary");
+    const draftNotice = document.getElementById("offlineDraftNotice");
+    const mismatchWrap = document.getElementById("offlineMismatchActions");
+    const mismatchBtn = document.getElementById("openMismatchedDbBtn");
+
+    if (kind === "mismatch") {
+      if (cardEl) cardEl.classList.add("warn");
+      if (badge) {
+        badge.classList.add("warn");
+        badge.textContent = "Different Database Active";
+      }
+      if (titleEl) titleEl.textContent = "Different Journal Database Detected";
+      if (body1) {
+        body1.textContent = "A different PnL Journal database is now running on this port. Click 'Open Active Session' below if you want to switch this tab to it.";
+      }
+      if (draftNotice) draftNotice.style.display = "none";
+      if (mismatchWrap) mismatchWrap.style.display = "flex";
+      if (mismatchBtn) {
+        try { mismatchBtn.focus(); } catch (_) {}
+      }
+      return;
+    }
+
+    const isStopped = kind === "stopped";
+    document.title = isStopped ? "(Stopped) PnL Journal" : "(Offline) PnL Journal";
+    if (cardEl) cardEl.classList.toggle("warn", !isStopped);
+    if (badge) {
+      badge.classList.toggle("warn", !isStopped);
+      badge.textContent = isStopped ? "Server Stopped" : "Server Offline";
+    }
+    if (titleEl) titleEl.textContent = isStopped ? "PnL Journal Server Stopped" : "Local Journal Server Is Offline";
+    if (body1) {
+      body1.innerHTML = isStopped
+        ? "Background server stopped cleanly. You can close this tab, or double-click <code>Launch_Journal.bat</code> anytime to restart &mdash; this tab will wake up automatically."
+        : "Local server is offline &mdash; double-click <code>Launch_Journal.bat</code> to start it, and this tab will wake up automatically once running.";
+    }
+    if (draftNotice) {
+      draftNotice.style.display = hadDraft ? "block" : "none";
+    }
+    if (mismatchWrap) {
+      mismatchWrap.style.display = "none";
+    }
+  }
+
+  function syncQuitServerBtnState() {
+    const btn = document.getElementById("quitServerBtn");
+    if (!btn) return;
+    if (state.updatingToVersion && state.quitArmMode) {
+      disarmQuitServerBtn();
+    }
+    btn.disabled = Boolean(state.updatingToVersion || state.quitBusy || state.shuttingDown || state.serverStopped);
+  }
+
+  function disarmQuitServerBtn() {
+    if (state.quitArmTimer) {
+      clearTimeout(state.quitArmTimer);
+      state.quitArmTimer = null;
+    }
+    state.quitArmMode = "";
+    state.quitArmedAtMs = 0;
+    const btn = document.getElementById("quitServerBtn");
+    if (!btn) return;
+    btn.classList.remove("armed", "force-armed");
+    if (!state.shuttingDown && !state.quitBusy) {
+      btn.textContent = "Quit Server";
+      btn.title = "Stop the local PnL Journal background server";
+      btn.setAttribute("aria-label", "Quit Server");
+    }
+    btn.disabled = Boolean(state.updatingToVersion || state.quitBusy || state.shuttingDown || state.serverStopped);
+  }
+
+  function armQuitServerBtn(mode) {
+    if (state.quitArmTimer) {
+      clearTimeout(state.quitArmTimer);
+      state.quitArmTimer = null;
+    }
+    const isForce = mode === "force";
+    state.quitArmMode = isForce ? "force" : "confirm";
+    state.quitArmedAtMs = Date.now();
+    const btn = document.getElementById("quitServerBtn");
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove("armed", "force-armed");
+      btn.classList.add(isForce ? "force-armed" : "armed");
+      btn.textContent = isForce ? "Quit Anyway?" : "Confirm Quit?";
+      btn.title = isForce
+        ? "Click again to stop the server without saving unsaved changes"
+        : "Click again to stop the local PnL Journal server";
+      btn.setAttribute("aria-label", btn.title);
+    }
+    state.quitArmTimer = setTimeout(function() {
+      state.quitArmTimer = null;
+      if (!state.shuttingDown) disarmQuitServerBtn();
+    }, isForce ? 8000 : 5000);
+  }
+
   async function checkOfflineReconnect() {
     if (!state.serverStopped) return;
     if (state.offlinePollTimer) {
@@ -7100,22 +11245,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (ping.db_id && SERVER_DB_ID && ping.db_id !== SERVER_DB_ID) {
         if (!state.offlineDbMismatch) {
           state.offlineDbMismatch = true;
-          const badge = document.getElementById("offlineBadge");
-          const titleEl = document.getElementById("offlineTitle");
-          const body1 = document.getElementById("offlineBodyPrimary");
-          const draftNotice = document.getElementById("offlineDraftNotice");
-          const mismatchWrap = document.getElementById("offlineMismatchActions");
-          const mismatchBtn = document.getElementById("openMismatchedDbBtn");
-          if (badge) badge.textContent = "Different Database Active";
-          if (titleEl) titleEl.textContent = "Different Journal Database Detected";
-          if (body1) {
-            body1.textContent = "A different PnL Journal database is now running on this port. Click 'Open Active Session' below if you want to switch this tab to it.";
-          }
-          if (draftNotice) draftNotice.style.display = "none";
-          if (mismatchWrap) mismatchWrap.style.display = "flex";
-          if (mismatchBtn) {
-            try { mismatchBtn.focus(); } catch (_) {}
-          }
+          applyOfflineOverlayCopy("mismatch", false);
         }
         scheduleNextOfflinePoll();
         return;
@@ -7127,22 +11257,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return;
     }
     if (state.offlineDbMismatch) {
-      // Mismatched server stopped — restore calm normal offline overlay & resume fast reconnect polling
+      // Mismatched server stopped — restore calm normal overlay & resume fast reconnect polling
       state.offlineDbMismatch = false;
-      const badge = document.getElementById("offlineBadge");
-      const titleEl = document.getElementById("offlineTitle");
-      const body1 = document.getElementById("offlineBodyPrimary");
-      const draftNotice = document.getElementById("offlineDraftNotice");
-      const mismatchWrap = document.getElementById("offlineMismatchActions");
-      if (badge) badge.textContent = "Server Offline";
-      if (titleEl) titleEl.textContent = "Local Journal Server Is Offline";
-      if (body1) {
-        body1.innerHTML = "Local server is offline &mdash; double-click <code>Launch_Journal.bat</code> to start it, and this tab will wake up automatically once running.";
-      }
-      if (draftNotice) {
-        draftNotice.style.display = (state.loadedNoteDate && state.dayNoteDirty) ? "block" : "none";
-      }
-      if (mismatchWrap) mismatchWrap.style.display = "none";
+      applyOfflineOverlayCopy(
+        state.stoppedByUser ? "stopped" : "offline",
+        Boolean(state.loadedNoteDate && state.dayNoteDirty)
+      );
       if (offlineOverlay) {
         try { offlineOverlay.focus(); } catch (_) {}
       }
@@ -7152,11 +11272,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function enterOfflineState() {
     if (state.serverStopped || state.updatingToVersion) return;
+    const isIntentionalStop = Boolean(state.stoppedByUser || state.shuttingDown);
+    if (isIntentionalStop) {
+      state.stoppedByUser = true;
+    }
+    state.shuttingDown = false;
+    state.quitBusy = false;
     const hadDraft = stashDirtyDayNoteDraft();
     state.serverStopped = true;
     state.offlineSinceMs = Date.now();
     state.offlineDbMismatch = false;
-    document.title = "(Offline) PnL Journal";
+    disarmQuitServerBtn();
 
     clearTimeout(symTimer);
     clearTimeout(folderInTimer);
@@ -7166,28 +11292,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     if (importModal) importModal.classList.remove("open");
     if (settingsModal) settingsModal.classList.remove("open");
+    if (updateModal) updateModal.classList.remove("open");
+    if (bugReportModal) bugReportModal.classList.remove("open");
     hideStatus();
 
     const dot = document.getElementById("brandStatusDot");
     if (dot) dot.classList.add("offline");
 
-    const badge = document.getElementById("offlineBadge");
-    const titleEl = document.getElementById("offlineTitle");
-    const body1 = document.getElementById("offlineBodyPrimary");
-    const draftNotice = document.getElementById("offlineDraftNotice");
-    const mismatchWrap = document.getElementById("offlineMismatchActions");
-
-    if (badge) badge.textContent = "Server Offline";
-    if (titleEl) titleEl.textContent = "Local Journal Server Is Offline";
-    if (body1) {
-      body1.innerHTML = "Local server is offline &mdash; double-click <code>Launch_Journal.bat</code> to start it, and this tab will wake up automatically once running.";
-    }
-    if (draftNotice) {
-      draftNotice.style.display = hadDraft ? "block" : "none";
-    }
-    if (mismatchWrap) {
-      mismatchWrap.style.display = "none";
-    }
+    applyOfflineOverlayCopy(isIntentionalStop ? "stopped" : "offline", hadDraft);
 
     if (offlineOverlay) {
       offlineOverlay.classList.add("open");
@@ -7252,6 +11364,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const err = new Error((data && (data.error || data.message)) || ("HTTP " + resp.status));
       err.status = resp.status;
       err.code = (data && data.code) || null;
+      err.data = data;
       throw err;
     }
     return data;
@@ -7626,6 +11739,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
       });
 
+      trBody.querySelectorAll(".tr-note-in, .tr-tags-in").forEach(function(inpEl) {
+        inpEl.addEventListener("input", function() {
+          invalidateAiPromptPreviews("session");
+        });
+      });
+
       trBody.querySelectorAll(".save-tr-note-btn").forEach(function(btn) {
         btn.addEventListener("click", async function(ev) {
           ev.stopPropagation();
@@ -7638,6 +11757,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               notes: noteIn ? noteIn.value : "",
               tags: tagsIn ? tagsIn.value : ""
             });
+            invalidateAiPromptPreviews("both");
             if (msgEl) msgEl.textContent = "Saved";
           } catch (e) {
             if (!e || !e.isOffline) {
@@ -7646,6 +11766,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
         });
       });
+    }
+    if (state.aiReview.enabled) {
+      await loadAiReviewsForScope("session");
     }
     return true;
   }
@@ -7773,6 +11896,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }).join("");
 
     renderActiveBreakdown();
+    if (state.aiReview.enabled) {
+      await loadAiReviewsForScope("range");
+    }
     return true;
   }
 
@@ -7886,6 +12012,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       emptyCard.style.display = state.hasTrades ? "none" : "block";
     }
     applyBrokerSyncToolbarVisibility(boot);
+    if (boot.ai_review) {
+      applyAiReviewConfigToState(boot.ai_review);
+    }
+    syncAiReviewVisibility();
 
     const wbCfg = boot.webull_config || {};
     state.webullAccounts = wbCfg.accounts || [];
@@ -8305,6 +12435,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!state.loadedNoteDate) return;
       state.noteEditSeq += 1;
       state.dayNoteDirty = true;
+      invalidateAiPromptPreviews("both");
       const statusEl = document.getElementById("dayNoteSaveStatus");
       if (statusEl) statusEl.textContent = "Unsaved...";
     });
@@ -8375,6 +12506,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   /* ---------------- UNIFIED CSV IMPORT MODAL (FILES + FOLDER) ---------------- */
   function openImportModal(returnFocusEl) {
+    disarmQuitServerBtn();
     state.importReturnFocusEl = returnFocusEl || document.getElementById("openImportModalBtn");
     importModal.classList.add("open");
     const focusEl = document.getElementById(state.importMode === "folder" ? "csvFolderInput" : "impModeFilesBtn");
@@ -9100,8 +13232,36 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     bindSafeExternalAnchor(document.getElementById("openGithubIssuesLink"), snap.issues_url, "github.com");
     applySupportVisibility(state.hideSupportPrompt);
 
+    // AI Review Pane
+    const aiSnap = snap.ai_review || {};
+    applyAiReviewConfigToState(aiSnap);
+    if (typeof aiSnap.trading_rules === "string" && !state.aiRulesDirty) {
+      state.aiReview.trading_rules = aiSnap.trading_rules;
+      const rulesEl = document.getElementById("aiTradingRulesInput");
+      if (rulesEl) rulesEl.value = aiSnap.trading_rules;
+      syncAiRulesDirtyUi();
+      updateAiRulesCharCounter();
+    }
+    const aiEnChk = document.getElementById("aiReviewEnabledChk");
+    if (aiEnChk) aiEnChk.checked = state.aiReview.enabled;
+    const aiMaskChk = document.getElementById("aiMaskDollarsChk");
+    if (aiMaskChk) aiMaskChk.checked = state.aiReview.mask_dollars;
+    const aiPrevChk = document.getElementById("aiPreviewBeforeSendChk");
+    if (aiPrevChk) aiPrevChk.checked = state.aiReview.preview_before_send;
+    const aiBadge = document.getElementById("aiSettingsStatusBadge");
+    if (aiBadge) {
+      aiBadge.className = state.aiReview.enabled ? "settings-badge ok" : "settings-badge";
+      aiBadge.textContent = state.aiReview.enabled ? "Enabled" : "Off by Default";
+    }
+    const provSel = document.getElementById("aiProviderModeSel");
+    if (provSel) provSel.value = state.aiReview.active_provider || "handoff";
+    renderAiProviderSettingsPanel(state.aiReview.active_provider || "handoff");
+    syncAiReviewVisibility();
+
     if (snap.journal_config_error) {
       setSettingsModalMsg("Config warning: " + snap.journal_config_error, "err");
+    } else if (aiSnap.config_error) {
+      setSettingsModalMsg("AI config warning: " + aiSnap.config_error, "err");
     } else if (bugMeta.relay_error) {
       setSettingsModalMsg("Bug report relay URL warning: " + bugMeta.relay_error, "warn");
     }
@@ -9122,6 +13282,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   async function openSettingsModal(preferredTab) {
+    disarmQuitServerBtn();
     setSettingsModalMsg("", "");
     collapseSettingsManualFolderRow(false);
     document.getElementById("scAppKeyInput").value = "";
@@ -9129,6 +13290,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("scRedirectInput").value = "";
     document.getElementById("wbAppKeyInput").value = "";
     document.getElementById("wbAppSecretInput").value = "";
+    const aiKeyIn = document.getElementById("aiCloudApiKeyInput");
+    if (aiKeyIn) aiKeyIn.value = "";
     const targetTab = preferredTab || state.brokerAlertTab || "general";
     switchSettingsTab(targetTab);
     renderRememberedFolderInSettings();
@@ -9148,12 +13311,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
-  function closeSettingsModal(restoreFocus) {
+  async function closeSettingsModal(restoreFocus) {
+    if (state.aiRulesDirty && !state.serverStopped && !state.aiReview.config_error) {
+      const savedOk = await saveAiTradingRulesFromModal(true);
+      if (!savedOk) {
+        switchSettingsTab("ai_review");
+        return;
+      }
+    }
     settingsModal.classList.remove("open");
     collapseSettingsManualFolderRow(false);
     document.getElementById("scAppSecretInput").value = "";
     document.getElementById("scRedirectInput").value = "";
     document.getElementById("wbAppSecretInput").value = "";
+    const aiKeyClose = document.getElementById("aiCloudApiKeyInput");
+    if (aiKeyClose) aiKeyClose.value = "";
+    resetAiCloudFetchedModelsUi();
     syncAppInertState();
     if (restoreFocus && !state.serverStopped) {
       const btn = document.getElementById("openSettingsModalBtn");
@@ -9652,6 +13825,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       applySupportVisibility(state.hideSupportPrompt);
     }
 
+    disarmQuitServerBtn();
     updateModal.classList.add("open");
     syncAppInertState();
   }
@@ -9814,6 +13988,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (prog.restarting) sawRestarting = true;
             if (prog.stage === "error" && !prog.running) {
               state.updatingToVersion = "";
+              syncQuitServerBtnState();
               document.getElementById("acceptUpdateBtn").disabled = false;
               document.getElementById("skipUpdateVersionBtn").disabled = false;
               document.getElementById("closeUpdateModalBtn").disabled = false;
@@ -9826,6 +14001,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
     state.updatingToVersion = "";
+    syncQuitServerBtnState();
     document.getElementById("acceptUpdateBtn").disabled = false;
     document.getElementById("skipUpdateVersionBtn").disabled = false;
     document.getElementById("closeUpdateModalBtn").disabled = false;
@@ -9847,6 +14023,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     stashDirtyDayNoteDraft();
     state.updatingToVersion = targetVer;
+    syncQuitServerBtnState();
     acceptBtn.disabled = true;
     skipBtn.disabled = true;
     closeBtn.disabled = true;
@@ -9857,6 +14034,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       await pollUntilUpdatedServerReady(targetVer);
     } catch (e) {
       state.updatingToVersion = "";
+      syncQuitServerBtnState();
       acceptBtn.disabled = false;
       skipBtn.disabled = false;
       closeBtn.disabled = false;
@@ -9913,6 +14091,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   async function openBugReportModal(viewLastSentOnly) {
+    disarmQuitServerBtn();
     setBugModalMsg("", "");
     const titleEl = document.getElementById("bugModalTitle");
     const noteWrap = document.getElementById("bugNoteWrap");
@@ -10049,6 +14228,2130 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   });
 
+  /* ---------------- HYBRID AI COACHING REVIEW (THREAD HANDOFF + DOM MARKDOWN) ---------------- */
+  function syncAiRulesDirtyUi() {
+    const inp = document.getElementById("aiTradingRulesInput");
+    const hint = document.getElementById("aiRulesDirtyHint");
+    const discBtn = document.getElementById("discardAiRulesBtn");
+    const curVal = inp ? inp.value : "";
+    const baseVal = state.aiReview.trading_rules || "";
+    state.aiRulesDirty = (curVal !== baseVal);
+    if (discBtn) {
+      discBtn.style.display = state.aiRulesDirty ? "inline-flex" : "none";
+    }
+    if (hint && !state.aiRulesDirty && hint.textContent === "Unsaved changes...") {
+      hint.textContent = "";
+    }
+  }
+
+  const AI_CLOUD_HOSTS_DISPLAY = {
+    gemini: "generativelanguage.googleapis.com",
+    anthropic: "api.anthropic.com",
+    openai: "api.openai.com"
+  };
+  const AI_CLOUD_DATALISTS = {
+    gemini: "aiModelsGeminiList",
+    anthropic: "aiModelsAnthropicList",
+    openai: "aiModelsOpenaiList"
+  };
+  const AI_CLOUD_MODEL_PRESETS = {
+    gemini: ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"],
+    anthropic: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
+    openai: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"]
+  };
+
+  function initAiCloudStaticDatalists() {
+    Object.keys(AI_CLOUD_DATALISTS).forEach(function(prov) {
+      const dl = document.getElementById(AI_CLOUD_DATALISTS[prov]);
+      if (!dl) return;
+      dl.textContent = "";
+      (AI_CLOUD_MODEL_PRESETS[prov] || []).forEach(function(mId) {
+        const opt = document.createElement("option");
+        opt.value = mId;
+        dl.appendChild(opt);
+      });
+    });
+  }
+
+  function resetAiCloudFetchedModelsUi() {
+    state.aiCloudModelsFetchSeq += 1;
+    const fetchBtn = document.getElementById("aiFetchCloudModelsBtn");
+    const modWrap = document.getElementById("aiCloudModelsWrap");
+    const modSel = document.getElementById("aiCloudModelsSel");
+    const modSt = document.getElementById("aiCloudModelsStatus");
+    const fetchedDl = document.getElementById("aiModelsFetchedList");
+    const modIn = document.getElementById("aiCloudModelInput");
+    const provSel = document.getElementById("aiProviderModeSel");
+    if (fetchBtn) fetchBtn.disabled = false;
+    if (modWrap) modWrap.style.display = "none";
+    if (modSel) modSel.textContent = "";
+    if (modSt) modSt.textContent = "";
+    if (fetchedDl) fetchedDl.textContent = "";
+    if (modIn && provSel && AI_CLOUD_DATALISTS[provSel.value]) {
+      modIn.setAttribute("list", AI_CLOUD_DATALISTS[provSel.value]);
+    }
+  }
+
+  function syncAiCloudFetchedSelectSelection() {
+    const modSel = document.getElementById("aiCloudModelsSel");
+    const modIn = document.getElementById("aiCloudModelInput");
+    if (!modSel || !modIn || modSel.options.length === 0) return;
+    const cur = (modIn.value || "").trim();
+    let matched = false;
+    for (let i = 0; i < modSel.options.length; i++) {
+      if (modSel.options[i].value && modSel.options[i].value === cur) {
+        matched = true;
+        break;
+      }
+    }
+    modSel.value = matched ? cur : "";
+  }
+
+  function syncAiCloudPresetChipSelection() {
+    const host = document.getElementById("aiCloudPresetChips");
+    const modIn = document.getElementById("aiCloudModelInput");
+    if (!host || !modIn) return;
+    const cur = (modIn.value || "").trim();
+    host.querySelectorAll(".ai-model-chip").forEach(function(btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-model") === cur);
+    });
+  }
+
+  function renderAiCloudPresetChips(prov) {
+    const host = document.getElementById("aiCloudPresetChips");
+    const modIn = document.getElementById("aiCloudModelInput");
+    if (!host) return;
+    host.textContent = "";
+    const presets = AI_CLOUD_MODEL_PRESETS[prov] || [];
+    presets.forEach(function(mId) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "ai-model-chip";
+      chip.setAttribute("data-model", mId);
+      chip.textContent = mId;
+      chip.addEventListener("click", function() {
+        if (modIn) {
+          modIn.value = mId;
+          modIn.focus();
+        }
+        syncAiCloudPresetChipSelection();
+        syncAiCloudFetchedSelectSelection();
+      });
+      host.appendChild(chip);
+    });
+    syncAiCloudPresetChipSelection();
+  }
+
+  function applyAiReviewConfigToState(src) {
+    if (!src || typeof src !== "object") return;
+    if ("enabled" in src) state.aiReview.enabled = Boolean(src.enabled);
+    if ("mask_dollars" in src) state.aiReview.mask_dollars = Boolean(src.mask_dollars);
+    if ("preview_before_send" in src) state.aiReview.preview_before_send = Boolean(src.preview_before_send);
+    if ("has_trading_rules" in src) state.aiReview.has_trading_rules = Boolean(src.has_trading_rules);
+    if ("active_provider" in src) state.aiReview.active_provider = src.active_provider || "handoff";
+    if ("active_provider_label" in src) state.aiReview.active_provider_label = src.active_provider_label || "Thread Handoff (Zero Network)";
+    if ("active_provider_ready" in src) state.aiReview.active_provider_ready = Boolean(src.active_provider_ready);
+    if ("active_model" in src) state.aiReview.active_model = src.active_model || "";
+    if ("active_provider_missing_reason" in src) state.aiReview.active_provider_missing_reason = src.active_provider_missing_reason || "";
+    if ("config_error" in src) state.aiReview.config_error = src.config_error || "";
+    if (src.providers && typeof src.providers === "object") {
+      state.aiReview.providers = Object.assign({}, state.aiReview.providers, src.providers);
+    }
+  }
+
+  function clearAiConfirmState(targetScope) {
+    const targets = targetScope === "session" ? ["session"] : (targetScope === "range" ? ["range"] : ["session", "range"]);
+    targets.forEach(function(sc) {
+      const slot = aiSlot(sc);
+      const pfx = aiPrefix(sc);
+      slot.confirmPending = false;
+      slot.confirmTarget = null;
+      const bar = document.getElementById(pfx + "AiConfirmBar");
+      const txt = document.getElementById(pfx + "AiConfirmText");
+      if (bar) bar.classList.remove("open");
+      if (txt) txt.textContent = "";
+    });
+  }
+
+  function invalidateAiPromptPreviews(targetScope, customNotice) {
+    const targets = targetScope === "session" ? ["session"] : (targetScope === "range" ? ["range"] : ["session", "range"]);
+    clearAiConfirmState(targetScope);
+    targets.forEach(function(sc) {
+      const slot = aiSlot(sc);
+      const pfx = aiPrefix(sc);
+      const hadPreview = Boolean(slot.previewSnap || slot.promptText);
+      slot.previewSnap = null;
+      slot.promptText = "";
+      if (hadPreview) {
+        const preEl = document.getElementById(pfx + "AiPromptPre");
+        const redEl = document.getElementById(pfx + "AiRedactionStatus");
+        if (preEl) {
+          preEl.textContent = customNotice || 'Settings or notes changed — click "Preview Prompt" (or "Copy Prompt") to rebuild a fresh prompt.';
+        }
+        if (redEl) {
+          redEl.textContent = "Click Preview to build";
+        }
+      }
+    });
+  }
+
+  function updateAiRulesCharCounter() {
+    const inp = document.getElementById("aiTradingRulesInput");
+    const cnt = document.getElementById("aiRulesCharCount");
+    if (!inp || !cnt) return;
+    cnt.textContent = fmtInt((inp.value || "").length) + " / 8,000";
+  }
+
+  function aiPrefix(scopeType) {
+    return scopeType === "session" ? "day" : "stats";
+  }
+
+  function aiSlot(scopeType) {
+    return scopeType === "session" ? state.aiDay : state.aiStats;
+  }
+
+  function setAiDrawerMsg(scopeType, msg, tone) {
+    const el = document.getElementById(aiPrefix(scopeType) + "AiDrawerMsg");
+    if (!el) return;
+    if (!msg) {
+      el.style.display = "none";
+      el.textContent = "";
+      return;
+    }
+    el.style.display = "block";
+    el.textContent = msg;
+    if (tone === "ok") {
+      el.style.color = "var(--green-fg)";
+      el.style.background = "var(--green-bg)";
+      el.style.border = "1px solid var(--green-border)";
+    } else if (tone === "err") {
+      el.style.color = "var(--red-fg)";
+      el.style.background = "var(--red-bg)";
+      el.style.border = "1px solid var(--red-border)";
+    } else {
+      el.style.color = "var(--amber-fg)";
+      el.style.background = "var(--amber-bg)";
+      el.style.border = "1px solid rgba(251, 191, 36, 0.36)";
+    }
+  }
+
+  function setAiDrawerOpen(scopeType, openBool, byUser) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    slot.open = Boolean(openBool);
+    if (byUser) slot.userToggled = true;
+    const bodyEl = document.getElementById(pfx + "AiDrawerBody");
+    const btnEl = document.getElementById(pfx + "AiToggleBtn");
+    if (bodyEl) bodyEl.classList.toggle("open", slot.open);
+    if (btnEl) {
+      btnEl.setAttribute("aria-expanded", slot.open ? "true" : "false");
+      btnEl.textContent = slot.open ? "Collapse" : "Open AI Review";
+    }
+  }
+
+  function buildFallbackAiScope(scopeType) {
+    if (scopeType === "session") {
+      const d = state.selectedDate || state.latestTradeDate || state.todayEt || "";
+      const lblParts = [d ? ("Session " + d) : "Session"];
+      if (state.symbol) lblParts.push(state.symbol);
+      return {
+        scope_type: "session",
+        date: d,
+        year: "",
+        from: d,
+        to: d,
+        account: state.accountFilter || "ALL",
+        symbol: state.symbol || "",
+        pnl_mode: state.pnlMode || "net",
+        scratch_threshold: Number(state.scratchThreshold || 0),
+        scope_label: lblParts.join(" · "),
+        mask_dollars: Boolean(state.aiReview.mask_dollars),
+        prompt_version: 1,
+        prompt_hash: ""
+      };
+    }
+    let spanLbl = "All Dates";
+    if (state.dateFrom && state.dateTo) {
+      spanLbl = state.dateFrom === state.dateTo ? state.dateFrom : (state.dateFrom + " to " + state.dateTo);
+    } else if (state.dateFrom) {
+      spanLbl = "From " + state.dateFrom;
+    } else if (state.dateTo) {
+      spanLbl = "Through " + state.dateTo;
+    } else if (state.yearFilter && state.yearFilter !== "ALL") {
+      spanLbl = "Year " + state.yearFilter;
+    }
+    const rParts = [spanLbl];
+    if (state.symbol) rParts.push(state.symbol);
+    return {
+      scope_type: "range",
+      date: "",
+      year: (state.yearFilter && state.yearFilter !== "ALL") ? state.yearFilter : "",
+      from: state.dateFrom || "",
+      to: state.dateTo || "",
+      account: state.accountFilter || "ALL",
+      symbol: state.symbol || "",
+      pnl_mode: state.pnlMode || "net",
+      scratch_threshold: Number(state.scratchThreshold || 0),
+      scope_label: rParts.join(" · "),
+      mask_dollars: Boolean(state.aiReview.mask_dollars),
+      prompt_version: 1,
+      prompt_hash: ""
+    };
+  }
+
+  function previewMatchesActiveView(scopeType, snap) {
+    if (!snap || snap.scope_type !== scopeType) return false;
+    const cur = buildFallbackAiScope(scopeType);
+    if (scopeType === "session") {
+      return (
+        snap.date === cur.date &&
+        snap.account === cur.account &&
+        snap.symbol === cur.symbol &&
+        snap.pnl_mode === cur.pnl_mode &&
+        Math.abs(Number(snap.scratch_threshold || 0) - Number(cur.scratch_threshold || 0)) < 1e-6
+      );
+    }
+    return (
+      snap.year === cur.year &&
+      snap.from === cur.from &&
+      snap.to === cur.to &&
+      snap.account === cur.account &&
+      snap.symbol === cur.symbol &&
+      snap.pnl_mode === cur.pnl_mode &&
+      Math.abs(Number(snap.scratch_threshold || 0) - Number(cur.scratch_threshold || 0)) < 1e-6
+    );
+  }
+
+  function resolveEffectiveSaveScope(scopeType) {
+    const slot = aiSlot(scopeType);
+    if (slot.latchedSaveScope) {
+      return slot.latchedSaveScope;
+    }
+    if (slot.previewSnap && previewMatchesActiveView(scopeType, slot.previewSnap)) {
+      return slot.previewSnap;
+    }
+    return buildFallbackAiScope(scopeType);
+  }
+
+  function updateAiTargetScopeCaption(scopeType) {
+    const capEl = document.getElementById(aiPrefix(scopeType) + "AiTargetScopeText");
+    if (!capEl) return;
+    const eff = resolveEffectiveSaveScope(scopeType);
+    capEl.textContent = eff && eff.scope_label ? ("Target: " + eff.scope_label) : "";
+  }
+
+  function syncAiEngineUi() {
+    const prov = state.aiReview.active_provider || "handoff";
+    const ready = Boolean(state.aiReview.active_provider_ready);
+    const label = state.aiReview.active_provider_label || "Thread Handoff (Zero Network)";
+    const model = state.aiReview.active_model || "";
+    const missing = state.aiReview.active_provider_missing_reason || "";
+    const isBusy = Boolean(state.aiGenerating);
+
+    const activeBadge = document.getElementById("aiActiveProviderBadge");
+    if (activeBadge) {
+      if (prov === "handoff") {
+        activeBadge.className = "settings-badge ok";
+        activeBadge.textContent = "Thread Handoff (Zero Network)";
+      } else if (ready) {
+        activeBadge.className = "settings-badge ok";
+        activeBadge.textContent = label + (model ? (" · " + model) : "");
+      } else {
+        activeBadge.className = "settings-badge warn";
+        activeBadge.textContent = label + " · Setup Needed";
+      }
+    }
+
+    ["session", "range"].forEach(function(sc) {
+      const pfx = aiPrefix(sc);
+      const badge = document.getElementById(pfx + "AiEngineBadge");
+      const hint = document.getElementById(pfx + "AiEngineHint");
+      const genBtn = document.getElementById(pfx + "AiGenerateBtn");
+      const confBtn = document.getElementById(pfx + "AiConfirmSendBtn");
+      const cancBtn = document.getElementById(pfx + "AiCancelSendBtn");
+
+      if (badge) {
+        if (prov === "handoff") {
+          badge.className = "settings-badge";
+          badge.textContent = "Thread Handoff";
+        } else if (ready) {
+          badge.className = "settings-badge ok";
+          badge.textContent = label + (model ? (" · " + model) : "");
+        } else {
+          badge.className = "settings-badge warn";
+          badge.textContent = label + " (Incomplete)";
+        }
+      }
+      if (hint) {
+        if (isBusy) {
+          const secs = Math.max(0, Math.floor((Date.now() - state.aiGenStartMs) / 1000));
+          hint.textContent =
+            state.aiGenScope === sc
+              ? ("Generating via " + label + (model ? (" (" + model + ")") : "") + "... " + secs + "s")
+              : "Another AI review generation is currently running...";
+        } else if (ready) {
+          hint.textContent = state.aiReview.preview_before_send
+            ? "Preview confirmation ON — click Generate to inspect prompt & destination before sending."
+            : "1-click direct generation ready (Thread Handoff Copy/Paste remains below).";
+        } else {
+          hint.textContent = missing || "Configure Local Ollama/LM Studio or a Cloud API key in AI Settings for 1-click generation.";
+        }
+      }
+      if (genBtn) {
+        genBtn.disabled = isBusy;
+        if (isBusy && state.aiGenScope === sc) {
+          genBtn.textContent = "Generating...";
+        } else if (ready) {
+          genBtn.textContent = "Generate AI Review";
+        } else {
+          genBtn.textContent = "Configure AI Provider";
+        }
+      }
+      if (confBtn) confBtn.disabled = isBusy;
+      if (cancBtn) cancBtn.disabled = isBusy;
+    });
+  }
+
+  function renderAiProviderSettingsPanel(selectedProv) {
+    const prov = selectedProv || state.aiReview.active_provider || "handoff";
+    const handoffP = document.getElementById("aiCfgHandoffPanel");
+    const localP = document.getElementById("aiCfgLocalPanel");
+    const cloudP = document.getElementById("aiCfgCloudPanel");
+    const keyInClear = document.getElementById("aiCloudApiKeyInput");
+    if (keyInClear) keyInClear.value = "";
+    resetAiCloudFetchedModelsUi();
+
+    const isLocal = prov === "ollama" || prov === "lmstudio";
+    const isCloud = prov === "gemini" || prov === "anthropic" || prov === "openai";
+    if (handoffP) handoffP.style.display = (!isLocal && !isCloud) ? "block" : "none";
+    if (localP) localP.style.display = isLocal ? "block" : "none";
+    if (cloudP) cloudP.style.display = isCloud ? "block" : "none";
+
+    const provs = state.aiReview.providers || {};
+    if (isLocal) {
+      const lp = provs[prov] || {};
+      const lblEl = document.getElementById("aiLocalBaseUrlLabel");
+      const urlIn = document.getElementById("aiLocalBaseUrlInput");
+      const modIn = document.getElementById("aiLocalModelInput");
+      const modWrap = document.getElementById("aiLocalModelsWrap");
+      const modSt = document.getElementById("aiLocalModelsStatus");
+      if (lblEl) {
+        lblEl.textContent = prov === "lmstudio" ? "LM Studio Loopback URL" : "Ollama Loopback URL";
+      }
+      if (urlIn) {
+        urlIn.value = lp.base_url || "";
+        urlIn.placeholder = prov === "lmstudio" ? "Loopback address (127.0.0.1:1234)" : "Loopback address (127.0.0.1:11434)";
+      }
+      if (modIn) {
+        modIn.value = lp.model || "";
+        modIn.placeholder = prov === "lmstudio" ? "e.g. qwen2.5-14b-instruct" : "e.g. llama3.1:8b or qwen2.5:14b";
+      }
+      if (modWrap) modWrap.style.display = "none";
+      if (modSt) modSt.textContent = "";
+    } else if (isCloud) {
+      const cp = provs[prov] || {};
+      const keyBadge = document.getElementById("aiCloudKeyStatusBadge");
+      const hostEl = document.getElementById("aiCloudAllowlistHostText");
+      const modIn = document.getElementById("aiCloudModelInput");
+      const keyIn = document.getElementById("aiCloudApiKeyInput");
+      const clearBtn = document.getElementById("aiClearCloudKeyBtn");
+      const gemNote = document.getElementById("aiGeminiFreeTierNote");
+      if (hostEl) hostEl.textContent = AI_CLOUD_HOSTS_DISPLAY[prov] || "";
+      if (modIn) {
+        modIn.setAttribute("list", AI_CLOUD_DATALISTS[prov] || "");
+        modIn.value = cp.model || "";
+      }
+      renderAiCloudPresetChips(prov);
+      if (keyIn) {
+        keyIn.value = "";
+        keyIn.placeholder = cp.has_api_key
+          ? ("Saved (" + (cp.api_key_masked || "****") + ") - blank keeps key")
+          : ("Enter " + formatProviderLabel(prov) + " API key");
+      }
+      if (keyBadge) {
+        if (cp.has_api_key && cp.api_key_valid !== false) {
+          keyBadge.className = "settings-badge ok";
+          keyBadge.textContent = "Key Saved (" + (cp.api_key_masked || "****") + ")";
+        } else if (cp.has_api_key && cp.api_key_valid === false) {
+          keyBadge.className = "settings-badge warn";
+          keyBadge.textContent = "Key Invalid — Re-enter";
+        } else {
+          keyBadge.className = "settings-badge";
+          keyBadge.textContent = "No Key Saved";
+        }
+      }
+      if (clearBtn) {
+        clearBtn.style.display = cp.has_api_key ? "inline-flex" : "none";
+      }
+      if (gemNote) {
+        gemNote.style.display = prov === "gemini" ? "block" : "none";
+      }
+    }
+    syncAiEngineUi();
+  }
+
+  function syncAiReviewVisibility() {
+    const on = Boolean(state.aiReview.enabled);
+    const dayCard = document.getElementById("dayAiReviewCard");
+    const statsCard = document.getElementById("statsAiReviewCard");
+    if (dayCard) dayCard.style.display = on ? "block" : "none";
+    if (statsCard) statsCard.style.display = on ? "block" : "none";
+    const privTxt = state.aiReview.mask_dollars ? "PII Stripped · $-Masked (R-Mode)" : "PII Stripped · Raw $";
+    ["dayAiPrivacyBadge", "statsAiPrivacyBadge"].forEach(function(id) {
+      const b = document.getElementById(id);
+      if (b) b.textContent = privTxt;
+    });
+    syncAiEngineUi();
+  }
+
+  // Strictly DOM-node Markdown formatter (zero `innerHTML`, zero `<a href>`, zero `<img>`)
+  function appendSafeInlineMarkdown(parentEl, rawLine) {
+    const flattened = String(rawLine || "").replace(/!?\[([^\]]{0,240})\]\(([^)\n]{0,400})\)/g, function(_, lbl) {
+      return lbl || "";
+    });
+    let idx = 0;
+    const n = flattened.length;
+    while (idx < n) {
+      const nextTick = flattened.indexOf("`", idx);
+      const nextBold = flattened.indexOf("**", idx);
+      const nextStar = flattened.indexOf("*", idx);
+
+      let bestPos = -1;
+      let bestKind = "";
+      if (nextTick >= 0) {
+        bestPos = nextTick;
+        bestKind = "code";
+      }
+      if (nextBold >= 0 && (bestPos < 0 || nextBold < bestPos)) {
+        bestPos = nextBold;
+        bestKind = "bold";
+      }
+      if (nextStar >= 0 && nextStar !== nextBold && (bestPos < 0 || nextStar < bestPos)) {
+        bestPos = nextStar;
+        bestKind = "em";
+      }
+
+      if (bestPos < 0) {
+        parentEl.appendChild(document.createTextNode(flattened.slice(idx)));
+        break;
+      }
+      if (bestPos > idx) {
+        parentEl.appendChild(document.createTextNode(flattened.slice(idx, bestPos)));
+      }
+
+      if (bestKind === "code") {
+        const endTick = flattened.indexOf("`", bestPos + 1);
+        if (endTick > bestPos + 1 && (endTick - bestPos) <= 300) {
+          const codeEl = document.createElement("code");
+          codeEl.textContent = flattened.slice(bestPos + 1, endTick);
+          parentEl.appendChild(codeEl);
+          idx = endTick + 1;
+          continue;
+        }
+        parentEl.appendChild(document.createTextNode("`"));
+        idx = bestPos + 1;
+      } else if (bestKind === "bold") {
+        const endBold = flattened.indexOf("**", bestPos + 2);
+        if (endBold > bestPos + 2 && (endBold - bestPos) <= 400) {
+          const strongEl = document.createElement("strong");
+          strongEl.textContent = flattened.slice(bestPos + 2, endBold);
+          parentEl.appendChild(strongEl);
+          idx = endBold + 2;
+          continue;
+        }
+        parentEl.appendChild(document.createTextNode("**"));
+        idx = bestPos + 2;
+      } else {
+        const endStar = flattened.indexOf("*", bestPos + 1);
+        if (endStar > bestPos + 1 && (endStar - bestPos) <= 300) {
+          const emEl = document.createElement("em");
+          emEl.textContent = flattened.slice(bestPos + 1, endStar);
+          parentEl.appendChild(emEl);
+          idx = endStar + 1;
+          continue;
+        }
+        parentEl.appendChild(document.createTextNode("*"));
+        idx = bestPos + 1;
+      }
+    }
+  }
+
+  function renderSafeAiMarkdown(hostEl, mdText) {
+    if (!hostEl) return;
+    hostEl.textContent = "";
+    const src = String(mdText || "").slice(0, 100000).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const lines = src.split("\n");
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+
+      // Fenced code block
+      if (trimmed.indexOf("```") === 0) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && lines[i].trim().indexOf("```") !== 0) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\n");
+        pre.appendChild(code);
+        hostEl.appendChild(pre);
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+        hostEl.appendChild(document.createElement("hr"));
+        i += 1;
+        continue;
+      }
+
+      // Heading (# .. #### -> h3/h4)
+      const mHead = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+      if (mHead) {
+        const hTag = mHead[1].length <= 2 ? "h3" : "h4";
+        const hEl = document.createElement(hTag);
+        appendSafeInlineMarkdown(hEl, mHead[2].trim());
+        hostEl.appendChild(hEl);
+        i += 1;
+        continue;
+      }
+
+      // Compact Markdown table (`| col1 | col2 |` followed by `| --- | --- |`)
+      if (
+        trimmed.indexOf("|") >= 0 &&
+        (i + 1) < lines.length &&
+        /^\|?[\s:-]+\|[\s|:-]+$/.test(lines[i + 1].trim())
+      ) {
+        const parseRow = function(rowStr) {
+          let s = rowStr.trim();
+          if (s.charAt(0) === "|") s = s.slice(1);
+          if (s.charAt(s.length - 1) === "|") s = s.slice(0, -1);
+          return s.split("|").map(function(c) { return c.trim(); });
+        };
+        const headers = parseRow(trimmed);
+        i += 2;
+        const tbl = document.createElement("table");
+        const thead = document.createElement("thead");
+        const trH = document.createElement("tr");
+        headers.forEach(function(hTxt) {
+          const th = document.createElement("th");
+          appendSafeInlineMarkdown(th, hTxt);
+          trH.appendChild(th);
+        });
+        thead.appendChild(trH);
+        tbl.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        while (i < lines.length && lines[i].trim().indexOf("|") >= 0) {
+          const cells = parseRow(lines[i]);
+          const trB = document.createElement("tr");
+          for (let cIdx = 0; cIdx < headers.length; cIdx++) {
+            const td = document.createElement("td");
+            appendSafeInlineMarkdown(td, cells[cIdx] || "");
+            trB.appendChild(td);
+          }
+          tbody.appendChild(trB);
+          i += 1;
+        }
+        tbl.appendChild(tbody);
+        hostEl.appendChild(tbl);
+        continue;
+      }
+
+      // Blockquote
+      if (trimmed.charAt(0) === ">") {
+        const bqLines = [];
+        while (i < lines.length && lines[i].trim().charAt(0) === ">") {
+          bqLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i += 1;
+        }
+        const bq = document.createElement("blockquote");
+        appendSafeInlineMarkdown(bq, bqLines.join(" "));
+        hostEl.appendChild(bq);
+        continue;
+      }
+
+      // Unordered list
+      if (/^[-*+]\s+/.test(trimmed)) {
+        const ul = document.createElement("ul");
+        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+          const li = document.createElement("li");
+          appendSafeInlineMarkdown(li, lines[i].trim().replace(/^[-*+]\s+/, ""));
+          ul.appendChild(li);
+          i += 1;
+        }
+        hostEl.appendChild(ul);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\d+[.)]\s+/.test(trimmed)) {
+        const ol = document.createElement("ol");
+        while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+          const li = document.createElement("li");
+          appendSafeInlineMarkdown(li, lines[i].trim().replace(/^\d+[.)]\s+/, ""));
+          ol.appendChild(li);
+          i += 1;
+        }
+        hostEl.appendChild(ol);
+        continue;
+      }
+
+      // Paragraph
+      const pLines = [trimmed];
+      i += 1;
+      while (i < lines.length) {
+        const nxt = lines[i].trim();
+        if (
+          !nxt ||
+          nxt.indexOf("```") === 0 ||
+          /^(#{1,4})\s+/.test(nxt) ||
+          /^[-*+]\s+/.test(nxt) ||
+          /^\d+[.)]\s+/.test(nxt) ||
+          nxt.charAt(0) === ">" ||
+          /^(?:-{3,}|\*{3,}|_{3,})$/.test(nxt)
+        ) {
+          break;
+        }
+        pLines.push(nxt);
+        i += 1;
+      }
+      const pEl = document.createElement("p");
+      appendSafeInlineMarkdown(pEl, pLines.join(" "));
+      hostEl.appendChild(pEl);
+    }
+  }
+
+  function formatProviderLabel(prov) {
+    const p = String(prov || "manual").toLowerCase();
+    if (p === "claude" || p === "anthropic") return "Claude";
+    if (p === "gemini") return "Gemini";
+    if (p === "chatgpt" || p === "openai") return "OpenAI";
+    if (p === "ollama") return "Ollama";
+    if (p === "lmstudio") return "LM Studio";
+    if (p === "local") return "Local LLM";
+    return "Saved Review";
+  }
+
+  function formatReviewTimestamp(isoUtc) {
+    const s = String(isoUtc || "").trim();
+    if (!s) return "";
+    return s.replace("T", " ").replace("Z", " UTC");
+  }
+
+  function buildAiReviewDomCard(scopeType, rev, showScopeBadge) {
+    const slot = aiSlot(scopeType);
+    const card = document.createElement("div");
+    card.className = "ai-review-item";
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "ai-review-meta";
+
+    const leftMeta = document.createElement("div");
+    leftMeta.style.display = "flex";
+    leftMeta.style.alignItems = "center";
+    leftMeta.style.gap = "6px";
+    leftMeta.style.flexWrap = "wrap";
+
+    const provBadge = document.createElement("span");
+    provBadge.className = "settings-badge ok";
+    provBadge.textContent = formatProviderLabel(rev.provider);
+    leftMeta.appendChild(provBadge);
+
+    if (rev.source === "local" || rev.source === "api") {
+      const srcBadge = document.createElement("span");
+      srcBadge.className = "settings-badge";
+      srcBadge.textContent = rev.source === "local" ? "Local" : "API";
+      leftMeta.appendChild(srcBadge);
+    }
+    if (rev.model) {
+      const modBadge = document.createElement("span");
+      modBadge.className = "settings-badge num";
+      modBadge.textContent = String(rev.model).slice(0, 64);
+      leftMeta.appendChild(modBadge);
+    }
+    if (rev.meta && rev.meta.context_warning) {
+      const ctxBadge = document.createElement("span");
+      ctxBadge.className = "settings-badge warn";
+      ctxBadge.textContent = "Context Check";
+      ctxBadge.title = "Ollama reported fewer evaluated prompt tokens than estimated — check model context length if output missed early rules.";
+      leftMeta.appendChild(ctxBadge);
+    }
+    if (rev.meta && rev.meta.truncated) {
+      const trBadge = document.createElement("span");
+      trBadge.className = "settings-badge warn";
+      trBadge.textContent = "Truncated";
+      leftMeta.appendChild(trBadge);
+    }
+
+    if (showScopeBadge && rev.scope_label) {
+      const scBadge = document.createElement("span");
+      scBadge.className = "settings-badge";
+      scBadge.textContent = rev.scope_label;
+      leftMeta.appendChild(scBadge);
+    }
+    if (rev.mask_dollars) {
+      const mBadge = document.createElement("span");
+      mBadge.className = "settings-badge";
+      mBadge.textContent = "$-Masked";
+      leftMeta.appendChild(mBadge);
+    }
+
+    const tsSpan = document.createElement("span");
+    tsSpan.className = "num";
+    tsSpan.style.fontSize = "11px";
+    tsSpan.style.color = "var(--text-muted)";
+    tsSpan.textContent = formatReviewTimestamp(rev.updated_at_utc || rev.created_at_utc);
+    leftMeta.appendChild(tsSpan);
+
+    const rightActs = document.createElement("div");
+    rightActs.style.display = "flex";
+    rightActs.style.alignItems = "center";
+    rightActs.style.gap = "6px";
+
+    if (slot.editingId === rev.review_id) {
+      const cancelEditBtn = document.createElement("button");
+      cancelEditBtn.type = "button";
+      cancelEditBtn.className = "btn btn-subtle";
+      cancelEditBtn.style.padding = "3px 8px";
+      cancelEditBtn.style.fontSize = "11px";
+      cancelEditBtn.textContent = "Cancel";
+      cancelEditBtn.addEventListener("click", function() {
+        slot.editingId = null;
+        renderAiReviewsLists(scopeType);
+      });
+      rightActs.appendChild(cancelEditBtn);
+    } else if (slot.confirmDeleteId === rev.review_id) {
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "btn btn-danger-subtle";
+      confirmBtn.style.padding = "3px 8px";
+      confirmBtn.style.fontSize = "11px";
+      confirmBtn.textContent = "Confirm Delete";
+      confirmBtn.addEventListener("click", async function() {
+        confirmBtn.disabled = true;
+        try {
+          await apiCall("/api/ai-reviews/delete", "POST", { review_id: rev.review_id });
+          slot.confirmDeleteId = null;
+          setAiDrawerMsg(scopeType, "Deleted saved review.", "ok");
+          await loadAiReviewsForScope(scopeType);
+        } catch (e) {
+          confirmBtn.disabled = false;
+          if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+        }
+      });
+
+      const cancelDelBtn = document.createElement("button");
+      cancelDelBtn.type = "button";
+      cancelDelBtn.className = "btn btn-subtle";
+      cancelDelBtn.style.padding = "3px 8px";
+      cancelDelBtn.style.fontSize = "11px";
+      cancelDelBtn.textContent = "Cancel";
+      cancelDelBtn.addEventListener("click", function() {
+        slot.confirmDeleteId = null;
+        renderAiReviewsLists(scopeType);
+      });
+      rightActs.appendChild(confirmBtn);
+      rightActs.appendChild(cancelDelBtn);
+    } else {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-subtle";
+      editBtn.style.padding = "3px 8px";
+      editBtn.style.fontSize = "11px";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", function() {
+        slot.confirmDeleteId = null;
+        slot.editingId = rev.review_id;
+        renderAiReviewsLists(scopeType);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-subtle";
+      delBtn.style.padding = "3px 8px";
+      delBtn.style.fontSize = "11px";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", function() {
+        slot.editingId = null;
+        slot.confirmDeleteId = rev.review_id;
+        renderAiReviewsLists(scopeType);
+      });
+
+      rightActs.appendChild(editBtn);
+      rightActs.appendChild(delBtn);
+    }
+
+    metaRow.appendChild(leftMeta);
+    metaRow.appendChild(rightActs);
+    card.appendChild(metaRow);
+
+    if (slot.editingId === rev.review_id) {
+      const editTa = document.createElement("textarea");
+      editTa.className = "note-field";
+      editTa.rows = 7;
+      editTa.style.marginBottom = "8px";
+      editTa.style.fontSize = "12.5px";
+      editTa.value = rev.review_md || "";
+      card.appendChild(editTa);
+
+      const saveRow = document.createElement("div");
+      saveRow.style.display = "flex";
+      saveRow.style.justifyContent = "flex-end";
+      const saveEditBtn = document.createElement("button");
+      saveEditBtn.type = "button";
+      saveEditBtn.className = "btn";
+      saveEditBtn.style.padding = "4px 11px";
+      saveEditBtn.style.fontSize = "11.5px";
+      saveEditBtn.textContent = "Save Changes";
+      saveEditBtn.addEventListener("click", async function() {
+        const nextMd = (editTa.value || "").trim();
+        if (!nextMd) {
+          setAiDrawerMsg(scopeType, "Review text cannot be empty.", "warn");
+          return;
+        }
+        saveEditBtn.disabled = true;
+        try {
+          await apiCall("/api/ai-reviews/save", "POST", {
+            review_id: rev.review_id,
+            review_md: nextMd
+          });
+          slot.editingId = null;
+          setAiDrawerMsg(scopeType, "Updated saved coaching review.", "ok");
+          await loadAiReviewsForScope(scopeType);
+        } catch (e) {
+          saveEditBtn.disabled = false;
+          if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+        }
+      });
+      saveRow.appendChild(saveEditBtn);
+      card.appendChild(saveRow);
+    } else {
+      const mdHost = document.createElement("div");
+      mdHost.className = "ai-md-body";
+      renderSafeAiMarkdown(mdHost, rev.review_md || "");
+      card.appendChild(mdHost);
+    }
+
+    return card;
+  }
+
+  function renderAiReviewsLists(scopeType) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const wrap = document.getElementById(pfx + "AiSavedWrap");
+    const listEl = document.getElementById(pfx + "AiSavedList");
+    const cntEl = document.getElementById(pfx + "AiSavedCountText");
+
+    const exact = slot.reviews || [];
+    if (cntEl) {
+      cntEl.textContent = exact.length + (exact.length === 1 ? " saved review" : " saved reviews");
+    }
+    if (wrap && listEl) {
+      listEl.textContent = "";
+      if (exact.length > 0) {
+        wrap.style.display = "block";
+        exact.forEach(function(rev) {
+          const showBadge = Boolean(rev.symbol_filter || (rev.account_filter && rev.account_filter !== "ALL"));
+          listEl.appendChild(buildAiReviewDomCard(scopeType, rev, showBadge));
+        });
+      } else {
+        wrap.style.display = "none";
+      }
+    }
+
+    if (scopeType === "range") {
+      const otherWrap = document.getElementById("statsAiOtherSavedWrap");
+      const otherSum = document.getElementById("statsAiOtherSavedSummary");
+      const otherList = document.getElementById("statsAiOtherSavedList");
+      const others = slot.otherReviews || [];
+      if (otherWrap && otherList) {
+        otherList.textContent = "";
+        if (others.length > 0) {
+          otherWrap.style.display = "block";
+          if (otherSum) {
+            otherSum.textContent = "Other Recent Range Reviews (" + others.length + ")";
+          }
+          others.forEach(function(rev) {
+            otherList.appendChild(buildAiReviewDomCard("range", rev, true));
+          });
+        } else {
+          otherWrap.style.display = "none";
+        }
+      }
+    }
+  }
+
+  async function loadAiReviewsForScope(scopeType) {
+    if (!state.aiReview.enabled) return;
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const curScope = buildFallbackAiScope(scopeType);
+    if (scopeType === "session" && !curScope.date) return;
+    const mySeq = ++slot.loadSeq;
+
+    // Clear stale prompt preview when view/filter scope moved away from last preview
+    if (slot.previewSnap && !previewMatchesActiveView(scopeType, slot.previewSnap)) {
+      invalidateAiPromptPreviews(scopeType, 'Scope changed — click "Preview Prompt" (or "Copy Prompt") to build a fresh Behavioral Coaching Digest.');
+    }
+
+    const params = new URLSearchParams();
+    params.set("scope_type", scopeType);
+    if (scopeType === "session") params.set("date", curScope.date);
+    if (curScope.year) params.set("year", curScope.year);
+    if (curScope.from) params.set("from", curScope.from);
+    if (curScope.to) params.set("to", curScope.to);
+    if (curScope.account) params.set("account", curScope.account);
+    if (curScope.symbol) params.set("symbol", curScope.symbol);
+    params.set("pnl_mode", curScope.pnl_mode);
+    params.set("scratch_threshold", String(curScope.scratch_threshold));
+
+    try {
+      const res = await apiCall("/api/ai-reviews?" + params.toString(), "GET");
+      if (mySeq !== slot.loadSeq) return;
+      slot.reviews = res.reviews || [];
+      if (scopeType === "range") {
+        slot.otherReviews = res.recent_other_reviews || [];
+      }
+      slot.editingId = null;
+      slot.confirmDeleteId = null;
+      const scopeBadge = document.getElementById(pfx + "AiScopeBadge");
+      if (scopeBadge && res.scope && res.scope.scope_label) {
+        scopeBadge.textContent = res.scope.scope_label;
+      }
+      renderAiReviewsLists(scopeType);
+      updateAiTargetScopeCaption(scopeType);
+
+      if (!slot.userToggled) {
+        setAiDrawerOpen(scopeType, slot.reviews.length > 0, false);
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+    }
+  }
+
+  async function copyTextToClipboardSafe(txt) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      return true;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  }
+
+  async function generateAiPromptPreview(scopeType, copyAfter) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    setAiDrawerMsg(scopeType, "", "");
+
+    // Flush unsaved manual session notes first so newly typed notes are included in SQLite digest
+    if (scopeType === "session" && state.dayNoteDirty) {
+      const flushed = await flushDayNote();
+      if (!flushed) {
+        setAiDrawerMsg("session", "Could not save your unsaved session note — fix note save before building prompt.", "err");
+        return;
+      }
+    }
+
+    const reqScope = buildFallbackAiScope(scopeType);
+    if (scopeType === "session" && !reqScope.date) {
+      setAiDrawerMsg("session", "Select a trading session date first.", "warn");
+      return;
+    }
+    const exclChk = document.getElementById(pfx + "AiExcludeNotesChk");
+    const excludeNotes = Boolean(exclChk && exclChk.checked);
+
+    const prevBtn = document.getElementById(pfx + "AiPreviewBtn");
+    const copyBtn = document.getElementById(pfx + "AiCopyBtn");
+    if (prevBtn) prevBtn.disabled = true;
+    if (copyBtn) copyBtn.disabled = true;
+
+    try {
+      const res = await apiCall("/api/ai-review/prompt", "POST", {
+        scope_type: scopeType,
+        date: reqScope.date,
+        year: reqScope.year,
+        from: reqScope.from,
+        to: reqScope.to,
+        account: reqScope.account,
+        symbol: reqScope.symbol,
+        pnl_mode: reqScope.pnl_mode,
+        scratch_threshold: reqScope.scratch_threshold,
+        exclude_notes: excludeNotes
+      });
+
+      const priv = res.privacy_status || {};
+      const srvScope = res.scope || {};
+      const snap = {
+        scope_type: scopeType,
+        date: reqScope.date,
+        year: reqScope.year,
+        from: reqScope.from,
+        to: reqScope.to,
+        account: srvScope.account_filter || reqScope.account,
+        symbol: srvScope.symbol_filter || reqScope.symbol,
+        pnl_mode: srvScope.pnl_mode || reqScope.pnl_mode,
+        scratch_threshold: Number(srvScope.scratch_threshold !== undefined ? srvScope.scratch_threshold : reqScope.scratch_threshold),
+        scope_label: srvScope.scope_label || reqScope.scope_label,
+        mask_dollars: Boolean(priv.mask_dollars),
+        prompt_version: Number(res.prompt_version || 1),
+        prompt_hash: String(res.prompt_hash || ""),
+        trade_count: Number(res.trade_count || 0),
+        approx_tokens: Number(res.approx_tokens || 0),
+        redaction_count: Number(priv.redaction_count || 0)
+      };
+      slot.previewSnap = snap;
+      slot.promptText = String(res.prompt_text || "");
+
+      const pasteIn = document.getElementById(pfx + "AiPasteInput");
+      if (!pasteIn || !pasteIn.value.trim()) {
+        slot.latchedSaveScope = null;
+        slot.pendingDraftMeta = null;
+      }
+      updateAiTargetScopeCaption(scopeType);
+
+      const preEl = document.getElementById(pfx + "AiPromptPre");
+      if (preEl) preEl.textContent = slot.promptText;
+
+      const redEl = document.getElementById(pfx + "AiRedactionStatus");
+      if (redEl) {
+        const rCnt = Number(priv.redaction_count || 0);
+        const maskLbl = priv.mask_dollars ? "$-Masked" : "Raw $";
+        const noteLbl = priv.notes_excluded ? " · Notes excluded" : "";
+        redEl.textContent =
+          maskLbl + " · " + rCnt + (rCnt === 1 ? " redaction" : " redactions") + noteLbl + " · ~" + fmtInt(res.approx_tokens || 0) + " tok";
+      }
+
+      if (copyAfter) {
+        try {
+          await copyTextToClipboardSafe(slot.promptText);
+          setAiDrawerMsg(
+            scopeType,
+            "Copied sanitized Behavioral Coaching Prompt to clipboard — paste into your AI thread, then paste the reply on the right.",
+            "ok"
+          );
+        } catch (_) {
+          setAiDrawerMsg(scopeType, "Prompt generated — select the preview box and press Ctrl+C to copy.", "warn");
+        }
+      }
+      return res;
+    } catch (e) {
+      if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+      return null;
+    } finally {
+      if (prevBtn) prevBtn.disabled = false;
+      if (copyBtn) copyBtn.disabled = false;
+    }
+  }
+
+  function applyPreviewPayloadToDrawer(scopeType, prevRes) {
+    if (!prevRes || typeof prevRes !== "object") return;
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const priv = prevRes.privacy_status || {};
+    const srvScope = prevRes.scope || {};
+    const curScope = buildFallbackAiScope(scopeType);
+    slot.previewSnap = {
+      scope_type: scopeType,
+      date: curScope.date,
+      year: curScope.year,
+      from: curScope.from,
+      to: curScope.to,
+      account: srvScope.account_filter || curScope.account,
+      symbol: srvScope.symbol_filter || curScope.symbol,
+      pnl_mode: srvScope.pnl_mode || curScope.pnl_mode,
+      scratch_threshold: Number(srvScope.scratch_threshold !== undefined ? srvScope.scratch_threshold : curScope.scratch_threshold),
+      scope_label: srvScope.scope_label || curScope.scope_label,
+      mask_dollars: Boolean(priv.mask_dollars),
+      prompt_version: Number(prevRes.prompt_version || 1),
+      prompt_hash: String(prevRes.prompt_hash || ""),
+      trade_count: Number(prevRes.trade_count || 0),
+      approx_tokens: Number(prevRes.approx_tokens || 0),
+      redaction_count: Number(priv.redaction_count || 0)
+    };
+    slot.promptText = String(prevRes.prompt_text || "");
+    const preEl = document.getElementById(pfx + "AiPromptPre");
+    if (preEl) preEl.textContent = slot.promptText;
+    const redEl = document.getElementById(pfx + "AiRedactionStatus");
+    if (redEl) {
+      const rCnt = Number(priv.redaction_count || 0);
+      const maskLbl = priv.mask_dollars ? "$-Masked" : "Raw $";
+      const noteLbl = priv.notes_excluded ? " · Notes excluded" : "";
+      redEl.textContent =
+        maskLbl + " · " + rCnt + (rCnt === 1 ? " redaction" : " redactions") + noteLbl + " · ~" + fmtInt(prevRes.approx_tokens || 0) + " tok";
+    }
+  }
+
+  function openAiConfirmBar(scopeType) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const snap = slot.previewSnap;
+    if (!snap || !snap.prompt_hash) return;
+    const prov = state.aiReview.active_provider || "handoff";
+    const lbl = state.aiReview.active_provider_label || prov;
+    const mod = state.aiReview.active_model || "";
+    slot.confirmPending = true;
+    slot.confirmTarget = {
+      provider: prov,
+      provider_label: lbl,
+      model: mod,
+      prompt_hash: snap.prompt_hash
+    };
+    const bar = document.getElementById(pfx + "AiConfirmBar");
+    const txt = document.getElementById(pfx + "AiConfirmText");
+    if (txt) {
+      const maskNote = snap.mask_dollars ? "$-Masked" : "Raw $";
+      const redN = Number(snap.redaction_count || 0);
+      const tokN = Number(snap.approx_tokens || 0);
+      let msg =
+        "Ready to send the sanitized prompt below (" +
+        maskNote +
+        ", " +
+        redN +
+        (redN === 1 ? " redaction" : " redactions") +
+        ", ~" +
+        fmtInt(tokN) +
+        " tokens) to " +
+        lbl +
+        " (" +
+        mod +
+        ").";
+      if (prov === "lmstudio") {
+        const minCtx = Math.max(4096, tokN + 2048);
+        msg += " LM Studio tip: needs loaded context \u2265 " + fmtInt(minCtx) + " tokens.";
+      }
+      txt.textContent = msg;
+    }
+    if (bar) bar.classList.add("open");
+    syncAiEngineUi();
+  }
+
+  function startAiGenerationUiLock(scopeType) {
+    state.aiGenerating = true;
+    state.aiGenScope = scopeType;
+    state.aiGenStartMs = Date.now();
+    if (state.aiGenTimer) clearInterval(state.aiGenTimer);
+    state.aiGenTimer = setInterval(function() {
+      syncAiEngineUi();
+    }, 1000);
+    syncAiEngineUi();
+  }
+
+  function stopAiGenerationUiLock() {
+    state.aiGenerating = false;
+    state.aiGenScope = "";
+    state.aiGenStartMs = 0;
+    if (state.aiGenTimer) {
+      clearInterval(state.aiGenTimer);
+      state.aiGenTimer = null;
+    }
+    syncAiEngineUi();
+  }
+
+  async function triggerAiReviewGenerateClick(scopeType) {
+    if (state.aiGenerating) return;
+    if (!state.aiReview.active_provider_ready) {
+      openSettingsModal("ai_review");
+      return;
+    }
+    setAiDrawerMsg(scopeType, "", "");
+    if (scopeType === "session" && state.dayNoteDirty) {
+      const flushed = await flushDayNote();
+      if (!flushed) {
+        setAiDrawerMsg("session", "Could not save your unsaved session note — fix note save before generating.", "err");
+        return;
+      }
+    }
+    if (state.aiReview.preview_before_send) {
+      const prevRes = await generateAiPromptPreview(scopeType, false);
+      if (!prevRes) return;
+      if (Number(prevRes.trade_count || 0) <= 0) {
+        clearAiConfirmState(scopeType);
+        setAiDrawerMsg(
+          scopeType,
+          "No closed trades found in this scope — select a session or date range with closed trades first.",
+          "warn"
+        );
+        return;
+      }
+      openAiConfirmBar(scopeType);
+      return;
+    }
+    await executeAiReviewGeneration(scopeType, false);
+  }
+
+  async function executeAiReviewGeneration(scopeType, isConfirmed) {
+    if (state.aiGenerating) return;
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    setAiDrawerMsg(scopeType, "", "");
+
+    if (scopeType === "session" && state.dayNoteDirty) {
+      const flushed = await flushDayNote();
+      if (!flushed) {
+        setAiDrawerMsg("session", "Could not save your unsaved session note — fix note save before generating.", "err");
+        return;
+      }
+    }
+
+    const reqScope = buildFallbackAiScope(scopeType);
+    if (scopeType === "session" && !reqScope.date) {
+      setAiDrawerMsg("session", "Select a trading session date first.", "warn");
+      return;
+    }
+    const exclChk = document.getElementById(pfx + "AiExcludeNotesChk");
+    const excludeNotes = Boolean(exclChk && exclChk.checked);
+
+    const payload = {
+      scope_type: scopeType,
+      date: reqScope.date,
+      year: reqScope.year,
+      from: reqScope.from,
+      to: reqScope.to,
+      account: reqScope.account,
+      symbol: reqScope.symbol,
+      pnl_mode: reqScope.pnl_mode,
+      scratch_threshold: reqScope.scratch_threshold,
+      exclude_notes: excludeNotes,
+      expected_provider: (isConfirmed && slot.confirmTarget) ? slot.confirmTarget.provider : (state.aiReview.active_provider || ""),
+      expected_model: (isConfirmed && slot.confirmTarget) ? slot.confirmTarget.model : (state.aiReview.active_model || "")
+    };
+    if (isConfirmed && slot.confirmTarget) {
+      payload.expected_prompt_hash = slot.confirmTarget.prompt_hash;
+    } else if (state.aiReview.preview_before_send) {
+      payload.expected_prompt_hash = (slot.previewSnap && slot.previewSnap.prompt_hash) || "";
+    }
+
+    startAiGenerationUiLock(scopeType);
+    try {
+      const res = await apiCall("/api/ai-review/generate", "POST", payload);
+      clearAiConfirmState(scopeType);
+      const stillOnScope = previewMatchesActiveView(scopeType, reqScope);
+      const elapsedSec = ((Number(res.elapsed_ms || 0)) / 1000).toFixed(1);
+
+      if (res.saved === false && res.draft) {
+        const d = res.draft;
+        const pasteIn = document.getElementById(pfx + "AiPasteInput");
+        const canPlaceInEditor = stillOnScope || !pasteIn || !pasteIn.value.trim();
+        if (canPlaceInEditor) {
+          if (pasteIn) pasteIn.value = d.review_md || "";
+          slot.pendingDraftMeta = {
+            source: d.source || "handoff",
+            provider: d.provider || "manual",
+            model: d.model || "",
+            mask_dollars: Boolean(d.mask_dollars),
+            prompt_version: Number(d.prompt_version || 1),
+            prompt_hash: String(d.prompt_hash || ""),
+            meta: (d.meta && typeof d.meta === "object") ? d.meta : {}
+          };
+          slot.latchedSaveScope = Object.assign({}, reqScope, {
+            scope_label: (d.scope && d.scope.scope_label) || reqScope.scope_label,
+            mask_dollars: Boolean(d.mask_dollars),
+            prompt_version: Number(d.prompt_version || 1),
+            prompt_hash: String(d.prompt_hash || "")
+          });
+          updateAiTargetScopeCaption(scopeType);
+        }
+        if (stillOnScope) {
+          setAiDrawerMsg(scopeType, res.save_warning || "Review generated — click Save Review below to store it.", "warn");
+        } else if (canPlaceInEditor) {
+          showStatus(
+            "AI review for " +
+              ((d.scope && d.scope.scope_label) || reqScope.scope_label || scopeType) +
+              " could not auto-save to SQLite — it is waiting in the AI Review editor; open the drawer and click Save Review.",
+            "warn"
+          );
+        } else {
+          showStatus(
+            "AI review for " +
+              ((d.scope && d.scope.scope_label) || reqScope.scope_label || scopeType) +
+              " could not auto-save (editor already had unsaved text).",
+            "warn"
+          );
+        }
+        return;
+      }
+
+      if (res.preview && stillOnScope) {
+        applyPreviewPayloadToDrawer(scopeType, res.preview);
+      }
+
+      const savedRev = res.review || {};
+      const revMeta = savedRev.meta || {};
+      const provLbl = formatProviderLabel(savedRev.provider || state.aiReview.active_provider);
+      const modLbl = savedRev.model ? (" (" + savedRev.model + ")") : "";
+      let okMsg = "Generated & saved coaching review via " + provLbl + modLbl + " in " + elapsedSec + "s.";
+      let tone = "ok";
+      if (revMeta.context_warning) {
+        okMsg += " Note: Ollama evaluated fewer prompt tokens than estimated — consider a larger model context if early rules look skipped.";
+        tone = "warn";
+      } else if (revMeta.truncated) {
+        okMsg += " Note: Provider output hit its token limit and may be truncated.";
+        tone = "warn";
+      }
+
+      if (stillOnScope) {
+        setAiDrawerMsg(scopeType, okMsg, tone);
+        await loadAiReviewsForScope(scopeType);
+      } else {
+        showStatus("AI coaching review saved for " + (savedRev.scope_label || reqScope.scope_label) + ".", "ok");
+      }
+    } catch (e) {
+      if (e && e.isOffline) return;
+      const errCode = e && e.code;
+      const errData = (e && e.data) || {};
+      const stillOnScope = previewMatchesActiveView(scopeType, reqScope);
+      if (errCode === "provider_changed") {
+        if (errData.active_provider) state.aiReview.active_provider = errData.active_provider;
+        if (errData.active_provider_label) state.aiReview.active_provider_label = errData.active_provider_label;
+        if (errData.active_model !== undefined) state.aiReview.active_model = errData.active_model;
+        if (stillOnScope && errData.preview) {
+          applyPreviewPayloadToDrawer(scopeType, errData.preview);
+          openAiConfirmBar(scopeType);
+        } else {
+          clearAiConfirmState(scopeType);
+        }
+        setAiDrawerMsg(scopeType, e.message, "warn");
+      } else if (errCode === "prompt_changed") {
+        if (stillOnScope && errData.preview) {
+          applyPreviewPayloadToDrawer(scopeType, errData.preview);
+          openAiConfirmBar(scopeType);
+        } else {
+          clearAiConfirmState(scopeType);
+        }
+        setAiDrawerMsg(scopeType, e.message, "warn");
+      } else {
+        if (stillOnScope) {
+          setAiDrawerMsg(scopeType, (e && e.message) || "AI review generation failed.", "err");
+        } else {
+          showStatus("AI review failed: " + ((e && e.message) || "Unknown error"), "err");
+        }
+      }
+    } finally {
+      stopAiGenerationUiLock();
+    }
+  }
+
+  async function savePastedAiReview(scopeType) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const pasteIn = document.getElementById(pfx + "AiPasteInput");
+    const provSel = document.getElementById(pfx + "AiProviderSel");
+    const saveBtn = document.getElementById(pfx + "AiSaveReviewBtn");
+    const rawMd = pasteIn ? pasteIn.value.trim() : "";
+    if (!rawMd) {
+      setAiDrawerMsg(scopeType, "Paste the Markdown coaching response from your AI thread first.", "warn");
+      return;
+    }
+
+    const effScope = resolveEffectiveSaveScope(scopeType);
+    if (effScope.scope_type === "session" && !effScope.date) {
+      setAiDrawerMsg("session", "No active session date selected.", "err");
+      return;
+    }
+
+    if (saveBtn) saveBtn.disabled = true;
+    setAiDrawerMsg(scopeType, "Saving coaching review...", "");
+    const draftMeta = slot.pendingDraftMeta;
+    try {
+      await apiCall("/api/ai-reviews/save", "POST", {
+        scope_type: effScope.scope_type,
+        date: effScope.date,
+        year: effScope.year,
+        from: effScope.from,
+        to: effScope.to,
+        account: effScope.account,
+        symbol: effScope.symbol,
+        pnl_mode: effScope.pnl_mode,
+        scratch_threshold: effScope.scratch_threshold,
+        source: draftMeta ? draftMeta.source : "handoff",
+        provider: draftMeta ? draftMeta.provider : (provSel ? provSel.value : "manual"),
+        model: draftMeta ? (draftMeta.model || "") : "",
+        mask_dollars: Boolean(draftMeta ? draftMeta.mask_dollars : effScope.mask_dollars),
+        prompt_version: Number(draftMeta ? draftMeta.prompt_version : (effScope.prompt_version || 1)),
+        prompt_hash: String(draftMeta ? draftMeta.prompt_hash : (effScope.prompt_hash || "")),
+        meta: (draftMeta && draftMeta.meta) ? draftMeta.meta : {},
+        review_md: rawMd
+      });
+      // Clear textarea & latched scope ONLY after HTTP 200 save succeeds
+      if (pasteIn) pasteIn.value = "";
+      slot.latchedSaveScope = null;
+      slot.pendingDraftMeta = null;
+      updateAiTargetScopeCaption(scopeType);
+      setAiDrawerMsg(scopeType, "Saved AI coaching review (" + (effScope.scope_label || effScope.scope_type) + ").", "ok");
+      await loadAiReviewsForScope(scopeType);
+    } catch (e) {
+      if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  ["session", "range"].forEach(function(scType) {
+    const pfx = aiPrefix(scType);
+    const slot = aiSlot(scType);
+
+    document.getElementById(pfx + "AiToggleBtn").addEventListener("click", function() {
+      setAiDrawerOpen(scType, !slot.open, true);
+      updateAiTargetScopeCaption(scType);
+    });
+    document.getElementById(pfx + "OpenAiSettingsBtn").addEventListener("click", function() {
+      openSettingsModal("ai_review");
+    });
+    document.getElementById(pfx + "AiGenerateBtn").addEventListener("click", function() {
+      triggerAiReviewGenerateClick(scType);
+    });
+    document.getElementById(pfx + "AiConfirmSendBtn").addEventListener("click", function() {
+      executeAiReviewGeneration(scType, true);
+    });
+    document.getElementById(pfx + "AiCancelSendBtn").addEventListener("click", function() {
+      clearAiConfirmState(scType);
+      setAiDrawerMsg(scType, "Cancelled AI send — prompt stays in the preview box if you want to copy it manually.", "warn");
+    });
+    document.getElementById(pfx + "AiPreviewBtn").addEventListener("click", function() {
+      clearAiConfirmState(scType);
+      generateAiPromptPreview(scType, false);
+    });
+    document.getElementById(pfx + "AiCopyBtn").addEventListener("click", async function() {
+      if (slot.promptText && slot.previewSnap && previewMatchesActiveView(scType, slot.previewSnap)) {
+        try {
+          await copyTextToClipboardSafe(slot.promptText);
+          setAiDrawerMsg(
+            scType,
+            "Copied sanitized Behavioral Coaching Prompt to clipboard — paste into your AI thread, then paste the reply on the right.",
+            "ok"
+          );
+        } catch (_) {
+          setAiDrawerMsg(scType, "Select the preview box and press Ctrl+C to copy.", "warn");
+        }
+      } else {
+        await generateAiPromptPreview(scType, true);
+      }
+    });
+    document.getElementById(pfx + "AiExcludeNotesChk").addEventListener("change", function() {
+      clearAiConfirmState(scType);
+      if (slot.previewSnap) {
+        generateAiPromptPreview(scType, false);
+      }
+    });
+    const pasteEl = document.getElementById(pfx + "AiPasteInput");
+    pasteEl.addEventListener("input", function() {
+      if (!pasteEl.value.trim()) {
+        slot.latchedSaveScope = null;
+        slot.pendingDraftMeta = null;
+      } else if (!slot.latchedSaveScope) {
+        const baseSnap = (slot.previewSnap && previewMatchesActiveView(scType, slot.previewSnap))
+          ? slot.previewSnap
+          : buildFallbackAiScope(scType);
+        slot.latchedSaveScope = Object.assign({}, baseSnap);
+      }
+      updateAiTargetScopeCaption(scType);
+    });
+    document.getElementById(pfx + "AiSaveReviewBtn").addEventListener("click", function() {
+      savePastedAiReview(scType);
+    });
+  });
+
+  async function saveAiTradingRulesFromModal(silentSuccess) {
+    const inp = document.getElementById("aiTradingRulesInput");
+    const btn = document.getElementById("saveAiRulesBtn");
+    const hint = document.getElementById("aiRulesDirtyHint");
+    if (!inp) return true;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/ai-review", "POST", {
+        trading_rules: inp.value
+      });
+      if (res && res.ai_review) {
+        state.aiReview.trading_rules = res.ai_review.trading_rules || "";
+        state.aiReview.has_trading_rules = Boolean(res.ai_review.has_trading_rules);
+      }
+      state.aiRulesDirty = false;
+      syncAiRulesDirtyUi();
+      invalidateAiPromptPreviews("both", 'Playbook rules updated — click "Preview Prompt" (or "Copy Prompt") to rebuild prompt.');
+      if (hint) hint.textContent = "Saved \u2713";
+      if (!silentSuccess) {
+        setSettingsModalMsg("Saved My Trading Rules playbook.", "ok");
+      }
+      return true;
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+      return false;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  document.getElementById("aiTradingRulesInput").addEventListener("input", function() {
+    updateAiRulesCharCounter();
+    syncAiRulesDirtyUi();
+    const hint = document.getElementById("aiRulesDirtyHint");
+    if (hint && state.aiRulesDirty) hint.textContent = "Unsaved changes...";
+  });
+  document.getElementById("discardAiRulesBtn").addEventListener("click", function() {
+    const inp = document.getElementById("aiTradingRulesInput");
+    const hint = document.getElementById("aiRulesDirtyHint");
+    if (inp) inp.value = state.aiReview.trading_rules || "";
+    updateAiRulesCharCounter();
+    syncAiRulesDirtyUi();
+    if (hint) hint.textContent = "";
+    setSettingsModalMsg("Reverted unsaved Trading Rules edits.", "info");
+  });
+  document.getElementById("saveAiRulesBtn").addEventListener("click", function() {
+    saveAiTradingRulesFromModal(false);
+  });
+
+  document.getElementById("aiReviewEnabledChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/ai-review", "POST", { enabled: desired });
+      if (res && res.ai_review) {
+        applyAiReviewConfigToState(res.ai_review);
+      } else {
+        state.aiReview.enabled = desired;
+      }
+      const aiBadge = document.getElementById("aiSettingsStatusBadge");
+      if (aiBadge) {
+        aiBadge.className = state.aiReview.enabled ? "settings-badge ok" : "settings-badge";
+        aiBadge.textContent = state.aiReview.enabled ? "Enabled" : "Off by Default";
+      }
+      syncAiReviewVisibility();
+      if (state.aiReview.enabled) {
+        if (state.activeView === "day" && state.selectedDate) {
+          await loadAiReviewsForScope("session");
+        } else if (state.activeView === "stats") {
+          await loadAiReviewsForScope("range");
+        }
+      }
+      setSettingsModalMsg(
+        state.aiReview.enabled
+          ? "Enabled Hybrid AI Coaching Review drawers in Session Review and Detailed Stats."
+          : "Disabled AI Coaching Review (all AI drawers hidden).",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  document.getElementById("aiMaskDollarsChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/ai-review", "POST", { mask_dollars: desired });
+      if (res && res.ai_review) {
+        applyAiReviewConfigToState(res.ai_review);
+      } else {
+        state.aiReview.mask_dollars = desired;
+      }
+      invalidateAiPromptPreviews(
+        "both",
+        'Privacy mode updated — click "Preview Prompt" (or "Copy Prompt") to rebuild with ' +
+          (state.aiReview.mask_dollars ? "masked R-ratios." : "raw dollar values.")
+      );
+      syncAiReviewVisibility();
+      setSettingsModalMsg(
+        state.aiReview.mask_dollars
+          ? "Enabled dollar masking — prompts will use relative R-multiples, % price moves, and relative sizing."
+          : "Disabled dollar masking — prompts will include raw dollar P&L alongside R-multiples.",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  document.getElementById("aiPreviewBeforeSendChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/ai-review", "POST", { preview_before_send: desired });
+      if (res && res.ai_review) {
+        applyAiReviewConfigToState(res.ai_review);
+      } else {
+        state.aiReview.preview_before_send = desired;
+      }
+      clearAiConfirmState("both");
+      syncAiEngineUi();
+      setSettingsModalMsg(
+        state.aiReview.preview_before_send
+          ? "Preview confirmation enabled — you will inspect the exact prompt & provider before sending."
+          : "Preview confirmation disabled — Generate AI Review will run in 1 click.",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  document.getElementById("aiProviderModeSel").addEventListener("change", async function(ev) {
+    const sel = ev.target;
+    const chosen = sel.value || "handoff";
+    renderAiProviderSettingsPanel(chosen);
+    if (chosen === "handoff") {
+      sel.disabled = true;
+      try {
+        const res = await apiCall("/api/settings/ai-review", "POST", { active_provider: "handoff" });
+        if (res && res.ai_review) applyAiReviewConfigToState(res.ai_review);
+        clearAiConfirmState("both");
+        renderAiProviderSettingsPanel("handoff");
+        setSettingsModalMsg("Switched AI Execution Engine to Thread Handoff Only (Zero Network).", "ok");
+      } catch (e) {
+        sel.value = state.aiReview.active_provider || "handoff";
+        renderAiProviderSettingsPanel(sel.value);
+        if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+      } finally {
+        sel.disabled = false;
+      }
+    }
+  });
+
+  document.getElementById("aiFetchLocalModelsBtn").addEventListener("click", async function() {
+    const prov = document.getElementById("aiProviderModeSel").value;
+    if (prov !== "ollama" && prov !== "lmstudio") return;
+    const btn = document.getElementById("aiFetchLocalModelsBtn");
+    const urlIn = document.getElementById("aiLocalBaseUrlInput");
+    const modSt = document.getElementById("aiLocalModelsStatus");
+    const modWrap = document.getElementById("aiLocalModelsWrap");
+    const modSel = document.getElementById("aiLocalModelsSel");
+    const modIn = document.getElementById("aiLocalModelInput");
+
+    btn.disabled = true;
+    if (modSt) modSt.textContent = "Checking local loopback...";
+    try {
+      const res = await apiCall("/api/ai-review/local-models", "POST", {
+        provider: prov,
+        base_url: urlIn ? urlIn.value.trim() : ""
+      });
+      if (document.getElementById("aiProviderModeSel").value !== prov) return;
+      const models = Array.isArray(res.models) ? res.models : [];
+      if (urlIn && res.base_url) urlIn.value = res.base_url;
+      if (modSel) {
+        modSel.textContent = "";
+        models.forEach(function(mName) {
+          const opt = document.createElement("option");
+          opt.value = mName;
+          opt.textContent = mName;
+          modSel.appendChild(opt);
+        });
+      }
+      if (models.length > 0) {
+        if (modWrap) modWrap.style.display = "block";
+        if (modIn && !modIn.value.trim()) modIn.value = models[0];
+        if (modSel && modIn && modIn.value.trim() && models.indexOf(modIn.value.trim()) >= 0) {
+          modSel.value = modIn.value.trim();
+        }
+        if (modSt) modSt.textContent = "Found " + models.length + (models.length === 1 ? " model" : " models") + ".";
+        setSettingsModalMsg("Loaded " + models.length + " local model(s) from " + formatProviderLabel(prov) + ".", "ok");
+      } else {
+        if (modWrap) modWrap.style.display = "none";
+        if (modSt) modSt.textContent = "Connected, but no models reported.";
+        setSettingsModalMsg(
+          prov === "ollama"
+            ? "Connected to Ollama, but no models are installed yet (run `ollama pull` first)."
+            : "Connected to LM Studio, but no models are currently loaded.",
+          "warn"
+        );
+      }
+    } catch (e) {
+      if (document.getElementById("aiProviderModeSel").value !== prov) return;
+      if (modWrap) modWrap.style.display = "none";
+      if (modSt) modSt.textContent = "Offline / unavailable";
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("aiLocalModelsSel").addEventListener("change", function(ev) {
+    const modIn = document.getElementById("aiLocalModelInput");
+    if (modIn && ev.target && ev.target.value) {
+      modIn.value = ev.target.value;
+    }
+  });
+
+  document.getElementById("aiSaveLocalProviderBtn").addEventListener("click", async function() {
+    const prov = document.getElementById("aiProviderModeSel").value;
+    if (prov !== "ollama" && prov !== "lmstudio") return;
+    const btn = document.getElementById("aiSaveLocalProviderBtn");
+    const urlIn = document.getElementById("aiLocalBaseUrlInput");
+    const modIn = document.getElementById("aiLocalModelInput");
+    btn.disabled = true;
+    try {
+      const provPayload = {};
+      provPayload[prov] = {
+        base_url: urlIn ? urlIn.value.trim() : "",
+        model: modIn ? modIn.value.trim() : ""
+      };
+      const res = await apiCall("/api/settings/ai-review", "POST", {
+        active_provider: prov,
+        providers: provPayload
+      });
+      if (res && res.ai_review) applyAiReviewConfigToState(res.ai_review);
+      clearAiConfirmState("both");
+      renderAiProviderSettingsPanel(prov);
+      if (state.aiReview.active_provider_ready) {
+        setSettingsModalMsg(
+          "Saved " + formatProviderLabel(prov) + " local execution engine (" + state.aiReview.active_model + ").",
+          "ok"
+        );
+      } else {
+        setSettingsModalMsg(
+          "Saved partial " + formatProviderLabel(prov) + " settings — " + (state.aiReview.active_provider_missing_reason || "enter a model name to finish setup."),
+          "warn"
+        );
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("aiCloudModelInput").addEventListener("input", function() {
+    syncAiCloudPresetChipSelection();
+    syncAiCloudFetchedSelectSelection();
+  });
+
+  document.getElementById("aiFetchCloudModelsBtn").addEventListener("click", async function() {
+    const prov = document.getElementById("aiProviderModeSel").value;
+    if (prov !== "gemini" && prov !== "anthropic" && prov !== "openai") return;
+    const btn = document.getElementById("aiFetchCloudModelsBtn");
+    const keyIn = document.getElementById("aiCloudApiKeyInput");
+    const modIn = document.getElementById("aiCloudModelInput");
+    const modSt = document.getElementById("aiCloudModelsStatus");
+    const modWrap = document.getElementById("aiCloudModelsWrap");
+    const modSel = document.getElementById("aiCloudModelsSel");
+    const fetchedDl = document.getElementById("aiModelsFetchedList");
+
+    const seq = ++state.aiCloudModelsFetchSeq;
+    btn.disabled = true;
+    if (modSt) modSt.textContent = "Fetching available models...";
+    try {
+      const payload = { provider: prov };
+      const rawKey = keyIn ? keyIn.value : "";
+      if (rawKey.trim()) {
+        payload.api_key = rawKey;
+      }
+      const res = await apiCall("/api/ai-review/cloud-models", "POST", payload);
+      if (state.aiCloudModelsFetchSeq !== seq || document.getElementById("aiProviderModeSel").value !== prov) {
+        return;
+      }
+      const models = Array.isArray(res.models) ? res.models : [];
+      if (modSel) {
+        modSel.textContent = "";
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.textContent = "-- Choose a fetched model (" + models.length + " found) --";
+        modSel.appendChild(ph);
+        models.forEach(function(item) {
+          const mId = item && typeof item.id === "string" ? item.id : "";
+          if (!mId) return;
+          const dn = item && typeof item.display_name === "string" ? item.display_name : "";
+          const opt = document.createElement("option");
+          opt.value = mId;
+          opt.textContent = (dn && dn !== mId) ? (mId + " — " + dn) : mId;
+          modSel.appendChild(opt);
+        });
+      }
+      if (fetchedDl) {
+        fetchedDl.textContent = "";
+        models.forEach(function(item) {
+          const mId = item && typeof item.id === "string" ? item.id : "";
+          if (!mId) return;
+          const opt = document.createElement("option");
+          opt.value = mId;
+          fetchedDl.appendChild(opt);
+        });
+      }
+      if (models.length > 0) {
+        if (modWrap) modWrap.style.display = "block";
+        if (modIn) modIn.setAttribute("list", "aiModelsFetchedList");
+        // Never auto-fill models[0] on paid cloud providers; pre-select only if current input matches.
+        syncAiCloudFetchedSelectSelection();
+        if (modSt) {
+          modSt.textContent =
+            "Found " + models.length + (models.length === 1 ? " model" : " models") +
+            (res.truncated_catalog ? " (partial)" : "") + ".";
+        }
+        if (res.key_source === "request") {
+          setSettingsModalMsg(
+            "Loaded " + models.length + " available " + formatProviderLabel(prov) +
+            " model(s) using the entered key — pick a model and click Save Cloud Engine to save your key.",
+            "ok"
+          );
+        } else {
+          setSettingsModalMsg(
+            "Loaded " + models.length + " available " + formatProviderLabel(prov) + " model(s) for your saved key.",
+            "ok"
+          );
+        }
+      } else {
+        if (modWrap) modWrap.style.display = "none";
+        if (modIn) modIn.setAttribute("list", AI_CLOUD_DATALISTS[prov] || "");
+        if (modSt) modSt.textContent = "No chat-ready models matched.";
+        setSettingsModalMsg(
+          "Connected to " + formatProviderLabel(prov) +
+          ", but no chat-ready models matched the filter — you can still type a model ID manually.",
+          "warn"
+        );
+      }
+    } catch (e) {
+      if (state.aiCloudModelsFetchSeq !== seq || document.getElementById("aiProviderModeSel").value !== prov) {
+        return;
+      }
+      if (modWrap) modWrap.style.display = "none";
+      if (modSel) modSel.textContent = "";
+      if (fetchedDl) fetchedDl.textContent = "";
+      if (modIn) modIn.setAttribute("list", AI_CLOUD_DATALISTS[prov] || "");
+      if (modSt) modSt.textContent = "Fetch failed";
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      if (state.aiCloudModelsFetchSeq === seq) {
+        btn.disabled = false;
+      }
+    }
+  });
+
+  document.getElementById("aiCloudModelsSel").addEventListener("change", function(ev) {
+    const modIn = document.getElementById("aiCloudModelInput");
+    if (modIn && ev.target && ev.target.value) {
+      modIn.value = ev.target.value;
+      syncAiCloudPresetChipSelection();
+    }
+  });
+
+  document.getElementById("aiSaveCloudProviderBtn").addEventListener("click", async function() {
+    const prov = document.getElementById("aiProviderModeSel").value;
+    if (prov !== "gemini" && prov !== "anthropic" && prov !== "openai") return;
+    const btn = document.getElementById("aiSaveCloudProviderBtn");
+    const modIn = document.getElementById("aiCloudModelInput");
+    const keyIn = document.getElementById("aiCloudApiKeyInput");
+    btn.disabled = true;
+    try {
+      const entry = {
+        model: modIn ? modIn.value.trim() : ""
+      };
+      const rawKey = keyIn ? keyIn.value : "";
+      if (rawKey.trim()) {
+        entry.api_key = rawKey;
+      }
+      const provPayload = {};
+      provPayload[prov] = entry;
+      const res = await apiCall("/api/settings/ai-review", "POST", {
+        active_provider: prov,
+        providers: provPayload
+      });
+      if (keyIn) keyIn.value = "";
+      if (res && res.ai_review) applyAiReviewConfigToState(res.ai_review);
+      clearAiConfirmState("both");
+      renderAiProviderSettingsPanel(prov);
+      if (state.aiReview.active_provider_ready) {
+        setSettingsModalMsg(
+          "Saved " + formatProviderLabel(prov) + " BYOK engine (" + state.aiReview.active_model + ").",
+          "ok"
+        );
+      } else {
+        setSettingsModalMsg(
+          "Saved partial " + formatProviderLabel(prov) + " settings — " + (state.aiReview.active_provider_missing_reason || "finish setup before generating."),
+          "warn"
+        );
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("aiClearCloudKeyBtn").addEventListener("click", async function() {
+    const prov = document.getElementById("aiProviderModeSel").value;
+    if (prov !== "gemini" && prov !== "anthropic" && prov !== "openai") return;
+    const btn = document.getElementById("aiClearCloudKeyBtn");
+    const keyIn = document.getElementById("aiCloudApiKeyInput");
+    btn.disabled = true;
+    try {
+      const provPayload = {};
+      provPayload[prov] = { clear_api_key: true };
+      const res = await apiCall("/api/settings/ai-review", "POST", {
+        providers: provPayload
+      });
+      if (keyIn) keyIn.value = "";
+      if (res && res.ai_review) applyAiReviewConfigToState(res.ai_review);
+      clearAiConfirmState("both");
+      renderAiProviderSettingsPanel(prov);
+      setSettingsModalMsg("Cleared saved " + formatProviderLabel(prov) + " API key.", "ok");
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  /* ---------------- TOPBAR QUIT SERVER (2-CLICK INLINE CONFIRM + UNSAVED PREFLIGHT) ---------------- */
+  function collectUnsavedQuitBlockers() {
+    const blockers = [];
+    const dayPaste = document.getElementById("dayAiPasteInput");
+    if (
+      (dayPaste && String(dayPaste.value || "").trim()) ||
+      (state.aiDay && (state.aiDay.pendingDraftMeta || state.aiDay.editingId !== null))
+    ) {
+      blockers.push("unsaved Session AI review draft");
+    }
+    const statsPaste = document.getElementById("statsAiPasteInput");
+    if (
+      (statsPaste && String(statsPaste.value || "").trim()) ||
+      (state.aiStats && (state.aiStats.pendingDraftMeta || state.aiStats.editingId !== null))
+    ) {
+      blockers.push("unsaved Detailed Stats AI review draft");
+    }
+    const aiKeyIn = document.getElementById("aiCloudApiKeyInput");
+    if (hasUnsavedBrokerInputsInSettings() || (aiKeyIn && String(aiKeyIn.value || "").trim())) {
+      blockers.push("unsaved API key fields in Settings");
+    }
+    if (state.aiRulesDirty && state.aiReview && state.aiReview.config_error) {
+      blockers.push("unsaved Trading Rules (config file has an error)");
+    }
+    return blockers;
+  }
+
+  document.getElementById("quitServerBtn").addEventListener("click", async function() {
+    if (state.serverStopped || state.quitBusy || state.shuttingDown || state.updatingToVersion) return;
+    if (!state.quitArmMode) {
+      armQuitServerBtn("confirm");
+      return;
+    }
+    // 500ms arm cooldown prevents accidental double-click or held Enter/Space kills
+    if ((Date.now() - state.quitArmedAtMs) < 500) {
+      return;
+    }
+
+    const forceQuit = state.quitArmMode === "force";
+    if (state.quitArmTimer) {
+      clearTimeout(state.quitArmTimer);
+      state.quitArmTimer = null;
+    }
+    state.quitArmMode = "";
+    state.quitArmedAtMs = 0;
+    state.quitBusy = true;
+
+    const btn = document.getElementById("quitServerBtn");
+    if (btn) {
+      btn.classList.remove("armed", "force-armed");
+      btn.textContent = "Stopping...";
+      btn.disabled = true;
+    }
+
+    if (!forceQuit) {
+      const blockers = collectUnsavedQuitBlockers();
+      if (blockers.length > 0) {
+        state.quitBusy = false;
+        armQuitServerBtn("force");
+        showStatus(
+          "Unsaved changes (" + blockers.join(", ") + ") would be lost on reload — save or clear them first, or click 'Quit Anyway?' to stop without saving.",
+          "warn"
+        );
+        return;
+      }
+      if (state.dayNoteDirty && state.loadedNoteDate) {
+        const okNote = await flushDayNote();
+        if (state.serverStopped) return;
+        if (state.updatingToVersion) {
+          state.quitBusy = false;
+          disarmQuitServerBtn();
+          return;
+        }
+        if (!okNote) {
+          state.quitBusy = false;
+          armQuitServerBtn("force");
+          showStatus(
+            "Could not save your daily session note before quitting — fix/retry saving, or click 'Quit Anyway?' to stop without saving.",
+            "err"
+          );
+          return;
+        }
+      }
+      if (state.aiRulesDirty) {
+        const okRules = await saveAiTradingRulesFromModal(true);
+        if (state.serverStopped) return;
+        if (state.updatingToVersion) {
+          state.quitBusy = false;
+          disarmQuitServerBtn();
+          return;
+        }
+        if (!okRules) {
+          state.quitBusy = false;
+          armQuitServerBtn("force");
+          showStatus(
+            "Could not save your Trading Rules before quitting — check Settings > AI Review, or click 'Quit Anyway?' to stop without saving.",
+            "err"
+          );
+          return;
+        }
+      }
+    }
+
+    state.shuttingDown = true;
+    try {
+      await apiCall("/api/shutdown", "POST", {});
+      state.stoppedByUser = true;
+      enterOfflineState();
+    } catch (e) {
+      if ((e && e.isOffline) || (e && e.status === 200 && !e.data)) {
+        // Server went offline / closed socket after accepting shutdown
+        state.stoppedByUser = true;
+        enterOfflineState();
+      } else {
+        state.shuttingDown = false;
+        state.quitBusy = false;
+        disarmQuitServerBtn();
+        showStatus(
+          (e && e.message) || "Cannot shut down the server right now.",
+          e && e.status === 409 ? "warn" : "err"
+        );
+      }
+    }
+  });
+
+  document.addEventListener("click", function(ev) {
+    if (!state.quitArmMode || state.quitBusy || state.shuttingDown) return;
+    const btn = document.getElementById("quitServerBtn");
+    if (btn && !btn.contains(ev.target)) {
+      disarmQuitServerBtn();
+    }
+  });
+
   /* ---------------- OFFLINE RECONNECT & MODAL ESCAPE WIRING ---------------- */
   document.getElementById("openMismatchedDbBtn").addEventListener("click", function() {
     try { window.sessionStorage.removeItem(CSRF_RELOAD_TS_KEY); } catch (_) {}
@@ -10087,6 +16390,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (importModal && importModal.classList.contains("open")) {
       ev.preventDefault();
       closeImportModal(true);
+      return;
+    }
+    if (state.quitArmMode && !state.quitBusy && !state.shuttingDown) {
+      ev.preventDefault();
+      disarmQuitServerBtn();
     }
   });
 
@@ -10129,6 +16437,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   (async function init() {
     try {
       applyWeekModeButtons();
+      initAiCloudStaticDatalists();
       const boot = await reloadBootstrapMeta(true);
       syncFilterBarHighlights();
       await loadCalendar();
@@ -10212,6 +16521,8 @@ def _probe_journal_ping(port: int, timeout: float = 0.6) -> Optional[Dict[str, A
                     "app": str(data.get("app")),
                     "version": str(data.get("version") or "0.0.0"),
                     "db_id": data.get("db_id") if isinstance(data.get("db_id"), str) else None,
+                    "build_id": data.get("build_id") if isinstance(data.get("build_id"), str) and data.get("build_id") else None,
+                    "closing": bool(data.get("closing") is True),
                 }
     except Exception:
         return None
@@ -10220,12 +16531,12 @@ def _probe_journal_ping(port: int, timeout: float = 0.6) -> Optional[Dict[str, A
 
 def _probe_existing_journal_instance(port: int, db_path: Optional[str] = None) -> bool:
     ping = _probe_journal_ping(port)
-    if ping is None:
+    if ping is None or ping.get("closing"):
         return False
     if db_path is not None and ping.get("db_id") is not None:
         if ping["db_id"] != _compute_db_id(db_path):
             return False
-    return _parse_version_tuple(ping.get("version")) >= _parse_version_tuple(APP_VERSION)
+    return _semver_sort_key(ping.get("version")) >= _semver_sort_key(APP_VERSION)
 
 
 _META_CSRF_RE = re.compile(
@@ -10298,6 +16609,15 @@ def _request_local_shutdown(port: int, csrf_token: str, timeout: float = 1.5) ->
         return 0, {"ok": False, "error": str(exc)}
 
 
+def _wait_for_port_release(port: int, wait_sec: float) -> bool:
+    deadline = time.monotonic() + max(0.2, float(wait_sec))
+    while time.monotonic() < deadline:
+        if _can_exclusively_bind_loopback(port):
+            return True
+        time.sleep(0.05)
+    return _can_exclusively_bind_loopback(port)
+
+
 def _resolve_startup_port_and_handoff(
     db_path: Optional[str],
     preferred_port: int = DEFAULT_PORT,
@@ -10305,11 +16625,18 @@ def _resolve_startup_port_and_handoff(
     app_version: str = APP_VERSION,
     default_db_path: Optional[str] = None,
     shutdown_wait_sec: float = 4.0,
+    build_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Resolves canonical port `8765` single-instance behavior BEFORE opening `JournalDB`:
-    - Reuses an existing server when `db_id` matches and `running_version >= app_version`.
-    - Cleanly shuts down an older same-`db_id` server via `POST /api/shutdown` and reclaims `8765`.
-    - Prompts once (without stacking onto `8768`) if legacy `<= 2.0.1` console windows lack `/api/shutdown`.
+    - Reuses an existing server when `db_id` matches and either `running_version > app_version`
+      (never downgrade) or `running_version == app_version` with matching `build_id`.
+    - Cleanly shuts down an older same-`db_id` server (`running_version < app_version`) via
+      `POST /api/shutdown` and reclaims `8765`.
+    - Smart-reloads a same-version same-`db_id` server when local code changed on disk
+      (`build_id` differs or running server predates `build_id`), failing open to `reuse` on
+      unexpected non-200/409 reload errors so existing sessions are never disrupted.
+    - Waits for port release when an existing matching server reports `closing: true`.
+    - Prompts once (without stacking onto `8766`) if legacy `<= 2.0.1` console windows lack `/api/shutdown`.
     - Leaves any different-`db_id` or non-Journal service untouched and picks the next free port."""
     if preferred_port == 0:
         return {"action": "bind", "port": 0}
@@ -10324,26 +16651,59 @@ def _resolve_startup_port_and_handoff(
     abs_default_db = os.path.normcase(os.path.abspath(eff_default_db))
     is_default_db = abs_target_db == abs_default_db
     target_db_id = _compute_db_id(db_path or eff_default_db)
-    target_ver = _parse_version_tuple(app_version)
+    target_ver = _semver_sort_key(app_version)
+    target_build_id = _BOOT_BUILD_ID if build_id is None else str(build_id or "").strip()
     candidate_ports = [
         p for p in range(preferred_port, preferred_port + max(1, max_port_tries)) if 1 <= p <= 65535
     ]
 
     same_db_older: List[Dict[str, Any]] = []
+    same_db_stale: List[Dict[str, Any]] = []
     legacy_unknown_db: List[Dict[str, Any]] = []
+    reloaded_same_ver = False
 
     for p in candidate_ports:
         if _can_exclusively_bind_loopback(p):
             continue
         ping = _probe_journal_ping(p)
+        if ping is None and not _can_exclusively_bind_loopback(p):
+            # Brief retry in case a sibling worker just bound the socket and is finishing DB init before listen()
+            time.sleep(0.18)
+            ping = _probe_journal_ping(p, timeout=0.8)
         if ping is None:
             continue
         p_db_id = ping.get("db_id")
-        p_ver = _parse_version_tuple(ping.get("version"))
+        p_ver = _semver_sort_key(ping.get("version"))
+        is_matching_db = (p_db_id == target_db_id) or (p_db_id is None and is_default_db)
+        if is_matching_db and ping.get("closing"):
+            if _wait_for_port_release(p, shutdown_wait_sec):
+                continue
+            return {
+                "action": "error",
+                "message": (
+                    f"PnL Journal server on port {p} is still shutting down "
+                    f"and did not release the port within {shutdown_wait_sec:.1f}s."
+                ),
+            }
         if p_db_id == target_db_id:
-            if p_ver >= target_ver:
-                return {"action": "reuse", "port": p, "version": ping["version"]}
-            same_db_older.append(ping)
+            if p_ver > target_ver:
+                return {
+                    "action": "reuse",
+                    "port": p,
+                    "version": ping["version"],
+                    "message": (
+                        f"Newer server detected at http://127.0.0.1:{p}/ "
+                        f"(v{ping['version']} > v{app_version}) — opening active dashboard "
+                        f"(use Quit Server or --stop to switch versions)."
+                    ),
+                }
+            if p_ver == target_ver:
+                if target_build_id and ping.get("build_id") != target_build_id:
+                    same_db_stale.append(ping)
+                else:
+                    return {"action": "reuse", "port": p, "version": ping["version"]}
+            else:
+                same_db_older.append(ping)
         elif p_db_id is None and is_default_db:
             if p_ver >= target_ver:
                 return {"action": "reuse", "port": p, "version": ping["version"]}
@@ -10360,14 +16720,7 @@ def _resolve_startup_port_and_handoff(
             continue
         st_code, st_doc = _request_local_shutdown(old_p, tok)
         if st_code == 200 or (st_code == 0 and _can_exclusively_bind_loopback(old_p)):
-            deadline = time.monotonic() + max(0.2, shutdown_wait_sec)
-            released = False
-            while time.monotonic() < deadline:
-                if _can_exclusively_bind_loopback(old_p):
-                    released = True
-                    break
-                time.sleep(0.05)
-            if not released and not _can_exclusively_bind_loopback(old_p):
+            if not _wait_for_port_release(old_p, shutdown_wait_sec):
                 return {
                     "action": "error",
                     "message": (
@@ -10393,6 +16746,117 @@ def _resolve_startup_port_and_handoff(
                 "message": f"Could not shut down older PnL Journal on port {old_p} (HTTP {st_code}).",
             }
 
+    for stale_inst in same_db_stale:
+        sp = int(stale_inst["port"])
+        # Re-probe before requesting shutdown: avoids killing a sibling launcher's fresh worker
+        # on rapid double-click and avoids reusing a port that already began shutting down.
+        re_ping = _probe_journal_ping(sp)
+        if re_ping is None or re_ping.get("closing"):
+            if _wait_for_port_release(sp, shutdown_wait_sec):
+                reloaded_same_ver = True
+                continue
+            if re_ping is not None and re_ping.get("closing"):
+                return {
+                    "action": "error",
+                    "message": (
+                        f"PnL Journal server on port {sp} is still shutting down "
+                        f"and did not release the port within {shutdown_wait_sec:.1f}s."
+                    ),
+                }
+            return {
+                "action": "reuse",
+                "port": sp,
+                "version": stale_inst["version"],
+                "message": (
+                    f"Existing server detected at http://127.0.0.1:{sp}/ (v{stale_inst['version']}) — "
+                    f"smart reload skipped; opening active dashboard."
+                ),
+            }
+        if re_ping.get("db_id") != target_db_id:
+            continue
+        re_ver = _semver_sort_key(re_ping.get("version"))
+        if re_ver > target_ver or (re_ver == target_ver and re_ping.get("build_id") == target_build_id):
+            return {"action": "reuse", "port": sp, "version": re_ping["version"]}
+
+        tok = _fetch_local_csrf_token(sp)
+        if not tok:
+            post_ping = _probe_journal_ping(sp)
+            if post_ping is None or post_ping.get("closing"):
+                if _wait_for_port_release(sp, shutdown_wait_sec):
+                    reloaded_same_ver = True
+                    continue
+                if post_ping is not None and post_ping.get("closing"):
+                    return {
+                        "action": "error",
+                        "message": (
+                            f"PnL Journal server on port {sp} is still shutting down "
+                            f"and did not release the port within {shutdown_wait_sec:.1f}s."
+                        ),
+                    }
+            return {
+                "action": "reuse",
+                "port": sp,
+                "version": stale_inst["version"],
+                "message": (
+                    f"Existing server detected at http://127.0.0.1:{sp}/ (v{stale_inst['version']}) — "
+                    f"could not verify reload token; opening active dashboard."
+                ),
+            }
+        st_code, st_doc = _request_local_shutdown(sp, tok)
+        if st_code == 200:
+            if not _wait_for_port_release(sp, shutdown_wait_sec):
+                return {
+                    "action": "error",
+                    "message": (
+                        f"Running PnL Journal server on port {sp} accepted reload shutdown "
+                        f"but did not release the port within {shutdown_wait_sec:.1f}s."
+                    ),
+                }
+            reloaded_same_ver = True
+        elif st_code == 0:
+            post_ping = _probe_journal_ping(sp)
+            if post_ping is None or post_ping.get("closing"):
+                if _wait_for_port_release(sp, shutdown_wait_sec):
+                    reloaded_same_ver = True
+                    continue
+                if post_ping is not None and post_ping.get("closing"):
+                    return {
+                        "action": "error",
+                        "message": (
+                            f"Running PnL Journal server on port {sp} accepted reload shutdown "
+                            f"but did not release the port within {shutdown_wait_sec:.1f}s."
+                        ),
+                    }
+            return {
+                "action": "reuse",
+                "port": sp,
+                "version": stale_inst["version"],
+                "message": (
+                    f"Existing server detected at http://127.0.0.1:{sp}/ (v{stale_inst['version']}) — "
+                    f"smart reload skipped (HTTP 0); opening active dashboard."
+                ),
+            }
+        elif st_code == 409:
+            return {
+                "action": "reuse_busy",
+                "port": sp,
+                "version": stale_inst["version"],
+                "message": str(
+                    st_doc.get("error")
+                    or "A background task is running — opening active PnL Journal session."
+                ),
+            }
+        else:
+            return {
+                "action": "reuse",
+                "port": sp,
+                "version": stale_inst["version"],
+                "message": (
+                    f"Existing server detected at http://127.0.0.1:{sp}/ (v{stale_inst['version']}) — "
+                    f"smart reload skipped (HTTP {st_code}); opening active dashboard."
+                ),
+            }
+
     if legacy_ports:
         ports_csv = ", ".join(str(x) for x in sorted(set(legacy_ports)))
         return {
@@ -10408,7 +16872,10 @@ def _resolve_startup_port_and_handoff(
 
     for p in candidate_ports:
         if _can_exclusively_bind_loopback(p):
-            return {"action": "bind", "port": p}
+            res: Dict[str, Any] = {"action": "bind", "port": p}
+            if reloaded_same_ver:
+                res["reloaded"] = True
+            return res
 
     return {
         "action": "error",
@@ -10552,14 +17019,15 @@ def _wait_for_matching_journal_ping(
     proc: Optional[Any] = None,
 ) -> Tuple[bool, Optional[int]]:
     """Polls `GET /api/ping` until the background worker (or a double-click race winner) answers."""
-    min_ver_t = _parse_version_tuple(min_version)
+    min_ver_t = _semver_sort_key(min_version)
     deadline = time.monotonic() + max(0.2, timeout_sec)
     while time.monotonic() < deadline:
         ping = _probe_journal_ping(port, timeout=0.45)
         if (
             ping is not None
+            and not ping.get("closing")
             and ping.get("db_id") == expected_db_id
-            and _parse_version_tuple(ping.get("version")) >= min_ver_t
+            and _semver_sort_key(ping.get("version")) >= min_ver_t
         ):
             return True, None
         if proc is not None:
@@ -10569,8 +17037,9 @@ def _wait_for_matching_journal_ping(
                 ping_after = _probe_journal_ping(port, timeout=0.45)
                 if (
                     ping_after is not None
+                    and not ping_after.get("closing")
                     and ping_after.get("db_id") == expected_db_id
-                    and _parse_version_tuple(ping_after.get("version")) >= min_ver_t
+                    and _semver_sort_key(ping_after.get("version")) >= min_ver_t
                 ):
                     return True, 0
                 return False, int(rc)
@@ -10692,6 +17161,11 @@ def create_journal_server(
     update_fetch_fn: Optional[Callable[[str, int, float], Tuple[int, bytes]]] = None,
     update_spawn_fn: Optional[Callable[[int, str, str, str], Any]] = None,
     bug_report_post_fn: Optional[Callable[[str, bytes], int]] = None,
+    ai_cloud_post_fn: Optional[Callable[[str, str, Dict[str, str], bytes, float], Tuple[int, bytes]]] = None,
+    ai_cloud_get_fn: Optional[Callable[[str, str, Dict[str, str], float, int], Tuple[int, bytes]]] = None,
+    ai_local_request_fn: Optional[
+        Callable[[str, int, str, str, Optional[bytes], float, int, int], Tuple[int, bytes]]
+    ] = None,
 ) -> Tuple[ExclusiveThreadingHTTPServer, JournalAppContext]:
     """Binds `127.0.0.1` under `SO_EXCLUSIVEADDRUSE` FIRST (acting as an atomic OS mutex
     before `JournalDB` opens or migrates), then initializes `JournalDB` and activates `listen()`.
@@ -10754,6 +17228,9 @@ def create_journal_server(
             update_fetch_fn=update_fetch_fn,
             update_spawn_fn=update_spawn_fn,
             bug_report_post_fn=bug_report_post_fn,
+            ai_cloud_post_fn=ai_cloud_post_fn,
+            ai_cloud_get_fn=ai_cloud_get_fn,
+            ai_local_request_fn=ai_local_request_fn,
         )
         ctx.bound_port = actual_port
         bound_srv.RequestHandlerClass = make_request_handler(ctx)
@@ -10983,6 +17460,8 @@ def main(
             print(f"[ERROR] {plan['message']}", file=sys.stderr)
             return 1
         chosen_port = int(plan["port"])
+        if plan.get("reloaded"):
+            print(f"[PnL Journal] Detected updated local code — reloading server on http://127.0.0.1:{chosen_port}/ (v{APP_VERSION}).")
 
     # ------------------------------------------------------------------
     # Detached Parent Handoff (`Launch_Journal.bat --detach`)

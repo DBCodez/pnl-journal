@@ -20,8 +20,11 @@ import math
 import os
 import pathlib
 import re
+import secrets
 import sqlite3
+import statistics
 import threading
+import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 def resolve_default_db_path(home_dir: Optional[str] = None) -> str:
@@ -425,6 +428,48 @@ SESSION_BUCKETS_ORDERED = [
     "Power Hour (15:00–16:00)",
     "After-Hours (>= 16:00)",
 ]
+
+BEHAVIORAL_TOD_BUCKETS_ORDERED = [
+    "Premarket (< 09:30 ET)",
+    "Open Drive (09:30–10:00 ET)",
+    "Mid-Morning (10:00–11:30 ET)",
+    "Midday (11:30–14:00 ET)",
+    "Afternoon & Power Hour (14:00–16:00 ET)",
+    "After-Hours (>= 16:00 ET)",
+]
+BEHAVIORAL_CARRIED_IN_BUCKET = "Carried-In Overnight (Prior Session Entry)"
+
+AI_PROMPT_SCHEMA_VERSION = 1
+MAX_AI_REVIEW_CHARS = 100_000
+ALLOWED_AI_SCOPE_TYPES = frozenset({"session", "range"})
+ALLOWED_AI_SOURCES = frozenset({"handoff", "api", "local"})
+ALLOWED_AI_PROVIDERS = frozenset({"manual", "gemini", "claude", "chatgpt", "local", "other", "anthropic", "openai", "ollama", "lmstudio"})
+
+
+class JournalDBBusyError(RuntimeError):
+    """Raised when an interactive write times out waiting for a long-running DB batch lock."""
+
+
+def classify_behavioral_tod_bucket(et_datetime_str: str, carried_in: bool = False) -> str:
+    """Classifies 'YYYY-MM-DD HH:MM:SS' into compact behavioral coaching windows."""
+    if carried_in:
+        return BEHAVIORAL_CARRIED_IN_BUCKET
+    t_part = et_datetime_str.split(" ")[1] if " " in et_datetime_str else et_datetime_str
+    parts = t_part.split(":")
+    hh = int(parts[0]) if len(parts) >= 1 and parts[0].isdigit() else 9
+    mm = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 30
+    mins = hh * 60 + mm
+    if mins < 9 * 60 + 30:
+        return "Premarket (< 09:30 ET)"
+    if mins < 10 * 60:
+        return "Open Drive (09:30–10:00 ET)"
+    if mins < 11 * 60 + 30:
+        return "Mid-Morning (10:00–11:30 ET)"
+    if mins < 14 * 60:
+        return "Midday (11:30–14:00 ET)"
+    if mins < 16 * 60:
+        return "Afternoon & Power Hour (14:00–16:00 ET)"
+    return "After-Hours (>= 16:00 ET)"
 
 
 def classify_time_bucket_custom(et_datetime_str: str) -> str:
@@ -1660,38 +1705,347 @@ class JournalDB:
         conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
 
-    def _create_verified_backup(self, conn: sqlite3.Connection, suffix: str) -> Optional[str]:
-        """Creates an atomic SQLite backup copy at `<db_path>.<suffix>` (never overwriting
-        an existing backup with the same name) and verifies `PRAGMA quick_check` before returning."""
+    @staticmethod
+    def _verify_sqlite_file_quick_check(file_path: str) -> bool:
+        if not os.path.isfile(file_path):
+            return False
+        verify_conn: Optional[sqlite3.Connection] = None
+        try:
+            verify_conn = sqlite3.connect(pathlib.Path(file_path).as_uri() + "?mode=ro", uri=True, timeout=10.0)
+            qc = verify_conn.execute("PRAGMA quick_check;").fetchone()
+            if not qc or str(qc[0]).strip().lower() != "ok":
+                return False
+            verify_conn.execute("SELECT COUNT(*) FROM sqlite_master;").fetchone()
+            return True
+        except Exception:
+            return False
+        finally:
+            if verify_conn is not None:
+                try:
+                    verify_conn.close()
+                except Exception:
+                    pass
+
+    def _sweep_backup_tmp_files(self, bak_path: str) -> None:
+        parent = os.path.dirname(os.path.abspath(bak_path))
+        prefix = os.path.basename(bak_path) + ".tmp."
+        if not parent or not os.path.isdir(parent):
+            return
+        try:
+            for entry in os.listdir(parent):
+                if entry.startswith(prefix):
+                    try:
+                        os.remove(os.path.join(parent, entry))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    def _create_verified_backup(self, conn: Optional[sqlite3.Connection], suffix: str) -> Optional[str]:
+        """Creates a crash-atomic, single-file (`journal_mode = DELETE`) SQLite backup at
+        `<db_path>.<suffix>`, never overwriting a healthy existing backup and verifying
+        read-only `PRAGMA quick_check` before atomic `os.replace`. Safe to call while `conn`
+        holds an uncommitted `BEGIN IMMEDIATE` write lock (uses a second WAL reader connection)."""
         if not self.db_path or self.db_path == ":memory:" or not os.path.isfile(self.db_path):
             return None
         bak_path = f"{self.db_path}.{suffix}"
-        if not os.path.exists(bak_path):
-            bak_conn = sqlite3.connect(bak_path, timeout=10.0)
+        self._sweep_backup_tmp_files(bak_path)
+
+        if os.path.exists(bak_path):
+            if self._verify_sqlite_file_quick_check(bak_path):
+                return bak_path
+            corrupt_path = f"{bak_path}.corrupt.{int(time.time())}.{secrets.token_hex(3)}"
             try:
-                conn.backup(bak_conn)
+                os.replace(bak_path, corrupt_path)
+            except OSError:
+                try:
+                    os.remove(bak_path)
+                except OSError as rm_exc:
+                    raise RuntimeError(
+                        f"Existing backup {os.path.basename(bak_path)} failed quick_check and could not be quarantined: {rm_exc}"
+                    ) from rm_exc
+            if os.path.exists(bak_path):
+                raise RuntimeError(
+                    f"Existing backup {os.path.basename(bak_path)} failed quick_check and remains locked on disk."
+                )
+
+        tmp_bak = f"{bak_path}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+        src_conn: Optional[sqlite3.Connection] = None
+        own_src = False
+        try:
+            if conn is None or conn.in_transaction:
+                src_conn = sqlite3.connect(self.db_path, timeout=10.0)
+                src_conn.execute("PRAGMA busy_timeout = 5000;")
+                own_src = True
+            else:
+                src_conn = conn
+
+            bak_conn = sqlite3.connect(tmp_bak, timeout=10.0)
+            try:
+                src_conn.backup(bak_conn)
+                bak_conn.execute("PRAGMA journal_mode = DELETE;")
             finally:
                 bak_conn.close()
-        verify_conn = sqlite3.connect(pathlib.Path(bak_path).as_uri() + "?mode=ro", uri=True, timeout=10.0)
-        try:
-            qc = verify_conn.execute("PRAGMA quick_check;").fetchone()
-            if not qc or str(qc[0]).strip().lower() != "ok":
-                raise RuntimeError(f"Backup quick_check failed on {bak_path}")
-            verify_conn.execute("SELECT COUNT(*) FROM sqlite_master;").fetchone()
+
+            if own_src and src_conn is not None:
+                src_conn.close()
+                src_conn = None
+
+            if not self._verify_sqlite_file_quick_check(tmp_bak):
+                raise RuntimeError(f"Backup quick_check failed on {tmp_bak}")
+
+            if not os.path.exists(bak_path):
+                os.replace(tmp_bak, bak_path)
+            return bak_path
         finally:
-            verify_conn.close()
-        return bak_path
+            if own_src and src_conn is not None:
+                try:
+                    src_conn.close()
+                except Exception:
+                    pass
+            for p_clean in (tmp_bak, f"{tmp_bak}-wal", f"{tmp_bak}-shm"):
+                if os.path.exists(p_clean):
+                    try:
+                        os.remove(p_clean)
+                    except OSError:
+                        pass
+
+    _CORE_SCHEMA_DDL: Tuple[str, ...] = (
+        """
+        CREATE TABLE IF NOT EXISTS executions (
+            exec_id TEXT PRIMARY KEY,
+            account TEXT NOT NULL,
+            exec_time_utc TEXT NOT NULL,
+            exec_time_et TEXT NOT NULL,
+            trade_date_et TEXT NOT NULL,
+            source_seq INTEGER NOT NULL DEFAULT 0,
+            symbol TEXT NOT NULL,
+            underlying TEXT NOT NULL,
+            asset_type TEXT NOT NULL CHECK(asset_type IN ('EQUITY', 'OPTION')),
+            multiplier TEXT NOT NULL CHECK(multiplier IN ('1', '100')),
+            side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')),
+            pos_effect TEXT,
+            qty TEXT NOT NULL,
+            price TEXT NOT NULL,
+            commission TEXT,
+            fees TEXT,
+            fees_status TEXT NOT NULL DEFAULT 'final' CHECK(fees_status IN ('final', 'provisional')),
+            source TEXT NOT NULL,
+            raw_ref TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_exec_fifo ON executions(account, symbol, asset_type, exec_time_utc, source_seq, exec_id)",
+        "CREATE INDEX IF NOT EXISTS idx_exec_date ON executions(trade_date_et)",
+        "CREATE INDEX IF NOT EXISTS idx_exec_acct_date ON executions(account, trade_date_et)",
+        "CREATE INDEX IF NOT EXISTS idx_exec_acct_time ON executions(account, exec_time_utc)",
+        """
+        CREATE TABLE IF NOT EXISTS exec_aliases (
+            source TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            exec_id TEXT NOT NULL REFERENCES executions(exec_id) ON DELETE CASCADE,
+            created_at_utc TEXT NOT NULL,
+            PRIMARY KEY (source, source_key)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_exec_aliases_exec_id ON exec_aliases(exec_id)",
+        """
+        CREATE TABLE IF NOT EXISTS quarantined_fills (
+            quarantine_id TEXT PRIMARY KEY,
+            account TEXT NOT NULL,
+            exec_time_et TEXT NOT NULL,
+            trade_date_et TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            asset_type TEXT NOT NULL,
+            side TEXT NOT NULL,
+            pos_effect TEXT,
+            qty TEXT NOT NULL,
+            price TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            source TEXT NOT NULL,
+            raw_ref TEXT
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS trades (
+            trade_id TEXT PRIMARY KEY,
+            account TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            underlying TEXT NOT NULL,
+            asset_type TEXT NOT NULL,
+            multiplier REAL NOT NULL DEFAULT 1.0,
+            status TEXT NOT NULL DEFAULT 'CLOSED' CHECK(status IN ('CLOSED', 'OPEN')),
+            side TEXT NOT NULL CHECK(side IN ('Long', 'Short')),
+            entry_time_utc TEXT NOT NULL,
+            exit_time_utc TEXT,
+            entry_time_et TEXT NOT NULL,
+            exit_time_et TEXT,
+            entry_date_et TEXT NOT NULL,
+            trade_date_et TEXT,
+            hold_seconds INTEGER,
+            total_shares REAL NOT NULL,
+            open_shares REAL NOT NULL DEFAULT 0.0,
+            avg_entry REAL NOT NULL,
+            avg_exit REAL,
+            gross_pnl REAL NOT NULL,
+            commissions REAL NOT NULL,
+            fees REAL NOT NULL,
+            net_pnl REAL NOT NULL,
+            fees_status TEXT NOT NULL DEFAULT 'final',
+            is_scratch INTEGER NOT NULL DEFAULT 0,
+            mae REAL,
+            mfe REAL,
+            entry_bucket_et TEXT NOT NULL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            notes TEXT NOT NULL DEFAULT ''
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_trades_date ON trades(trade_date_et, status)",
+        "CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades(symbol, underlying)",
+        """
+        CREATE TABLE IF NOT EXISTS trade_annotations (
+            trade_id TEXT PRIMARY KEY,
+            account TEXT,
+            symbol TEXT,
+            side TEXT,
+            entry_time_et TEXT,
+            mae REAL,
+            mfe REAL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            notes TEXT NOT NULL DEFAULT '',
+            updated_at_utc TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS tos_day_snapshots (
+            account TEXT NOT NULL,
+            trade_date_et TEXT NOT NULL,
+            total_qty TEXT NOT NULL,
+            fill_count INTEGER NOT NULL,
+            final_count INTEGER NOT NULL,
+            PRIMARY KEY (account, trade_date_et)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS trade_executions (
+            trade_id TEXT NOT NULL,
+            exec_id TEXT NOT NULL,
+            leg_role TEXT NOT NULL CHECK(leg_role IN ('ENTRY', 'EXIT')),
+            matched_qty REAL NOT NULL,
+            price REAL NOT NULL,
+            exec_time_et TEXT NOT NULL,
+            side TEXT NOT NULL,
+            pos_effect TEXT,
+            allocated_commission REAL NOT NULL,
+            allocated_fees REAL NOT NULL,
+            fees_status TEXT NOT NULL,
+            PRIMARY KEY (trade_id, exec_id, leg_role)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_trade_exec_tid ON trade_executions(trade_id)",
+        """
+        CREATE TABLE IF NOT EXISTS lot_matches (
+            match_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trade_id TEXT NOT NULL,
+            account TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            underlying TEXT NOT NULL,
+            asset_type TEXT NOT NULL,
+            side TEXT NOT NULL,
+            open_exec_id TEXT NOT NULL,
+            close_exec_id TEXT NOT NULL,
+            matched_qty REAL NOT NULL,
+            entry_price REAL NOT NULL,
+            exit_price REAL NOT NULL,
+            entry_time_et TEXT NOT NULL,
+            close_time_et TEXT NOT NULL,
+            entry_date_et TEXT NOT NULL,
+            close_date_et TEXT NOT NULL,
+            gross_pnl REAL NOT NULL,
+            commissions REAL NOT NULL,
+            fees REAL NOT NULL,
+            net_pnl REAL NOT NULL,
+            fees_status TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_lot_matches_close_date ON lot_matches(close_date_et, close_time_et)",
+        "CREATE INDEX IF NOT EXISTS idx_lot_matches_trade_id ON lot_matches(trade_id)",
+        """
+        CREATE TABLE IF NOT EXISTS daily_notes (
+            trade_date_et TEXT PRIMARY KEY,
+            notes TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            mood_discipline TEXT NOT NULL DEFAULT '',
+            updated_at_utc TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS import_files (
+            file_sha256 TEXT PRIMARY KEY,
+            file_name TEXT NOT NULL,
+            imported_at_utc TEXT NOT NULL,
+            fills_count INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS import_log (
+            import_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp_utc TEXT NOT NULL,
+            source TEXT NOT NULL,
+            target_ref TEXT NOT NULL,
+            files_scanned INTEGER NOT NULL DEFAULT 0,
+            new_fills INTEGER NOT NULL DEFAULT 0,
+            skipped_fills INTEGER NOT NULL DEFAULT 0,
+            upgraded_fills INTEGER NOT NULL DEFAULT 0,
+            warnings_count INTEGER NOT NULL DEFAULT 0,
+            trades_built INTEGER NOT NULL DEFAULT 0,
+            summary_json TEXT NOT NULL DEFAULT '{}'
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS ai_reviews (
+            review_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_type TEXT NOT NULL,
+            scope_key TEXT NOT NULL,
+            scope_label TEXT NOT NULL DEFAULT '',
+            date_from TEXT NOT NULL DEFAULT '',
+            date_to TEXT NOT NULL DEFAULT '',
+            account_filter TEXT NOT NULL DEFAULT 'ALL',
+            symbol_filter TEXT NOT NULL DEFAULT '',
+            pnl_mode TEXT NOT NULL DEFAULT 'net',
+            scratch_threshold REAL NOT NULL DEFAULT 0.0,
+            source TEXT NOT NULL DEFAULT 'handoff',
+            provider TEXT NOT NULL DEFAULT 'manual',
+            model TEXT NOT NULL DEFAULT '',
+            mask_dollars INTEGER NOT NULL DEFAULT 0,
+            prompt_version INTEGER NOT NULL DEFAULT 1,
+            prompt_hash TEXT NOT NULL DEFAULT '',
+            review_md TEXT NOT NULL,
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_ai_reviews_scope ON ai_reviews(scope_type, scope_key, created_at_utc DESC, review_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_ai_reviews_recent ON ai_reviews(scope_type, created_at_utc DESC, review_id DESC)",
+    )
 
     def init_schema(self) -> None:
+        """Initializes SQLite tables/indexes under a continuous `BEGIN IMMEDIATE` write lock
+        (no `executescript` implicit commit) and automatically takes a verified one-time
+        pre-migration backup (`<db>.pre-v<N>.bak` for any `SCHEMA_VERSION >= 3` bump, or
+        `<db>.pre_v2.bak` for legacy v1->v2 self-heal) BEFORE executing any migration DDL."""
         needs_v2_heal = False
+        target_version = int(SCHEMA_VERSION)
         with self._write_lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE;")
                 ver_row = conn.execute("PRAGMA user_version;").fetchone()
                 cur_version = int(ver_row[0] if ver_row else 0)
-                if cur_version > SCHEMA_VERSION:
+                if cur_version > target_version:
+                    conn.execute("ROLLBACK;")
                     raise RuntimeError(
-                        f"Database schema version ({cur_version}) is newer than supported SCHEMA_VERSION ({SCHEMA_VERSION})."
+                        f"Database schema version ({cur_version}) is newer than supported SCHEMA_VERSION ({target_version})."
                     )
                 has_exec_table = (
                     conn.execute(
@@ -1700,208 +2054,28 @@ class JournalDB:
                     is not None
                 )
 
-                conn.executescript(
-                    """
-                    BEGIN IMMEDIATE;
+                # Universal pre-migration SQLite backup gate (runs inside BEGIN IMMEDIATE BEFORE any DDL)
+                if has_exec_table and cur_version < target_version:
+                    if cur_version < 2 and target_version == 2:
+                        self._create_verified_backup(conn, "pre_v2.bak")
+                    else:
+                        self._create_verified_backup(conn, f"pre-v{target_version}.bak")
 
-                    CREATE TABLE IF NOT EXISTS executions (
-                        exec_id TEXT PRIMARY KEY,
-                        account TEXT NOT NULL,
-                        exec_time_utc TEXT NOT NULL,
-                        exec_time_et TEXT NOT NULL,
-                        trade_date_et TEXT NOT NULL,
-                        source_seq INTEGER NOT NULL DEFAULT 0,
-                        symbol TEXT NOT NULL,
-                        underlying TEXT NOT NULL,
-                        asset_type TEXT NOT NULL CHECK(asset_type IN ('EQUITY', 'OPTION')),
-                        multiplier TEXT NOT NULL CHECK(multiplier IN ('1', '100')),
-                        side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')),
-                        pos_effect TEXT,
-                        qty TEXT NOT NULL,
-                        price TEXT NOT NULL,
-                        commission TEXT,
-                        fees TEXT,
-                        fees_status TEXT NOT NULL DEFAULT 'final' CHECK(fees_status IN ('final', 'provisional')),
-                        source TEXT NOT NULL,
-                        raw_ref TEXT
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_exec_fifo
-                        ON executions(account, symbol, asset_type, exec_time_utc, source_seq, exec_id);
-                    CREATE INDEX IF NOT EXISTS idx_exec_date
-                        ON executions(trade_date_et);
-                    CREATE INDEX IF NOT EXISTS idx_exec_acct_date
-                        ON executions(account, trade_date_et);
-                    CREATE INDEX IF NOT EXISTS idx_exec_acct_time
-                        ON executions(account, exec_time_utc);
-
-                    CREATE TABLE IF NOT EXISTS exec_aliases (
-                        source TEXT NOT NULL,
-                        source_key TEXT NOT NULL,
-                        exec_id TEXT NOT NULL REFERENCES executions(exec_id) ON DELETE CASCADE,
-                        created_at_utc TEXT NOT NULL,
-                        PRIMARY KEY (source, source_key)
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_exec_aliases_exec_id ON exec_aliases(exec_id);
-
-                    CREATE TABLE IF NOT EXISTS quarantined_fills (
-                        quarantine_id TEXT PRIMARY KEY,
-                        account TEXT NOT NULL,
-                        exec_time_et TEXT NOT NULL,
-                        trade_date_et TEXT NOT NULL,
-                        symbol TEXT NOT NULL,
-                        asset_type TEXT NOT NULL,
-                        side TEXT NOT NULL,
-                        pos_effect TEXT,
-                        qty TEXT NOT NULL,
-                        price TEXT NOT NULL,
-                        reason TEXT NOT NULL,
-                        source TEXT NOT NULL,
-                        raw_ref TEXT
-                    );
-
-                    CREATE TABLE IF NOT EXISTS trades (
-                        trade_id TEXT PRIMARY KEY,
-                        account TEXT NOT NULL,
-                        symbol TEXT NOT NULL,
-                        underlying TEXT NOT NULL,
-                        asset_type TEXT NOT NULL,
-                        multiplier REAL NOT NULL DEFAULT 1.0,
-                        status TEXT NOT NULL DEFAULT 'CLOSED' CHECK(status IN ('CLOSED', 'OPEN')),
-                        side TEXT NOT NULL CHECK(side IN ('Long', 'Short')),
-                        entry_time_utc TEXT NOT NULL,
-                        exit_time_utc TEXT,
-                        entry_time_et TEXT NOT NULL,
-                        exit_time_et TEXT,
-                        entry_date_et TEXT NOT NULL,
-                        trade_date_et TEXT,
-                        hold_seconds INTEGER,
-                        total_shares REAL NOT NULL,
-                        open_shares REAL NOT NULL DEFAULT 0.0,
-                        avg_entry REAL NOT NULL,
-                        avg_exit REAL,
-                        gross_pnl REAL NOT NULL,
-                        commissions REAL NOT NULL,
-                        fees REAL NOT NULL,
-                        net_pnl REAL NOT NULL,
-                        fees_status TEXT NOT NULL DEFAULT 'final',
-                        is_scratch INTEGER NOT NULL DEFAULT 0,
-                        mae REAL,
-                        mfe REAL,
-                        entry_bucket_et TEXT NOT NULL,
-                        tags_json TEXT NOT NULL DEFAULT '[]',
-                        notes TEXT NOT NULL DEFAULT ''
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_trades_date ON trades(trade_date_et, status);
-                    CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades(symbol, underlying);
-
-                    CREATE TABLE IF NOT EXISTS trade_annotations (
-                        trade_id TEXT PRIMARY KEY,
-                        account TEXT,
-                        symbol TEXT,
-                        side TEXT,
-                        entry_time_et TEXT,
-                        mae REAL,
-                        mfe REAL,
-                        tags_json TEXT NOT NULL DEFAULT '[]',
-                        notes TEXT NOT NULL DEFAULT '',
-                        updated_at_utc TEXT NOT NULL
-                    );
-
-                    CREATE TABLE IF NOT EXISTS tos_day_snapshots (
-                        account TEXT NOT NULL,
-                        trade_date_et TEXT NOT NULL,
-                        total_qty TEXT NOT NULL,
-                        fill_count INTEGER NOT NULL,
-                        final_count INTEGER NOT NULL,
-                        PRIMARY KEY (account, trade_date_et)
-                    );
-
-                    CREATE TABLE IF NOT EXISTS trade_executions (
-                        trade_id TEXT NOT NULL,
-                        exec_id TEXT NOT NULL,
-                        leg_role TEXT NOT NULL CHECK(leg_role IN ('ENTRY', 'EXIT')),
-                        matched_qty REAL NOT NULL,
-                        price REAL NOT NULL,
-                        exec_time_et TEXT NOT NULL,
-                        side TEXT NOT NULL,
-                        pos_effect TEXT,
-                        allocated_commission REAL NOT NULL,
-                        allocated_fees REAL NOT NULL,
-                        fees_status TEXT NOT NULL,
-                        PRIMARY KEY (trade_id, exec_id, leg_role)
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_trade_exec_tid ON trade_executions(trade_id);
-
-                    CREATE TABLE IF NOT EXISTS lot_matches (
-                        match_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        trade_id TEXT NOT NULL,
-                        account TEXT NOT NULL,
-                        symbol TEXT NOT NULL,
-                        underlying TEXT NOT NULL,
-                        asset_type TEXT NOT NULL,
-                        side TEXT NOT NULL,
-                        open_exec_id TEXT NOT NULL,
-                        close_exec_id TEXT NOT NULL,
-                        matched_qty REAL NOT NULL,
-                        entry_price REAL NOT NULL,
-                        exit_price REAL NOT NULL,
-                        entry_time_et TEXT NOT NULL,
-                        close_time_et TEXT NOT NULL,
-                        entry_date_et TEXT NOT NULL,
-                        close_date_et TEXT NOT NULL,
-                        gross_pnl REAL NOT NULL,
-                        commissions REAL NOT NULL,
-                        fees REAL NOT NULL,
-                        net_pnl REAL NOT NULL,
-                        fees_status TEXT NOT NULL
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_lot_matches_close_date
-                        ON lot_matches(close_date_et, close_time_et);
-                    CREATE INDEX IF NOT EXISTS idx_lot_matches_trade_id
-                        ON lot_matches(trade_id);
-
-                    CREATE TABLE IF NOT EXISTS daily_notes (
-                        trade_date_et TEXT PRIMARY KEY,
-                        notes TEXT NOT NULL DEFAULT '',
-                        tags_json TEXT NOT NULL DEFAULT '[]',
-                        mood_discipline TEXT NOT NULL DEFAULT '',
-                        updated_at_utc TEXT NOT NULL
-                    );
-
-                    CREATE TABLE IF NOT EXISTS import_files (
-                        file_sha256 TEXT PRIMARY KEY,
-                        file_name TEXT NOT NULL,
-                        imported_at_utc TEXT NOT NULL,
-                        fills_count INTEGER NOT NULL
-                    );
-
-                    CREATE TABLE IF NOT EXISTS import_log (
-                        import_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        timestamp_utc TEXT NOT NULL,
-                        source TEXT NOT NULL,
-                        target_ref TEXT NOT NULL,
-                        files_scanned INTEGER NOT NULL DEFAULT 0,
-                        new_fills INTEGER NOT NULL DEFAULT 0,
-                        skipped_fills INTEGER NOT NULL DEFAULT 0,
-                        upgraded_fills INTEGER NOT NULL DEFAULT 0,
-                        warnings_count INTEGER NOT NULL DEFAULT 0,
-                        trades_built INTEGER NOT NULL DEFAULT 0,
-                        summary_json TEXT NOT NULL DEFAULT '{}'
-                    );
-
-                    COMMIT;
-                    """
-                )
+                for ddl_stmt in self._CORE_SCHEMA_DDL:
+                    conn.execute(ddl_stmt)
 
                 if not has_exec_table:
-                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+                    conn.execute(f"PRAGMA user_version = {target_version};")
                 elif cur_version < 2:
                     needs_v2_heal = True
+                elif cur_version < target_version:
+                    conn.execute(f"PRAGMA user_version = {target_version};")
+
+                conn.execute("COMMIT;")
             except Exception:
                 try:
-                    conn.execute("ROLLBACK;")
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
                 except Exception:
                     pass
                 raise
@@ -2104,6 +2278,10 @@ class JournalDB:
                 )
                 conn.execute(
                     "UPDATE trade_annotations SET account = ? WHERE account = ?", (new_a, old_a)
+                )
+                conn.execute(
+                    "UPDATE ai_reviews SET account_filter = ? WHERE UPPER(account_filter) = ?",
+                    (new_a, old_a),
                 )
                 conn.execute(
                     "DELETE FROM tos_day_snapshots WHERE account = ?", (old_a,)
@@ -4950,4 +5128,1257 @@ class JournalDB:
                 "price_tiers": _finalize_breakdown(bd_price),
                 "volume_tiers": _finalize_breakdown(bd_vol),
             },
+        }
+
+    # --------------------------------------------------------------------------
+    # AI Reviews Storage & Behavioral Coaching Digest Engine (Shared Pass 1 & 2)
+    # --------------------------------------------------------------------------
+
+    @staticmethod
+    def canonicalize_ai_scope(
+        scope_type: str,
+        *,
+        trade_date_et: Optional[str] = None,
+        year: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        account: Optional[str] = None,
+        symbol: Optional[str] = None,
+        pnl_mode: str = "net",
+        scratch_threshold: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Normalizes a session or range review scope into a deterministic, account-key-free
+        `scope_key` + privacy-safe `scope_label` + structured filter columns."""
+        st = str(scope_type or "").strip().lower()
+        if st not in ALLOWED_AI_SCOPE_TYPES:
+            raise ValueError(f"Unsupported scope_type: {scope_type!r}")
+
+        acct_raw = str(account or "ALL").strip().upper() or "ALL"
+        if acct_raw != "ALL" and not re.match(r"^[A-Z0-9_]{3,32}$", acct_raw):
+            raise ValueError("Invalid account filter")
+
+        sym_norm = str(symbol or "").strip().upper()[:24]
+        if sym_norm and not re.match(r"^[A-Z0-9 ./_-]{1,24}$", sym_norm):
+            raise ValueError("Invalid symbol filter")
+
+        mode_norm = "gross" if str(pnl_mode or "net").strip().lower() == "gross" else "net"
+        if isinstance(scratch_threshold, bool) or isinstance(scratch_threshold, (list, dict, tuple, set)):
+            raise ValueError("Invalid numeric scratch_threshold")
+        try:
+            st_raw = float(scratch_threshold if scratch_threshold not in (None, "") else 0.0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid numeric scratch_threshold") from exc
+        if not math.isfinite(st_raw):
+            raise ValueError("scratch_threshold must be a finite number")
+        scratch_norm = round(max(0.0, abs(st_raw)), 4)
+
+        # Generic privacy-safe account scope label (never includes raw IDs or masked suffixes)
+        if acct_raw == "ALL":
+            acct_display = "All Accounts"
+        elif acct_raw == "SCHWAB":
+            acct_display = "All Schwab Accounts"
+        elif acct_raw == "WEBULL":
+            acct_display = "All Webull Accounts"
+        elif acct_raw.startswith("SCHWAB_"):
+            acct_display = "Selected Schwab Account"
+        elif acct_raw.startswith("WEBULL_"):
+            acct_display = "Selected Webull Account"
+        else:
+            acct_display = "Selected Account"
+
+        if st == "session":
+            d_s = str(trade_date_et or "").strip()
+            if len(d_s) != 10:
+                raise ValueError("Valid YYYY-MM-DD session date is required")
+            dt.date.fromisoformat(d_s)
+            scope_key = f"{d_s}|SYM:{sym_norm}" if sym_norm else d_s
+            lbl_parts = [f"Session {d_s}"]
+            if sym_norm:
+                lbl_parts.append(sym_norm)
+            if acct_raw != "ALL":
+                lbl_parts.append(acct_display)
+            return {
+                "scope_type": "session",
+                "scope_key": scope_key,
+                "base_date": d_s,
+                "date_from": d_s,
+                "date_to": d_s,
+                "year": "",
+                "account_filter": acct_raw,
+                "account_display": acct_display,
+                "symbol_filter": sym_norm,
+                "pnl_mode": mode_norm,
+                "scratch_threshold": scratch_norm,
+                "scope_label": " · ".join(lbl_parts),
+            }
+
+        # Range scope: resolve concrete ISO bounds from `year`, `date_from`, `date_to`
+        yr_s = str(year or "").strip()
+        if yr_s.upper() == "ALL":
+            yr_s = ""
+        if yr_s and not re.match(r"^\d{4}$", yr_s):
+            raise ValueError("Invalid 4-digit year filter")
+
+        df_s = str(date_from or "").strip()
+        if df_s:
+            if len(df_s) != 10:
+                raise ValueError("Invalid date_from (expected YYYY-MM-DD)")
+            dt.date.fromisoformat(df_s)
+        dt_s = str(date_to or "").strip()
+        if dt_s:
+            if len(dt_s) != 10:
+                raise ValueError("Invalid date_to (expected YYYY-MM-DD)")
+            dt.date.fromisoformat(dt_s)
+
+        eff_from = df_s
+        eff_to = dt_s
+        if yr_s:
+            y_start = f"{yr_s}-01-01"
+            y_end = f"{yr_s}-12-31"
+            eff_from = max(eff_from, y_start) if eff_from else y_start
+            eff_to = min(eff_to, y_end) if eff_to else y_end
+
+        if eff_from and eff_to and eff_from > eff_to:
+            raise ValueError(f"Invalid date range: {eff_from} is after {eff_to}")
+
+        if eff_from and eff_to:
+            span_key = f"{eff_from}..{eff_to}"
+            if yr_s and eff_from == f"{yr_s}-01-01" and eff_to == f"{yr_s}-12-31" and not df_s and not dt_s:
+                span_lbl = f"Year {yr_s}"
+            elif eff_from == eff_to:
+                span_lbl = eff_from
+            else:
+                span_lbl = f"{eff_from} to {eff_to}"
+        elif eff_from:
+            span_key = f"{eff_from}..OPEN"
+            span_lbl = f"From {eff_from}"
+        elif eff_to:
+            span_key = f"OPEN..{eff_to}"
+            span_lbl = f"Through {eff_to}"
+        else:
+            span_key = "ALL_DATES"
+            span_lbl = "All Dates"
+
+        scope_key = f"{span_key}|SYM:{sym_norm}" if sym_norm else span_key
+        lbl_parts = [span_lbl]
+        if sym_norm:
+            lbl_parts.append(sym_norm)
+        if acct_raw != "ALL":
+            lbl_parts.append(acct_display)
+
+        return {
+            "scope_type": "range",
+            "scope_key": scope_key,
+            "base_date": "",
+            "date_from": eff_from,
+            "date_to": eff_to,
+            "year": yr_s,
+            "account_filter": acct_raw,
+            "account_display": acct_display,
+            "symbol_filter": sym_norm,
+            "pnl_mode": mode_norm,
+            "scratch_threshold": scratch_norm,
+            "scope_label": " · ".join(lbl_parts),
+        }
+
+    @staticmethod
+    def _row_to_ai_review_dict(r: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            meta = json.loads(r["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        return {
+            "review_id": int(r["review_id"]),
+            "scope_type": str(r["scope_type"]),
+            "scope_key": str(r["scope_key"]),
+            "scope_label": str(r["scope_label"] or ""),
+            "date_from": str(r["date_from"] or ""),
+            "date_to": str(r["date_to"] or ""),
+            "account_filter": str(r["account_filter"] or "ALL"),
+            "symbol_filter": str(r["symbol_filter"] or ""),
+            "pnl_mode": str(r["pnl_mode"] or "net"),
+            "scratch_threshold": float(r["scratch_threshold"] or 0.0),
+            "source": str(r["source"] or "handoff"),
+            "provider": str(r["provider"] or "manual"),
+            "model": str(r["model"] or ""),
+            "mask_dollars": bool(int(r["mask_dollars"] or 0)),
+            "prompt_version": int(r["prompt_version"] or 1),
+            "prompt_hash": str(r["prompt_hash"] or ""),
+            "review_md": str(r["review_md"] or ""),
+            "meta": meta,
+            "created_at_utc": str(r["created_at_utc"]),
+            "updated_at_utc": str(r["updated_at_utc"]),
+        }
+
+    def save_ai_review(
+        self,
+        *,
+        review_md: str,
+        review_id: Optional[int] = None,
+        scope_type: str = "session",
+        trade_date_et: Optional[str] = None,
+        year: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        account: Optional[str] = None,
+        symbol: Optional[str] = None,
+        pnl_mode: str = "net",
+        scratch_threshold: float = 0.0,
+        source: str = "handoff",
+        provider: str = "manual",
+        model: str = "",
+        mask_dollars: bool = False,
+        prompt_version: int = AI_PROMPT_SCHEMA_VERSION,
+        prompt_hash: str = "",
+        meta: Optional[Dict[str, Any]] = None,
+        lock_timeout_sec: float = 3.0,
+    ) -> Dict[str, Any]:
+        """Creates or updates a saved AI coaching review inside `ai_reviews` without touching
+        manual `daily_notes` or `trade_annotations`. On edit (`review_id` given), updates
+        `review_md` and `updated_at_utc` only (preserving original scope, source, and provider)."""
+        if not isinstance(review_md, str):
+            raise ValueError("Expected string 'review_md'.")
+        cleaned_md = review_md.replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not cleaned_md:
+            raise ValueError("Review text cannot be empty.")
+        if len(cleaned_md) > MAX_AI_REVIEW_CHARS:
+            raise ValueError(f"Review text exceeds maximum length ({MAX_AI_REVIEW_CHARS:,} chars).")
+
+        src_norm = str(source or "handoff").strip().lower()
+        if src_norm not in ALLOWED_AI_SOURCES:
+            raise ValueError(f"Unsupported review source: {source!r}")
+
+        prov_norm = str(provider or "manual").strip().lower()
+        if prov_norm not in ALLOWED_AI_PROVIDERS:
+            prov_norm = "other"
+
+        model_clean = re.sub(r"[\x00-\x1f\x7f]", "", str(model or "").strip())[:120]
+        phash_clean = re.sub(r"[^A-Fa-f0-9]", "", str(prompt_hash or "").strip().lower())[:64]
+        meta_json_s = json.dumps(meta if isinstance(meta, dict) else {}, ensure_ascii=False)
+        if len(meta_json_s) > 16_384:
+            meta_json_s = "{}"
+
+        if isinstance(prompt_version, bool) or isinstance(prompt_version, (list, dict, tuple, set)):
+            raise ValueError("Invalid integer 'prompt_version'.")
+        try:
+            pver_int = int(prompt_version if prompt_version not in (None, "") else AI_PROMPT_SCHEMA_VERSION)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid integer 'prompt_version'.") from exc
+
+        scope_info: Optional[Dict[str, Any]] = None
+        if review_id is None:
+            scope_info = self.canonicalize_ai_scope(
+                scope_type,
+                trade_date_et=trade_date_et,
+                year=year,
+                date_from=date_from,
+                date_to=date_to,
+                account=account,
+                symbol=symbol,
+                pnl_mode=pnl_mode,
+                scratch_threshold=scratch_threshold,
+            )
+
+        ts = now_utc_iso()
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError(
+                "Database is busy importing or syncing trades — wait a moment and click Save again."
+            )
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError(
+                            "Database is busy importing or syncing trades — wait a moment and click Save again."
+                        ) from oe
+                    raise
+
+                if review_id is not None:
+                    rid = int(review_id)
+                    existing = conn.execute(
+                        "SELECT review_id FROM ai_reviews WHERE review_id = ?",
+                        (rid,),
+                    ).fetchone()
+                    if existing is None:
+                        conn.execute("ROLLBACK;")
+                        raise KeyError(f"AI review #{rid} not found.")
+                    conn.execute(
+                        """
+                        UPDATE ai_reviews
+                           SET review_md = ?,
+                               updated_at_utc = ?
+                         WHERE review_id = ?
+                        """,
+                        (cleaned_md, ts, rid),
+                    )
+                    target_id = rid
+                else:
+                    assert scope_info is not None
+                    cur = conn.execute(
+                        """
+                        INSERT INTO ai_reviews (
+                            scope_type, scope_key, scope_label, date_from, date_to,
+                            account_filter, symbol_filter, pnl_mode, scratch_threshold,
+                            source, provider, model, mask_dollars, prompt_version,
+                            prompt_hash, review_md, meta_json, created_at_utc, updated_at_utc
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            scope_info["scope_type"],
+                            scope_info["scope_key"],
+                            scope_info["scope_label"],
+                            scope_info["date_from"],
+                            scope_info["date_to"],
+                            scope_info["account_filter"],
+                            scope_info["symbol_filter"],
+                            scope_info["pnl_mode"],
+                            scope_info["scratch_threshold"],
+                            src_norm,
+                            prov_norm,
+                            model_clean,
+                            1 if mask_dollars else 0,
+                            pver_int,
+                            phash_clean,
+                            cleaned_md,
+                            meta_json_s,
+                            ts,
+                            ts,
+                        ),
+                    )
+                    target_id = int(cur.lastrowid or 0)
+
+                saved_row = conn.execute(
+                    "SELECT * FROM ai_reviews WHERE review_id = ?",
+                    (target_id,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                assert saved_row is not None
+                return self._row_to_ai_review_dict(saved_row)
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+    def list_ai_reviews(
+        self,
+        *,
+        scope_type: str,
+        trade_date_et: Optional[str] = None,
+        year: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        account: Optional[str] = None,
+        symbol: Optional[str] = None,
+        pnl_mode: str = "net",
+        scratch_threshold: float = 0.0,
+        limit: int = 30,
+    ) -> Dict[str, Any]:
+        """Lists saved AI reviews for `scope_type`:
+        - `session`: returns all saved reviews for `trade_date_et` (across symbol/account sub-filters on that day) newest-first.
+        - `range`: returns `reviews` matching the active `scope_key` newest-first PLUS `recent_other_reviews`
+          so historical weekly/monthly range reviews remain accessible after dates or filters change."""
+        scope_info = self.canonicalize_ai_scope(
+            scope_type,
+            trade_date_et=trade_date_et,
+            year=year,
+            date_from=date_from,
+            date_to=date_to,
+            account=account,
+            symbol=symbol,
+            pnl_mode=pnl_mode,
+            scratch_threshold=scratch_threshold,
+        )
+        if isinstance(limit, bool) or isinstance(limit, (list, dict, tuple, set)):
+            raise ValueError("Invalid integer 'limit'.")
+        try:
+            cap = max(1, min(100, int(limit if limit not in (None, "") else 30)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid integer 'limit'.") from exc
+        conn = self._connect()
+        try:
+            if scope_info["scope_type"] == "session":
+                base_d = scope_info["base_date"]
+                rows = conn.execute(
+                    """
+                    SELECT *
+                      FROM ai_reviews
+                     WHERE scope_type = 'session'
+                       AND (scope_key = ? OR scope_key LIKE ? ESCAPE '\\' OR date_from = ?)
+                     ORDER BY created_at_utc DESC, review_id DESC
+                     LIMIT ?
+                    """,
+                    (base_d, f"{base_d}|SYM:%", base_d, cap),
+                ).fetchall()
+                return {
+                    "scope": scope_info,
+                    "reviews": [self._row_to_ai_review_dict(r) for r in rows],
+                    "recent_other_reviews": [],
+                }
+
+            exact_rows = conn.execute(
+                """
+                SELECT *
+                  FROM ai_reviews
+                 WHERE scope_type = 'range'
+                   AND scope_key = ?
+                   AND UPPER(account_filter) = ?
+                 ORDER BY created_at_utc DESC, review_id DESC
+                 LIMIT ?
+                """,
+                (scope_info["scope_key"], scope_info["account_filter"], cap),
+            ).fetchall()
+            other_rows = conn.execute(
+                """
+                SELECT *
+                  FROM ai_reviews
+                 WHERE scope_type = 'range'
+                   AND NOT (scope_key = ? AND UPPER(account_filter) = ?)
+                 ORDER BY created_at_utc DESC, review_id DESC
+                 LIMIT 15
+                """,
+                (scope_info["scope_key"], scope_info["account_filter"]),
+            ).fetchall()
+            return {
+                "scope": scope_info,
+                "reviews": [self._row_to_ai_review_dict(r) for r in exact_rows],
+                "recent_other_reviews": [self._row_to_ai_review_dict(r) for r in other_rows],
+            }
+        finally:
+            conn.close()
+
+    def delete_ai_review(self, review_id: int, lock_timeout_sec: float = 3.0) -> bool:
+        rid = int(review_id)
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError(
+                "Database is busy importing or syncing trades — wait a moment and try again."
+            )
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError(
+                            "Database is busy importing or syncing trades — wait a moment and try again."
+                        ) from oe
+                    raise
+                cur = conn.execute("DELETE FROM ai_reviews WHERE review_id = ?", (rid,))
+                deleted = int(cur.rowcount or 0) > 0
+                conn.execute("COMMIT;")
+                return deleted
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+    @staticmethod
+    def _parse_utc_iso_epoch(utc_iso: Optional[str]) -> Optional[int]:
+        s = str(utc_iso or "").strip()
+        if not s:
+            return None
+        try:
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            return int(dt.datetime.fromisoformat(s).timestamp())
+        except Exception:
+            return None
+
+    def _compute_trailing_loss_unit_r(
+        self,
+        *,
+        anchor_date_et: Optional[str],
+        pnl_col: str,
+        scratch_tol: float,
+        account: Optional[str],
+        limit_losses: int = 30,
+    ) -> Tuple[Optional[float], int]:
+        """Computes mean absolute loss over up to `limit_losses` trailing CLOSED losing trades
+        on or before `anchor_date_et` so single-session reviews with 0 or 1 loss still have a
+        stable empirical 1.00R benchmark."""
+        t_where, t_params = self._build_date_and_symbol_where(
+            "trade_date_et",
+            date_to=anchor_date_et if anchor_date_et else None,
+            account=account,
+        )
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT {pnl_col} AS p
+                  FROM trades
+                 WHERE status = 'CLOSED'
+                   AND {pnl_col} < ?
+                   {t_where}
+                 ORDER BY exit_time_utc DESC, trade_id DESC
+                 LIMIT ?
+                """,
+                [-scratch_tol, *t_params, int(limit_losses)],
+            ).fetchall()
+        finally:
+            conn.close()
+        vals = [abs(float(r["p"])) for r in rows if r["p"] is not None and abs(float(r["p"])) > max(scratch_tol, 0.01)]
+        if len(vals) < 2:
+            return None, len(vals)
+        mean_v = round(sum(vals) / len(vals), 4)
+        return (mean_v if mean_v > max(scratch_tol, 0.01) else None), len(vals)
+
+    def build_behavioral_digest(
+        self,
+        *,
+        scope_type: str,
+        trade_date_et: Optional[str] = None,
+        symbol: Optional[str] = None,
+        year: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        pnl_mode: str = "net",
+        scratch_threshold: float = 0.0,
+        account: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Pre-computes compact, high-signal behavioral coaching stats directly reconciled against
+        `get_day_detail` (`session` mode) and `get_detailed_stats` (`range` mode):
+          - Time-of-Day behavioral buckets (with `Carried-In Overnight` separation in session mode)
+          - Spread-safe Same-Day Post-Loss Tilt check (UTC close-before-entry, 0s flip vs <5m re-entry,
+            same-asset-type notional sizing change vs prior loss and scope median)
+          - Winner vs. Loser mean & median hold times (excluding multi-day partials in session mode)
+          - Commission & Fee drag (computed strictly over fee-known trades, isolating Webull `unavailable`)
+          - Non-overlapping Top Best & Top Worst trades (with % price move & relative notional for `mask_dollars`)
+          - User session notes & empirical `1.00R` unit metadata."""
+        scope_info = self.canonicalize_ai_scope(
+            scope_type,
+            trade_date_et=trade_date_et,
+            year=year,
+            date_from=date_from,
+            date_to=date_to,
+            account=account,
+            symbol=symbol,
+            pnl_mode=pnl_mode,
+            scratch_threshold=scratch_threshold,
+        )
+        pnl_col = "gross_pnl" if scope_info["pnl_mode"] == "gross" else "net_pnl"
+        scratch_tol = scope_info["scratch_threshold"]
+
+        normalized_trades: List[Dict[str, Any]] = []
+        session_notes_list: List[Dict[str, Any]] = []
+        headline: Dict[str, Any] = {}
+        tickers_ranked: List[Dict[str, Any]] = []
+
+        if scope_info["scope_type"] == "session":
+            target_d = scope_info["base_date"]
+            day_detail = self.get_day_detail(
+                trade_date_et=target_d,
+                symbol=scope_info["symbol_filter"] or None,
+                pnl_mode=scope_info["pnl_mode"],
+                scratch_threshold=scratch_tol,
+                account=scope_info["account_filter"],
+            )
+            s = day_detail["summary"]
+            headline = {
+                "total_pnl": s["day_pnl"],
+                "gross_pnl": s["gross_pnl"],
+                "net_pnl": s["net_pnl"],
+                "commissions_and_fees": s["commissions_and_fees"],
+                "total_trades": s["total_trades"],
+                "wins": s["wins"],
+                "losses": s["losses"],
+                "scratches": s["scratches"],
+                "win_rate": s["win_rate"],
+                "profit_factor": s["profit_factor"],
+                "profit_factor_infinite": s["profit_factor_infinite"],
+                "trading_days": 1 if s["total_trades"] > 0 else 0,
+                "winning_days": 1 if s["total_trades"] > 0 and s["day_pnl"] > 0 else 0,
+                "losing_days": 1 if s["total_trades"] > 0 and s["day_pnl"] < 0 else 0,
+                "avg_daily_pnl": s["day_pnl"],
+                "sqn": None,
+                "max_consecutive_wins": None,
+                "max_consecutive_losses": None,
+            }
+            tickers_ranked = list(day_detail.get("tickers") or [])
+            dn = day_detail.get("daily_note") or {}
+            if (dn.get("notes") or "").strip() or (dn.get("mood_discipline") or "").strip() or (dn.get("tags") or []):
+                session_notes_list.append(
+                    {
+                        "date": target_d,
+                        "notes": str(dn.get("notes") or ""),
+                        "tags": list(dn.get("tags") or []),
+                        "mood_discipline": str(dn.get("mood_discipline") or ""),
+                    }
+                )
+
+            # Fetch exact per-day lot exit prices, close UTC timestamps, entry UTC, and multiplier
+            tids = [str(t["trade_id"]) for t in (day_detail.get("trades") or [])]
+            tr_extra: Dict[str, sqlite3.Row] = {}
+            day_lot_agg: Dict[str, Dict[str, Any]] = {}
+            if tids:
+                sym_where, sym_params = self._build_date_and_symbol_where(
+                    "close_date_et",
+                    symbol=scope_info["symbol_filter"] or None,
+                    account=scope_info["account_filter"],
+                )
+                placeholders = ",".join("?" for _ in tids)
+                conn = self._connect()
+                try:
+                    for r_tr in conn.execute(
+                        f"""
+                        SELECT trade_id, entry_time_utc, entry_date_et, multiplier
+                          FROM trades
+                         WHERE trade_id IN ({placeholders})
+                        """,
+                        tids,
+                    ).fetchall():
+                        tr_extra[str(r_tr["trade_id"])] = r_tr
+
+                    for r_lm in conn.execute(
+                        f"""
+                        SELECT trade_id,
+                               matched_qty,
+                               entry_price,
+                               exit_price,
+                               close_time_et,
+                               (SELECT ex_c.exec_time_utc
+                                  FROM executions ex_c
+                                 WHERE ex_c.exec_id = lot_matches.close_exec_id) AS close_time_utc
+                          FROM lot_matches
+                         WHERE close_date_et = ?
+                           {sym_where}
+                         ORDER BY close_time_et ASC, match_id ASC
+                        """,
+                        [target_d, *sym_params],
+                    ).fetchall():
+                        tid_k = str(r_lm["trade_id"])
+                        mq = Decimal(str(r_lm["matched_qty"]))
+                        ep = Decimal(str(r_lm["entry_price"]))
+                        xp = Decimal(str(r_lm["exit_price"]))
+                        agg = day_lot_agg.get(tid_k)
+                        if agg is None:
+                            agg = {
+                                "qty": DEC_ZERO,
+                                "entry_notional_raw": DEC_ZERO,
+                                "exit_notional_raw": DEC_ZERO,
+                                "last_close_et": str(r_lm["close_time_et"]),
+                                "last_close_utc": str(r_lm["close_time_utc"] or ""),
+                            }
+                            day_lot_agg[tid_k] = agg
+                        agg["qty"] += mq
+                        agg["entry_notional_raw"] += mq * ep
+                        agg["exit_notional_raw"] += mq * xp
+                        agg["last_close_et"] = str(r_lm["close_time_et"])
+                        if r_lm["close_time_utc"]:
+                            agg["last_close_utc"] = str(r_lm["close_time_utc"])
+                finally:
+                    conn.close()
+
+            for t_item in (day_detail.get("trades") or []):
+                tid_k = str(t_item["trade_id"])
+                ex_meta = tr_extra.get(tid_k)
+                lot_m = day_lot_agg.get(tid_k, {})
+                mult_f = float(ex_meta["multiplier"]) if ex_meta and ex_meta["multiplier"] is not None else (
+                    100.0 if t_item["asset_type"] == "OPTION" else 1.0
+                )
+                entry_date_s = str(ex_meta["entry_date_et"]) if ex_meta else str(t_item["entry_time_et"])[:10]
+                entry_utc_s = str(ex_meta["entry_time_utc"]) if ex_meta else et_str_to_utc_iso(str(t_item["entry_time_et"]))
+                last_close_et_s = str(lot_m.get("last_close_et") or t_item.get("exit_time_et") or "")
+                last_close_utc_s = str(lot_m.get("last_close_utc") or "")
+                if not last_close_utc_s and last_close_et_s and " " in last_close_et_s:
+                    try:
+                        last_close_utc_s = et_str_to_utc_iso(last_close_et_s)
+                    except Exception:
+                        last_close_utc_s = ""
+
+                lot_q = lot_m.get("qty", DEC_ZERO)
+                if isinstance(lot_q, Decimal) and lot_q > DEC_ZERO:
+                    day_avg_entry_f = float(lot_m["entry_notional_raw"] / lot_q)
+                    day_avg_exit_f: Optional[float] = float(lot_m["exit_notional_raw"] / lot_q)
+                else:
+                    day_avg_entry_f = float(t_item["avg_entry"] or 0.0)
+                    day_avg_exit_f = float(t_item["avg_exit"]) if t_item.get("avg_exit") is not None else None
+
+                shares_f = float(t_item["day_closed_shares"] or 0.0)
+                is_partial = bool(t_item.get("is_partial_multiday"))
+                carried_in = bool(entry_date_s != target_d)
+                hold_sec_val = None if (is_partial or carried_in) else (
+                    int(t_item["hold_seconds"]) if t_item.get("hold_seconds") is not None else None
+                )
+                normalized_trades.append(
+                    {
+                        "trade_id": tid_k,
+                        "symbol": str(t_item["symbol"]),
+                        "asset_type": str(t_item["asset_type"]),
+                        "multiplier": mult_f,
+                        "side": str(t_item["side"]),
+                        "entry_date_et": entry_date_s,
+                        "close_date_et": target_d,
+                        "entry_time_et": str(t_item["entry_time_et"]),
+                        "exit_time_et": last_close_et_s,
+                        "entry_time_utc": entry_utc_s,
+                        "exit_time_utc": last_close_utc_s,
+                        "hold_seconds": hold_sec_val,
+                        "is_partial_multiday": is_partial or carried_in,
+                        "carried_in": carried_in,
+                        "shares": shares_f,
+                        "avg_entry": day_avg_entry_f,
+                        "avg_exit": day_avg_exit_f,
+                        "entry_notional": round(shares_f * day_avg_entry_f * mult_f, 2),
+                        "gross_pnl": float(t_item["gross_pnl"]),
+                        "commissions": float(t_item["commissions"]),
+                        "fees": float(t_item["fees"]),
+                        "net_pnl": float(t_item["net_pnl"]),
+                        "active_pnl": float(t_item["display_pnl"]),
+                        "fees_status": str(t_item["fees_status"]),
+                        "tags": list(t_item.get("tags") or []),
+                        "notes": str(t_item.get("notes") or ""),
+                    }
+                )
+        else:
+            detailed = self.get_detailed_stats(
+                symbol=scope_info["symbol_filter"] or None,
+                year=scope_info["year"] or None,
+                date_from=scope_info["date_from"] or None,
+                date_to=scope_info["date_to"] or None,
+                pnl_mode=scope_info["pnl_mode"],
+                scratch_threshold=scratch_tol,
+                account=scope_info["account_filter"],
+            )
+            m = detailed["metrics"]
+            wl_denom = int(m["winning_trades"]) + int(m["losing_trades"])
+            headline = {
+                "total_pnl": m["total_pnl"],
+                "gross_pnl": m["gross_pnl"],
+                "net_pnl": m["net_pnl"],
+                "commissions_and_fees": m["total_commissions_and_fees"],
+                "total_trades": m["total_trades"],
+                "wins": m["winning_trades"],
+                "losses": m["losing_trades"],
+                "scratches": m["scratch_trades"],
+                "win_rate": round(100.0 * int(m["winning_trades"]) / wl_denom, 1) if wl_denom > 0 else 0.0,
+                "profit_factor": m["profit_factor"],
+                "profit_factor_infinite": m["profit_factor_infinite"],
+                "trading_days": m["trading_days"],
+                "winning_days": m["winning_days"],
+                "losing_days": m["losing_days"],
+                "avg_daily_pnl": m["avg_daily_pnl"],
+                "sqn": m["sqn"],
+                "max_consecutive_wins": m["max_consecutive_wins"],
+                "max_consecutive_losses": m["max_consecutive_losses"],
+            }
+            tickers_ranked = list((detailed.get("breakdowns") or {}).get("ticker") or [])
+
+            t_where, t_params = self._build_date_and_symbol_where(
+                "trade_date_et",
+                symbol=scope_info["symbol_filter"] or None,
+                year=scope_info["year"] or None,
+                date_from=scope_info["date_from"] or None,
+                date_to=scope_info["date_to"] or None,
+                account=scope_info["account_filter"],
+            )
+            n_where: List[str] = []
+            n_params: List[Any] = []
+            if scope_info["date_from"]:
+                n_where.append("trade_date_et >= ?")
+                n_params.append(scope_info["date_from"])
+            if scope_info["date_to"]:
+                n_where.append("trade_date_et <= ?")
+                n_params.append(scope_info["date_to"])
+            n_sql = (" AND " + " AND ".join(n_where)) if n_where else ""
+
+            conn = self._connect()
+            try:
+                closed_rows = conn.execute(
+                    f"""
+                    SELECT trade_id, symbol, asset_type, multiplier, side,
+                           entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
+                           entry_date_et, trade_date_et, hold_seconds, total_shares,
+                           avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl,
+                           fees_status, tags_json, notes
+                      FROM trades
+                     WHERE status = 'CLOSED'
+                       {t_where}
+                     ORDER BY exit_time_utc ASC, trade_id ASC
+                    """,
+                    t_params,
+                ).fetchall()
+
+                note_rows = conn.execute(
+                    f"""
+                    SELECT trade_date_et, notes, tags_json, mood_discipline
+                      FROM daily_notes
+                     WHERE (TRIM(notes) != '' OR TRIM(mood_discipline) != '' OR tags_json != '[]')
+                       {n_sql}
+                     ORDER BY trade_date_et DESC
+                     LIMIT 10
+                    """,
+                    n_params,
+                ).fetchall()
+            finally:
+                conn.close()
+
+            for nr in reversed(note_rows):
+                try:
+                    n_tags = json.loads(nr["tags_json"] or "[]")
+                except Exception:
+                    n_tags = []
+                session_notes_list.append(
+                    {
+                        "date": str(nr["trade_date_et"]),
+                        "notes": str(nr["notes"] or ""),
+                        "tags": list(n_tags) if isinstance(n_tags, list) else [],
+                        "mood_discipline": str(nr["mood_discipline"] or ""),
+                    }
+                )
+
+            for r in closed_rows:
+                g_f = float(r["gross_pnl"])
+                n_f = float(r["net_pnl"])
+                act_f = g_f if pnl_col == "gross_pnl" else n_f
+                sh_f = float(r["total_shares"] or 0.0)
+                ae_f = float(r["avg_entry"] or 0.0)
+                ax_f = float(r["avg_exit"]) if r["avg_exit"] is not None else None
+                mult_f = float(r["multiplier"] or (100.0 if r["asset_type"] == "OPTION" else 1.0))
+                try:
+                    t_tags = json.loads(r["tags_json"] or "[]")
+                except Exception:
+                    t_tags = []
+                is_multiday_closed = bool(r["entry_date_et"] and r["trade_date_et"] and r["entry_date_et"] != r["trade_date_et"])
+                normalized_trades.append(
+                    {
+                        "trade_id": str(r["trade_id"]),
+                        "symbol": str(r["symbol"]),
+                        "asset_type": str(r["asset_type"]),
+                        "multiplier": mult_f,
+                        "side": str(r["side"]),
+                        "entry_date_et": str(r["entry_date_et"]),
+                        "close_date_et": str(r["trade_date_et"] or r["entry_date_et"]),
+                        "entry_time_et": str(r["entry_time_et"]),
+                        "exit_time_et": str(r["exit_time_et"] or ""),
+                        "entry_time_utc": str(r["entry_time_utc"]),
+                        "exit_time_utc": str(r["exit_time_utc"] or ""),
+                        "hold_seconds": int(r["hold_seconds"]) if r["hold_seconds"] is not None else None,
+                        "is_partial_multiday": is_multiday_closed,
+                        "carried_in": False,
+                        "shares": sh_f,
+                        "avg_entry": ae_f,
+                        "avg_exit": ax_f,
+                        "entry_notional": round(sh_f * ae_f * mult_f, 2),
+                        "gross_pnl": g_f,
+                        "commissions": float(r["commissions"] or 0.0),
+                        "fees": float(r["fees"] or 0.0),
+                        "net_pnl": n_f,
+                        "active_pnl": round(act_f, 2),
+                        "fees_status": str(r["fees_status"]),
+                        "tags": list(t_tags) if isinstance(t_tags, list) else [],
+                        "notes": str(r["notes"] or ""),
+                    }
+                )
+
+        # Classify outcomes & asset-type median total entry notional
+        win_pnls: List[float] = []
+        loss_abs_pnls: List[float] = []
+        notionals_by_asset: Dict[str, List[float]] = collections.defaultdict(list)
+
+        for nt in normalized_trades:
+            p_c = round(nt["active_pnl"], 2)
+            if abs(p_c) <= scratch_tol:
+                nt["outcome"] = "S"
+            elif p_c > 0:
+                nt["outcome"] = "W"
+                win_pnls.append(nt["active_pnl"])
+            else:
+                nt["outcome"] = "L"
+                loss_abs_pnls.append(abs(nt["active_pnl"]))
+
+            if nt["entry_notional"] > 0:
+                notionals_by_asset[nt["asset_type"]].append(nt["entry_notional"])
+
+            # Price move % (favorable positive, adverse negative)
+            ae = nt["avg_entry"]
+            ax = nt["avg_exit"]
+            if ae > 1e-9 and ax is not None:
+                raw_pct = ((ax - ae) / ae) * 100.0
+                nt["price_move_pct"] = round(raw_pct if nt["side"] == "Long" else -raw_pct, 2)
+            else:
+                nt["price_move_pct"] = None
+
+        median_notional_by_asset: Dict[str, float] = {
+            at: float(statistics.median(vals))
+            for at, vals in notionals_by_asset.items()
+            if vals
+        }
+        for nt in normalized_trades:
+            med_n = median_notional_by_asset.get(nt["asset_type"], 0.0)
+            nt["rel_notional_vs_median"] = (
+                round(nt["entry_notional"] / med_n, 2)
+                if med_n > 0 and len(notionals_by_asset.get(nt["asset_type"], ())) >= 2
+                else None
+            )
+
+        # Empirical 1.00R unit resolution (with trailing-30-loss fallback for 0/1-loss sessions)
+        floor_r = max(scratch_tol, 0.01)
+        scope_avg_loss_abs = (sum(loss_abs_pnls) / len(loss_abs_pnls)) if loss_abs_pnls else 0.0
+        scope_avg_win_abs = (sum(win_pnls) / len(win_pnls)) if win_pnls else 0.0
+
+        unit_r: Optional[float] = None
+        unit_symbol = ""
+        unit_label = "No R unit (0 non-scratch trades)"
+        if len(loss_abs_pnls) >= 2 and scope_avg_loss_abs > floor_r:
+            unit_r = round(scope_avg_loss_abs, 4)
+            unit_symbol = "R"
+            unit_label = f"1.00R = Avg Losing Trade in Scope (n={len(loss_abs_pnls)} losses)"
+        elif scope_info["scope_type"] == "session":
+            trail_r, trail_n = self._compute_trailing_loss_unit_r(
+                anchor_date_et=scope_info["base_date"],
+                pnl_col=pnl_col,
+                scratch_tol=scratch_tol,
+                account=scope_info["account_filter"],
+            )
+            if trail_r is not None:
+                unit_r = trail_r
+                unit_symbol = "R"
+                unit_label = f"1.00R = Trailing {trail_n}-Loss Avg"
+            elif len(loss_abs_pnls) == 1 and scope_avg_loss_abs > floor_r:
+                unit_r = round(scope_avg_loss_abs, 4)
+                unit_symbol = "R"
+                unit_label = "1.00R = Single Session Loss (n=1)"
+            elif len(win_pnls) >= 1 and scope_avg_win_abs > floor_r:
+                unit_r = round(scope_avg_win_abs, 4)
+                unit_symbol = "U"
+                unit_label = f"1.00U = Avg Winning Trade (0 losses in history, n={len(win_pnls)} wins)"
+        else:
+            if len(loss_abs_pnls) == 1 and scope_avg_loss_abs > floor_r:
+                unit_r = round(scope_avg_loss_abs, 4)
+                unit_symbol = "R"
+                unit_label = "1.00R = Single Loss in Range (n=1)"
+            elif len(win_pnls) >= 1 and scope_avg_win_abs > floor_r:
+                unit_r = round(scope_avg_win_abs, 4)
+                unit_symbol = "U"
+                unit_label = f"1.00U = Avg Winning Trade (0 losses in range, n={len(win_pnls)} wins)"
+
+        # 1. Time-of-Day Behavioral Buckets
+        tod_order = list(BEHAVIORAL_TOD_BUCKETS_ORDERED)
+        if any(nt["carried_in"] for nt in normalized_trades):
+            tod_order = [BEHAVIORAL_CARRIED_IN_BUCKET] + tod_order
+        tod_map: Dict[str, Dict[str, Any]] = {
+            k: {"label": k, "trades": 0, "wins": 0, "losses": 0, "scratches": 0, "win_sum": 0.0, "loss_sum": 0.0, "pnl": 0.0}
+            for k in tod_order
+        }
+        for nt in normalized_trades:
+            bk = classify_behavioral_tod_bucket(nt["entry_time_et"], carried_in=nt["carried_in"])
+            if bk not in tod_map:
+                tod_map[bk] = {"label": bk, "trades": 0, "wins": 0, "losses": 0, "scratches": 0, "win_sum": 0.0, "loss_sum": 0.0, "pnl": 0.0}
+            b = tod_map[bk]
+            b["trades"] += 1
+            b["pnl"] += nt["active_pnl"]
+            if nt["outcome"] == "W":
+                b["wins"] += 1
+                b["win_sum"] += nt["active_pnl"]
+            elif nt["outcome"] == "L":
+                b["losses"] += 1
+                b["loss_sum"] += abs(nt["active_pnl"])
+            else:
+                b["scratches"] += 1
+
+        tod_buckets: List[Dict[str, Any]] = []
+        for k in tod_order:
+            b = tod_map[k]
+            denom = b["wins"] + b["losses"]
+            pf_b: Optional[float] = None
+            pf_inf_b = False
+            if b["loss_sum"] > 0:
+                pf_b = round(b["win_sum"] / b["loss_sum"], 2)
+            elif b["win_sum"] > 0:
+                pf_inf_b = True
+            tod_buckets.append(
+                {
+                    "label": b["label"],
+                    "trades": b["trades"],
+                    "wins": b["wins"],
+                    "losses": b["losses"],
+                    "scratches": b["scratches"],
+                    "win_rate": round(100.0 * b["wins"] / denom, 1) if denom > 0 else 0.0,
+                    "profit_factor": pf_b,
+                    "profit_factor_infinite": pf_inf_b,
+                    "pnl": round(b["pnl"], 2),
+                    "avg_pnl": round(b["pnl"] / b["trades"], 2) if b["trades"] > 0 else 0.0,
+                }
+            )
+
+        # 2. Spread-Safe Same-Day Post-Loss Tilt Check
+        # Group close events by (close_date_et, close_epoch) summing tied multi-leg exits,
+        # and evaluate intraday entries on that exact `entry_date_et`.
+        close_events_by_day: Dict[str, Dict[int, Dict[str, Any]]] = collections.defaultdict(dict)
+        entries_by_day: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+
+        for nt in normalized_trades:
+            c_ep = self._parse_utc_iso_epoch(nt["exit_time_utc"])
+            e_ep = self._parse_utc_iso_epoch(nt["entry_time_utc"])
+            nt["_entry_ep"] = e_ep
+            nt["_close_ep"] = c_ep
+            if c_ep is not None and nt["close_date_et"]:
+                day_ev = close_events_by_day[nt["close_date_et"]].get(c_ep)
+                if day_ev is None:
+                    day_ev = {
+                        "close_ep": c_ep,
+                        "items": [],
+                    }
+                    close_events_by_day[nt["close_date_et"]][c_ep] = day_ev
+                day_ev["items"].append(nt)
+
+            if not nt["carried_in"] and e_ep is not None and nt["entry_date_et"]:
+                entries_by_day[nt["entry_date_et"]].append(nt)
+
+        post_loss_trades: List[Dict[str, Any]] = []
+        non_post_loss_trades: List[Dict[str, Any]] = []
+        post_loss_gaps_nonzero: List[int] = []
+        same_second_flips = 0
+        rapid_under_5m: List[Dict[str, Any]] = []
+        sizing_vs_prior_loss: List[float] = []
+        sizing_vs_median_after_loss: List[float] = []
+        size_up_over_125pct_count = 0
+
+        for d_key, day_entries in entries_by_day.items():
+            day_close_list = sorted(
+                close_events_by_day.get(d_key, {}).values(),
+                key=lambda ev: ev["close_ep"],
+            )
+            day_entries_sorted = sorted(day_entries, key=lambda x: (x["_entry_ep"], x["trade_id"]))
+            for cand in day_entries_sorted:
+                e_ep = cand["_entry_ep"]
+                # Latest close event on or before `e_ep`. At exact timestamp ties (`close_ep == e_ep`),
+                # ONLY trades that entered strictly prior to `e_ep` (or carried-in prior-day trades)
+                # can have closed *before* `cand` entered — preventing co-entered 0s scalps/spreads
+                # or `cand`'s own 0s stop-out from contaminating `latest_ev`!
+                latest_ev_info: Optional[Tuple[int, float, Dict[str, float]]] = None
+                for ev in day_close_list:
+                    c_ts = ev["close_ep"]
+                    if c_ts > e_ep:
+                        break
+                    valid_items: List[Dict[str, Any]] = []
+                    for it in ev["items"]:
+                        if it["trade_id"] == cand["trade_id"]:
+                            continue
+                        if c_ts == e_ep:
+                            it_en = it["_entry_ep"]
+                            if not it["carried_in"] and (it_en is None or it_en >= e_ep):
+                                continue
+                        valid_items.append(it)
+                    if not valid_items:
+                        continue
+                    ev_pnl = sum(x["active_pnl"] for x in valid_items)
+                    ev_notional: Dict[str, float] = collections.defaultdict(float)
+                    for x in valid_items:
+                        if x["entry_notional"] > 0:
+                            ev_notional[x["asset_type"]] += x["entry_notional"]
+                    latest_ev_info = (c_ts, ev_pnl, ev_notional)
+
+                if latest_ev_info is not None and round(latest_ev_info[1], 2) < -scratch_tol:
+                    gap_s = max(0, int(e_ep - latest_ev_info[0]))
+                    post_loss_trades.append(cand)
+                    if gap_s == 0:
+                        same_second_flips += 1
+                    else:
+                        post_loss_gaps_nonzero.append(gap_s)
+                        if gap_s <= 300:
+                            rapid_under_5m.append(cand)
+
+                    prior_asset_notional = latest_ev_info[2].get(cand["asset_type"], 0.0)
+                    if prior_asset_notional > 0 and cand["entry_notional"] > 0:
+                        ratio_prev = cand["entry_notional"] / prior_asset_notional
+                        sizing_vs_prior_loss.append(ratio_prev)
+                        if ratio_prev > 1.25:
+                            size_up_over_125pct_count += 1
+                    if cand["rel_notional_vs_median"] is not None:
+                        sizing_vs_median_after_loss.append(float(cand["rel_notional_vs_median"]))
+                else:
+                    non_post_loss_trades.append(cand)
+
+        def _subset_wl_stats(sub: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+            w_c = sum(1 for x in sub if x["outcome"] == "W")
+            l_c = sum(1 for x in sub if x["outcome"] == "L")
+            s_c = len(sub) - w_c - l_c
+            denom = w_c + l_c
+            return {
+                "trades": len(sub),
+                "wins": w_c,
+                "losses": l_c,
+                "scratches": s_c,
+                "win_rate": round(100.0 * w_c / denom, 1) if denom > 0 else None,
+                "pnl": round(sum(x["active_pnl"] for x in sub), 2),
+            }
+
+        pl_stats = _subset_wl_stats(post_loss_trades)
+        base_stats = _subset_wl_stats(non_post_loss_trades)
+        rapid_stats = _subset_wl_stats(rapid_under_5m)
+
+        tilt_summary = {
+            "post_loss": pl_stats,
+            "baseline_non_post_loss": base_stats,
+            "same_second_flips": same_second_flips,
+            "rapid_reentry_under_5m": rapid_stats,
+            "median_gap_seconds": int(round(statistics.median(post_loss_gaps_nonzero))) if post_loss_gaps_nonzero else None,
+            "min_gap_seconds": min(post_loss_gaps_nonzero) if post_loss_gaps_nonzero else None,
+            "median_sizing_vs_prior_loss": round(float(statistics.median(sizing_vs_prior_loss)), 2) if sizing_vs_prior_loss else None,
+            "max_sizing_vs_prior_loss": round(max(sizing_vs_prior_loss), 2) if sizing_vs_prior_loss else None,
+            "median_sizing_vs_scope_median": round(float(statistics.median(sizing_vs_median_after_loss)), 2) if sizing_vs_median_after_loss else None,
+            "size_up_over_125pct_count": size_up_over_125pct_count,
+            "sufficient_sample": bool(pl_stats["trades"] >= 5 and base_stats["trades"] >= 5),
+        }
+
+        # 3. Winner vs. Loser Hold Times (Intraday-clean in session mode; reports excluded multi-day partials)
+        hold_w: List[int] = []
+        hold_l: List[int] = []
+        hold_s: List[int] = []
+        excluded_hold_count = 0
+        for nt in normalized_trades:
+            if (scope_info["scope_type"] == "session" and nt["is_partial_multiday"]) or nt["hold_seconds"] is None:
+                excluded_hold_count += 1
+                continue
+            hs = max(0, int(nt["hold_seconds"]))
+            if nt["outcome"] == "W":
+                hold_w.append(hs)
+            elif nt["outcome"] == "L":
+                hold_l.append(hs)
+            else:
+                hold_s.append(hs)
+
+        mean_hold_w = int(round(sum(hold_w) / len(hold_w))) if hold_w else None
+        med_hold_w = int(round(statistics.median(hold_w))) if hold_w else None
+        mean_hold_l = int(round(sum(hold_l) / len(hold_l))) if hold_l else None
+        med_hold_l = int(round(statistics.median(hold_l))) if hold_l else None
+        mean_hold_s = int(round(sum(hold_s) / len(hold_s))) if hold_s else None
+
+        hold_summary = {
+            "win_count": len(hold_w),
+            "loss_count": len(hold_l),
+            "scratch_count": len(hold_s),
+            "excluded_multiday_or_open_count": excluded_hold_count,
+            "avg_win_seconds": mean_hold_w,
+            "median_win_seconds": med_hold_w,
+            "avg_loss_seconds": mean_hold_l,
+            "median_loss_seconds": med_hold_l,
+            "avg_scratch_seconds": mean_hold_s,
+            "loss_to_win_mean_ratio": (
+                round(mean_hold_l / mean_hold_w, 2)
+                if (mean_hold_l is not None and mean_hold_w is not None and mean_hold_w > 0)
+                else None
+            ),
+            "loss_to_win_median_ratio": (
+                round(med_hold_l / med_hold_w, 2)
+                if (med_hold_l is not None and med_hold_w is not None and med_hold_w > 0)
+                else None
+            ),
+        }
+
+        # 4. Commission & Fee Drag (computed strictly over fee-known trades)
+        fee_known_trades = [nt for nt in normalized_trades if nt["fees_status"] != "unavailable"]
+        unavail_fee_count = sum(1 for nt in normalized_trades if nt["fees_status"] == "unavailable")
+        provisional_fee_count = sum(1 for nt in normalized_trades if nt["fees_status"] == "provisional")
+
+        known_gross = round(sum(nt["gross_pnl"] for nt in fee_known_trades), 2)
+        known_fees = round(sum(nt["commissions"] + nt["fees"] for nt in fee_known_trades), 2)
+        known_net = round(sum(nt["net_pnl"] for nt in fee_known_trades), 2)
+        fee_drag_pct: Optional[float] = (
+            round(100.0 * known_fees / abs(known_gross), 1)
+            if (fee_known_trades and abs(known_gross) >= 1.0)
+            else None
+        )
+        fee_summary = {
+            "fee_known_trades": len(fee_known_trades),
+            "unavailable_fee_trades": unavail_fee_count,
+            "provisional_fee_trades": provisional_fee_count,
+            "known_gross_pnl": known_gross,
+            "known_fees_total": known_fees,
+            "known_net_pnl": known_net,
+            "avg_fee_per_known_trade": round(known_fees / len(fee_known_trades), 2) if fee_known_trades else None,
+            "fee_drag_pct_of_abs_gross": fee_drag_pct,
+        }
+
+        # 5. Non-Overlapping Top Best / Top Worst Trades + Optional Compact Session Tape
+        cap_top = 3 if (scope_info["scope_type"] == "session" and len(normalized_trades) <= 12) else 5
+        winners_sorted = sorted(
+            [nt for nt in normalized_trades if nt["outcome"] == "W"],
+            key=lambda x: (x["active_pnl"], x["entry_time_et"]),
+            reverse=True,
+        )
+        losers_sorted = sorted(
+            [nt for nt in normalized_trades if nt["outcome"] == "L"],
+            key=lambda x: (x["active_pnl"], x["entry_time_et"]),
+        )
+
+        def _public_trade_item(nt: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "symbol": nt["symbol"],
+                "asset_type": nt["asset_type"],
+                "side": nt["side"],
+                "entry_time_et": nt["entry_time_et"],
+                "exit_time_et": nt["exit_time_et"],
+                "hold_seconds": nt["hold_seconds"],
+                "is_partial_multiday": nt["is_partial_multiday"],
+                "carried_in": nt["carried_in"],
+                "shares": nt["shares"],
+                "avg_entry": nt["avg_entry"],
+                "avg_exit": nt["avg_exit"],
+                "price_move_pct": nt["price_move_pct"],
+                "rel_notional_vs_median": nt["rel_notional_vs_median"],
+                "pnl": nt["active_pnl"],
+                "fees": round(nt["commissions"] + nt["fees"], 2),
+                "fees_status": nt["fees_status"],
+                "outcome": nt["outcome"],
+                "tags": nt["tags"],
+                "notes": nt["notes"],
+            }
+
+        chronological_tape: List[Dict[str, Any]] = []
+        if scope_info["scope_type"] == "session" and len(normalized_trades) <= 12:
+            chronological_tape = [
+                _public_trade_item(nt)
+                for nt in sorted(normalized_trades, key=lambda x: (x["entry_time_et"], x["exit_time_et"]))
+            ]
+
+        top_tickers_best = [t for t in tickers_ranked if float(t.get("pnl", t.get("display_pnl", 0.0)) or 0.0) > 0][:5]
+        top_tickers_worst = sorted(
+            [t for t in tickers_ranked if float(t.get("pnl", t.get("display_pnl", 0.0)) or 0.0) < 0],
+            key=lambda x: float(x.get("pnl", x.get("display_pnl", 0.0)) or 0.0),
+        )[:5]
+
+        return {
+            "prompt_version": AI_PROMPT_SCHEMA_VERSION,
+            "scope": scope_info,
+            "headline": headline,
+            "unit_r": {
+                "value": unit_r,
+                "symbol": unit_symbol,
+                "label": unit_label,
+            },
+            "time_of_day": tod_buckets,
+            "post_loss_tilt": tilt_summary,
+            "hold_times": hold_summary,
+            "fee_drag": fee_summary,
+            "top_best_trades": [_public_trade_item(x) for x in winners_sorted[:cap_top]],
+            "top_worst_trades": [_public_trade_item(x) for x in losers_sorted[:cap_top]],
+            "chronological_tape": chronological_tape,
+            "top_tickers_best": top_tickers_best,
+            "top_tickers_worst": top_tickers_worst,
+            "session_notes": session_notes_list,
         }
