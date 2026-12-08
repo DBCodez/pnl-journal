@@ -52,32 +52,102 @@ from journal_db import (
     DEC_HUNDRED,
     DEC_ONE,
     DEC_ZERO,
+    ENFORCER_DATA_DIR_NAME,
     FEE_QUANT,
     JournalDB,
     PRICE_QUANT,
     QTY_QUANT,
+    _paths_point_to_same_target_hardened,
     _prices_match_ulp,
     allocate_pro_rata,
+    assert_never_enforcer_path_base,
     canonicalize_account,
     canonicalize_webull_account,
     classify_webull_symbol_fail_closed,
     dec_str,
+    ensure_private_dir,
     et_naive_to_utc,
     format_canonical_option_symbol,
+    format_home_relative_display_path,
+    is_enforcer_protected_path,
     normalize_webull_side_fail_closed,
     now_et_date_str,
     parse_iso_to_utc_et_and_us,
     parse_schwab_occ_option_symbol,
     parse_webull_csv_timestamp,
+    resolve_journal_data_dir,
     to_decimal,
     utc_naive_to_et,
 )
 
+
+def resolve_journal_config_path(home_dir: Optional[str] = None) -> str:
+    """Returns `~/.pnl_journal/pnl_journal_config.json` (dynamic, pure path helper)."""
+    return os.path.join(resolve_journal_data_dir(home_dir), "pnl_journal_config.json")
+
+
+def resolve_journal_schwab_token_path(home_dir: Optional[str] = None) -> str:
+    """Returns `~/.pnl_journal/pnl_journal_schwab_token.json` (dynamic, pure path helper)."""
+    return os.path.join(resolve_journal_data_dir(home_dir), "pnl_journal_schwab_token.json")
+
+
+def resolve_enforcer_data_dir(home_dir: Optional[str] = None) -> str:
+    """Returns `~/.pnl_enforcer` (read-only Enforcer data directory; pure path helper)."""
+    base = os.path.abspath(home_dir if home_dir is not None else os.path.expanduser("~"))
+    return os.path.join(base, ENFORCER_DATA_DIR_NAME)
+
+
+def list_enforcer_candidate_paths(filename: str, home_dir: Optional[str] = None) -> Tuple[str, str]:
+    """Returns `(~/.pnl_enforcer/<filename>, ~/<filename>)` for dual-location scans/guards."""
+    base = os.path.abspath(home_dir if home_dir is not None else os.path.expanduser("~"))
+    return (
+        os.path.join(base, ENFORCER_DATA_DIR_NAME, filename),
+        os.path.join(base, filename),
+    )
+
+
+def _resolve_dual_enforcer_file(filename: str, home_dir: Optional[str] = None) -> str:
+    """Strictly read-only dual-path Enforcer file resolver (Sign-Off #2 Option B):
+      - Checks `~/.pnl_enforcer/<filename>` and legacy `~/<filename>`.
+      - If only one exists on disk, returns that existing path.
+      - If BOTH exist on disk, returns whichever has the newer `st_mtime_ns`
+        (tie-breaking to `~/.pnl_enforcer/<filename>` on equal timestamps) so PnL Journal
+        never reads a stale/expired token or config if PnL Enforcer rolls back.
+      - If neither exists, returns `~/.pnl_enforcer/<filename>`."""
+    new_p, leg_p = list_enforcer_candidate_paths(filename, home_dir=home_dir)
+    new_exists = os.path.isfile(new_p)
+    leg_exists = os.path.isfile(leg_p)
+    if new_exists and leg_exists:
+        try:
+            new_mt = os.stat(new_p).st_mtime_ns
+            leg_mt = os.stat(leg_p).st_mtime_ns
+            return leg_p if leg_mt > new_mt else new_p
+        except OSError:
+            return new_p
+    if new_exists:
+        return new_p
+    if leg_exists:
+        return leg_p
+    return new_p
+
+
+def resolve_enforcer_config_path(home_dir: Optional[str] = None) -> str:
+    """Resolves PnL Enforcer's read-only `enforcer_config.json` across `~/.pnl_enforcer/` and `~/`."""
+    return _resolve_dual_enforcer_file("enforcer_config.json", home_dir=home_dir)
+
+
+def resolve_enforcer_schwab_token_path(home_dir: Optional[str] = None) -> str:
+    """Resolves PnL Enforcer's read-only `schwab_token.json` across `~/.pnl_enforcer/` and `~/`."""
+    return _resolve_dual_enforcer_file("schwab_token.json", home_dir=home_dir)
+
+
 USER_HOME = os.path.expanduser("~")
-DEFAULT_JOURNAL_CONFIG_PATH = os.path.join(USER_HOME, "pnl_journal_config.json")
-DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH = os.path.join(USER_HOME, "pnl_journal_schwab_token.json")
-DEFAULT_SCHWAB_TOKEN_PATH = os.path.join(USER_HOME, "schwab_token.json")
-DEFAULT_ENFORCER_CONFIG_PATH = os.path.join(USER_HOME, "enforcer_config.json")
+DEFAULT_JOURNAL_CONFIG_PATH = resolve_journal_config_path(USER_HOME)
+DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH = resolve_journal_schwab_token_path(USER_HOME)
+LEGACY_ENFORCER_CONFIG_PATH = os.path.join(USER_HOME, "enforcer_config.json")
+LEGACY_SCHWAB_TOKEN_PATH = os.path.join(USER_HOME, "schwab_token.json")
+DEFAULT_ENFORCER_CONFIG_PATH = os.path.join(USER_HOME, ENFORCER_DATA_DIR_NAME, "enforcer_config.json")
+DEFAULT_SCHWAB_TOKEN_PATH = os.path.join(USER_HOME, ENFORCER_DATA_DIR_NAME, "schwab_token.json")
 DEFAULT_WEBULL_SDK_TOKEN_PATH = os.path.join(USER_HOME, "conf", "token.txt")
 DEFAULT_SCHWAB_CALLBACK_URL = "https://127.0.0.1:8182"
 ENFORCER_MUTEX_NAME = "Local\\PnLEnforcerBeta_SingleInstance_Mutex"
@@ -249,23 +319,7 @@ def _get_token_lock(token_path: str) -> threading.Lock:
 
 
 def _paths_point_to_same_target(path_a: str, path_b: str) -> bool:
-    if not path_a or not path_b:
-        return False
-    abs_a = os.path.abspath(path_a)
-    abs_b = os.path.abspath(path_b)
-    if os.path.normcase(abs_a) == os.path.normcase(abs_b):
-        return True
-    real_a = os.path.realpath(abs_a)
-    real_b = os.path.realpath(abs_b)
-    if os.path.normcase(real_a) == os.path.normcase(real_b):
-        return True
-    if os.path.exists(abs_a) and os.path.exists(abs_b):
-        try:
-            if os.path.samefile(abs_a, abs_b):
-                return True
-        except OSError:
-            pass
-    return False
+    return _paths_point_to_same_target_hardened(path_a, path_b)
 
 
 def _is_local_abs_dir(path_str: str) -> bool:
@@ -276,30 +330,51 @@ def _is_local_abs_dir(path_str: str) -> bool:
     return os.path.isabs(p)
 
 
-def _assert_never_enforcer_path(target_path: str, extra_forbidden: Iterable[str] = ()) -> None:
-    """Hard safety invariant: PnL Journal MUST NEVER write to, overwrite, or delete
-    PnL Enforcer's `~/enforcer_config.json`, `~/schwab_token.json`, or Webull SDK's
-    `~/conf/token.txt` (including via symlinks/junctions)."""
-    if not target_path:
-        raise ValueError("Target path cannot be empty")
-    dyn_home = os.path.expanduser("~")
-    forbidden_candidates = [
+def _resolve_extra_forbidden(
+    extra_forbidden: Any = (),
+) -> Tuple[str, ...]:
+    if callable(extra_forbidden):
+        try:
+            items = extra_forbidden()
+        except Exception:
+            items = ()
+    else:
+        items = extra_forbidden or ()
+    return tuple(str(p) for p in items if p)
+
+
+def is_protected_enforcer_path(
+    target_path: str,
+    extra_forbidden: Any = (),
+) -> bool:
+    """Boolean wrapper around hardened Enforcer write/delete isolation (checks `~/.pnl_enforcer/`
+    directory prefix, legacy `~/enforcer_config.json` & `~/schwab_token.json`, Webull SDK
+    `~/conf/token.txt`, `WEBULL_OPENAPI_TOKEN_DIR/token.txt`, NTFS ADS streams, and `extra_forbidden`)."""
+    extras = (
         DEFAULT_ENFORCER_CONFIG_PATH,
         DEFAULT_SCHWAB_TOKEN_PATH,
+        LEGACY_ENFORCER_CONFIG_PATH,
+        LEGACY_SCHWAB_TOKEN_PATH,
         DEFAULT_WEBULL_SDK_TOKEN_PATH,
-        os.path.join(dyn_home, "enforcer_config.json"),
-        os.path.join(dyn_home, "schwab_token.json"),
-        os.path.join(dyn_home, "conf", "token.txt"),
-        *list(extra_forbidden or ()),
-    ]
-    env_wb_dir = str(os.environ.get("WEBULL_OPENAPI_TOKEN_DIR") or "").strip()
-    if _is_local_abs_dir(env_wb_dir):
-        forbidden_candidates.append(os.path.join(os.path.normpath(env_wb_dir), "token.txt"))
-    for fb in forbidden_candidates:
-        if fb and _paths_point_to_same_target(target_path, fb):
-            raise PermissionError(
-                f"SAFETY VIOLATION: Refusing to write or delete protected PnL Enforcer file ({os.path.basename(fb)})."
-            )
+        *_resolve_extra_forbidden(extra_forbidden),
+    )
+    return is_enforcer_protected_path(target_path, extra_forbidden=extras)
+
+
+def _assert_never_enforcer_path(target_path: str, extra_forbidden: Any = ()) -> None:
+    """Hard safety invariant: PnL Journal MUST NEVER write to, overwrite, or delete
+    ANY path inside `~/.pnl_enforcer/`, legacy `~/enforcer_config.json`, legacy
+    `~/schwab_token.json`, Webull SDK's `~/conf/token.txt`, or Windows ADS streams
+    (including via symlinks/junctions, case variants, 8.3 names, `\\?\\`, or `subst`)."""
+    extras = (
+        DEFAULT_ENFORCER_CONFIG_PATH,
+        DEFAULT_SCHWAB_TOKEN_PATH,
+        LEGACY_ENFORCER_CONFIG_PATH,
+        LEGACY_SCHWAB_TOKEN_PATH,
+        DEFAULT_WEBULL_SDK_TOKEN_PATH,
+        *_resolve_extra_forbidden(extra_forbidden),
+    )
+    assert_never_enforcer_path_base(target_path, extra_forbidden=extras)
 
 
 def _sweep_orphan_tmp_files(target_path: str, max_age_sec: float = 300.0) -> None:
@@ -329,7 +404,7 @@ def _sweep_orphan_tmp_files(target_path: str, max_age_sec: float = 300.0) -> Non
 def _write_json_atomic(
     target_path: str,
     payload: Dict[str, Any],
-    extra_forbidden: Iterable[str] = (),
+    extra_forbidden: Any = (),
     retries: int = 5,
     delay_sec: float = 0.05,
 ) -> None:
@@ -339,7 +414,7 @@ def _write_json_atomic(
     abs_target = os.path.abspath(target_path)
     parent = os.path.dirname(abs_target)
     if parent and not os.path.isdir(parent):
-        os.makedirs(parent, exist_ok=True)
+        ensure_private_dir(parent)
     _sweep_orphan_tmp_files(abs_target)
 
     raw_bytes = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -377,7 +452,7 @@ def _write_json_atomic(
 
 def _remove_file_guarded(
     target_path: str,
-    extra_forbidden: Iterable[str] = (),
+    extra_forbidden: Any = (),
     retries: int = 5,
     delay_sec: float = 0.05,
 ) -> bool:
@@ -403,7 +478,7 @@ def _remove_file_guarded(
 def read_journal_config_strict(journal_config_path: Optional[str] = None) -> Dict[str, Any]:
     """Reads `pnl_journal_config.json` strictly: returns `{}` if absent, or raises `RuntimeError`
     if present on disk with corrupted JSON so user keys or future sections are never wiped."""
-    cfg_path = os.path.abspath(journal_config_path or DEFAULT_JOURNAL_CONFIG_PATH)
+    cfg_path = os.path.abspath(journal_config_path or resolve_journal_config_path())
     if not os.path.isfile(cfg_path):
         return {}
     return _read_json_one_shot(cfg_path)
@@ -412,7 +487,7 @@ def read_journal_config_strict(journal_config_path: Optional[str] = None) -> Dic
 def update_journal_config(
     journal_config_path: str,
     mutator_fn: Callable[[Dict[str, Any]], None],
-    extra_forbidden: Iterable[str] = (),
+    extra_forbidden: Any = (),
 ) -> Dict[str, Any]:
     """Thread-safe read-modify-write update on `pnl_journal_config.json` that preserves all
     unrelated top-level keys (such as future `ai_review` sections on a `beta` branch)."""
@@ -437,12 +512,13 @@ def resolve_broker_mode(
     enforcer_config_path: Optional[str] = None,
     enforcer_token_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Resolves active credential source mode across Standalone (`pnl_journal_config.json`),
-    Read-Only PnL Enforcer Link (`enforcer_config.json`), and First-Launch CSV-Only Mode."""
-    j_cfg = os.path.abspath(journal_config_path or DEFAULT_JOURNAL_CONFIG_PATH)
-    j_tok = os.path.abspath(journal_token_path or DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH)
-    e_cfg = os.path.abspath(enforcer_config_path or DEFAULT_ENFORCER_CONFIG_PATH)
-    e_tok = os.path.abspath(enforcer_token_path or DEFAULT_SCHWAB_TOKEN_PATH)
+    """Resolves active credential source mode across Standalone (`~/.pnl_journal/pnl_journal_config.json`),
+    Read-Only PnL Enforcer Link (`~/.pnl_enforcer/enforcer_config.json` or legacy `~/enforcer_config.json`),
+    and First-Launch CSV-Only Mode."""
+    j_cfg = os.path.abspath(journal_config_path or resolve_journal_config_path())
+    j_tok = os.path.abspath(journal_token_path or resolve_journal_schwab_token_path())
+    e_cfg = os.path.abspath(enforcer_config_path or resolve_enforcer_config_path())
+    e_tok = os.path.abspath(enforcer_token_path or resolve_enforcer_schwab_token_path())
 
     enforcer_detected = os.path.isfile(e_cfg)
     journal_cfg_exists = os.path.isfile(j_cfg)
@@ -514,7 +590,7 @@ def resolve_broker_mode(
         active_token_path = j_tok
         owns_schwab_token = not (
             _paths_point_to_same_target(j_tok, e_tok)
-            or _paths_point_to_same_target(j_tok, DEFAULT_SCHWAB_TOKEN_PATH)
+            or is_protected_enforcer_path(j_tok, extra_forbidden=(e_cfg, e_tok))
         )
         mode_label = "standalone" if broker_sync_configured else "csv_only"
 
@@ -899,10 +975,10 @@ def _mask_account_label(raw_label: str, raw_id: str, broker_prefix: str = "Webul
 # ==============================================================================
 
 def resolve_webull_accounts_info(config_path: Optional[str] = None) -> Dict[str, Any]:
-    """Reads `brokers.WEBULL` strictly read-only from `enforcer_config.json` and returns
+    """Reads `brokers.WEBULL` strictly read-only from Enforcer or standalone config and returns
     configured canonical Webull accounts (`WEBULL_<8hex>`), masked UI labels, and default
     target account for Webull CSV imports."""
-    cfg_file = os.path.abspath(config_path or DEFAULT_ENFORCER_CONFIG_PATH)
+    cfg_file = os.path.abspath(config_path or resolve_enforcer_config_path())
     accounts: List[Dict[str, str]] = []
     seen_canon: set[str] = set()
     selected_canon = ""
@@ -1008,12 +1084,14 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         *,
         owns_token: bool = False,
         oauth_post_fn: Optional[Callable[[str, Dict[str, str], Dict[str, str]], Tuple[int, Any]]] = None,
-        forbidden_write_paths: Iterable[str] = (),
+        forbidden_write_paths: Any = (),
     ):
         self.owns_token = bool(owns_token)
-        self._forbidden_paths = tuple(forbidden_write_paths or ())
-        default_tok = DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH if self.owns_token else DEFAULT_SCHWAB_TOKEN_PATH
-        default_cfg = DEFAULT_JOURNAL_CONFIG_PATH if self.owns_token else DEFAULT_ENFORCER_CONFIG_PATH
+        self._forbidden_paths_source = (
+            forbidden_write_paths if callable(forbidden_write_paths) else tuple(forbidden_write_paths or ())
+        )
+        default_tok = resolve_journal_schwab_token_path() if self.owns_token else resolve_enforcer_schwab_token_path()
+        default_cfg = resolve_journal_config_path() if self.owns_token else resolve_enforcer_config_path()
         self.token_path = os.path.abspath(token_path or default_tok)
         self.config_path = os.path.abspath(config_path or default_cfg)
         if self.owns_token:
@@ -1021,6 +1099,10 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         self._http_get_fn = http_get_fn
         self._oauth_post_fn = oauth_post_fn
         self._enforcer_running_fn = enforcer_running_fn or is_pnl_enforcer_running
+
+    @property
+    def _forbidden_paths(self) -> Tuple[str, ...]:
+        return _resolve_extra_forbidden(self._forbidden_paths_source)
 
     def _is_enforcer_open(self) -> bool:
         try:
@@ -1169,12 +1251,13 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             }
 
         # Shared Read-Only PnL Enforcer Token Mode (`owns_token=False`)
+        tok_disp = format_home_relative_display_path(self.token_path) or "~/.pnl_enforcer/schwab_token.json"
         if not os.path.isfile(self.token_path):
             return {
                 "ready": False,
                 "status": "missing_token",
                 "enforcer_running": enforcer_open,
-                "message": "Schwab token file (~/schwab_token.json) not found. Authenticate in PnL Enforcer or import CSVs.",
+                "message": f"Schwab token file ({tok_disp}) not found. Authenticate in PnL Enforcer or import CSVs.",
             }
 
         try:
@@ -1184,7 +1267,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 "ready": False,
                 "status": "token_unreadable",
                 "enforcer_running": enforcer_open,
-                "message": f"Could not read ~/schwab_token.json ({_redact_sensitive(str(exc))}).",
+                "message": f"Could not read {tok_disp} ({_redact_sensitive(str(exc))}).",
             }
 
         tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
@@ -1208,7 +1291,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 "ready": False,
                 "status": "missing_access_token",
                 "enforcer_running": enforcer_open,
-                "message": "No active access_token found in ~/schwab_token.json. Re-authenticate in PnL Enforcer.",
+                "message": f"No active access_token found in {tok_disp}. Re-authenticate in PnL Enforcer.",
             }
 
         if expires_at > 0 and now_ts >= (expires_at - 5):
@@ -2317,7 +2400,7 @@ def _standalone_can_reuse_webull_sdk_token(
     """In Standalone mode, reuse Webull SDK's `token.txt` ONLY when PnL Enforcer's config
     is absent, has no Webull App Key, or its Webull App Key matches `app_key` identically
     (prevents attaching Enforcer's token for Key A against Standalone Key B)."""
-    e_cfg = os.path.abspath(enforcer_config_path or os.path.join(os.path.expanduser("~"), "enforcer_config.json"))
+    e_cfg = os.path.abspath(enforcer_config_path or resolve_enforcer_config_path())
     if not os.path.isfile(e_cfg):
         return True
     try:
@@ -2513,7 +2596,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         enforcer_config_path: Optional[str] = None,
     ):
         self.standalone_mode = bool(standalone_mode)
-        default_cfg = DEFAULT_JOURNAL_CONFIG_PATH if self.standalone_mode else DEFAULT_ENFORCER_CONFIG_PATH
+        default_cfg = resolve_journal_config_path() if self.standalone_mode else resolve_enforcer_config_path()
         self.config_path = os.path.abspath(config_path or default_cfg)
         self._http_get_fn = http_get_fn
         self._enforcer_running_fn = enforcer_running_fn or is_pnl_enforcer_running
@@ -2531,11 +2614,12 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         """Reads `brokers.WEBULL` (`app_key`, `app_secret`, `selected_account_id`, `cached_accounts`)
         strictly read-only from `self.config_path`. Never writes to any file."""
         enforcer_open = self._is_enforcer_open()
+        cfg_disp = format_home_relative_display_path(self.config_path) or "~/.pnl_enforcer/enforcer_config.json"
         if not os.path.isfile(self.config_path):
             msg = (
                 "Webull sync is not configured. Open Settings > Webull Sync or use Import CSV / Folder."
                 if self.standalone_mode
-                else "Enforcer config (~/enforcer_config.json) not found. Configure Webull in PnL Enforcer or import Webull CSVs."
+                else f"Enforcer config ({cfg_disp}) not found. Configure Webull in PnL Enforcer or import Webull CSVs."
             )
             return {
                 "ready": False,
@@ -2547,7 +2631,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         try:
             cfg_doc = _read_json_one_shot(self.config_path)
         except Exception as exc:
-            cfg_lbl = "standalone config" if self.standalone_mode else "~/enforcer_config.json"
+            cfg_lbl = "standalone config" if self.standalone_mode else cfg_disp
             return {
                 "ready": False,
                 "status": "config_unreadable",
@@ -2565,7 +2649,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             msg = (
                 "Webull sync is not configured. Open Settings > Webull Sync or use Import CSV / Folder."
                 if self.standalone_mode
-                else "Webull OpenAPI keys are not configured in ~/enforcer_config.json. Import Webull CSVs or configure keys in PnL Enforcer."
+                else f"Webull OpenAPI keys are not configured in {cfg_disp}. Import Webull CSVs or configure keys in PnL Enforcer."
             )
             return {
                 "ready": False,

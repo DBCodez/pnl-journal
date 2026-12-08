@@ -74,8 +74,13 @@ from broker_sync import (
     _write_json_atomic,
     build_schwab_authorize_url,
     build_webull_signed_headers,
+    is_protected_enforcer_path,
     parse_schwab_redirect_input,
     resolve_broker_mode,
+    resolve_enforcer_config_path,
+    resolve_enforcer_schwab_token_path,
+    resolve_journal_config_path,
+    resolve_journal_schwab_token_path,
     resolve_webull_csv_target_account,
     update_journal_config,
     validate_schwab_callback_url,
@@ -83,10 +88,16 @@ from broker_sync import (
 from journal_db import (
     DEFAULT_DB_PATH,
     Decimal,
+    JOURNAL_BACKUPS_DIR_NAME,
+    JOURNAL_DATA_DIR_NAME,
+    JOURNAL_DB_FILENAME,
     JournalDB,
     JournalDBBusyError,
+    MIGRATION_MARKER_FILENAME,
     SCHEMA_VERSION,
+    _MigrationFileLock,
     _decimate_trade_curve,
+    _is_path_same_or_under_dir,
     _prices_match_ulp,
     allocate_pro_rata,
     canonicalize_account,
@@ -97,11 +108,19 @@ from journal_db import (
     classify_time_bucket_1h,
     classify_time_bucket_30m,
     classify_volume_tier,
+    commit_legacy_migration,
+    ensure_private_dir,
     et_naive_to_utc,
     et_str_to_utc_iso,
+    format_home_relative_display_path,
+    is_migration_lock_held,
     parse_iso_to_utc_and_et,
     parse_trade_csv_bytes,
+    prepare_legacy_migration,
     resolve_default_db_path,
+    resolve_journal_backups_dir,
+    resolve_journal_data_dir,
+    resolve_v22_legacy_db_path,
     sniff_csv_format,
     student_t_one_tailed_pvalue,
     to_decimal,
@@ -145,6 +164,7 @@ from journal_server import (
     _sanitize_user_bug_note,
     _semver_sort_key,
     _spawn_detached_background_worker,
+    _stop_running_journal_instances,
     _strip_local_think_prefix,
     _validate_ai_api_key_for_save,
     _validate_allowlisted_github_url,
@@ -176,6 +196,10 @@ _PROTECTED_REAL_HOME_FILENAMES = (
 def _assert_sandboxed_path(path: str) -> None:
     cand_abs = os.path.normcase(os.path.abspath(path))
     cand_real = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    for dname in (".pnl_journal", ".pnl_enforcer"):
+        prot_dir = os.path.join(_REAL_USER_HOME, dname)
+        if _is_path_same_or_under_dir(path, prot_dir):
+            raise AssertionError(f"SAFETY VIOLATION: Test attempted to touch real user directory ~/{dname}!")
     for fname in _PROTECTED_REAL_HOME_FILENAMES:
         prot = os.path.join(_REAL_USER_HOME, fname)
         prot_abs = os.path.normcase(os.path.abspath(prot))
@@ -1273,9 +1297,9 @@ class TestSchemaV2SelfHealAndAccountIdempotency(SandboxedJournalTestCase):
         finally:
             raw_conn.close()
 
-        # Re-open via JournalDB -> triggers automatic v1 -> v2 heal + backup!
+        # Re-open via JournalDB -> triggers automatic v1 -> v2 heal + backup inside backups/!
         healed_db = JournalDB(v1_path)
-        bak_path = v1_path + ".pre_v2.bak"
+        bak_path = os.path.join(os.path.dirname(v1_path), JOURNAL_BACKUPS_DIR_NAME, os.path.basename(v1_path) + ".pre_v2.bak")
         self.assertTrue(os.path.isfile(bak_path))
 
         c_check = healed_db._connect()
@@ -3252,18 +3276,23 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
         home_box = self.tmp_path / "fake_home_db"
         home_box.mkdir()
 
-        # 1. Fresh install -> defaults to ~/pnl_journal.db
-        expected_new = str((home_box / "pnl_journal.db").resolve())
+        # 1. Canonical default path is always ~/.pnl_journal/pnl_journal.db (pure read-only helper)
+        expected_new = str((home_box / ".pnl_journal" / "pnl_journal.db").resolve())
         self.assertEqual(os.path.abspath(resolve_default_db_path(str(home_box))), expected_new)
+        self.assertIsNone(resolve_v22_legacy_db_path(str(home_box)))
+        self.assertFalse((home_box / ".pnl_journal").exists())  # pure resolver never creates dirs
 
-        # 2. Existing ~/enforcer_journal.db -> seamlessly uses ~/enforcer_journal.db in-place!
+        # 2. Existing ~/enforcer_journal.db -> legacy resolver detects it without touching ~/.pnl_journal/
         legacy_file = home_box / "enforcer_journal.db"
         legacy_file.write_bytes(b"sqlite_placeholder")
         expected_leg = str(legacy_file.resolve())
-        self.assertEqual(os.path.abspath(resolve_default_db_path(str(home_box))), expected_leg)
+        self.assertEqual(os.path.abspath(resolve_default_db_path(str(home_box))), expected_new)
+        self.assertEqual(os.path.abspath(resolve_v22_legacy_db_path(str(home_box)) or ""), expected_leg)
 
-        # 3. Both exist -> prefers ~/pnl_journal.db
-        (home_box / "pnl_journal.db").write_bytes(b"new_placeholder")
+        # 3. Both legacy files exist -> v2.2 legacy resolver prefers ~/pnl_journal.db
+        legacy_pnl = home_box / "pnl_journal.db"
+        legacy_pnl.write_bytes(b"new_placeholder")
+        self.assertEqual(os.path.abspath(resolve_v22_legacy_db_path(str(home_box)) or ""), str(legacy_pnl.resolve()))
         self.assertEqual(os.path.abspath(resolve_default_db_path(str(home_box))), expected_new)
 
     def test_legacy_v204_enforcer_journal_signature_upgrade_handoff(self) -> None:
@@ -5125,14 +5154,15 @@ class TestV220Beta1HybridAIReviewPass1(SandboxedJournalTestCase):
         db_v2 = JournalDB(mig_db_path)
         db_v2.save_daily_note("2026-11-20", "Pre-v3 note preserved", ["Rule1"], "Calm")
 
-        # Upgrade simulation (`SCHEMA_VERSION` 2 -> 3): must create `<db>.pre-v3.bak` BEFORE stamping v3
+        # Upgrade simulation (`SCHEMA_VERSION` 2 -> 3): must create `<db_parent>/backups/<db>.pre-v3.bak` BEFORE stamping v3
+        bak_dir = os.path.join(os.path.dirname(mig_db_path), JOURNAL_BACKUPS_DIR_NAME)
         with unittest.mock.patch("journal_db.SCHEMA_VERSION", 3):
             db_v3 = JournalDB(mig_db_path)
-            bak_v3 = f"{mig_db_path}.pre-v3.bak"
+            bak_v3 = os.path.join(bak_dir, f"{os.path.basename(mig_db_path)}.pre-v3.bak")
             self.assertTrue(os.path.isfile(bak_v3))
             self.assertFalse(os.path.exists(f"{bak_v3}-wal"))
             self.assertFalse(os.path.exists(f"{bak_v3}-shm"))
-            tmp_leftovers = [f for f in os.listdir(self.tmp_path) if ".pre-v3.bak.tmp." in f]
+            tmp_leftovers = [f for f in os.listdir(bak_dir) if ".pre-v3.bak.tmp." in f]
             self.assertEqual(tmp_leftovers, [])
 
             # Backup snapshot holds pre-migration `user_version == 2` and `journal_mode == delete`, while live DB is `3`
@@ -5161,13 +5191,13 @@ class TestV220Beta1HybridAIReviewPass1(SandboxedJournalTestCase):
                 b_conn2.close()
 
             # Corrupt existing `.pre-v4.bak` on disk before v3 -> v4 bump -> quarantined & retaken cleanly without crashing boot!
-            bak_v4 = f"{mig_db_path}.pre-v4.bak"
+            bak_v4 = os.path.join(bak_dir, f"{os.path.basename(mig_db_path)}.pre-v4.bak")
             pathlib.Path(bak_v4).write_bytes(b"NOT_A_VALID_SQLITE_HEADER_GARBAGE")
 
         with unittest.mock.patch("journal_db.SCHEMA_VERSION", 4):
             _ = JournalDB(mig_db_path)
             self.assertTrue(JournalDB._verify_sqlite_file_quick_check(bak_v4))
-            corrupt_moved = [f for f in os.listdir(self.tmp_path) if ".pre-v4.bak.corrupt." in f]
+            corrupt_moved = [f for f in os.listdir(bak_dir) if ".pre-v4.bak.corrupt." in f]
             self.assertEqual(len(corrupt_moved), 1)
 
     def test_behavioral_digest_multiday_session_reconciliation_spread_safe_tilt_and_fee_drag(self) -> None:
@@ -8722,6 +8752,787 @@ class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
         self.assertEqual(res_p["new_fills"], 1)
         self.assertEqual(calls_partial, [("WB_A1", tok_val), ("WB_A2", tok_val), ("WB_A2", None)])  # WB_A3 skipped!
         self.assertTrue(any("INVALID_TOKEN" in w for w in (res_p.get("warnings") or [])))
+
+
+class TestDedicatedDataDirMigrationAndDualEnforcerLink(SandboxedJournalTestCase):
+    def _with_sandboxed_home(self, home_path: pathlib.Path):
+        return mock.patch.dict(
+            os.environ,
+            {"USERPROFILE": str(home_path), "HOME": str(home_path)},
+            clear=False,
+        )
+
+    def _create_wal_db_with_uncheckpointed_note(
+        self,
+        db_path: pathlib.Path,
+        main_note: str,
+        wal_only_note: str,
+    ) -> None:
+        """Creates a real SCHEMA_VERSION=2 SQLite WAL DB where `wal_only_note` exists ONLY
+        inside the uncheckpointed `-wal` sidecar on disk."""
+        seed_path = db_path.parent / f"_seed_{db_path.name}"
+        jdb = JournalDB(str(seed_path))
+        jdb.save_daily_note("2026-11-10", main_note, ["MainRule"], "Calm")
+        conn = sqlite3.connect(str(seed_path), isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA wal_autocheckpoint = 0;")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.execute(
+                "INSERT INTO daily_notes (trade_date_et, notes, tags_json, mood_discipline, updated_at_utc) "
+                "VALUES (?, ?, '[]', 'Focused', '2026-11-11T21:00:00Z')",
+                ("2026-11-11", wal_only_note),
+            )
+            wal_p = pathlib.Path(f"{seed_path}-wal")
+            self.assertTrue(wal_p.is_file() and wal_p.stat().st_size > 0)
+            shutil.copy2(seed_path, db_path)
+            shutil.copy2(wal_p, pathlib.Path(f"{db_path}-wal"))
+            shm_p = pathlib.Path(f"{seed_path}-shm")
+            if shm_p.is_file():
+                shutil.copy2(shm_p, pathlib.Path(f"{db_path}-shm"))
+        finally:
+            conn.close()
+            for suf in ("", "-wal", "-shm", "-journal"):
+                p = pathlib.Path(f"{seed_path}{suf}")
+                if p.exists():
+                    p.unlink()
+
+    def test_fresh_install_backstop_and_no_side_effects_on_self_check_or_stop(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, 2)
+        fresh_home = self.tmp_path / "fresh_home"
+        fresh_home.mkdir()
+
+        # 1. Pure fresh install: creates ~/.pnl_journal lazily; backups/ stays lazy until needed
+        with self._with_sandboxed_home(fresh_home):
+            plan = prepare_legacy_migration(str(fresh_home), migrate_db=True, migrate_aux=True)
+            self.assertFalse(plan["needs_commit"])
+            self.assertTrue((fresh_home / ".pnl_journal").is_dir())
+            self.assertFalse((fresh_home / ".pnl_journal" / "backups").exists())
+            db_fresh = JournalDB(resolve_default_db_path(str(fresh_home)))
+            self.assertTrue(os.path.isfile(db_fresh.db_path))
+
+        # 2. Constructor backstop (B5) + --self-check & --stop leave legacy home untouched (zero .pnl_journal!)
+        leg_home = self.tmp_path / "legacy_untouched_home"
+        leg_home.mkdir()
+        leg_db = leg_home / "enforcer_journal.db"
+        _ = JournalDB(str(leg_db))
+        (leg_home / "pnl_journal_config.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
+
+        with self._with_sandboxed_home(leg_home):
+            # Direct JournalDB(default_path) MUST fail closed instead of creating empty DB beside legacy!
+            with self.assertRaises(RuntimeError):
+                JournalDB(resolve_default_db_path(str(leg_home)))
+            self.assertFalse((leg_home / ".pnl_journal").exists())
+
+            # --self-check must NEVER create ~/.pnl_journal or touch legacy files
+            rc_sc = journal_server_main(["--self-check"])
+            self.assertEqual(rc_sc, 0)
+            self.assertFalse((leg_home / ".pnl_journal").exists())
+
+            # --stop (both normal & invalid port error path) must NEVER create ~/.pnl_journal!
+            unused_p = _find_consecutive_free_ports(2)
+            rc_stop_ok = journal_server_main(["--stop", "--port", str(unused_p)])
+            self.assertEqual(rc_stop_ok, 0)
+            self.assertFalse((leg_home / ".pnl_journal").exists())
+            rc_stop_err = journal_server_main(["--stop", "--port", "0"])
+            self.assertEqual(rc_stop_err, 1)
+            self.assertFalse((leg_home / ".pnl_journal").exists())
+
+    def test_full_two_phase_legacy_wal_migration_backup_sidecars_orphans_and_aux_files(self) -> None:
+        home = self.tmp_path / "full_mig_home"
+        home.mkdir()
+
+        # Legacy WAL DB with committed row ONLY in -wal sidecar
+        leg_db = home / "enforcer_journal.db"
+        self._create_wal_db_with_uncheckpointed_note(leg_db, "Main table note", "WAL-only committed note")
+
+        # Legacy backups + WAL/SHM sidecars + corrupt bak + stale .bak.tmp + true orphan .bak-wal
+        (home / "enforcer_journal.db.pre_v2.bak").write_bytes(b"BAK_MAIN_BYTES")
+        (home / "enforcer_journal.db.pre_v2.bak-wal").write_bytes(b"BAK_WAL_BYTES")
+        (home / "enforcer_journal.db.pre_v2.bak-shm").write_bytes(b"BAK_SHM_BYTES")
+        (home / "enforcer_journal.db.pre-v3.bak.corrupt.1700000.a1b2c3").write_bytes(b"CORRUPT_BAK")
+        (home / "enforcer_journal.db.pre-v4.bak.tmp.123.456.deadbeef").write_bytes(b"STALE_TMP")
+        (home / "pnl_journal.db.pre_v2.bak-wal").write_bytes(b"FOREIGN_ORPHAN_WAL")
+
+        # All 6 Journal-owned auxiliary files + untouched Webull SDK ~/conf/token.txt
+        (home / "pnl_journal_config.json").write_text('{"schema_version": 1, "brokers": {}}\n', encoding="utf-8")
+        (home / "pnl_journal_schwab_token.json").write_text('{"token": {"access_token": "tok_mig_1"}}\n', encoding="utf-8")
+        (home / "pnl_journal.log").write_text("[log] legacy journal log\n", encoding="utf-8")
+        (home / "enforcer_journal.log").write_text("[log] legacy enforcer journal log\n", encoding="utf-8")
+        (home / "pnl_journal_diagnostics.jsonl").write_text('{"event":"diag1"}\n', encoding="utf-8")
+        (home / "pnl_journal_bug_buffer.json").write_text('{"entries":[]}\n', encoding="utf-8")
+        (home / "conf").mkdir()
+        wb_sdk_tok = home / "conf" / "token.txt"
+        wb_sdk_tok.write_text("WB_SDK_UNTOUCHED_TOKEN", encoding="utf-8")
+
+        with self._with_sandboxed_home(home):
+            # Phase 1: Copy-first -> legacy DB & config/token MUST stay intact in ~/ until commit!
+            plan = prepare_legacy_migration(str(home), migrate_db=True, migrate_aux=True)
+            self.assertTrue(plan["needs_commit"])
+            self.assertTrue(leg_db.is_file())
+            self.assertTrue((home / "pnl_journal_config.json").is_file())
+            self.assertTrue((home / "pnl_journal_schwab_token.json").is_file())
+
+            data_dir = home / ".pnl_journal"
+            dst_db = data_dir / "pnl_journal.db"
+            self.assertTrue(dst_db.is_file())
+            marker = json.loads((data_dir / MIGRATION_MARKER_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(marker["state"], "copied")
+
+            # Verify migrated DB contains BOTH main and WAL-only rows!
+            db_mig = JournalDB(str(dst_db))
+            self.assertEqual(db_mig.get_day_detail("2026-11-10")["daily_note"]["notes"], "Main table note")
+            self.assertEqual(db_mig.get_day_detail("2026-11-11")["daily_note"]["notes"], "WAL-only committed note")
+
+            # Pre-create ~/.pnl_journal/pnl_journal.log before Phase 2 to verify H6 `.legacy.log` fallback
+            (data_dir / "pnl_journal.log").write_text("[new boot log]\n", encoding="utf-8")
+
+            # Phase 2: Commit & retire legacy files
+            commit_res = commit_legacy_migration(str(home), plan=plan, migrate_db=True, migrate_aux=True)
+            self.assertEqual(commit_res["retired_db"], "enforcer_journal.db.pre_datadir.bak")
+            self.assertFalse(leg_db.exists())
+            self.assertFalse(pathlib.Path(f"{leg_db}-wal").exists())
+            self.assertFalse(pathlib.Path(f"{leg_db}-shm").exists())
+            self.assertFalse((data_dir / MIGRATION_MARKER_FILENAME).exists())
+
+            bak_dir = data_dir / "backups"
+            self.assertTrue((bak_dir / "enforcer_journal.db.pre_datadir.bak").is_file())
+            self.assertTrue((bak_dir / "enforcer_journal.db.pre_v2.bak").is_file())
+            self.assertTrue((bak_dir / "enforcer_journal.db.pre_v2.bak-wal").is_file())
+            self.assertTrue((bak_dir / "enforcer_journal.db.pre_v2.bak-shm").is_file())
+            self.assertTrue((bak_dir / "enforcer_journal.db.pre-v3.bak.corrupt.1700000.a1b2c3").is_file())
+            self.assertFalse((home / "enforcer_journal.db.pre-v4.bak.tmp.123.456.deadbeef").exists())
+            # Foreign orphan -wal MUST be suffixed with `.orphan` (never reunited with a future .bak!)
+            self.assertTrue((bak_dir / "pnl_journal.db.pre_v2.bak-wal.orphan").is_file())
+            self.assertFalse((bak_dir / "pnl_journal.db.pre_v2.bak-wal").exists())
+
+            # All 6 aux files migrated cleanly and removed from ~/
+            for fn in (
+                "pnl_journal_config.json",
+                "pnl_journal_schwab_token.json",
+                "pnl_journal.log",
+                "enforcer_journal.log",
+                "pnl_journal_diagnostics.jsonl",
+                "pnl_journal_bug_buffer.json",
+            ):
+                self.assertFalse((home / fn).exists(), f"Legacy ~/{fn} should have been retired")
+            self.assertTrue((data_dir / "pnl_journal_config.json").is_file())
+            self.assertTrue((data_dir / "pnl_journal_schwab_token.json").is_file())
+            self.assertTrue((data_dir / "pnl_journal.legacy.log").is_file())  # H6 non-clobber preservation
+            self.assertTrue((data_dir / "enforcer_journal.log").is_file())
+            self.assertTrue((data_dir / "pnl_journal_diagnostics.jsonl").is_file())
+            self.assertTrue((data_dir / "pnl_journal_bug_buffer.json").is_file())
+
+            # Webull SDK ~/conf/token.txt MUST remain completely untouched
+            self.assertEqual(wb_sdk_tok.read_text(encoding="utf-8"), "WB_SDK_UNTOUCHED_TOKEN")
+
+            # Strict idempotency on second pass
+            plan2 = prepare_legacy_migration(str(home), migrate_db=True, migrate_aux=True)
+            self.assertFalse(plan2["needs_commit"])
+
+    def test_partial_temp_cleanup_and_fail_closed_on_corrupt_locked_backup_error_and_symlink(self) -> None:
+        # 1. Corrupt legacy DB -> fails closed, zero .migrate.*.tmp leftovers, legacy untouched
+        h_corrupt = self.tmp_path / "corrupt_home"
+        h_corrupt.mkdir()
+        (h_corrupt / "enforcer_journal.db").write_bytes(b"NOT_A_VALID_SQLITE_FILE")
+        with self._with_sandboxed_home(h_corrupt):
+            with self.assertRaises(RuntimeError):
+                prepare_legacy_migration(str(h_corrupt), migrate_db=True, migrate_aux=False)
+            self.assertFalse((h_corrupt / ".pnl_journal" / "pnl_journal.db").exists())
+            tmps = [f for f in os.listdir(h_corrupt / ".pnl_journal") if ".tmp" in f]
+            self.assertEqual(tmps, [])
+            self.assertEqual((h_corrupt / "enforcer_journal.db").read_bytes(), b"NOT_A_VALID_SQLITE_FILE")
+
+        # 2. Simulated OSError mid-backup() (e.g. low disk space) -> unlinks temp file & fails closed!
+        h_oom = self.tmp_path / "backup_err_home"
+        h_oom.mkdir()
+        leg_oom = h_oom / "pnl_journal.db"
+        j_oom = JournalDB(str(leg_oom))
+        j_oom.save_daily_note("2026-11-12", "Keep safe on disk full", [], "Calm")
+
+        orig_connect = sqlite3.connect
+
+        class _FailingBackupConn:
+            def __init__(self, real_c):
+                self._c = real_c
+
+            def execute(self, *a, **kw):
+                return self._c.execute(*a, **kw)
+
+            def backup(self, target, *a, **kw):
+                # Write partial bytes into temp file then simulate ENOSPC
+                target.execute("CREATE TABLE partial(x INT);")
+                target.commit()
+                raise OSError(28, "No space left on device")
+
+            def close(self):
+                return self._c.close()
+
+        def _fake_connect(path, *a, **kw):
+            c = orig_connect(path, *a, **kw)
+            if os.path.abspath(str(path)) == os.path.abspath(str(leg_oom)):
+                return _FailingBackupConn(c)
+            return c
+
+        with self._with_sandboxed_home(h_oom), mock.patch("journal_db.sqlite3.connect", side_effect=_fake_connect):
+            with self.assertRaises(RuntimeError):
+                prepare_legacy_migration(str(h_oom), migrate_db=True, migrate_aux=False)
+            self.assertFalse((h_oom / ".pnl_journal" / "pnl_journal.db").exists())
+            tmps = [f for f in os.listdir(h_oom / ".pnl_journal") if ".tmp" in f]
+            self.assertEqual(tmps, [])
+            self.assertTrue(leg_oom.is_file())
+        self.assertEqual(JournalDB(str(leg_oom)).get_day_detail("2026-11-12")["daily_note"]["notes"], "Keep safe on disk full")
+
+        # 3. External active writer holding BEGIN IMMEDIATE -> fails closed without creating dst_db!
+        h_lock = self.tmp_path / "locked_home"
+        h_lock.mkdir()
+        leg_lock = h_lock / "enforcer_journal.db"
+        _ = JournalDB(str(leg_lock))
+        holder = sqlite3.connect(str(leg_lock), isolation_level=None)
+        try:
+            holder.execute("BEGIN IMMEDIATE;")
+            with self._with_sandboxed_home(h_lock):
+                with self.assertRaises(RuntimeError):
+                    prepare_legacy_migration(str(h_lock), migrate_db=True, migrate_aux=False)
+                self.assertFalse((h_lock / ".pnl_journal" / "pnl_journal.db").exists())
+        finally:
+            holder.execute("ROLLBACK;")
+            holder.close()
+
+    def test_no_overwrite_split_brain_zero_byte_placeholder_and_rollback_recovery(self) -> None:
+        # 1. Sign-Off #1 Option A: valid 0-row schema DB at dst MUST NEVER be overwritten; UI surfaces notice!
+        h_sb = self.tmp_path / "split_brain_home"
+        h_sb.mkdir()
+        leg_sb = h_sb / "enforcer_journal.db"
+        j_leg = JournalDB(str(leg_sb))
+        j_leg.save_daily_note("2026-11-15", "Legacy real note", [], "Calm")
+
+        dst_sb = h_sb / ".pnl_journal" / "pnl_journal.db"
+        _ = JournalDB(str(dst_sb))  # valid 0-user-row schema DB already present!
+
+        with self._with_sandboxed_home(h_sb):
+            srv, ctx = create_journal_server(
+                db_path=str(dst_sb),
+                port=0,
+                max_port_tries=1,
+                migrate_legacy_db=True,
+                migrate_legacy_aux=True,
+            )
+            try:
+                # dst was NOT overwritten (still has no 2026-11-15 note) and legacy is untouched
+                self.assertEqual(ctx.db.get_day_detail("2026-11-15")["daily_note"]["notes"], "")
+                self.assertTrue(leg_sb.is_file())
+                self.assertTrue(any("Refusing to overwrite" in n for n in ctx.migration_notices))
+                snap = ctx.build_settings_snapshot()
+                self.assertTrue(any("Refusing to overwrite" in n for n in snap["migration_notices"]))
+            finally:
+                srv.server_close()
+
+        # 2. True 0-byte placeholder at dst (no sidecars) IS safely replaced by legacy DB
+        h_zero = self.tmp_path / "zero_placeholder_home"
+        (h_zero / ".pnl_journal").mkdir(parents=True)
+        leg_z = h_zero / "enforcer_journal.db"
+        JournalDB(str(leg_z)).save_daily_note("2026-11-16", "Migrated over 0-byte placeholder", [], "Calm")
+        (h_zero / ".pnl_journal" / "pnl_journal.db").write_bytes(b"")
+        with self._with_sandboxed_home(h_zero):
+            plan_z = prepare_legacy_migration(str(h_zero), migrate_db=True, migrate_aux=False)
+            commit_legacy_migration(str(h_zero), plan=plan_z, migrate_db=True, migrate_aux=False)
+            self.assertEqual(
+                JournalDB(str(h_zero / ".pnl_journal" / "pnl_journal.db")).get_day_detail("2026-11-16")["daily_note"]["notes"],
+                "Migrated over 0-byte placeholder",
+            )
+
+        # 3. Two-phase rollback recovery (B1/B2): unconfirmed Phase-1 dst is quarantined & re-copied after rollback!
+        h_rb = self.tmp_path / "rollback_home"
+        h_rb.mkdir()
+        leg_rb = h_rb / "pnl_journal.db"
+        JournalDB(str(leg_rb)).save_daily_note("2026-11-17", "Before update", [], "Calm")
+        with self._with_sandboxed_home(h_rb):
+            # Phase 1 runs (state="copied"), then update aborts/rolls back BEFORE Phase 2 commit
+            plan_rb1 = prepare_legacy_migration(str(h_rb), migrate_db=True, migrate_aux=False)
+            self.assertTrue(plan_rb1["needs_commit"])
+            self.assertTrue(leg_rb.is_file())
+
+            # Rolled-back v2.2.0 writes a NEW trade/note to legacy ~/pnl_journal.db!
+            JournalDB(str(leg_rb)).save_daily_note("2026-11-18", "Added after rollback on v2.2.0", [], "Focused")
+
+            # Re-upgrade runs Phase 1 -> sees state=="copied" + legacy present -> quarantines old dst & re-copies!
+            plan_rb2 = prepare_legacy_migration(str(h_rb), migrate_db=True, migrate_aux=False)
+            commit_legacy_migration(str(h_rb), plan=plan_rb2, migrate_db=True, migrate_aux=False)
+            final_db = JournalDB(str(h_rb / ".pnl_journal" / "pnl_journal.db"))
+            self.assertEqual(final_db.get_day_detail("2026-11-18")["daily_note"]["notes"], "Added after rollback on v2.2.0")
+            unconf = [f for f in os.listdir(h_rb / ".pnl_journal" / "backups") if ".unconfirmed." in f]
+            self.assertEqual(len(unconf), 1)
+
+        # 4. Build-gate abort: if `.update_state.json` fails to clear, Phase 2 MUST NOT retire legacy files!
+        h_gate = self.tmp_path / "gate_abort_home"
+        h_gate.mkdir()
+        app_gate = self.tmp_path / "gate_app"
+        app_gate.mkdir()
+        (app_gate / ".update_state.json").write_text(
+            json.dumps({"status": "pending_boot", "to_version": "9.9.9-mismatch", "started_ts": time.time()}),
+            encoding="utf-8",
+        )
+        leg_gate = h_gate / "enforcer_journal.db"
+        JournalDB(str(leg_gate)).save_daily_note("2026-11-19", "Keep until confirmed", [], "Calm")
+        (h_gate / "pnl_journal_config.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
+        with self._with_sandboxed_home(h_gate):
+            with self.assertRaises(RuntimeError):
+                create_journal_server(
+                    db_path=str(h_gate / ".pnl_journal" / "pnl_journal.db"),
+                    port=0,
+                    max_port_tries=1,
+                    app_dir=str(app_gate),
+                    migrate_legacy_db=True,
+                    migrate_legacy_aux=True,
+                )
+            # Legacy DB & config MUST still exist in ~/!
+            self.assertTrue(leg_gate.is_file())
+            self.assertTrue((h_gate / "pnl_journal_config.json").is_file())
+
+    def test_concurrent_migration_lock_legacy_db_id_handoff_and_custom_db_aux_migration(self) -> None:
+        # 1. Two concurrent workers migrating the same home serialize cleanly via .migrate.lock (B4)
+        h_conc = self.tmp_path / "concurrent_mig_home"
+        h_conc.mkdir()
+        leg_c = h_conc / "enforcer_journal.db"
+        JournalDB(str(leg_c)).save_daily_note("2026-11-20", "Concurrent safe note", [], "Calm")
+        errors: list = []
+
+        def _worker():
+            try:
+                p = prepare_legacy_migration(str(h_conc), migrate_db=True, migrate_aux=True)
+                commit_legacy_migration(str(h_conc), plan=p, migrate_db=True, migrate_aux=True)
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=15.0)
+        t2.join(timeout=15.0)
+        self.assertEqual(errors, [])
+        self.assertFalse(leg_c.exists())
+        self.assertEqual(
+            JournalDB(str(h_conc / ".pnl_journal" / "pnl_journal.db")).get_day_detail("2026-11-20")["daily_note"]["notes"],
+            "Concurrent safe note",
+        )
+        self.assertFalse(is_migration_lock_held(str(h_conc)))
+
+        # 2. Custom --db copies default aux config without moving default DB (B6),
+        #    and DEFERS retiring ~/ aux files while an un-migrated legacy default DB exists (Medium #6),
+        #    while retiring cleanly when no un-migrated legacy default DB is present!
+        h_cust = self.tmp_path / "custom_db_home"
+        h_cust.mkdir()
+        leg_cust_db = h_cust / "enforcer_journal.db"
+        JournalDB(str(leg_cust_db)).save_daily_note("2026-11-21", "Untouched legacy DB", [], "Calm")
+        (h_cust / "pnl_journal_config.json").write_text('{"schema_version": 1, "brokers": {"WEBULL": {"app_key": "K1"}}}\n', encoding="utf-8")
+        custom_db = self.tmp_path / "separate_custom.db"
+
+        with self._with_sandboxed_home(h_cust):
+            srv, ctx = create_journal_server(
+                db_path=str(custom_db),
+                port=0,
+                max_port_tries=1,
+                migrate_legacy_db=False,
+                migrate_legacy_aux=True,
+            )
+            try:
+                self.assertTrue(leg_cust_db.is_file())  # legacy DB untouched!
+                self.assertFalse((h_cust / ".pnl_journal" / "pnl_journal.db").exists())
+                self.assertTrue((h_cust / ".pnl_journal" / "pnl_journal_config.json").is_file())
+                # Legacy ~/pnl_journal_config.json stays intact while un-migrated ~/enforcer_journal.db exists!
+                self.assertTrue((h_cust / "pnl_journal_config.json").is_file())
+            finally:
+                srv.server_close()
+
+        # When NO un-migrated legacy default DB exists, custom --db retires ~/pnl_journal_config.json cleanly!
+        h_cust2 = self.tmp_path / "custom_db_only_home"
+        h_cust2.mkdir()
+        (h_cust2 / "pnl_journal_config.json").write_text('{"schema_version": 1, "brokers": {}}\n', encoding="utf-8")
+        with self._with_sandboxed_home(h_cust2):
+            srv2, _ = create_journal_server(
+                db_path=str(custom_db),
+                port=0,
+                max_port_tries=1,
+                migrate_legacy_db=False,
+                migrate_legacy_aux=True,
+            )
+            try:
+                self.assertTrue((h_cust2 / ".pnl_journal" / "pnl_journal_config.json").is_file())
+                self.assertFalse((h_cust2 / "pnl_journal_config.json").exists())
+            finally:
+                srv2.server_close()
+
+        # 3. Scoped legacy db_id handoff & --stop (B3): aliases ONLY the active v2.2 legacy DB!
+        h_ho = self.tmp_path / "handoff_home"
+        h_ho.mkdir()
+        leg_ho_db = h_ho / "enforcer_journal.db"
+        _ = JournalDB(str(leg_ho_db))
+        new_ho_db = h_ho / ".pnl_journal" / "pnl_journal.db"
+        old_db_id = _compute_db_id(str(leg_ho_db))
+        p_ho = _find_consecutive_free_ports(2)
+        stopped_flag = {"called": False}
+
+        import http.server as _hs
+
+        class _MockV22Server(_hs.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/ping":
+                    body = json.dumps({
+                        "app": "pnl-journal",
+                        "version": "2.2.0",
+                        "db_id": old_db_id,
+                        "build_id": "old_v220_build",
+                        "closing": False,
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/":
+                    body = b'<meta name="journal-csrf" content="csrf_v220_tok">'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def do_POST(self):
+                if self.path == "/api/shutdown" and self.headers.get("X-Journal-Token") == "csrf_v220_tok":
+                    stopped_flag["called"] = True
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+        def _serve_and_close(srv_obj) -> None:
+            try:
+                srv_obj.serve_forever()
+            finally:
+                srv_obj.server_close()
+
+        mock_srv = ExclusiveThreadingHTTPServer(("127.0.0.1", p_ho), _MockV22Server)
+        mt = threading.Thread(target=_serve_and_close, args=(mock_srv,), daemon=True)
+        mt.start()
+        try:
+            # Non-matching alias (different legacy_db_ids) leaves mock_srv untouched and hops port!
+            plan_other = _resolve_startup_port_and_handoff(
+                db_path=str(new_ho_db),
+                preferred_port=p_ho,
+                max_port_tries=2,
+                default_db_path=str(new_ho_db),
+                legacy_db_ids=(_compute_db_id(str(h_ho / "pnl_journal.db")),),
+            )
+            self.assertEqual(plan_other["action"], "bind")
+            self.assertEqual(plan_other["port"], p_ho + 1)
+            self.assertFalse(stopped_flag["called"])
+
+            # Matching scoped legacy_db_id gracefully shuts down v2.2.0 and reclaims p_ho!
+            plan_match = _resolve_startup_port_and_handoff(
+                db_path=str(new_ho_db),
+                preferred_port=p_ho,
+                max_port_tries=2,
+                default_db_path=str(new_ho_db),
+                legacy_db_ids=(old_db_id,),
+            )
+            self.assertEqual(plan_match["action"], "bind")
+            self.assertEqual(plan_match["port"], p_ho)
+            self.assertTrue(stopped_flag["called"])
+        finally:
+            try:
+                mock_srv.shutdown()
+            except Exception:
+                pass
+            mock_srv.server_close()
+
+        # 4. --stop also stops a v2.2.0 server matching the scoped legacy_db_id!
+        stopped_flag["called"] = False
+        mock_srv2 = ExclusiveThreadingHTTPServer(("127.0.0.1", p_ho), _MockV22Server)
+        mt2 = threading.Thread(target=_serve_and_close, args=(mock_srv2,), daemon=True)
+        mt2.start()
+        try:
+            stop_res = _stop_running_journal_instances(
+                db_path=str(new_ho_db),
+                preferred_port=p_ho,
+                max_port_tries=2,
+                default_db_path=str(new_ho_db),
+                legacy_db_ids=(old_db_id,),
+            )
+            self.assertTrue(stop_res["ok"])
+            self.assertEqual(stop_res["stopped_ports"], [p_ho])
+            self.assertTrue(stopped_flag["called"])
+        finally:
+            try:
+                mock_srv2.shutdown()
+            except Exception:
+                pass
+            mock_srv2.server_close()
+
+        # 5. Takeover with non-preferred legacy --db stays in-place (B3):
+        #    When ~/pnl_journal.db exists (preferred) AND takeover passes --db ~/enforcer_journal.db,
+        #    it must NOT remap to ~/.pnl_journal/pnl_journal.db!
+        h_tk = self.tmp_path / "takeover_nonpref_home"
+        h_tk.mkdir()
+        tk_pnl = h_tk / "pnl_journal.db"
+        tk_enf = h_tk / "enforcer_journal.db"
+        _ = JournalDB(str(tk_pnl))
+        _ = JournalDB(str(tk_enf))
+        captured_worker_cmds: list = []
+
+        def _fake_popen(cmd, **kw):
+            captured_worker_cmds.append(list(cmd))
+
+            class _DeadProc:
+                def poll(self):
+                    return 1
+
+                def terminate(self):
+                    pass
+
+            return _DeadProc()
+
+        with self._with_sandboxed_home(h_tk):
+            p_tk = _find_consecutive_free_ports(2)
+            rc_tk = journal_server_main(
+                [
+                    "--detach",
+                    "--no-browser",
+                    "--complete-update-takeover",
+                    "--port",
+                    str(p_tk),
+                    "--db",
+                    str(tk_enf),
+                    "--log-file",
+                    "",
+                ],
+                popen_fn=_fake_popen,
+            )
+            self.assertEqual(rc_tk, 1)  # _DeadProc fails ping
+            self.assertTrue(captured_worker_cmds)
+            first_cmd = captured_worker_cmds[0]
+            db_arg_idx = first_cmd.index("--db") + 1
+            # Must stay pinned to ~/enforcer_journal.db and NOT pass --migrate-legacy-db!
+            self.assertEqual(os.path.abspath(first_cmd[db_arg_idx]), os.path.abspath(str(tk_enf)))
+            self.assertNotIn("--migrate-legacy-db", first_cmd)
+
+    def test_enforcer_link_dual_path_mtime_hot_migration_secret_scan_and_hardened_guards(self) -> None:
+        home = self.tmp_path / "enf_dual_home"
+        home.mkdir()
+        enf_dir = home / ".pnl_enforcer"
+        leg_cfg = home / "enforcer_config.json"
+        leg_tok = home / "schwab_token.json"
+        new_cfg = enf_dir / "enforcer_config.json"
+        new_tok = enf_dir / "schwab_token.json"
+
+        with self._with_sandboxed_home(home):
+            # 1. Neither exists -> defaults to ~/.pnl_enforcer/
+            self.assertEqual(os.path.abspath(resolve_enforcer_config_path(str(home))), os.path.abspath(str(new_cfg)))
+            self.assertEqual(os.path.abspath(resolve_enforcer_schwab_token_path(str(home))), os.path.abspath(str(new_tok)))
+
+            # 2. Legacy-only fallback
+            leg_cfg.write_text(json.dumps({"brokers": {"SCHWAB": {"app_key": "LEG_APP_KEY_123456"}}}), encoding="utf-8")
+            leg_tok.write_text(json.dumps({"token": {"access_token": "LEG_ACCESS_SECRET_9999", "expires_at": int(time.time()) + 1200}}), encoding="utf-8")
+            self.assertEqual(os.path.abspath(resolve_enforcer_config_path(str(home))), os.path.abspath(str(leg_cfg)))
+            self.assertEqual(os.path.abspath(resolve_enforcer_schwab_token_path(str(home))), os.path.abspath(str(leg_tok)))
+
+            # 3. Boot JournalAppContext while Enforcer is still at ~/ -> hot-migrates to ~/.pnl_enforcer/ live!
+            jdb = JournalDB(str(self.tmp_path / "hot_mig.db"))
+            srv, ctx = create_journal_server(db_path=jdb.db_path, port=0, max_port_tries=1)
+            try:
+                snap1 = ctx.build_settings_snapshot()
+                self.assertTrue(snap1["enforcer_detected"])
+                self.assertEqual(snap1["enforcer_config_display_path"], "~/enforcer_config.json")
+                self.assertEqual(ctx.schwab_adapter.token_path, os.path.abspath(str(leg_tok)))
+
+                # Enforcer moves to ~/.pnl_enforcer/ with newer mtime_ns
+                enf_dir.mkdir()
+                new_cfg.write_text(json.dumps({"brokers": {"SCHWAB": {"app_key": "NEW_APP_KEY_654321"}}}), encoding="utf-8")
+                new_tok.write_text(json.dumps({"token": {"access_token": "NEW_ACCESS_SECRET_8888", "expires_at": int(time.time()) + 1800}}), encoding="utf-8")
+                now_ns = time.time_ns()
+                os.utime(leg_cfg, ns=(now_ns - 5_000_000_000, now_ns - 5_000_000_000))
+                os.utime(new_cfg, ns=(now_ns, now_ns))
+                os.utime(leg_tok, ns=(now_ns - 5_000_000_000, now_ns - 5_000_000_000))
+                os.utime(new_tok, ns=(now_ns, now_ns))
+
+                # Sign-Off #2 Option B: newer mtime_ns wins!
+                self.assertEqual(os.path.abspath(resolve_enforcer_config_path(str(home))), os.path.abspath(str(new_cfg)))
+                self.assertEqual(os.path.abspath(resolve_enforcer_schwab_token_path(str(home))), os.path.abspath(str(new_tok)))
+
+                # Equal mtime_ns tie-breaks to ~/.pnl_enforcer/!
+                os.utime(leg_tok, ns=(now_ns, now_ns))
+                self.assertEqual(os.path.abspath(resolve_enforcer_schwab_token_path(str(home))), os.path.abspath(str(new_tok)))
+
+                # If Enforcer rolls back and refreshes legacy ~/schwab_token.json (newer mtime_ns), legacy wins!
+                os.utime(leg_tok, ns=(now_ns + 5_000_000_000, now_ns + 5_000_000_000))
+                self.assertEqual(os.path.abspath(resolve_enforcer_schwab_token_path(str(home))), os.path.abspath(str(leg_tok)))
+                # Restore new_tok as newer for live hot-migration check
+                os.utime(new_tok, ns=(now_ns + 10_000_000_000, now_ns + 10_000_000_000))
+
+                # Live hot-migration without restarting server
+                ctx.ensure_adapters_current()
+                self.assertEqual(ctx.schwab_adapter.token_path, os.path.abspath(str(new_tok)))
+                snap2 = ctx.build_settings_snapshot()
+                self.assertEqual(snap2["enforcer_config_display_path"], "~/.pnl_enforcer/enforcer_config.json")
+
+                # Dual-location AI secret scan (H5): secrets from BOTH ~/.pnl_enforcer/ and ~/ are collected!
+                secs, _, _ = ctx.collect_known_redaction_tokens()
+                self.assertIn("LEG_APP_KEY_123456", secs)
+                self.assertIn("NEW_APP_KEY_654321", secs)
+                self.assertIn("LEG_ACCESS_SECRET_9999", secs)
+                self.assertIn("NEW_ACCESS_SECRET_8888", secs)
+
+                # GET / HTML displays ~/.pnl_journal/pnl_journal_config.json and contains ZERO literal external URLs
+                t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+                t_srv.start()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{ctx.bound_port}/", timeout=3.0) as resp:
+                        html_body = resp.read().decode("utf-8")
+                    self.assertIn("~/.pnl_journal/pnl_journal_config.json", html_body)
+                    self.assertIn("genMigrationNoticeBox", html_body)
+                    self.assertNotIn("https://", html_body)
+                finally:
+                    srv.shutdown()
+            finally:
+                srv.server_close()
+
+            # 4. Hardened `_assert_never_enforcer_path` (H4): dir-wide, case variant, ADS, symlink, --db & --log-file!
+            for bad_p in (
+                str(new_cfg),
+                str(new_tok),
+                str(enf_dir / "arbitrary_enforcer_state.db"),
+                str(enf_dir),
+                str(home / ".PNL_ENFORCER" / "SCHWAB_TOKEN.JSON"),
+                str(leg_cfg),
+                str(leg_tok),
+                str(home / "conf" / "token.txt"),
+            ):
+                self.assertTrue(is_protected_enforcer_path(bad_p))
+                with self.assertRaises(PermissionError, msg=f"Should block {bad_p}"):
+                    _assert_never_enforcer_path(bad_p)
+
+            if os.name == "nt":
+                ads_p = str(home / ".pnl_journal" / "pnl_journal_config.json::$DATA")
+                with self.assertRaises(PermissionError):
+                    _assert_never_enforcer_path(ads_p)
+
+            # JournalDB & create_journal_server & _append_journal_log MUST refuse Enforcer paths!
+            with self.assertRaises(PermissionError):
+                JournalDB(str(enf_dir / "evil.db"))
+            with self.assertRaises(PermissionError):
+                create_journal_server(db_path=str(self.tmp_path / "ok.db"), log_path=str(enf_dir / "evil.log"), port=0)
+            _append_journal_log("should never write", log_path=str(enf_dir / "blocked.log"))
+            self.assertFalse((enf_dir / "blocked.log").exists())
+            with self.assertRaises(PermissionError):
+                with _MigrationFileLock(str(enf_dir)):
+                    pass
+            self.assertFalse((enf_dir / ".migrate.lock").exists())
+
+            # Optional symlink / junction test (best-effort if OS privilege permits creating dir link)
+            link_dir = home / "sneaky_link"
+            created_link = False
+            try:
+                os.symlink(str(enf_dir), str(link_dir), target_is_directory=True)
+                created_link = True
+            except OSError:
+                if os.name == "nt":
+                    cp = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(link_dir), str(enf_dir)],
+                        capture_output=True,
+                        timeout=5,
+                    )
+                    created_link = cp.returncode == 0 and link_dir.exists()
+            if created_link:
+                with self.assertRaises(PermissionError):
+                    _assert_never_enforcer_path(str(link_dir / "new_child.json"))
+                try:
+                    os.rmdir(str(link_dir)) if os.name == "nt" else os.unlink(str(link_dir))
+                except OSError:
+                    pass
+
+    def test_cold_audit_regressions_aux_rollback_rotation_stray_wal_and_live_enforcer_creation(self) -> None:
+        # 1. High #4: Post-rollback re-upgrade replaces stale unconfirmed Phase-1 token/config with newer legacy copy!
+        h_aux = self.tmp_path / "aux_rollback_home"
+        h_aux.mkdir()
+        JournalDB(str(h_aux / "pnl_journal.db")).save_daily_note("2026-11-22", "V1 note", [], "Calm")
+        (h_aux / "pnl_journal_schwab_token.json").write_text('{"token": {"access_token": "T1_OLD"}}\n', encoding="utf-8")
+        (h_aux / "pnl_journal_config.json").write_text('{"schema_version": 1, "v": 1}\n', encoding="utf-8")
+        with self._with_sandboxed_home(h_aux):
+            p1 = prepare_legacy_migration(str(h_aux), migrate_db=True, migrate_aux=True)
+            self.assertIn("pnl_journal_schwab_token.json", p1["aux_copied"])
+            # Simulate rollback before Phase 2 -> v2.2.0 rotates token to T2 and updates config to v=2
+            (h_aux / "pnl_journal_schwab_token.json").write_text('{"token": {"access_token": "T2_FRESH"}}\n', encoding="utf-8")
+            (h_aux / "pnl_journal_config.json").write_text('{"schema_version": 1, "v": 2}\n', encoding="utf-8")
+            p2 = prepare_legacy_migration(str(h_aux), migrate_db=True, migrate_aux=True)
+            commit_legacy_migration(str(h_aux), plan=p2, migrate_db=True, migrate_aux=True)
+            tok_final = json.loads((h_aux / ".pnl_journal" / "pnl_journal_schwab_token.json").read_text(encoding="utf-8"))
+            cfg_final = json.loads((h_aux / ".pnl_journal" / "pnl_journal_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(tok_final["token"]["access_token"], "T2_FRESH")
+            self.assertEqual(cfg_final["v"], 2)
+            self.assertFalse((h_aux / "pnl_journal_schwab_token.json").exists())
+
+        # 2. High #3: Stray non-empty `pnl_journal.db-wal` in ~/.pnl_journal/ is quarantined before publish,
+        #    and legacy `.bak` sweep skips if foreign `<name>.bak-wal` already sits in backups/!
+        h_wal = self.tmp_path / "stray_wal_home"
+        (h_wal / ".pnl_journal" / "backups").mkdir(parents=True)
+        JournalDB(str(h_wal / "enforcer_journal.db")).save_daily_note("2026-11-23", "Clean DB", [], "Calm")
+        (h_wal / ".pnl_journal" / "pnl_journal.db-wal").write_bytes(b"STRAY_FOREIGN_WAL_BYTES")
+        (h_wal / "enforcer_journal.db.pre_v2.bak").write_bytes(b"LEGACY_BAK")
+        (h_wal / ".pnl_journal" / "backups" / "enforcer_journal.db.pre_v2.bak-wal").write_bytes(b"FOREIGN_BAK_WAL")
+        with self._with_sandboxed_home(h_wal):
+            pw = prepare_legacy_migration(str(h_wal), migrate_db=True, migrate_aux=False)
+            cw = commit_legacy_migration(str(h_wal), plan=pw, migrate_db=True, migrate_aux=False)
+            # Stray WAL quarantined as .orphan -> new DB opens cleanly with zero corruption!
+            orphans = [f for f in os.listdir(h_wal / ".pnl_journal" / "backups") if ".orphan" in f]
+            self.assertTrue(orphans)
+            self.assertEqual(
+                JournalDB(str(h_wal / ".pnl_journal" / "pnl_journal.db")).get_day_detail("2026-11-23")["daily_note"]["notes"],
+                "Clean DB",
+            )
+            # Legacy .bak skipped (NOT reunited with foreign .bak-wal in backups/)
+            self.assertIn("enforcer_journal.db.pre_v2.bak", cw["skipped_existing"])
+            self.assertTrue((h_wal / "enforcer_journal.db.pre_v2.bak").is_file())
+
+        # 3. Medium #7: Dual legacy + existing dst emits ONLY refusal notice (never "Migrated active database...")
+        h_dual = self.tmp_path / "dual_sb_home"
+        h_dual.mkdir()
+        JournalDB(str(h_dual / "pnl_journal.db")).save_daily_note("2026-11-24", "Leg1", [], "Calm")
+        JournalDB(str(h_dual / "enforcer_journal.db")).save_daily_note("2026-11-24", "Leg2", [], "Calm")
+        JournalDB(str(h_dual / ".pnl_journal" / "pnl_journal.db")).save_daily_note("2026-11-24", "Dst", [], "Calm")
+        with self._with_sandboxed_home(h_dual):
+            pd = prepare_legacy_migration(str(h_dual), migrate_db=True, migrate_aux=False)
+            self.assertTrue(any("Refusing to overwrite" in n for n in pd["notices"]))
+            self.assertFalse(any("Migrated active database" in n for n in pd["notices"]))
+
+        # 4. Medium #5: `ensure_adapters_current()` detects live creation of `~/.pnl_enforcer/enforcer_config.json`!
+        h_live = self.tmp_path / "live_enf_create_home"
+        h_live.mkdir()
+        with self._with_sandboxed_home(h_live):
+            srv, ctx = create_journal_server(db_path=str(self.tmp_path / "live_enf.db"), port=0, max_port_tries=1)
+            try:
+                self.assertEqual(ctx.get_broker_mode()["mode"], "csv_only")
+                self.assertTrue(ctx.schwab_adapter.owns_token)
+                # User installs/launches PnL Enforcer -> creates ~/.pnl_enforcer/enforcer_config.json & schwab_token.json
+                (h_live / ".pnl_enforcer").mkdir()
+                (h_live / ".pnl_enforcer" / "enforcer_config.json").write_text(
+                    json.dumps({"brokers": {"SCHWAB": {"app_key": "LIVE_NEW_KEY_123456"}}}), encoding="utf-8"
+                )
+                (h_live / ".pnl_enforcer" / "schwab_token.json").write_text(
+                    json.dumps({"token": {"access_token": "LIVE_NEW_TOK_123456", "expires_at": int(time.time()) + 1200}}),
+                    encoding="utf-8",
+                )
+                ctx.ensure_adapters_current()
+                self.assertFalse(ctx.schwab_adapter.owns_token)
+                self.assertTrue(ctx.schwab_adapter.get_status()["ready"])
+            finally:
+                srv.server_close()
 
 
 if __name__ == "__main__":

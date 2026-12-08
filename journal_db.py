@@ -14,6 +14,7 @@ import csv
 import datetime as dt
 import decimal
 from decimal import Decimal, ROUND_HALF_UP
+import errno
 import hashlib
 import json
 import math
@@ -21,32 +22,1583 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import sqlite3
 import statistics
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-def resolve_default_db_path(home_dir: Optional[str] = None) -> str:
-    """Resolves the default local SQLite database path with seamless backward compatibility:
-      1. `~/pnl_journal.db` if present on disk.
-      2. `~/enforcer_journal.db` if present on disk (preserves existing fills/notes in-place
-         without renaming live SQLite WAL `.db-wal`/`.db-shm` sidecars).
-      3. `~/pnl_journal.db` for fresh installations."""
+try:
+    import msvcrt as _msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    _msvcrt = None  # type: ignore[assignment]
+
+try:
+    import fcntl as _fcntl  # type: ignore[import-not-found]
+except ImportError:
+    _fcntl = None  # type: ignore[assignment]
+
+JOURNAL_DATA_DIR_NAME = ".pnl_journal"
+JOURNAL_BACKUPS_DIR_NAME = "backups"
+JOURNAL_DB_FILENAME = "pnl_journal.db"
+LEGACY_DB_FILENAME = "enforcer_journal.db"
+MIGRATION_MARKER_FILENAME = ".legacy_migration.json"
+MIGRATION_LOCK_FILENAME = ".migrate.lock"
+ENFORCER_DATA_DIR_NAME = ".pnl_enforcer"
+
+LEGACY_CONFIG_TOKEN_FILES: Tuple[Tuple[str, bool], ...] = (
+    ("pnl_journal_config.json", True),
+    ("pnl_journal_schwab_token.json", True),
+)
+LEGACY_LOG_BUFFER_FILES: Tuple[Tuple[str, bool], ...] = (
+    ("pnl_journal.log", False),
+    ("enforcer_journal.log", False),
+    ("pnl_journal_diagnostics.jsonl", True),
+    ("pnl_journal_bug_buffer.json", True),
+)
+_SQLITE_SIDECAR_SUFFIXES: Tuple[str, ...] = ("-wal", "-shm", "-journal")
+_LEGACY_BAK_GROUP_RE = re.compile(
+    r"^((?:enforcer_journal|pnl_journal)\.db\.[A-Za-z0-9._-]+\.bak)"
+    r"(?:-(wal|shm|journal)|(\.corrupt\.[0-9]+\.[0-9a-f]+))?$",
+    re.IGNORECASE,
+)
+_LEGACY_BAK_TMP_RE = re.compile(
+    r"^(?:enforcer_journal|pnl_journal)\.db\.[A-Za-z0-9._-]+\.bak\.tmp\.[0-9]+\.[0-9]+\.[0-9a-f]+"
+    r"(?:-(?:wal|shm|journal))?$",
+    re.IGNORECASE,
+)
+_USER_DATA_TABLES: Tuple[str, ...] = (
+    "executions",
+    "trades",
+    "daily_notes",
+    "trade_annotations",
+    "ai_reviews",
+    "import_log",
+    "import_files",
+    "quarantined_fills",
+)
+
+
+def resolve_journal_data_dir(home_dir: Optional[str] = None) -> str:
+    """Returns the dedicated PnL Journal data directory (`~/.pnl_journal`). Pure path helper (no I/O)."""
     base = os.path.abspath(home_dir if home_dir is not None else os.path.expanduser("~"))
-    new_db = os.path.join(base, "pnl_journal.db")
-    if os.path.isfile(new_db):
-        return new_db
-    legacy_db = os.path.join(base, "enforcer_journal.db")
-    if os.path.isfile(legacy_db):
-        return legacy_db
-    return new_db
+    return os.path.join(base, JOURNAL_DATA_DIR_NAME)
+
+
+def resolve_journal_backups_dir(home_dir: Optional[str] = None) -> str:
+    """Returns the dedicated PnL Journal backups directory (`~/.pnl_journal/backups`). Pure path helper."""
+    return os.path.join(resolve_journal_data_dir(home_dir), JOURNAL_BACKUPS_DIR_NAME)
+
+
+def resolve_default_db_path(home_dir: Optional[str] = None) -> str:
+    """Returns the canonical default SQLite database path (`~/.pnl_journal/pnl_journal.db`).
+    Pure read-only path resolver — never mutates disk."""
+    return os.path.join(resolve_journal_data_dir(home_dir), JOURNAL_DB_FILENAME)
+
+
+def resolve_legacy_db_candidates(home_dir: Optional[str] = None) -> Tuple[str, str]:
+    """Returns `(~/pnl_journal.db, ~/enforcer_journal.db)` in v2.1/v2.2 precedence order."""
+    base = os.path.abspath(home_dir if home_dir is not None else os.path.expanduser("~"))
+    return (
+        os.path.join(base, JOURNAL_DB_FILENAME),
+        os.path.join(base, LEGACY_DB_FILENAME),
+    )
+
+
+def resolve_v22_legacy_db_path(home_dir: Optional[str] = None) -> Optional[str]:
+    """Returns the exact legacy `~/` DB path that v2.1/v2.2's resolver would have picked,
+    or `None` if neither legacy DB exists in `~/`."""
+    leg_pnl, leg_enf = resolve_legacy_db_candidates(home_dir)
+    if os.path.isfile(leg_pnl):
+        return leg_pnl
+    if os.path.isfile(leg_enf):
+        return leg_enf
+    return None
+
+
+def format_home_relative_display_path(target_path: str, home_dir: Optional[str] = None) -> str:
+    """Separator-safe, privacy-preserving display path formatter using `~/` or `./`
+    so screenshots, logs, and UI status messages never leak the host OS username."""
+    raw = str(target_path or "").strip()
+    if not raw:
+        return ""
+    abs_p = os.path.abspath(raw)
+    home_p = os.path.abspath(home_dir if home_dir is not None else os.path.expanduser("~"))
+    try:
+        rel_home = os.path.relpath(abs_p, home_p)
+        if rel_home == ".":
+            return "~"
+        if rel_home != ".." and not rel_home.startswith(".." + os.sep) and not os.path.isabs(rel_home):
+            return "~/" + rel_home.replace("\\", "/")
+    except ValueError:
+        pass
+    try:
+        cwd_p = os.path.abspath(os.getcwd())
+        rel_cwd = os.path.relpath(abs_p, cwd_p)
+        if rel_cwd == ".":
+            return "."
+        if rel_cwd != ".." and not rel_cwd.startswith(".." + os.sep) and not os.path.isabs(rel_cwd):
+            return "./" + rel_cwd.replace("\\", "/")
+    except (ValueError, OSError):
+        pass
+    return f".../{os.path.basename(abs_p)}"
+
+
+def ensure_private_dir(dir_path: str) -> str:
+    """Ensures `dir_path` exists and applies POSIX `0o700` permissions ONLY to newly created
+    non-symlink directories (never chmodding pre-existing directories or symlinks)."""
+    abs_dir = os.path.abspath(dir_path)
+    missing: List[str] = []
+    cur = abs_dir
+    while cur and not os.path.lexists(cur):
+        missing.append(cur)
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        created = False
+        try:
+            os.mkdir(d, 0o700)
+            created = True
+        except FileExistsError:
+            created = False
+        if created and os.name != "nt":
+            try:
+                if not os.path.islink(d):
+                    os.chmod(d, 0o700)
+            except OSError:
+                pass
+    if not os.path.isdir(abs_dir):
+        os.makedirs(abs_dir, mode=0o700, exist_ok=True)
+    return abs_dir
+
+
+# ------------------------------------------------------------------------------
+# Hardened Shared Enforcer Path Isolation Primitives (Casefold / Realpath / ADS / Samefile)
+# ------------------------------------------------------------------------------
+
+def _has_windows_ads(path_str: str) -> bool:
+    """Returns True on Windows when `path_str` contains an NTFS Alternate Data Stream (`:`
+    after the optional drive-letter prefix, e.g. `enforcer_config.json::$DATA`)."""
+    if os.name != "nt":
+        return False
+    p = str(path_str or "").strip()
+    if not p:
+        return False
+    if p.startswith("\\\\?\\UNC\\") or p.startswith("//?/UNC/"):
+        rest = p[8:]
+    elif p.startswith("\\\\?\\") or p.startswith("//?/"):
+        rest = p[4:]
+        if len(rest) >= 2 and rest[0].isalpha() and rest[1] == ":":
+            rest = rest[2:]
+    elif len(p) >= 2 and p[0].isalpha() and p[1] == ":":
+        rest = p[2:]
+    else:
+        rest = p
+    return ":" in rest
+
+
+def _strip_win_extended_prefix(path_str: str) -> str:
+    p = str(path_str or "")
+    if os.name == "nt":
+        if p.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + p[8:]
+        if p.startswith("\\\\?\\") and len(p) >= 6 and p[4].isalpha() and p[5] == ":":
+            return p[4:]
+    return p
+
+
+def _norm_casefold(path_str: str) -> str:
+    return os.path.normpath(_strip_win_extended_prefix(os.path.abspath(path_str))).casefold()
+
+
+def _paths_point_to_same_target_hardened(path_a: str, path_b: str) -> bool:
+    """Cross-platform hardened path equivalence check: casefolded `abspath`, casefolded
+    `realpath`, `os.path.samefile`, and parent-dir `samefile` + casefolded basename
+    (catches non-existent files reached via Windows 8.3 short names, `\\?\\`, or `subst`)."""
+    if not path_a or not path_b:
+        return False
+    abs_a = os.path.abspath(path_a)
+    abs_b = os.path.abspath(path_b)
+    if _norm_casefold(abs_a) == _norm_casefold(abs_b):
+        return True
+    real_a = os.path.realpath(abs_a)
+    real_b = os.path.realpath(abs_b)
+    if _norm_casefold(real_a) == _norm_casefold(real_b):
+        return True
+    if os.path.exists(abs_a) and os.path.exists(abs_b):
+        try:
+            if os.path.samefile(abs_a, abs_b):
+                return True
+        except OSError:
+            pass
+    # Parent-dir samefile + casefolded basename (handles non-existent targets via 8.3 / subst / junctions)
+    base_a = os.path.basename(_strip_win_extended_prefix(abs_a)).casefold()
+    base_b = os.path.basename(_strip_win_extended_prefix(abs_b)).casefold()
+    if base_a and base_a == base_b:
+        par_a = os.path.dirname(abs_a)
+        par_b = os.path.dirname(abs_b)
+        if par_a and par_b and os.path.exists(par_a) and os.path.exists(par_b):
+            try:
+                if os.path.samefile(par_a, par_b):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def _is_path_same_or_under_dir(target_path: str, protected_dir: str) -> bool:
+    """Returns True if `target_path` equals `protected_dir` or resolves inside it, checking:
+      - casefolded `abspath` and `realpath` of BOTH target and protected directory, AND
+      - walking existing ancestors of `target_path` with `os.path.samefile` (covers 8.3 names,
+        `\\?\\` extended paths, `subst` virtual drives, and symlinks/junctions)."""
+    if not target_path or not protected_dir:
+        return False
+    t_abs = os.path.abspath(target_path)
+    t_real = os.path.realpath(t_abs)
+    d_abs = os.path.abspath(protected_dir)
+    d_real = os.path.realpath(d_abs)
+
+    t_cands = (_norm_casefold(t_abs), _norm_casefold(t_real))
+    d_cands = (_norm_casefold(d_abs), _norm_casefold(d_real))
+    for tc in t_cands:
+        for dc in d_cands:
+            if tc == dc:
+                return True
+            try:
+                if os.path.commonpath([tc, dc]) == dc:
+                    return True
+            except ValueError:
+                pass
+
+    existing_dirs = [d for d in (d_abs, d_real) if d and os.path.exists(d)]
+    if existing_dirs:
+        for start in (t_abs, t_real):
+            cur = start
+            seen: set[str] = set()
+            while cur and cur not in seen:
+                seen.add(cur)
+                if os.path.exists(cur):
+                    for ed in existing_dirs:
+                        try:
+                            if os.path.samefile(cur, ed):
+                                return True
+                        except OSError:
+                            pass
+                parent = os.path.dirname(cur)
+                if not parent or parent == cur:
+                    break
+                cur = parent
+    return False
+
+
+def is_enforcer_protected_path(
+    target_path: str,
+    *,
+    home_dir: Optional[str] = None,
+    extra_forbidden: Iterable[str] = (),
+) -> bool:
+    """Returns True if `target_path` touches any protected PnL Enforcer directory/file,
+    Webull SDK `token.txt`, Windows NTFS ADS stream, or `extra_forbidden` path."""
+    if not target_path or not str(target_path).strip():
+        return True
+    if _has_windows_ads(target_path):
+        return True
+
+    homes: List[str] = []
+    for h in (USER_HOME, os.path.expanduser("~"), home_dir):
+        if h:
+            ah = os.path.abspath(h)
+            if ah not in homes:
+                homes.append(ah)
+
+    for h in homes:
+        if _is_path_same_or_under_dir(target_path, os.path.join(h, ENFORCER_DATA_DIR_NAME)):
+            return True
+        for legacy_rel in (
+            ("enforcer_config.json",),
+            ("schwab_token.json",),
+            ("conf", "token.txt"),
+        ):
+            if _paths_point_to_same_target_hardened(target_path, os.path.join(h, *legacy_rel)):
+                return True
+
+    env_wb_dir = str(os.environ.get("WEBULL_OPENAPI_TOKEN_DIR") or "").strip()
+    if env_wb_dir and not env_wb_dir.startswith(("\\\\", "//")) and os.path.isabs(env_wb_dir):
+        if _paths_point_to_same_target_hardened(
+            target_path, os.path.join(os.path.normpath(env_wb_dir), "token.txt")
+        ):
+            return True
+
+    for fb in (extra_forbidden or ()):
+        if fb and _paths_point_to_same_target_hardened(target_path, fb):
+            return True
+    return False
+
+
+def assert_never_enforcer_path_base(
+    target_path: str,
+    *,
+    home_dir: Optional[str] = None,
+    extra_forbidden: Iterable[str] = (),
+) -> None:
+    """Raises `PermissionError` if `target_path` resolves to any protected Enforcer/SDK path or ADS."""
+    if not target_path or not str(target_path).strip():
+        raise ValueError("Target path cannot be empty")
+    if _has_windows_ads(target_path):
+        raise PermissionError(
+            "SAFETY VIOLATION: Refusing to write or delete Windows alternate data stream path."
+        )
+    if is_enforcer_protected_path(target_path, home_dir=home_dir, extra_forbidden=extra_forbidden):
+        raise PermissionError(
+            f"SAFETY VIOLATION: Refusing to write or delete protected PnL Enforcer path ({os.path.basename(target_path) or target_path})."
+        )
+
+
+# ------------------------------------------------------------------------------
+# Two-Phase, File-Locked Legacy Data Directory Migration (`~/` -> `~/.pnl_journal/`)
+# ------------------------------------------------------------------------------
+
+_MIGRATION_LOCK_LOCAL = threading.local()
+_MIGRATION_INPROC_GUARD = threading.Lock()
+_MIGRATION_INPROC_COUNTS: Dict[str, int] = {}
+_VALID_LEGACY_DB_NAMES = frozenset({JOURNAL_DB_FILENAME, LEGACY_DB_FILENAME})
+
+
+class _MigrationFileLock:
+    """Cross-platform reentrant-per-thread OS file lock on `~/.pnl_journal/.migrate.lock`
+    (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX). Automatically released by the OS on crash."""
+
+    def __init__(self, data_dir: str, timeout_sec: float = 35.0) -> None:
+        self.data_dir = os.path.abspath(data_dir)
+        self.lock_path = os.path.join(self.data_dir, MIGRATION_LOCK_FILENAME)
+        self._lock_key = _norm_casefold(self.lock_path)
+        self.timeout_sec = max(0.5, float(timeout_sec))
+        self._fd: Optional[int] = None
+        self._is_reentrant = False
+
+    def __enter__(self) -> "_MigrationFileLock":
+        held: Dict[str, int] = getattr(_MIGRATION_LOCK_LOCAL, "held", None)  # type: ignore[assignment]
+        if held is None:
+            held = {}
+            _MIGRATION_LOCK_LOCAL.held = held
+        if held.get(self._lock_key, 0) > 0:
+            held[self._lock_key] += 1
+            self._is_reentrant = True
+            return self
+
+        assert_never_enforcer_path_base(self.data_dir)
+        assert_never_enforcer_path_base(self.lock_path)
+        ensure_private_dir(self.data_dir)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + self.timeout_sec
+        acquired = False
+        try:
+            while True:
+                try:
+                    if os.name == "nt" and _msvcrt is not None:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                        acquired = True
+                        break
+                    if _fcntl is not None:
+                        _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for migration lock ({format_home_relative_display_path(self.lock_path)})."
+                        )
+                    time.sleep(0.05)
+        finally:
+            if not acquired:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._fd = fd
+        self._is_reentrant = False
+        held[self._lock_key] = 1
+        with _MIGRATION_INPROC_GUARD:
+            _MIGRATION_INPROC_COUNTS[self._lock_key] = _MIGRATION_INPROC_COUNTS.get(self._lock_key, 0) + 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        held: Dict[str, int] = getattr(_MIGRATION_LOCK_LOCAL, "held", None) or {}
+        if self._is_reentrant:
+            self._is_reentrant = False
+            cur = held.get(self._lock_key, 0)
+            if cur > 1:
+                held[self._lock_key] = cur - 1
+            else:
+                held.pop(self._lock_key, None)
+            return
+
+        held.pop(self._lock_key, None)
+        with _MIGRATION_INPROC_GUARD:
+            rem = _MIGRATION_INPROC_COUNTS.get(self._lock_key, 0) - 1
+            if rem > 0:
+                _MIGRATION_INPROC_COUNTS[self._lock_key] = rem
+            else:
+                _MIGRATION_INPROC_COUNTS.pop(self._lock_key, None)
+
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            if os.name == "nt" and _msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+            elif _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def migration_lock_scope(home_dir: Optional[str] = None, timeout_sec: float = 35.0) -> _MigrationFileLock:
+    """Public reentrant context manager holding `~/.pnl_journal/.migrate.lock` continuously across
+    Phase 1 -> `JournalDB` -> `server_activate()` -> `_confirm_pending_update_boot()` -> Phase 2."""
+    return _MigrationFileLock(resolve_journal_data_dir(home_dir), timeout_sec=timeout_sec)
+
+
+def has_pending_legacy_migration(
+    home_dir: Optional[str] = None,
+    *,
+    migrate_db: bool = True,
+    migrate_aux: bool = True,
+) -> bool:
+    """Read-only check: returns True if any legacy `~/` file or `.legacy_migration.json` marker
+    warrants acquiring `.migrate.lock` during startup. Never creates `~/.pnl_journal/`."""
+    base = os.path.abspath(home_dir if home_dir is not None else os.path.expanduser("~"))
+    data_dir = resolve_journal_data_dir(base)
+    if os.path.isfile(os.path.join(data_dir, MIGRATION_MARKER_FILENAME)):
+        return True
+    return _has_any_legacy_files_in_home(base, check_db=migrate_db, check_aux=migrate_aux)
+
+
+def is_migration_lock_held(home_dir: Optional[str] = None) -> bool:
+    """Non-blocking read-only probe: returns True if another process or thread currently holds
+    `~/.pnl_journal/.migrate.lock`. Never creates `~/.pnl_journal` or `.migrate.lock`."""
+    lock_path = os.path.join(resolve_journal_data_dir(home_dir), MIGRATION_LOCK_FILENAME)
+    lock_key = _norm_casefold(lock_path)
+    with _MIGRATION_INPROC_GUARD:
+        if _MIGRATION_INPROC_COUNTS.get(lock_key, 0) > 0:
+            return True
+    if not os.path.isfile(lock_path):
+        return False
+    fd: Optional[int] = None
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+        if os.name == "nt" and _msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+            os.lseek(fd, 0, os.SEEK_SET)
+            _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+            return False
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+            return False
+        return False
+    except OSError:
+        return True
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _fsync_file(file_path: str) -> None:
+    """Durable file fsync across platforms (Windows requires `O_RDWR`, POSIX accepts `O_RDONLY`)."""
+    flags = (os.O_RDWR | getattr(os, "O_BINARY", 0)) if os.name == "nt" else os.O_RDONLY
+    fd = os.open(file_path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir_posix(dir_path: str) -> None:
+    if os.name == "nt" or not dir_path:
+        return
+    fd: Optional[int] = None
+    try:
+        fd = os.open(dir_path, os.O_RDONLY)
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _unlink_with_retry(file_path: str, retries: int = 8, delay_sec: float = 0.05) -> bool:
+    if not os.path.lexists(file_path):
+        return False
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.unlink(file_path)
+            return True
+        except FileNotFoundError:
+            return False
+        except (PermissionError, OSError) as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+    raise OSError(f"Could not unlink {os.path.basename(file_path)}: {last_err}") from last_err
+
+
+def _publish_file_no_clobber(src_tmp: str, dst: str, retries: int = 8, delay_sec: float = 0.05) -> None:
+    """Atomically publishes `src_tmp` -> `dst` WITHOUT ever overwriting an existing `dst`.
+    Uses `os.rename` on Windows (atomic no-clobber) and `os.link` + `os.unlink` on POSIX.
+    Never falls back to `os.replace`."""
+    if os.path.lexists(dst):
+        raise FileExistsError(f"Refusing to overwrite existing destination {os.path.basename(dst)}")
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, retries)):
+        if os.path.lexists(dst):
+            raise FileExistsError(f"Refusing to overwrite existing destination {os.path.basename(dst)}")
+        try:
+            if os.name == "nt":
+                os.rename(src_tmp, dst)
+            else:
+                os.link(src_tmp, dst)
+                _fsync_dir_posix(os.path.dirname(dst))
+                try:
+                    os.unlink(src_tmp)
+                except FileNotFoundError:
+                    pass
+                _fsync_dir_posix(os.path.dirname(dst))
+            return
+        except FileExistsError:
+            raise
+        except PermissionError as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.EEXIST:
+                raise FileExistsError(f"Destination exists: {os.path.basename(dst)}") from exc
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+    raise OSError(f"Could not publish {os.path.basename(dst)}: {last_err}") from last_err
+
+
+def _sha256_file(file_path: str) -> str:
+    h = hashlib.sha256()
+    with open(file_path, "rb") as rf:
+        while True:
+            chunk = rf.read(65_536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _copy_file_no_overwrite(
+    src: str,
+    dst: str,
+    *,
+    restrictive: bool = True,
+    home_dir: Optional[str] = None,
+    retries: int = 8,
+) -> str:
+    """Copies `src` -> `dst` without ever overwriting an existing `dst`.
+    Returns `'copied'`, `'already_identical'`, or `'skipped_existing'`."""
+    assert_never_enforcer_path_base(dst, home_dir=home_dir)
+    if is_enforcer_protected_path(src, home_dir=home_dir):
+        raise PermissionError("Refusing to copy protected PnL Enforcer file.")
+    if os.path.lexists(dst):
+        if os.path.isfile(dst) and os.path.isfile(src):
+            try:
+                if _sha256_file(src) == _sha256_file(dst):
+                    return "already_identical"
+            except OSError:
+                pass
+        return "skipped_existing"
+
+    dst_dir = os.path.dirname(os.path.abspath(dst))
+    ensure_private_dir(dst_dir)
+    tmp_path = os.path.join(
+        dst_dir,
+        f".{os.path.basename(dst)}.mig.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp",
+    )
+    mode = 0o600 if restrictive else 0o644
+    try:
+        src_size = os.path.getsize(src)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
+        try:
+            with open(src, "rb") as rf:
+                while True:
+                    chunk = rf.read(65_536)
+                    if not chunk:
+                        break
+                    view = memoryview(chunk)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if os.path.getsize(tmp_path) != src_size:
+            raise OSError(f"Copied size mismatch for {os.path.basename(dst)}")
+        try:
+            _publish_file_no_clobber(tmp_path, dst, retries=retries)
+        except FileExistsError:
+            return "skipped_existing"
+        return "copied"
+    finally:
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _move_file_no_overwrite(
+    src: str,
+    dst: str,
+    *,
+    restrictive: bool = False,
+    home_dir: Optional[str] = None,
+    retries: int = 8,
+    delay_sec: float = 0.05,
+) -> str:
+    """Moves `src` -> `dst` without ever overwriting an existing `dst` (same-volume atomic
+    no-clobber with EXDEV copy-fsync-publish-unlink fallback). Returns `'moved'` or `'skipped_existing'`."""
+    assert_never_enforcer_path_base(dst, home_dir=home_dir)
+    if is_enforcer_protected_path(src, home_dir=home_dir):
+        raise PermissionError("Refusing to move protected PnL Enforcer file.")
+    if os.path.lexists(dst):
+        return "skipped_existing"
+    dst_dir = os.path.dirname(os.path.abspath(dst))
+    ensure_private_dir(dst_dir)
+
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, retries)):
+        if os.path.lexists(dst):
+            return "skipped_existing"
+        try:
+            if os.name == "nt":
+                os.rename(src, dst)
+            else:
+                os.link(src, dst)
+                _fsync_dir_posix(dst_dir)
+                _unlink_with_retry(src, retries=retries, delay_sec=delay_sec)
+                _fsync_dir_posix(os.path.dirname(os.path.abspath(src)))
+            return "moved"
+        except FileExistsError:
+            return "skipped_existing"
+        except OSError as exc:
+            err_no = getattr(exc, "errno", None)
+            if err_no == errno.EEXIST:
+                return "skipped_existing"
+            if err_no in (
+                errno.EXDEV,
+                getattr(errno, "EOPNOTSUPP", errno.EXDEV),
+                getattr(errno, "ENOTSUP", errno.EXDEV),
+            ) or (os.name != "nt" and err_no == errno.EPERM):
+                res = _copy_file_no_overwrite(src, dst, restrictive=restrictive, home_dir=home_dir, retries=retries)
+                if res == "skipped_existing":
+                    return "skipped_existing"
+                _unlink_with_retry(src, retries=retries, delay_sec=delay_sec)
+                return "moved"
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+    raise OSError(f"Could not move {os.path.basename(src)}: {last_err}") from last_err
+
+
+def _db_file_signature(db_path: str) -> Dict[str, int]:
+    st = os.stat(db_path)
+    wal_p = f"{db_path}-wal"
+    wal_size = 0
+    wal_mtime = 0
+    if os.path.isfile(wal_p):
+        try:
+            wst = os.stat(wal_p)
+            wal_size = int(wst.st_size)
+            wal_mtime = int(wst.st_mtime_ns)
+        except OSError:
+            pass
+    return {
+        "size": int(st.st_size),
+        "mtime_ns": int(st.st_mtime_ns),
+        "wal_size": wal_size,
+        "wal_mtime_ns": wal_mtime,
+    }
+
+
+def _has_non_empty_sqlite_sidecar(db_path: str) -> bool:
+    for suf in ("-wal", "-journal"):
+        p = f"{db_path}{suf}"
+        if os.path.isfile(p):
+            try:
+                if os.path.getsize(p) > 0:
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def _is_true_zero_byte_placeholder_db(db_path: str) -> bool:
+    """Sign-Off #1 (Option A): Only a true 0-byte regular file with zero non-empty SQLite
+    sidecars is treated as an absent placeholder. Any valid SQLite schema DB (even 0-row) is NOT."""
+    if not os.path.isfile(db_path) or os.path.islink(db_path):
+        return False
+    try:
+        if os.path.getsize(db_path) != 0:
+            return False
+    except OSError:
+        return False
+    return not _has_non_empty_sqlite_sidecar(db_path)
+
+
+def _is_empty_or_zero_user_row_legacy_db(db_path: str) -> bool:
+    """Used strictly to avoid picking a 0-byte / 0-user-row `~/pnl_journal.db` ahead of a
+    populated `~/enforcer_journal.db`. Corrupt/unreadable DBs return False (never skipped)."""
+    if not os.path.isfile(db_path):
+        return True
+    if _is_true_zero_byte_placeholder_db(db_path):
+        return True
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = _open_sqlite_readonly(db_path)
+        qc = conn.execute("PRAGMA quick_check;").fetchone()
+        if not qc or str(qc[0]).strip().lower() != "ok":
+            return False
+        existing_tables = {
+            str(r[0]).lower()
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table';").fetchall()
+        }
+        for tbl in _USER_DATA_TABLES:
+            if tbl in existing_tables:
+                if conn.execute(f"SELECT 1 FROM {tbl} LIMIT 1;").fetchone() is not None:
+                    return False
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _open_sqlite_readonly(file_path: str) -> sqlite3.Connection:
+    abs_p = os.path.abspath(file_path)
+    try:
+        uri = pathlib.Path(abs_p).as_uri()
+        if os.name == "nt" and abs_p.startswith("\\\\") and uri.startswith("file://") and not uri.startswith("file:////"):
+            uri = "file:////" + uri[len("file://"):]
+        return sqlite3.connect(uri + "?mode=ro", uri=True, timeout=10.0)
+    except sqlite3.OperationalError:
+        if os.name == "nt" and abs_p.startswith("\\\\"):
+            conn = sqlite3.connect(abs_p, timeout=10.0)
+            conn.execute("PRAGMA query_only = ON;")
+            return conn
+        raise
+
+
+def _read_migration_marker(marker_path: str) -> Optional[Dict[str, Any]]:
+    if not os.path.isfile(marker_path):
+        return None
+    try:
+        with open(marker_path, "r", encoding="utf-8") as rf:
+            doc = json.load(rf)
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def _write_migration_marker(marker_path: str, doc: Dict[str, Any], home_dir: Optional[str] = None) -> None:
+    assert_never_enforcer_path_base(marker_path, home_dir=home_dir)
+    parent = os.path.dirname(os.path.abspath(marker_path))
+    ensure_private_dir(parent)
+    tmp_p = f"{marker_path}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    raw = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    try:
+        fd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            written = 0
+            while written < len(raw):
+                written += os.write(fd, raw[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        for attempt in range(8):
+            try:
+                os.replace(tmp_p, marker_path)
+                _fsync_dir_posix(parent)
+                return
+            except PermissionError:
+                if attempt + 1 >= 8:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.lexists(tmp_p):
+            try:
+                os.unlink(tmp_p)
+            except OSError:
+                pass
+
+
+def _sweep_migration_tmp_files_locked(data_dir: str) -> None:
+    """Sweeps stale `.pnl_journal.db.migrate.*.tmp*` leftovers STRICTLY under `_MigrationFileLock`."""
+    if not os.path.isdir(data_dir):
+        return
+    try:
+        for name in os.listdir(data_dir):
+            if name.startswith(".pnl_journal.db.migrate.") and ".tmp" in name:
+                cand = os.path.join(data_dir, name)
+                try:
+                    if os.path.isfile(cand) or os.path.islink(cand):
+                        os.unlink(cand)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _has_any_legacy_files_in_home(base: str, *, check_db: bool = True, check_aux: bool = True) -> bool:
+    if check_db:
+        leg_pnl, leg_enf = resolve_legacy_db_candidates(base)
+        if os.path.lexists(leg_pnl) or os.path.lexists(leg_enf):
+            return True
+        try:
+            for entry in os.listdir(base):
+                if _LEGACY_BAK_GROUP_RE.match(entry) or _LEGACY_BAK_TMP_RE.match(entry):
+                    return True
+        except OSError:
+            pass
+    if check_aux:
+        for fname, _ in (*LEGACY_CONFIG_TOKEN_FILES, *LEGACY_LOG_BUFFER_FILES):
+            if os.path.isfile(os.path.join(base, fname)):
+                return True
+    return False
+
+
+def _quarantine_unconfirmed_dst_db(dst_db: str, backups_dir: str, home_dir: str) -> None:
+    """Quarantines an unserved Phase-1 `dst_db` copy (after a rolled-back upgrade) into
+    `backups/` before re-copying from the newer legacy DB. Fails closed if any sidecar
+    cannot be cleared from `data_dir` (prevents foreign-WAL reunion)."""
+    if not os.path.lexists(dst_db):
+        return
+    ensure_private_dir(backups_dir)
+    tag = f"{int(time.time())}.{secrets.token_hex(3)}"
+    base_name = os.path.basename(dst_db)
+    # Move sidecars first, main file last (NEVER swallow OSError on sidecars!)
+    for suf in _SQLITE_SIDECAR_SUFFIXES:
+        sp = f"{dst_db}{suf}"
+        if os.path.lexists(sp):
+            _move_file_no_overwrite(
+                sp,
+                os.path.join(backups_dir, f"{base_name}.unconfirmed.{tag}.bak{suf}"),
+                home_dir=home_dir,
+            )
+            if os.path.lexists(sp):
+                raise RuntimeError(f"Could not clear unconfirmed sidecar {os.path.basename(sp)} before re-copy.")
+    _move_file_no_overwrite(
+        dst_db,
+        os.path.join(backups_dir, f"{base_name}.unconfirmed.{tag}.bak"),
+        home_dir=home_dir,
+    )
+
+
+def _clear_orphan_dst_sidecars_fail_closed(dst_db: str, backups_dir: str, home_dir: str) -> None:
+    """Ensures zero stray `pnl_journal.db-{wal,shm,journal}` sidecars exist in `data_dir`
+    before publishing a newly migrated `dst_db` (unlinks 0-byte ones, quarantines non-empty
+    ones as `.orphan` in `backups/`, and fails closed if any sidecar remains)."""
+    tag = f"{int(time.time())}.{secrets.token_hex(3)}"
+    for suf in _SQLITE_SIDECAR_SUFFIXES:
+        sp = f"{dst_db}{suf}"
+        if not os.path.lexists(sp):
+            continue
+        is_empty = False
+        try:
+            is_empty = os.path.isfile(sp) and not os.path.islink(sp) and os.path.getsize(sp) == 0
+        except OSError:
+            is_empty = False
+        if is_empty:
+            _unlink_with_retry(sp, retries=5)
+        else:
+            ensure_private_dir(backups_dir)
+            orphan_dst = os.path.join(backups_dir, f"{os.path.basename(sp)}.{tag}.orphan")
+            _move_file_no_overwrite(sp, orphan_dst, home_dir=home_dir)
+        if os.path.lexists(sp):
+            raise RuntimeError(
+                f"Stray SQLite sidecar {os.path.basename(sp)} remains in ~/.pnl_journal/; refusing to publish DB."
+            )
+
+
+def _quarantine_unconfirmed_aux_file(dst_p: str, backups_dir: str, home_dir: str) -> None:
+    if not os.path.lexists(dst_p):
+        return
+    ensure_private_dir(backups_dir)
+    tag = f"{int(time.time())}.{secrets.token_hex(3)}"
+    _move_file_no_overwrite(
+        dst_p,
+        os.path.join(backups_dir, f"{os.path.basename(dst_p)}.unconfirmed.{tag}"),
+        restrictive=True,
+        home_dir=home_dir,
+    )
+
+
+def _legacy_alt_name(fname: str) -> str:
+    stem, ext = os.path.splitext(fname)
+    return f"{stem}.legacy{ext}"
+
+
+def prepare_legacy_migration(
+    home_dir: Optional[str] = None,
+    *,
+    migrate_db: bool = True,
+    migrate_aux: bool = True,
+) -> Dict[str, Any]:
+    """Phase 1 (Copy-First, OS-Locked, Fail-Closed on DB Error):
+    Copies legacy `~/` DB and config/token files into `~/.pnl_journal/` BEFORE SQLite opens,
+    while keeping legacy files intact in `~/` until Phase 2 confirms a healthy boot.
+    Never overwrites any valid existing DB or divergent config/token in `~/.pnl_journal/`."""
+    base = os.path.abspath(home_dir if home_dir is not None else os.path.expanduser("~"))
+    data_dir = resolve_journal_data_dir(base)
+    backups_dir = resolve_journal_backups_dir(base)
+    marker_path = os.path.join(data_dir, MIGRATION_MARKER_FILENAME)
+    dst_db = os.path.join(data_dir, JOURNAL_DB_FILENAME)
+
+    report: Dict[str, Any] = {
+        "home_dir": base,
+        "data_dir": data_dir,
+        "db_copied_from": None,
+        "retire_db_src": None,
+        "retire_db_sig": None,
+        "aux_copied": [],
+        "aux_retire_candidates": [],
+        "skipped_existing": [],
+        "warnings": [],
+        "notices": [],
+        "needs_commit": False,
+    }
+
+    if os.path.lexists(data_dir) and is_enforcer_protected_path(data_dir, home_dir=base):
+        raise PermissionError(
+            "SAFETY VIOLATION: ~/.pnl_journal resolves to a protected PnL Enforcer directory."
+        )
+
+    has_legacy = _has_any_legacy_files_in_home(base, check_db=migrate_db, check_aux=migrate_aux)
+    has_marker = os.path.isfile(marker_path)
+    if not has_legacy and not has_marker:
+        if migrate_db:
+            ensure_private_dir(data_dir)
+        return report
+
+    ensure_private_dir(data_dir)
+    if is_enforcer_protected_path(data_dir, home_dir=base):
+        raise PermissionError(
+            "SAFETY VIOLATION: ~/.pnl_journal resolves to a protected PnL Enforcer directory."
+        )
+
+    with _MigrationFileLock(data_dir):
+        _sweep_migration_tmp_files_locked(data_dir)
+        marker = _read_migration_marker(marker_path)
+        prev_unconfirmed_aux_hashes: Dict[str, str] = {}
+        if marker is not None and str(marker.get("state") or "") in ("copying", "copied"):
+            raw_ah = marker.get("aux_copied_hashes")
+            if isinstance(raw_ah, dict):
+                prev_unconfirmed_aux_hashes = {
+                    str(k): str(v) for k, v in raw_ah.items() if isinstance(k, str) and isinstance(v, str)
+                }
+
+        if migrate_db:
+            leg_pnl, leg_enf = resolve_legacy_db_candidates(base)
+            pnl_exists = os.path.lexists(leg_pnl)
+            enf_exists = os.path.lexists(leg_enf)
+
+            # Determine active legacy source (preferring populated enforcer_journal.db over 0-row pnl_journal.db)
+            src_db: Optional[str] = None
+            secondary_legacy: Optional[str] = None
+            secondary_warning: Optional[str] = None
+            if pnl_exists and enf_exists:
+                if _is_empty_or_zero_user_row_legacy_db(leg_pnl) and not _is_empty_or_zero_user_row_legacy_db(leg_enf):
+                    src_db = leg_enf
+                    secondary_legacy = leg_pnl
+                    secondary_warning = (
+                        "Legacy ~/pnl_journal.db had 0 user rows while ~/enforcer_journal.db had data; "
+                        "migrating ~/enforcer_journal.db and leaving ~/pnl_journal.db untouched."
+                    )
+                else:
+                    src_db = leg_pnl
+                    secondary_legacy = leg_enf
+                    secondary_warning = (
+                        "Both ~/pnl_journal.db and ~/enforcer_journal.db exist; migrating active "
+                        "~/pnl_journal.db and leaving ~/enforcer_journal.db untouched."
+                    )
+            elif pnl_exists:
+                src_db = leg_pnl
+            elif enf_exists:
+                src_db = leg_enf
+
+            skip_db_copy = False
+
+            # Evaluate marker state machine (B2)
+            if marker is not None:
+                m_state = str(marker.get("state") or "")
+                m_src_name = str(marker.get("source_name") or "")
+                if m_src_name not in _VALID_LEGACY_DB_NAMES:
+                    m_src_name = ""
+                m_src_path = os.path.join(base, m_src_name) if m_src_name else ""
+                m_src_present = bool(m_src_path and os.path.lexists(m_src_path))
+                if m_state in ("copying", "copied") and m_src_present:
+                    # Previous boot never reached confirmed commit (e.g. rollback or crash):
+                    # dst_db was never served, so quarantine it and re-copy fresh from legacy!
+                    if os.path.lexists(dst_db):
+                        _quarantine_unconfirmed_dst_db(dst_db, backups_dir, base)
+                    src_db = m_src_path
+                elif m_state == "committed" and m_src_present and os.path.lexists(dst_db):
+                    expected_sig = marker.get("source_signature")
+                    try:
+                        cur_sig = _db_file_signature(m_src_path)
+                    except OSError:
+                        cur_sig = None
+                    if isinstance(expected_sig, dict) and cur_sig == expected_sig:
+                        # Legacy DB unchanged since commit -> retry retirement in Phase 2
+                        report["retire_db_src"] = m_src_path
+                        report["retire_db_sig"] = cur_sig
+                        report["needs_commit"] = True
+                        skip_db_copy = True
+                    else:
+                        # True split-brain: legacy DB changed after commit!
+                        msg = (
+                            f"Split-brain detected: both ~/.pnl_journal/{JOURNAL_DB_FILENAME} and a modified "
+                            f"~/{m_src_name} exist. Keeping ~/.pnl_journal/{JOURNAL_DB_FILENAME} and leaving "
+                            f"~/{m_src_name} untouched."
+                        )
+                        report["warnings"].append(msg)
+                        report["notices"].append(msg)
+                        report["skipped_existing"].append(JOURNAL_DB_FILENAME)
+                        skip_db_copy = True
+                elif m_state in ("committed", "copied", "copying") and m_src_name and not m_src_present:
+                    # Legacy DB already gone (whether dst_db exists or not); clean up stale marker
+                    try:
+                        os.unlink(marker_path)
+                    except OSError:
+                        pass
+                    if os.path.lexists(dst_db):
+                        skip_db_copy = True
+
+            # Check pre-existing destination DB (Sign-Off #1 Option A: strict no-overwrite on any valid DB!)
+            if not skip_db_copy and os.path.lexists(dst_db):
+                if src_db and _is_true_zero_byte_placeholder_db(dst_db):
+                    # True 0-byte placeholder with no non-empty sidecars -> safe to remove and migrate
+                    _unlink_with_retry(dst_db)
+                    _clear_orphan_dst_sidecars_fail_closed(dst_db, backups_dir, base)
+                else:
+                    if src_db:
+                        msg = (
+                            f"Both ~/.pnl_journal/{JOURNAL_DB_FILENAME} and legacy ~/{os.path.basename(src_db)} "
+                            f"exist. Refusing to overwrite ~/.pnl_journal/{JOURNAL_DB_FILENAME}; legacy file left untouched."
+                        )
+                        report["warnings"].append(msg)
+                        report["notices"].append(msg)
+                        report["skipped_existing"].append(JOURNAL_DB_FILENAME)
+                    skip_db_copy = True
+
+            # Stage & verify SQLite backup copy (copy-first; legacy stays intact until Phase 2 commit!)
+            if not skip_db_copy and src_db:
+                if os.path.islink(src_db):
+                    raise RuntimeError(
+                        f"Refusing to auto-migrate symlinked legacy database ~/{os.path.basename(src_db)}. "
+                        "Move it manually or pass an explicit --db path."
+                    )
+                if not os.path.isfile(src_db):
+                    raise RuntimeError(f"Legacy database path ~/{os.path.basename(src_db)} is not a regular file.")
+                assert_never_enforcer_path_base(src_db, home_dir=base)
+                assert_never_enforcer_path_base(dst_db, home_dir=base)
+                _clear_orphan_dst_sidecars_fail_closed(dst_db, backups_dir, base)
+
+                pre_sig = _db_file_signature(src_db)
+                _write_migration_marker(
+                    marker_path,
+                    {
+                        "state": "copying",
+                        "source_name": os.path.basename(src_db),
+                        "source_signature": pre_sig,
+                        "started_ts": time.time(),
+                        "aux_copied_hashes": dict(prev_unconfirmed_aux_hashes),
+                    },
+                    home_dir=base,
+                )
+
+                tmp_db = os.path.join(
+                    data_dir,
+                    f".pnl_journal.db.migrate.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp",
+                )
+                src_conn: Optional[sqlite3.Connection] = None
+                tmp_conn: Optional[sqlite3.Connection] = None
+                published = False
+                try:
+                    src_conn = sqlite3.connect(src_db, timeout=3.0, isolation_level=None)
+                    src_conn.execute("PRAGMA busy_timeout = 3000;")
+                    src_conn.execute("PRAGMA locking_mode = EXCLUSIVE;")
+                    src_conn.execute("BEGIN EXCLUSIVE;")
+                    src_conn.execute("ROLLBACK;")  # retains exclusive lock without open txn!
+
+                    tmp_conn = sqlite3.connect(tmp_db, timeout=10.0)
+                    src_conn.backup(tmp_conn)
+                    jm_row = tmp_conn.execute("PRAGMA journal_mode = DELETE;").fetchone()
+                    if not jm_row or str(jm_row[0]).strip().lower() != "delete":
+                        raise RuntimeError(
+                            f"Migrated SQLite temp file did not switch to DELETE journal mode (got {jm_row!r})."
+                        )
+                    tmp_conn.commit()
+                    tmp_conn.close()
+                    tmp_conn = None
+
+                    tmp_wal = f"{tmp_db}-wal"
+                    if os.path.isfile(tmp_wal) and os.path.getsize(tmp_wal) > 0:
+                        raise RuntimeError("Migrated SQLite temp file still has a non-empty -wal sidecar.")
+
+                    if not JournalDB._verify_sqlite_file_quick_check(tmp_db):
+                        raise RuntimeError(
+                            f"Migrated database failed PRAGMA quick_check for ~/{os.path.basename(src_db)}."
+                        )
+
+                    _fsync_file(tmp_db)
+                    src_conn.close()
+                    src_conn = None
+
+                    # Capture signature AFTER closing exclusive src_conn (WAL checkpoint updates mtime/size)
+                    post_sig = _db_file_signature(src_db)
+
+                    _publish_file_no_clobber(tmp_db, dst_db, retries=8)
+                    published = True
+                    _fsync_dir_posix(data_dir)
+
+                    _write_migration_marker(
+                        marker_path,
+                        {
+                            "state": "copied",
+                            "source_name": os.path.basename(src_db),
+                            "source_signature": post_sig,
+                            "copied_ts": time.time(),
+                            "aux_copied_hashes": dict(prev_unconfirmed_aux_hashes),
+                        },
+                        home_dir=base,
+                    )
+                    report["db_copied_from"] = src_db
+                    report["retire_db_src"] = src_db
+                    report["retire_db_sig"] = post_sig
+                    report["needs_commit"] = True
+                    # Emit secondary legacy notice ONLY after active DB was actually copied (Medium #7)
+                    if secondary_legacy:
+                        if secondary_warning:
+                            report["warnings"].append(secondary_warning)
+                        report["notices"].append(
+                            f"Migrated active database to ~/.pnl_journal/{JOURNAL_DB_FILENAME}. "
+                            f"Older legacy file ~/{os.path.basename(secondary_legacy)} was left untouched."
+                        )
+                except Exception as exc:
+                    if not published:
+                        try:
+                            if os.path.isfile(marker_path):
+                                os.unlink(marker_path)
+                        except OSError:
+                            pass
+                    raise RuntimeError(
+                        f"Failed to migrate legacy database ~/{os.path.basename(src_db)} to "
+                        f"~/.pnl_journal/{JOURNAL_DB_FILENAME}: {exc}"
+                    ) from exc
+                finally:
+                    if tmp_conn is not None:
+                        try:
+                            tmp_conn.close()
+                        except Exception:
+                            pass
+                    if src_conn is not None:
+                        try:
+                            src_conn.close()
+                        except Exception:
+                            pass
+                    for p_clean in (tmp_db, f"{tmp_db}-wal", f"{tmp_db}-shm", f"{tmp_db}-journal"):
+                        if os.path.lexists(p_clean):
+                            try:
+                                os.unlink(p_clean)
+                            except OSError:
+                                pass
+
+        if migrate_aux:
+            # Phase 1 copies config/token (never fails closed; legacy stays intact until Phase 2 commit).
+            # High #4: if a prior unconfirmed Phase-1 copy exists (rollback recovery) and legacy rotated,
+            # quarantine the unconfirmed stale copy and re-copy fresh from legacy!
+            new_aux_hashes: Dict[str, str] = dict(prev_unconfirmed_aux_hashes)
+            for fname, restrictive in LEGACY_CONFIG_TOKEN_FILES:
+                src_p = os.path.join(base, fname)
+                dst_p = os.path.join(data_dir, fname)
+                if not os.path.isfile(src_p):
+                    continue
+                if os.path.islink(src_p) and is_enforcer_protected_path(src_p, home_dir=base):
+                    continue
+                try:
+                    if (
+                        fname in prev_unconfirmed_aux_hashes
+                        and os.path.isfile(dst_p)
+                        and _sha256_file(dst_p) == prev_unconfirmed_aux_hashes[fname]
+                        and _sha256_file(src_p) != prev_unconfirmed_aux_hashes[fname]
+                    ):
+                        _quarantine_unconfirmed_aux_file(dst_p, backups_dir, base)
+
+                    res = _copy_file_no_overwrite(
+                        src_p, dst_p, restrictive=restrictive, home_dir=base, retries=5
+                    )
+                    if res == "copied":
+                        new_aux_hashes[fname] = _sha256_file(dst_p)
+                        report["aux_copied"].append(fname)
+                        report["aux_retire_candidates"].append(fname)
+                        report["needs_commit"] = True
+                    elif res == "already_identical":
+                        report["aux_retire_candidates"].append(fname)
+                        report["needs_commit"] = True
+                    else:
+                        report["skipped_existing"].append(fname)
+                        msg = (
+                            f"Both ~/.pnl_journal/{fname} and legacy ~/{fname} exist with different contents; "
+                            f"keeping ~/.pnl_journal/{fname} and leaving legacy file untouched."
+                        )
+                        report["warnings"].append(msg)
+                        report["notices"].append(msg)
+                except OSError as exc:
+                    msg = f"Could not copy legacy ~/{fname} into ~/.pnl_journal/ ({type(exc).__name__}); continuing."
+                    report["warnings"].append(msg)
+                    report["notices"].append(msg)
+
+            # Persist `aux_copied_hashes` in `.legacy_migration.json` so rollback recovery knows
+            # which ~/.pnl_journal/ config/token copies were unconfirmed Phase-1 snapshots (High #4)
+            if report["aux_copied"]:
+                cur_m = _read_migration_marker(marker_path)
+                if cur_m is not None:
+                    cur_m["aux_copied_hashes"] = new_aux_hashes
+                    _write_migration_marker(marker_path, cur_m, home_dir=base)
+                else:
+                    _write_migration_marker(
+                        marker_path,
+                        {
+                            "state": "copied",
+                            "source_name": "",
+                            "copied_ts": time.time(),
+                            "aux_copied_hashes": new_aux_hashes,
+                        },
+                        home_dir=base,
+                    )
+
+        # Check if Phase 2 still has logs or legacy .bak files to sweep
+        if not report["needs_commit"]:
+            if migrate_db:
+                try:
+                    for entry in os.listdir(base):
+                        if _LEGACY_BAK_GROUP_RE.match(entry) or _LEGACY_BAK_TMP_RE.match(entry):
+                            report["needs_commit"] = True
+                            break
+                except OSError:
+                    pass
+            if migrate_aux and not report["needs_commit"]:
+                for fname, _ in LEGACY_LOG_BUFFER_FILES:
+                    if os.path.isfile(os.path.join(base, fname)):
+                        report["needs_commit"] = True
+                        break
+
+    return report
+
+
+def commit_legacy_migration(
+    home_dir: Optional[str] = None,
+    plan: Optional[Dict[str, Any]] = None,
+    *,
+    migrate_db: bool = True,
+    migrate_aux: bool = True,
+) -> Dict[str, Any]:
+    """Phase 2 (Post-Confirmed-Boot Commit & Legacy Retirement):
+    Called ONLY after SQLite opened cleanly, `server_activate()` succeeded, `_confirm_pending_update_boot()`
+    completed, and the on-disk build matches `_BOOT_BUILD_ID`.
+      - Marks migration committed and retires legacy DB into `~/.pnl_journal/backups/<name>.pre_datadir.bak`.
+      - Sweeps legacy `*.bak`, sibling `-wal`/`-shm`/`-journal`, and `.bak.corrupt.*` into `backups/`
+        (renaming true orphan sidecars with `.orphan` and deleting stale `.bak.tmp.*`).
+      - Retires legacy config/token ONLY when SHA-256 matches destination in `~/.pnl_journal/`.
+      - Moves legacy logs/diagnostics/bug-buffer (using `.legacy` suffix when destination already exists)."""
+    base = os.path.abspath(home_dir if home_dir is not None else os.path.expanduser("~"))
+    data_dir = resolve_journal_data_dir(base)
+    backups_dir = resolve_journal_backups_dir(base)
+    marker_path = os.path.join(data_dir, MIGRATION_MARKER_FILENAME)
+
+    summary: Dict[str, Any] = {
+        "retired_db": None,
+        "retired_aux": [],
+        "moved_logs": [],
+        "swept_backups": [],
+        "deleted_stale_bak_tmps": [],
+        "skipped_existing": [],
+        "warnings": [],
+        "notices": [],
+    }
+
+    if not os.path.isdir(data_dir):
+        return summary
+    if is_enforcer_protected_path(data_dir, home_dir=base):
+        raise PermissionError("SAFETY VIOLATION: ~/.pnl_journal resolves to a protected PnL Enforcer directory.")
+
+    with _MigrationFileLock(data_dir):
+        marker = _read_migration_marker(marker_path)
+
+        # 1. Retire migrated legacy DB into backups/<name>.pre_datadir.bak
+        if migrate_db:
+            retire_src: Optional[str] = None
+            expected_sig: Optional[Dict[str, Any]] = None
+            if plan and plan.get("retire_db_src"):
+                retire_src = str(plan["retire_db_src"])
+                expected_sig = plan.get("retire_db_sig") if isinstance(plan.get("retire_db_sig"), dict) else None
+            elif (
+                marker
+                and str(marker.get("state") or "") in ("copied", "committed")
+                and str(marker.get("source_name") or "") in _VALID_LEGACY_DB_NAMES
+            ):
+                retire_src = os.path.join(base, str(marker["source_name"]))
+                expected_sig = marker.get("source_signature") if isinstance(marker.get("source_signature"), dict) else None
+
+            if retire_src and os.path.isfile(retire_src):
+                src_name = os.path.basename(retire_src)
+                # Mark committed BEFORE touching legacy file so crashes mid-retirement converge cleanly (B2)
+                if marker is not None or (plan and plan.get("db_copied_from")):
+                    _write_migration_marker(
+                        marker_path,
+                        {
+                            "state": "committed",
+                            "source_name": src_name,
+                            "source_signature": expected_sig or _db_file_signature(retire_src),
+                            "committed_ts": time.time(),
+                        },
+                        home_dir=base,
+                    )
+                cur_sig = _db_file_signature(retire_src)
+                if expected_sig is not None and cur_sig != expected_sig:
+                    msg = (
+                        f"Legacy ~/{src_name} changed before retirement; leaving ~/{src_name} untouched "
+                        f"and keeping ~/.pnl_journal/{JOURNAL_DB_FILENAME}."
+                    )
+                    summary["warnings"].append(msg)
+                    summary["notices"].append(msg)
+                else:
+                    try:
+                        ensure_private_dir(backups_dir)
+                        retire_dst = os.path.join(backups_dir, f"{src_name}.pre_datadir.bak")
+                        if os.path.lexists(retire_dst):
+                            retire_dst = os.path.join(
+                                backups_dir, f"{src_name}.pre_datadir.{int(time.time())}.{secrets.token_hex(3)}.bak"
+                            )
+                        mv_res = _move_file_no_overwrite(retire_src, retire_dst, home_dir=base, retries=8)
+                        if mv_res == "moved":
+                            summary["retired_db"] = os.path.basename(retire_dst)
+                            # Remove any leftover checkpointed/empty sidecars of the retired legacy DB
+                            for suf in _SQLITE_SIDECAR_SUFFIXES:
+                                sp = f"{retire_src}{suf}"
+                                if os.path.lexists(sp):
+                                    try:
+                                        _unlink_with_retry(sp, retries=5)
+                                    except OSError:
+                                        pass
+                            try:
+                                if os.path.isfile(marker_path):
+                                    os.unlink(marker_path)
+                            except OSError:
+                                pass
+                    except OSError as exc:
+                        summary["warnings"].append(
+                            f"Could not retire legacy ~/{src_name} to backups/ ({type(exc).__name__}); will retry on next launch."
+                        )
+            elif marker and str(marker.get("state") or "") in ("copied", "committed"):
+                try:
+                    os.unlink(marker_path)
+                except OSError:
+                    pass
+
+            # 2. Sweep legacy *.bak, sibling -wal/-shm/-journal, .bak.corrupt.*, and delete stale *.bak.tmp.*
+            try:
+                home_entries = sorted(os.listdir(base))
+            except OSError:
+                home_entries = []
+
+            bak_groups: Dict[str, Dict[str, Any]] = {}
+            corrupt_baks: List[str] = []
+            for entry in home_entries:
+                full_p = os.path.join(base, entry)
+                if not os.path.isfile(full_p) or os.path.islink(full_p):
+                    continue
+                if _LEGACY_BAK_TMP_RE.match(entry):
+                    try:
+                        _unlink_with_retry(full_p, retries=3)
+                        summary["deleted_stale_bak_tmps"].append(entry)
+                    except OSError:
+                        pass
+                    continue
+                m = _LEGACY_BAK_GROUP_RE.match(entry)
+                if not m:
+                    continue
+                base_bak, sidecar_kind, corrupt_suf = m.group(1), m.group(2), m.group(3)
+                if corrupt_suf:
+                    corrupt_baks.append(entry)
+                    continue
+                grp = bak_groups.setdefault(base_bak, {"main": None, "sidecars": []})
+                if sidecar_kind:
+                    grp["sidecars"].append(entry)
+                else:
+                    grp["main"] = entry
+
+            if bak_groups or corrupt_baks:
+                ensure_private_dir(backups_dir)
+
+            for cb in corrupt_baks:
+                src_cb = os.path.join(base, cb)
+                dst_cb = os.path.join(backups_dir, cb)
+                try:
+                    if _move_file_no_overwrite(src_cb, dst_cb, home_dir=base) == "moved":
+                        summary["swept_backups"].append(cb)
+                    else:
+                        summary["skipped_existing"].append(cb)
+                except OSError as exc:
+                    summary["warnings"].append(f"Could not move legacy backup ~/{cb} ({type(exc).__name__}).")
+
+            for base_bak, grp in bak_groups.items():
+                main_f = grp["main"]
+                sidecars = sorted(grp["sidecars"])
+                if main_f:
+                    # Check BOTH main + all possible SQLite sidecars in backups_dir BEFORE moving
+                    # any group member so a moved .bak can NEVER land beside a foreign -wal/-shm/-journal (High #3)
+                    members = [*sidecars, main_f]
+                    collision_check = [main_f, *(f"{main_f}{s}" for s in _SQLITE_SIDECAR_SUFFIXES)]
+                    if any(os.path.lexists(os.path.join(backups_dir, c_name)) for c_name in collision_check):
+                        summary["skipped_existing"].append(main_f)
+                        continue
+                    group_ok = True
+                    for m_name in members:
+                        try:
+                            res = _move_file_no_overwrite(
+                                os.path.join(base, m_name),
+                                os.path.join(backups_dir, m_name),
+                                home_dir=base,
+                            )
+                            if res == "moved":
+                                summary["swept_backups"].append(m_name)
+                            else:
+                                summary["skipped_existing"].append(m_name)
+                                group_ok = False
+                                break
+                        except OSError as exc:
+                            summary["warnings"].append(
+                                f"Could not move legacy backup file ~/{m_name} ({type(exc).__name__})."
+                            )
+                            group_ok = False
+                            break
+                    if not group_ok:
+                        continue
+                else:
+                    # True orphan sidecars without a sibling .bak in ~/: rename with .orphan so SQLite
+                    # can NEVER reunite a foreign -wal with an unrelated same-named .bak in backups/!
+                    for sc_name in sidecars:
+                        dst_sc = os.path.join(backups_dir, f"{sc_name}.orphan")
+                        if os.path.lexists(dst_sc):
+                            dst_sc = os.path.join(
+                                backups_dir, f"{sc_name}.{int(time.time())}.{secrets.token_hex(3)}.orphan"
+                            )
+                        try:
+                            if _move_file_no_overwrite(os.path.join(base, sc_name), dst_sc, home_dir=base) == "moved":
+                                summary["swept_backups"].append(os.path.basename(dst_sc))
+                        except OSError as exc:
+                            summary["warnings"].append(
+                                f"Could not move orphan backup sidecar ~/{sc_name} ({type(exc).__name__})."
+                            )
+
+        # 3. Retire legacy config/token ONLY when SHA-256 matches destination in ~/.pnl_journal/.
+        # Medium #6: When `migrate_db=False` (custom `--db` run) and an un-migrated legacy default DB
+        # still lives in `~/` without `~/.pnl_journal/pnl_journal.db`, keep legacy aux files in `~/`
+        # (copy-only!) so a live v2.2.0 default-DB server doesn't have its config/token/log yanked!
+        defer_aux_retire = (
+            not migrate_db
+            and not os.path.lexists(os.path.join(data_dir, JOURNAL_DB_FILENAME))
+            and resolve_v22_legacy_db_path(base) is not None
+        )
+        if migrate_aux and not defer_aux_retire:
+            for fname, _ in LEGACY_CONFIG_TOKEN_FILES:
+                src_p = os.path.join(base, fname)
+                dst_p = os.path.join(data_dir, fname)
+                if not os.path.isfile(src_p) or not os.path.isfile(dst_p):
+                    continue
+                if is_enforcer_protected_path(src_p, home_dir=base):
+                    continue
+                try:
+                    if _sha256_file(src_p) == _sha256_file(dst_p):
+                        _unlink_with_retry(src_p, retries=5)
+                        summary["retired_aux"].append(fname)
+                except OSError as exc:
+                    summary["warnings"].append(
+                        f"Could not unlink already-migrated ~/{fname} ({type(exc).__name__}); will retry later."
+                    )
+
+            # 4. Move legacy logs / diagnostics / bug buffer (preserving under .legacy.* if dst exists)
+            for fname, restrictive in LEGACY_LOG_BUFFER_FILES:
+                src_p = os.path.join(base, fname)
+                if not os.path.isfile(src_p):
+                    continue
+                if is_enforcer_protected_path(src_p, home_dir=base):
+                    continue
+                dst_p = os.path.join(data_dir, fname)
+                if os.path.lexists(dst_p):
+                    dst_p = os.path.join(data_dir, _legacy_alt_name(fname))
+                if os.path.lexists(dst_p):
+                    summary["skipped_existing"].append(fname)
+                    continue
+                try:
+                    res = _move_file_no_overwrite(src_p, dst_p, restrictive=restrictive, home_dir=base)
+                    if res == "moved":
+                        summary["moved_logs"].append(os.path.basename(dst_p))
+                    else:
+                        summary["skipped_existing"].append(fname)
+                except OSError as exc:
+                    summary["warnings"].append(
+                        f"Could not move legacy ~/{fname} ({type(exc).__name__}); leaving in place."
+                    )
+
+            # Clean up aux-only marker if no DB retirement remains pending
+            cur_m_end = _read_migration_marker(marker_path)
+            if cur_m_end is not None and not str(cur_m_end.get("source_name") or ""):
+                try:
+                    os.unlink(marker_path)
+                except OSError:
+                    pass
+
+    return summary
 
 
 USER_HOME = os.path.expanduser("~")
-LEGACY_DEFAULT_DB_PATH = os.path.join(USER_HOME, "enforcer_journal.db")
-NEW_DEFAULT_DB_PATH = os.path.join(USER_HOME, "pnl_journal.db")
-DEFAULT_DB_PATH = resolve_default_db_path(USER_HOME)
+LEGACY_DEFAULT_DB_PATH = os.path.join(USER_HOME, LEGACY_DB_FILENAME)
+LEGACY_PNL_DB_PATH = os.path.join(USER_HOME, JOURNAL_DB_FILENAME)
+NEW_DEFAULT_DB_PATH = resolve_default_db_path(USER_HOME)
+DEFAULT_DB_PATH = NEW_DEFAULT_DB_PATH
 SCHEMA_VERSION = 2
 
 DEC_ZERO = Decimal("0")
@@ -1838,14 +3390,35 @@ def parse_trade_csv_bytes(
 
 class JournalDB:
     def __init__(self, db_path: Optional[str] = None):
-        self.db_path = os.path.abspath(db_path or resolve_default_db_path())
+        if db_path == ":memory:":
+            self.db_path = ":memory:"
+        else:
+            target = os.path.abspath(db_path or resolve_default_db_path())
+            assert_never_enforcer_path_base(target)
+            # Fail-closed backstop (B5): never auto-migrate inside constructor, and never silently
+            # create an empty ~/.pnl_journal/pnl_journal.db beside an un-migrated legacy ~/ DB.
+            dyn_default = resolve_default_db_path()
+            if (
+                _paths_point_to_same_target_hardened(target, dyn_default)
+                and (not os.path.lexists(target) or _is_true_zero_byte_placeholder_db(target))
+            ):
+                leg_db = resolve_v22_legacy_db_path()
+                if leg_db and os.path.isfile(leg_db):
+                    raise RuntimeError(
+                        f"Un-migrated legacy database (~/{os.path.basename(leg_db)}) detected while "
+                        f"{format_home_relative_display_path(target)} does not exist. "
+                        "Launch via journal_server.py (or run prepare_legacy_migration()) before opening JournalDB."
+                    )
+            self.db_path = target
         self._write_lock = threading.RLock()
         self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        parent = os.path.dirname(self.db_path)
-        if parent and not os.path.isdir(parent):
-            os.makedirs(parent, exist_ok=True)
+        if self.db_path != ":memory:":
+            assert_never_enforcer_path_base(self.db_path)
+            parent = os.path.dirname(self.db_path)
+            if parent and not os.path.isdir(parent):
+                ensure_private_dir(parent)
         conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -1860,7 +3433,7 @@ class JournalDB:
             return False
         verify_conn: Optional[sqlite3.Connection] = None
         try:
-            verify_conn = sqlite3.connect(pathlib.Path(file_path).as_uri() + "?mode=ro", uri=True, timeout=10.0)
+            verify_conn = _open_sqlite_readonly(file_path)
             qc = verify_conn.execute("PRAGMA quick_check;").fetchone()
             if not qc or str(qc[0]).strip().lower() != "ok":
                 return False
@@ -1892,12 +3465,18 @@ class JournalDB:
 
     def _create_verified_backup(self, conn: Optional[sqlite3.Connection], suffix: str) -> Optional[str]:
         """Creates a crash-atomic, single-file (`journal_mode = DELETE`) SQLite backup at
-        `<db_path>.<suffix>`, never overwriting a healthy existing backup and verifying
-        read-only `PRAGMA quick_check` before atomic `os.replace`. Safe to call while `conn`
-        holds an uncommitted `BEGIN IMMEDIATE` write lock (uses a second WAL reader connection)."""
+        `<db_parent>/backups/<db_basename>.<suffix>` (`~/.pnl_journal/backups/` for default DB),
+        never overwriting a healthy existing backup and verifying read-only `PRAGMA quick_check`
+        before atomic publish. Safe to call while `conn` holds an uncommitted `BEGIN IMMEDIATE`
+        write lock (uses a second WAL reader connection)."""
         if not self.db_path or self.db_path == ":memory:" or not os.path.isfile(self.db_path):
             return None
-        bak_path = f"{self.db_path}.{suffix}"
+        db_abs = os.path.abspath(self.db_path)
+        bak_dir = os.path.join(os.path.dirname(db_abs), JOURNAL_BACKUPS_DIR_NAME)
+        assert_never_enforcer_path_base(bak_dir)
+        ensure_private_dir(bak_dir)
+        bak_path = os.path.join(bak_dir, f"{os.path.basename(db_abs)}.{suffix}")
+        assert_never_enforcer_path_base(bak_path)
         self._sweep_backup_tmp_files(bak_path)
 
         if os.path.exists(bak_path):
@@ -1952,7 +3531,7 @@ class JournalDB:
                     src_conn.close()
                 except Exception:
                     pass
-            for p_clean in (tmp_bak, f"{tmp_bak}-wal", f"{tmp_bak}-shm"):
+            for p_clean in (tmp_bak, f"{tmp_bak}-wal", f"{tmp_bak}-shm", f"{tmp_bak}-journal"):
                 if os.path.exists(p_clean):
                     try:
                         os.remove(p_clean)
@@ -3011,8 +4590,17 @@ class JournalDB:
     @staticmethod
     def _redact_path(path_or_ref: str) -> str:
         s = str(path_or_ref or "")
-        if USER_HOME and s.lower().startswith(USER_HOME.lower()):
-            return "~" + s[len(USER_HOME):]
+        if not s:
+            return s
+        # Keep non-path symbolic refs (like "schwab_api") unchanged
+        if not os.path.isabs(s) and "/" not in s and "\\" not in s:
+            return s
+        for home_cand in (os.path.expanduser("~"), USER_HOME):
+            if not home_cand:
+                continue
+            disp = format_home_relative_display_path(s, home_dir=home_cand)
+            if disp.startswith("~"):
+                return disp
         return s
 
     # --------------------------------------------------------------------------

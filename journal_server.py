@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import contextlib
 import ctypes
 import datetime as dt
 import hashlib
@@ -260,6 +261,7 @@ try:
         DEFAULT_SCHWAB_TOKEN_PATH,
         SchwabSyncAdapter,
         WebullSyncAdapter,
+        _assert_never_enforcer_path,
         _get_token_lock,
         _mask_account_label,
         _read_json_one_shot,
@@ -268,10 +270,15 @@ try:
         _write_json_atomic,
         build_schwab_authorize_url,
         exchange_schwab_oauth_token,
+        list_enforcer_candidate_paths,
         mask_key_tail,
         parse_schwab_redirect_input,
         read_journal_config_strict,
         resolve_broker_mode,
+        resolve_enforcer_config_path,
+        resolve_enforcer_schwab_token_path,
+        resolve_journal_config_path,
+        resolve_journal_schwab_token_path,
         resolve_webull_accounts_info,
         update_journal_config,
         validate_schwab_callback_url,
@@ -285,9 +292,19 @@ try:
         JournalDBBusyError,
         MAX_AI_REVIEW_CHARS,
         SCHEMA_VERSION,
+        _paths_point_to_same_target_hardened,
         canonicalize_account,
+        commit_legacy_migration,
+        ensure_private_dir,
+        format_home_relative_display_path,
+        has_pending_legacy_migration,
+        is_migration_lock_held,
+        migration_lock_scope,
         now_et_date_str,
+        prepare_legacy_migration,
         resolve_default_db_path,
+        resolve_journal_data_dir,
+        resolve_v22_legacy_db_path,
         sniff_csv_format,
     )
 except Exception as _boot_import_exc:
@@ -348,7 +365,7 @@ _AI_PROVIDER_DISPLAY_LABELS: Dict[str, str] = {
     "anthropic": "Claude (Cloud BYOK)",
     "openai": "OpenAI (Cloud BYOK)",
 }
-DEFAULT_LOG_PATH = os.path.join(os.path.expanduser("~"), "pnl_journal.log")
+DEFAULT_LOG_PATH = os.path.join(resolve_journal_data_dir(), "pnl_journal.log")
 MAX_LOG_BYTES = 262_144
 KEEP_LOG_TAIL_BYTES = 131_072
 
@@ -392,6 +409,10 @@ def _append_journal_log(message: str, log_path: Optional[str] = None) -> None:
     target = log_path if log_path is not None else DEFAULT_LOG_PATH
     if not target:
         return
+    try:
+        _assert_never_enforcer_path(target)
+    except (PermissionError, ValueError):
+        return
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     clean = _redact_sensitive(str(message or "").rstrip())
     entry = f"[{ts}] [pid={os.getpid()}] {clean}\n".encode("utf-8", errors="replace")
@@ -399,7 +420,7 @@ def _append_journal_log(message: str, log_path: Optional[str] = None) -> None:
         try:
             parent = os.path.dirname(os.path.abspath(target))
             if parent and not os.path.isdir(parent):
-                os.makedirs(parent, exist_ok=True)
+                ensure_private_dir(parent)
             existing_size = os.path.getsize(target) if os.path.isfile(target) else 0
             if existing_size + len(entry) > MAX_LOG_BYTES and os.path.isfile(target):
                 with open(target, "rb") as rf:
@@ -427,22 +448,7 @@ def _compute_db_id(db_path: Optional[str]) -> str:
 def _format_display_path_privacy_safe(target_path: str) -> str:
     """Formats a local file path for the Settings > General UI using `~/` or `./`
     so screenshots and screen-shares never leak the host OS username."""
-    abs_p = os.path.abspath(target_path)
-    home_p = os.path.abspath(os.path.expanduser("~"))
-    try:
-        rel_home = os.path.relpath(abs_p, home_p)
-        if not rel_home.startswith("..") and not os.path.isabs(rel_home):
-            return "~/" + rel_home.replace("\\", "/")
-    except ValueError:
-        pass
-    cwd_p = os.path.abspath(os.getcwd())
-    try:
-        rel_cwd = os.path.relpath(abs_p, cwd_p)
-        if not rel_cwd.startswith("..") and not os.path.isabs(rel_cwd):
-            return "./" + rel_cwd.replace("\\", "/")
-    except ValueError:
-        pass
-    return f".../{os.path.basename(abs_p)}"
+    return format_home_relative_display_path(target_path)
 
 
 def _parse_version_tuple(ver_str: Any) -> Tuple[int, ...]:
@@ -1959,9 +1965,10 @@ class ConfidentialDiagnosticsLogger:
 
     def _append_bytes_locked(self, entry_bytes: bytes) -> None:
         target = os.path.abspath(self.diagnostics_path)
+        _assert_never_enforcer_path(target)
         parent = os.path.dirname(target)
         if parent and not os.path.isdir(parent):
-            os.makedirs(parent, exist_ok=True)
+            ensure_private_dir(parent)
 
         exists = os.path.isfile(target)
         existing_size = os.path.getsize(target) if exists else 0
@@ -4253,7 +4260,7 @@ class SanitizedBugBuffer:
     def __init__(
         self,
         buffer_path: str = "",
-        forbidden_paths: Tuple[str, ...] = (),
+        forbidden_paths: Any = (),
     ) -> None:
         self.buffer_path = str(buffer_path or "").strip()
         self._forbidden_paths = forbidden_paths
@@ -4712,22 +4719,25 @@ class JournalAppContext:
         self.build_id = _BOOT_BUILD_ID
         self.log_path = log_path
         self.app_dir = os.path.abspath(app_dir or _MODULE_DIR)
-        dyn_home = os.path.expanduser("~")
-        self.enforcer_config_path = os.path.abspath(
-            config_path or os.path.join(dyn_home, "enforcer_config.json")
-        )
-        self.enforcer_token_path = os.path.abspath(
-            token_path or os.path.join(dyn_home, "schwab_token.json")
-        )
+        self._explicit_enforcer_config_path: Optional[str] = os.path.abspath(config_path) if config_path else None
+        self._explicit_enforcer_token_path: Optional[str] = os.path.abspath(token_path) if token_path else None
         self.journal_config_path = os.path.abspath(
-            journal_config_path or os.path.join(dyn_home, "pnl_journal_config.json")
+            journal_config_path or resolve_journal_config_path()
         )
         self.journal_token_path = os.path.abspath(
-            journal_token_path or os.path.join(dyn_home, "pnl_journal_schwab_token.json")
+            journal_token_path or resolve_journal_schwab_token_path()
         )
         # Keep legacy `.config_path` / `.token_path` attributes pointing to active paths
-        self.config_path = self.enforcer_config_path
-        self.token_path = self.enforcer_token_path
+        init_e_cfg, init_e_tok = self._resolve_enforcer_paths_once()
+        self.config_path = init_e_cfg
+        self.token_path = init_e_tok
+        self._adapter_enforcer_sig: Tuple[str, bool, str, bool] = (
+            init_e_cfg,
+            os.path.isfile(init_e_cfg),
+            init_e_tok,
+            os.path.isfile(init_e_tok),
+        )
+        self.migration_notices: List[str] = []
 
         self._settings_lock = threading.RLock()
         self._custom_schwab_adapter = schwab_adapter
@@ -4743,7 +4753,7 @@ class JournalAppContext:
         self.diagnostics = ConfidentialDiagnosticsLogger(diagnostics_path=diagnostics_path)
         self.bug_buffer = SanitizedBugBuffer(
             buffer_path=bug_buffer_path,
-            forbidden_paths=(self.enforcer_config_path, self.enforcer_token_path),
+            forbidden_paths=lambda: self.forbidden_enforcer_paths,
         )
         self._bug_report_post_fn = bug_report_post_fn or default_bug_report_https_post
         self._ai_cloud_post_fn = ai_cloud_post_fn or default_ai_cloud_https_post
@@ -4817,16 +4827,40 @@ class JournalAppContext:
             except Exception:
                 pass
 
+    def _resolve_enforcer_paths_once(self) -> Tuple[str, str]:
+        """Resolves active Enforcer `(config_path, token_path)` once per operation so callers
+        always see a consistent pair and seamlessly follow Enforcer's move to `~/.pnl_enforcer/`."""
+        e_cfg = self._explicit_enforcer_config_path or resolve_enforcer_config_path()
+        e_tok = self._explicit_enforcer_token_path or resolve_enforcer_schwab_token_path()
+        return (os.path.abspath(e_cfg), os.path.abspath(e_tok))
+
     @property
-    def forbidden_enforcer_paths(self) -> Tuple[str, str]:
-        return (self.enforcer_config_path, self.enforcer_token_path)
+    def enforcer_config_path(self) -> str:
+        return self._explicit_enforcer_config_path or os.path.abspath(resolve_enforcer_config_path())
+
+    @property
+    def enforcer_token_path(self) -> str:
+        return self._explicit_enforcer_token_path or os.path.abspath(resolve_enforcer_schwab_token_path())
+
+    @property
+    def forbidden_enforcer_paths(self) -> Tuple[str, ...]:
+        paths: List[str] = []
+        if self._explicit_enforcer_config_path:
+            paths.append(self._explicit_enforcer_config_path)
+        if self._explicit_enforcer_token_path:
+            paths.append(self._explicit_enforcer_token_path)
+        for p in (*list_enforcer_candidate_paths("enforcer_config.json"), *list_enforcer_candidate_paths("schwab_token.json")):
+            if p not in paths:
+                paths.append(p)
+        return tuple(paths)
 
     def get_broker_mode(self) -> Dict[str, Any]:
+        e_cfg, e_tok = self._resolve_enforcer_paths_once()
         return resolve_broker_mode(
             journal_config_path=self.journal_config_path,
             journal_token_path=self.journal_token_path,
-            enforcer_config_path=self.enforcer_config_path,
-            enforcer_token_path=self.enforcer_token_path,
+            enforcer_config_path=e_cfg,
+            enforcer_token_path=e_tok,
         )
 
     @property
@@ -4843,9 +4877,27 @@ class JournalAppContext:
                 return False
             return True
 
+    def ensure_adapters_current(self) -> None:
+        """Refreshes adapters automatically if Enforcer migrated between `~/` and `~/.pnl_enforcer/`
+        OR if `~/.pnl_enforcer/enforcer_config.json` / `schwab_token.json` was created or removed
+        while PnL Journal was already running (no-op when paths & existence are unchanged)."""
+        if self._custom_schwab_adapter is not None and self._custom_webull_adapter is not None:
+            return
+        e_cfg, e_tok = self._resolve_enforcer_paths_once()
+        cur_sig = (e_cfg, os.path.isfile(e_cfg), e_tok, os.path.isfile(e_tok))
+        if cur_sig != self._adapter_enforcer_sig:
+            self.reload_adapters()
+
     def reload_adapters(self) -> Dict[str, Any]:
         with self._settings_lock:
-            mode_info = self.get_broker_mode()
+            e_cfg, e_tok = self._resolve_enforcer_paths_once()
+            self._adapter_enforcer_sig = (e_cfg, os.path.isfile(e_cfg), e_tok, os.path.isfile(e_tok))
+            mode_info = resolve_broker_mode(
+                journal_config_path=self.journal_config_path,
+                journal_token_path=self.journal_token_path,
+                enforcer_config_path=e_cfg,
+                enforcer_token_path=e_tok,
+            )
             self.config_path = str(mode_info["active_config_path"])
             self.token_path = str(mode_info["active_token_path"])
             if self._custom_schwab_adapter is not None:
@@ -4858,7 +4910,7 @@ class JournalAppContext:
                     enforcer_running_fn=self._enforcer_running_fn,
                     owns_token=bool(mode_info["owns_schwab_token"]),
                     oauth_post_fn=self._schwab_oauth_post_fn,
-                    forbidden_write_paths=self.forbidden_enforcer_paths,
+                    forbidden_write_paths=lambda: self.forbidden_enforcer_paths,
                 )
             if self._custom_webull_adapter is not None:
                 self.webull_adapter = self._custom_webull_adapter
@@ -4868,7 +4920,7 @@ class JournalAppContext:
                     http_get_fn=self._webull_http_get_fn,
                     enforcer_running_fn=self._enforcer_running_fn,
                     standalone_mode=not bool(mode_info["use_enforcer_credentials"]),
-                    enforcer_config_path=self.enforcer_config_path,
+                    enforcer_config_path=e_cfg,
                 )
             return mode_info
 
@@ -5735,13 +5787,26 @@ class JournalAppContext:
             except Exception:
                 pass
 
-        if self.enforcer_config_path and os.path.isfile(self.enforcer_config_path):
-            try:
-                _scan_config_doc(_read_json_one_shot(self.enforcer_config_path))
-            except Exception:
-                pass
+        # Scan BOTH ~/.pnl_enforcer/ and ~/ Enforcer config/token locations (plus explicit overrides)
+        # so secrets in a non-preferred file never escape AI prompt redaction (H5).
+        enf_cfg_scan: List[str] = []
+        if self._explicit_enforcer_config_path:
+            enf_cfg_scan.append(self._explicit_enforcer_config_path)
+        else:
+            enf_cfg_scan.extend(list_enforcer_candidate_paths("enforcer_config.json"))
+        for cfg_p in enf_cfg_scan:
+            if cfg_p and os.path.isfile(cfg_p):
+                try:
+                    _scan_config_doc(_read_json_one_shot(cfg_p))
+                except Exception:
+                    pass
 
-        for tok_p in (self.journal_token_path, self.enforcer_token_path):
+        tok_scan: List[str] = [self.journal_token_path]
+        if self._explicit_enforcer_token_path:
+            tok_scan.append(self._explicit_enforcer_token_path)
+        else:
+            tok_scan.extend(list_enforcer_candidate_paths("schwab_token.json"))
+        for tok_p in tok_scan:
             if tok_p and os.path.isfile(tok_p):
                 try:
                     t_doc = _read_json_one_shot(tok_p)
@@ -5799,6 +5864,8 @@ class JournalAppContext:
             "bound_port": self.bound_port,
             "mode": mode_info["mode"],
             "enforcer_detected": mode_info["enforcer_detected"],
+            "enforcer_config_display_path": _format_display_path_privacy_safe(mode_info["enforcer_config_path"]),
+            "migration_notices": list(self.migration_notices),
             "use_enforcer_credentials": mode_info["use_enforcer_credentials"],
             "broker_sync_configured": bool(
                 mode_info["broker_sync_configured"]
@@ -6055,8 +6122,10 @@ def make_request_handler(ctx: JournalAppContext):
                 elif path == "/api/job-status":
                     self._send_json(200, {"ok": True, "job": ctx.jobs.get_state()})
                 elif path == "/api/schwab-status":
+                    ctx.ensure_adapters_current()
                     self._send_json(200, {"ok": True, "schwab": ctx.schwab_adapter.get_status()})
                 elif path == "/api/broker-status":
+                    ctx.ensure_adapters_current()
                     self._send_json(
                         200,
                         {
@@ -6544,6 +6613,7 @@ def make_request_handler(ctx: JournalAppContext):
                             {"ok": False, "error": "Schwab sync ran just a moment ago — please wait a few seconds."},
                         )
                         return
+                    ctx.ensure_adapters_current()
                     started, snap = ctx.jobs.start_job(
                         "sync_schwab",
                         lambda: ctx.schwab_adapter.sync_recent(ctx.db, lookback_days=lookback),
@@ -6566,6 +6636,7 @@ def make_request_handler(ctx: JournalAppContext):
                         msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
                         self._send_json(409, {"ok": False, "error": msg, "job": cur_job})
                         return
+                    ctx.ensure_adapters_current()
                     targets = ["SCHWAB", "WEBULL"] if broker_req == "ALL" else [broker_req]
 
                     # Pause auto-sync while a Schwab OAuth login flow is actively awaiting redirect paste
@@ -6916,7 +6987,7 @@ def make_request_handler(ctx: JournalAppContext):
                         400,
                         {
                             "ok": False,
-                            "error": "Configure a valid HTTPS 'bug_report_url' in ~/pnl_journal_config.json before enabling automatic daily sending.",
+                            "error": "Configure a valid HTTPS 'bug_report_url' in ~/.pnl_journal/pnl_journal_config.json before enabling automatic daily sending.",
                         },
                     )
                     return
@@ -6989,7 +7060,7 @@ def make_request_handler(ctx: JournalAppContext):
                             400,
                             {
                                 "ok": False,
-                                "error": "PnL Enforcer configuration (~/enforcer_config.json) was not detected on this system.",
+                                "error": "PnL Enforcer configuration (~/.pnl_enforcer/enforcer_config.json or ~/enforcer_config.json) was not detected on this system.",
                             },
                         )
                         return
@@ -7630,7 +7701,7 @@ def make_request_handler(ctx: JournalAppContext):
                     {
                         "ok": False,
                         "code": "corrupt_config",
-                        "error": f"Refusing to overwrite unreadable ~/pnl_journal_config.json ({_redact_sensitive(str(rte))}).",
+                        "error": f"Refusing to overwrite unreadable ~/.pnl_journal/pnl_journal_config.json ({_redact_sensitive(str(rte))}).",
                     },
                 )
                 return
@@ -7892,7 +7963,7 @@ def make_request_handler(ctx: JournalAppContext):
                         {
                             "ok": False,
                             "code": "corrupt_config",
-                            "error": "Could not read ~/pnl_journal_config.json cleanly — fix or restore config before listing models.",
+                            "error": "Could not read ~/.pnl_journal/pnl_journal_config.json cleanly — fix or restore config before listing models.",
                         },
                     )
                     return
@@ -8024,7 +8095,7 @@ def make_request_handler(ctx: JournalAppContext):
                         {
                             "ok": False,
                             "code": "corrupt_config",
-                            "error": "Could not read ~/pnl_journal_config.json cleanly — fix or restore config before generating.",
+                            "error": "Could not read ~/.pnl_journal/pnl_journal_config.json cleanly — fix or restore config before generating.",
                         },
                     )
                     return
@@ -10382,17 +10453,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button class="clear-btn" id="closeSettingsTopBtn" type="button" title="Close Settings">&times;</button>
     </div>
     <p style="color:var(--text-muted);font-size:12.5px;margin:0 0 12px;">
-      PnL Journal runs 100% locally off Thinkorswim &amp; Webull CSV exports with zero API setup. Pick a local CSV folder below, or optionally connect Schwab / Webull API sync (stored locally in <code>~/pnl_journal_config.json</code>).
+      PnL Journal runs 100% locally off Thinkorswim &amp; Webull CSV exports with zero API setup. Pick a local CSV folder below, or optionally connect Schwab / Webull API sync (stored locally in <code>~/.pnl_journal/pnl_journal_config.json</code>).
     </p>
 
-    <!-- Conditional Enforcer Read-Only Link Card (rendered ONLY when ~/enforcer_config.json is auto-detected) -->
+    <!-- Conditional Enforcer Read-Only Link Card (rendered ONLY when PnL Enforcer config is auto-detected) -->
     <div class="enforcer-link-card" id="enforcerLinkCard" style="display:none;">
       <label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer;">
         <input type="checkbox" id="useEnforcerCredsChk" style="margin-top:3px;cursor:pointer;">
         <div>
           <div style="font-weight:700;color:var(--accent-sky);font-size:13px;">Use PnL Enforcer Credentials (Read-Only)</div>
           <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
-            Auto-detected local <code>~/enforcer_config.json</code>. Reuses its Schwab &amp; Webull session strictly read-only with zero writes or token rotations.
+            Auto-detected local <code id="enforcerConfigPathCode">~/.pnl_enforcer/enforcer_config.json</code>. Reuses its Schwab &amp; Webull session strictly read-only with zero writes or token rotations.
           </div>
         </div>
       </label>
@@ -10413,7 +10484,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div id="scEnforcerLinkedNote" style="display:none;font-size:12px;color:var(--text-muted);background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 12px;margin-bottom:12px;">
-        Currently linked read-only to PnL Enforcer. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure a standalone Schwab Developer App in <code>~/pnl_journal_schwab_token.json</code>.
+        Currently linked read-only to PnL Enforcer. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure a standalone Schwab Developer App in <code>~/.pnl_journal/pnl_journal_schwab_token.json</code>.
       </div>
 
       <div id="scStandaloneFormWrap">
@@ -10467,7 +10538,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div id="wbEnforcerLinkedNote" style="display:none;font-size:12px;color:var(--text-muted);background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 12px;margin-bottom:12px;">
-        Currently linked read-only to PnL Enforcer. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure standalone Webull OpenAPI keys in <code>~/pnl_journal_config.json</code>.
+        Currently linked read-only to PnL Enforcer. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure standalone Webull OpenAPI keys in <code>~/.pnl_journal/pnl_journal_config.json</code>.
       </div>
 
       <div id="wbStandaloneFormWrap">
@@ -10500,6 +10571,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- SETTINGS PANE 3: GENERAL, LOCAL CSV FOLDER, OPT-IN UPDATES, SAFE DIAGNOSTICS & SUPPORT -->
     <div class="settings-pane active" id="spaneGeneral" data-spane="general">
       <div id="genRollbackNoticeBox" style="display:none;font-size:12px;color:var(--amber-fg);background:var(--amber-bg);border:1px solid rgba(251,191,36,0.38);border-radius:8px;padding:9px 11px;margin-bottom:10px;"></div>
+      <div id="genMigrationNoticeBox" style="display:none;font-size:12px;color:var(--amber-fg);background:var(--amber-bg);border:1px solid rgba(251,191,36,0.38);border-radius:8px;padding:9px 11px;margin-bottom:10px;"></div>
 
       <!-- Primary Local CSV Folder & Importer Card (Zero API Keys Required) -->
       <div style="background:rgba(56,189,248,0.06);border:1px solid rgba(125,211,252,0.32);border-radius:8px;padding:11px 14px;margin-bottom:10px;">
@@ -10545,7 +10617,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="settings-kv-row">
           <span class="ctrl-label">Active SQLite Database</span>
-          <span class="num" id="genDbPathText" style="color:var(--text-primary);">~/pnl_journal.db</span>
+          <span class="num" id="genDbPathText" style="color:var(--text-primary);">~/.pnl_journal/pnl_journal.db</span>
         </div>
         <div class="settings-kv-row">
           <span class="ctrl-label">Stored Records</span>
@@ -10579,7 +10651,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div>
             <div style="font-size:12.5px;font-weight:600;color:var(--text-primary);">Safe / Sanitized Bug Reporting</div>
             <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
-              Detailed logs stay strictly local (<code>~/pnl_journal_diagnostics.jsonl</code>). Outbound reports contain allowlisted error codes only &mdash; never trades, tickers, P&amp;L, notes, or raw logs.
+              Detailed logs stay strictly local (<code>~/.pnl_journal/pnl_journal_diagnostics.jsonl</code>). Outbound reports contain allowlisted error codes only &mdash; never trades, tickers, P&amp;L, notes, or raw logs.
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
@@ -10779,7 +10851,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
 
           <div id="aiCloudPrivacyNote" style="font-size:11px;color:var(--text-muted);line-height:1.45;">
-            Direct HTTPS to the official allowlisted host only (zero redirects, zero custom cloud URLs, zero automatic retries). Models are fetched only when you click <strong>Fetch Available Models</strong>. Your key is saved in plain text inside <code>~/pnl_journal_config.json</code> in your OS user profile and is never returned in API responses or logs.
+            Direct HTTPS to the official allowlisted host only (zero redirects, zero custom cloud URLs, zero automatic retries). Models are fetched only when you click <strong>Fetch Available Models</strong>. Your key is saved in plain text inside <code>~/.pnl_journal/pnl_journal_config.json</code> in your OS user profile and is never returned in API responses or logs.
           </div>
           <div id="aiGeminiFreeTierNote" style="display:none;font-size:11px;color:var(--amber-fg);background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.28);border-radius:6px;padding:6px 8px;margin-top:7px;line-height:1.42;">
             <strong>Gemini Free Tier Privacy Note:</strong> Under Google&#39;s unpaid Gemini API Free Tier, prompts may be used to improve Google products and reviewed by humans. Use a Paid Tier key, turn on Dollar Masking above, or use Local Ollama/LM Studio if privacy is critical.
@@ -10853,7 +10925,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button class="clear-btn" id="closeBugModalTopBtn" type="button" title="Close">&times;</button>
     </div>
     <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;line-height:1.5;">
-      Contains allowlisted error type codes and module line numbers only &mdash; <strong>zero</strong> tickers, P&amp;L, notes, account IDs, or confidential <code>~/pnl_journal_diagnostics.jsonl</code> logs.
+      Contains allowlisted error type codes and module line numbers only &mdash; <strong>zero</strong> tickers, P&amp;L, notes, account IDs, or confidential <code>~/.pnl_journal/pnl_journal_diagnostics.jsonl</code> logs.
     </p>
 
     <div id="bugNoteWrap" style="margin-bottom:8px;">
@@ -14216,9 +14288,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const enfCard = document.getElementById("enforcerLinkCard");
     const enfChk = document.getElementById("useEnforcerCredsChk");
+    const enfPathCode = document.getElementById("enforcerConfigPathCode");
     const isLinked = Boolean(snap.enforcer_detected && snap.use_enforcer_credentials);
     if (enfCard) enfCard.style.display = snap.enforcer_detected ? "block" : "none";
     if (enfChk) enfChk.checked = isLinked;
+    if (enfPathCode && snap.enforcer_config_display_path) {
+      enfPathCode.textContent = snap.enforcer_config_display_path;
+    }
 
     // Schwab Pane
     const sc = snap.schwab || {};
@@ -14319,7 +14395,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       else modeEl.textContent = "CSV-Only Mode";
     }
     const dbPathEl = document.getElementById("genDbPathText");
-    if (dbPathEl) dbPathEl.textContent = dbMeta.display_path || "~/pnl_journal.db";
+    if (dbPathEl) dbPathEl.textContent = dbMeta.display_path || "~/.pnl_journal/pnl_journal.db";
     const dbCntEl = document.getElementById("genDbCountsText");
     if (dbCntEl) {
       dbCntEl.textContent = fmtInt(dbMeta.executions_count || 0) + " executions · " + fmtInt(dbMeta.closed_trades_count || 0) + " closed trades";
@@ -14341,6 +14417,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       } else {
         rbBox.style.display = "none";
         rbBox.textContent = "";
+      }
+    }
+    const migBox = document.getElementById("genMigrationNoticeBox");
+    if (migBox) {
+      const mNotices = Array.isArray(snap.migration_notices) ? snap.migration_notices.filter(Boolean) : [];
+      if (mNotices.length) {
+        migBox.style.display = "block";
+        migBox.textContent = mNotices.join(" ");
+      } else {
+        migBox.style.display = "none";
+        migBox.textContent = "";
       }
     }
 
@@ -17778,6 +17865,7 @@ def _resolve_startup_port_and_handoff(
     default_db_path: Optional[str] = None,
     shutdown_wait_sec: float = 4.0,
     build_id: Optional[str] = None,
+    legacy_db_ids: Iterable[str] = (),
 ) -> Dict[str, Any]:
     """Resolves canonical port `8765` single-instance behavior BEFORE opening `JournalDB`:
     - Reuses an existing server when `db_id` matches and either `running_version > app_version`
@@ -17803,6 +17891,10 @@ def _resolve_startup_port_and_handoff(
     abs_default_db = os.path.normcase(os.path.abspath(eff_default_db))
     is_default_db = abs_target_db == abs_default_db
     target_db_id = _compute_db_id(db_path or eff_default_db)
+    accepted_db_ids = {target_db_id}
+    for l_id in (legacy_db_ids or ()):
+        if l_id:
+            accepted_db_ids.add(str(l_id))
     target_ver = _semver_sort_key(app_version)
     target_build_id = _BOOT_BUILD_ID if build_id is None else str(build_id or "").strip()
     candidate_ports = [
@@ -17822,11 +17914,32 @@ def _resolve_startup_port_and_handoff(
             # Brief retry in case a sibling worker just bound the socket and is finishing DB init before listen()
             time.sleep(0.18)
             ping = _probe_journal_ping(p, timeout=0.8)
+            # High #1: If a sibling worker is actively running legacy migration under `.migrate.lock`,
+            # wait for the lock to clear and re-probe port `p` before hopping to `p + 1`!
+            if ping is None and is_default_db and is_migration_lock_held():
+                mig_wait_deadline = time.monotonic() + 45.0
+                while ping is None and time.monotonic() < mig_wait_deadline:
+                    if _can_exclusively_bind_loopback(p):
+                        break
+                    ping = _probe_journal_ping(p, timeout=0.6)
+                    if ping is not None:
+                        break
+                    if not is_migration_lock_held():
+                        # Brief post-lock grace so sibling enters serve_forever()
+                        for _ in range(12):
+                            if _can_exclusively_bind_loopback(p):
+                                break
+                            ping = _probe_journal_ping(p, timeout=0.5)
+                            if ping is not None:
+                                break
+                            time.sleep(0.15)
+                        break
+                    time.sleep(0.15)
         if ping is None:
             continue
         p_db_id = ping.get("db_id")
         p_ver = _semver_sort_key(ping.get("version"))
-        is_matching_db = (p_db_id == target_db_id) or (p_db_id is None and is_default_db)
+        is_matching_db = (p_db_id in accepted_db_ids) or (p_db_id is None and is_default_db)
         if is_matching_db and ping.get("closing"):
             if _wait_for_port_release(p, shutdown_wait_sec):
                 continue
@@ -17837,7 +17950,7 @@ def _resolve_startup_port_and_handoff(
                     f"and did not release the port within {shutdown_wait_sec:.1f}s."
                 ),
             }
-        if p_db_id == target_db_id:
+        if p_db_id in accepted_db_ids:
             if p_ver > target_ver:
                 return {
                     "action": "reuse",
@@ -17850,7 +17963,7 @@ def _resolve_startup_port_and_handoff(
                     ),
                 }
             if p_ver == target_ver:
-                if target_build_id and ping.get("build_id") != target_build_id:
+                if (p_db_id != target_db_id) or (target_build_id and ping.get("build_id") != target_build_id):
                     same_db_stale.append(ping)
                 else:
                     return {"action": "reuse", "port": p, "version": ping["version"]}
@@ -17924,10 +18037,14 @@ def _resolve_startup_port_and_handoff(
                     f"smart reload skipped; opening active dashboard."
                 ),
             }
-        if re_ping.get("db_id") != target_db_id:
+        if re_ping.get("db_id") not in accepted_db_ids:
             continue
         re_ver = _semver_sort_key(re_ping.get("version"))
-        if re_ver > target_ver or (re_ver == target_ver and re_ping.get("build_id") == target_build_id):
+        if re_ver > target_ver or (
+            re_ver == target_ver
+            and re_ping.get("db_id") == target_db_id
+            and re_ping.get("build_id") == target_build_id
+        ):
             return {"action": "reuse", "port": sp, "version": re_ping["version"]}
 
         tok = _fetch_local_csrf_token(sp)
@@ -18041,6 +18158,7 @@ def _stop_running_journal_instances(
     max_port_tries: int = 11,
     default_db_path: Optional[str] = None,
     shutdown_wait_sec: float = 4.0,
+    legacy_db_ids: Iterable[str] = (),
 ) -> Dict[str, Any]:
     """Gracefully stops any running PnL Journal server matching `db_path` over loopback."""
     if preferred_port <= 0 or preferred_port > 65535:
@@ -18056,6 +18174,10 @@ def _stop_running_journal_instances(
     abs_default_db = os.path.normcase(os.path.abspath(eff_default_db))
     is_default_db = abs_target_db == abs_default_db
     target_db_id = _compute_db_id(db_path or eff_default_db)
+    accepted_db_ids = {target_db_id}
+    for l_id in (legacy_db_ids or ()):
+        if l_id:
+            accepted_db_ids.add(str(l_id))
     candidate_ports = [
         p for p in range(preferred_port, preferred_port + max(1, max_port_tries)) if 1 <= p <= 65535
     ]
@@ -18073,7 +18195,7 @@ def _stop_running_journal_instances(
         if ping is None:
             continue
         p_db_id = ping.get("db_id")
-        if p_db_id == target_db_id or (p_db_id is None and is_default_db):
+        if p_db_id in accepted_db_ids or (p_db_id is None and is_default_db):
             matches.append(ping)
         else:
             other_db_ports.append(int(p))
@@ -18167,13 +18289,20 @@ def _wait_for_matching_journal_ping(
     port: int,
     expected_db_id: str,
     min_version: str = APP_VERSION,
-    timeout_sec: float = 8.0,
+    timeout_sec: float = 10.0,
     proc: Optional[Any] = None,
+    *,
+    lock_home_dir: Optional[str] = None,
+    max_migration_timeout_sec: float = 45.0,
 ) -> Tuple[bool, Optional[int]]:
-    """Polls `GET /api/ping` until the background worker (or a double-click race winner) answers."""
+    """Polls `GET /api/ping` until the background worker (or a double-click race winner) answers.
+    Dynamically extends the deadline while `~/.pnl_journal/.migrate.lock` is actively held and
+    the worker is alive (capped strictly below the 60s `.update_state.json` stale rollback ceiling)."""
     min_ver_t = _semver_sort_key(min_version)
-    deadline = time.monotonic() + max(0.2, timeout_sec)
-    while time.monotonic() < deadline:
+    start_m = time.monotonic()
+    deadline = start_m + max(0.2, timeout_sec)
+    hard_cap = start_m + max(timeout_sec, min(55.0, float(max_migration_timeout_sec)))
+    while True:
         ping = _probe_journal_ping(port, timeout=0.45)
         if (
             ping is not None
@@ -18195,6 +18324,19 @@ def _wait_for_matching_journal_ping(
                 ):
                     return True, 0
                 return False, int(rc)
+        now_m = time.monotonic()
+        # High #2: Proactively extend deadline by +5.0s while `.migrate.lock` is held so the worker
+        # always gets a full post-lock window to enter `serve_forever()` and answer `/api/ping`.
+        if (
+            lock_home_dir is not None
+            and (proc is None or proc.poll() is None)
+            and now_m >= (deadline - 2.0)
+            and now_m < hard_cap
+            and is_migration_lock_held(lock_home_dir)
+        ):
+            deadline = min(hard_cap, now_m + 5.0)
+        if now_m >= deadline:
+            break
         time.sleep(0.06)
     return False, (proc.poll() if proc is not None else None)
 
@@ -18214,6 +18356,9 @@ def _spawn_detached_background_worker(
     db_path: str,
     log_path: str,
     popen_fn: Callable[..., Any] = subprocess.Popen,
+    *,
+    migrate_legacy_db: bool = False,
+    migrate_legacy_aux: bool = False,
 ) -> Any:
     worker_exe = _resolve_windowless_python_executable(sys.executable)
     cmd = [
@@ -18228,6 +18373,10 @@ def _spawn_detached_background_worker(
         "--log-file",
         os.path.abspath(log_path) if log_path else "",
     ]
+    if migrate_legacy_db:
+        cmd.append("--migrate-legacy-db")
+    if migrate_legacy_aux:
+        cmd.append("--migrate-legacy-aux")
     popen_kwargs: Dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -18318,11 +18467,20 @@ def create_journal_server(
     ai_local_request_fn: Optional[
         Callable[[str, int, str, str, Optional[bytes], float, int, int], Tuple[int, bytes]]
     ] = None,
+    migrate_legacy_db: bool = False,
+    migrate_legacy_aux: bool = False,
 ) -> Tuple[ExclusiveThreadingHTTPServer, JournalAppContext]:
-    """Binds `127.0.0.1` under `SO_EXCLUSIVEADDRUSE` FIRST (acting as an atomic OS mutex
-    before `JournalDB` opens or migrates), then initializes `JournalDB` and activates `listen()`.
-    Note: `diagnostics_path` and `bug_buffer_path` default to `""` (disabled) so programmatic/test
-    servers never write to `~/` unless explicitly supplied (such as by `main()`)."""
+    """Binds `127.0.0.1` under `SO_EXCLUSIVEADDRUSE` FIRST, runs optional Phase-1 copy-first
+    legacy migration under `.migrate.lock`, initializes `JournalDB`, activates `listen()`,
+    confirms pending update boot, verifies the build gate, and runs Phase-2 retirement/commit.
+    Note: `diagnostics_path`, `bug_buffer_path`, and `migrate_legacy_*` default to disabled
+    so programmatic/test servers never touch `~/` unless explicitly supplied (such as by `main()`)."""
+    eff_db_path = db_path if db_path == ":memory:" else os.path.abspath(db_path or resolve_default_db_path())
+    if eff_db_path != ":memory:":
+        _assert_never_enforcer_path(eff_db_path)
+    if log_path:
+        _assert_never_enforcer_path(log_path)
+
     last_err: Optional[Exception] = None
     bound_srv: Optional[ExclusiveThreadingHTTPServer] = None
     if port < 0 or port > 65535:
@@ -18358,36 +18516,111 @@ def create_journal_server(
 
     try:
         actual_port = int(bound_srv.server_address[1])
-        db = JournalDB(db_path=db_path or resolve_default_db_path())
-        ctx = JournalAppContext(
-            db=db,
-            schwab_adapter=schwab_adapter,
-            webull_adapter=webull_adapter,
-            config_path=config_path,
-            token_path=token_path,
-            sync_cooldown_sec=sync_cooldown_sec,
-            log_path=log_path,
-            journal_config_path=journal_config_path,
-            journal_token_path=journal_token_path,
-            schwab_http_get_fn=schwab_http_get_fn,
-            schwab_oauth_post_fn=schwab_oauth_post_fn,
-            webull_http_get_fn=webull_http_get_fn,
-            enforcer_running_fn=enforcer_running_fn,
-            browser_open_fn=browser_open_fn,
-            app_dir=app_dir,
-            diagnostics_path=diagnostics_path,
-            bug_buffer_path=bug_buffer_path,
-            update_fetch_fn=update_fetch_fn,
-            update_spawn_fn=update_spawn_fn,
-            bug_report_post_fn=bug_report_post_fn,
-            ai_cloud_post_fn=ai_cloud_post_fn,
-            ai_cloud_get_fn=ai_cloud_get_fn,
-            ai_local_request_fn=ai_local_request_fn,
+        eff_app_dir = os.path.abspath(app_dir or _MODULE_DIR)
+        expected_build_id = (
+            _BOOT_BUILD_ID
+            if _paths_point_to_same_target_hardened(eff_app_dir, _MODULE_DIR)
+            else _compute_build_id(eff_app_dir)
         )
-        ctx.bound_port = actual_port
-        bound_srv.RequestHandlerClass = make_request_handler(ctx)
-        bound_srv.server_activate()
-        _confirm_pending_update_boot(ctx.app_dir, APP_VERSION)
+        eff_mig_aux = bool(migrate_legacy_aux and journal_config_path is None and journal_token_path is None)
+        eff_mig_db = bool(migrate_legacy_db)
+
+        # High #1: Hold `.migrate.lock` CONTINUOUSLY across Phase 1 -> JournalDB -> AppContext ->
+        # server_activate() -> _confirm_pending_update_boot() -> Phase 2 commit whenever legacy files
+        # or a migration marker exist so no sibling worker can quarantine our live open DB mid-boot!
+        hold_mig_lock = bool(
+            (eff_mig_db or eff_mig_aux)
+            and has_pending_legacy_migration(migrate_db=eff_mig_db, migrate_aux=eff_mig_aux)
+        )
+        lock_cm = migration_lock_scope() if hold_mig_lock else contextlib.nullcontext()
+
+        with lock_cm:
+            mig_plan: Optional[Dict[str, Any]] = None
+            if eff_mig_db or eff_mig_aux:
+                mig_plan = prepare_legacy_migration(
+                    migrate_db=eff_mig_db,
+                    migrate_aux=eff_mig_aux,
+                )
+
+            db = JournalDB(db_path=eff_db_path)
+            ctx = JournalAppContext(
+                db=db,
+                schwab_adapter=schwab_adapter,
+                webull_adapter=webull_adapter,
+                config_path=config_path,
+                token_path=token_path,
+                sync_cooldown_sec=sync_cooldown_sec,
+                log_path=log_path,
+                journal_config_path=journal_config_path,
+                journal_token_path=journal_token_path,
+                schwab_http_get_fn=schwab_http_get_fn,
+                schwab_oauth_post_fn=schwab_oauth_post_fn,
+                webull_http_get_fn=webull_http_get_fn,
+                enforcer_running_fn=enforcer_running_fn,
+                browser_open_fn=browser_open_fn,
+                app_dir=eff_app_dir,
+                diagnostics_path=diagnostics_path,
+                bug_buffer_path=bug_buffer_path,
+                update_fetch_fn=update_fetch_fn,
+                update_spawn_fn=update_spawn_fn,
+                bug_report_post_fn=bug_report_post_fn,
+                ai_cloud_post_fn=ai_cloud_post_fn,
+                ai_cloud_get_fn=ai_cloud_get_fn,
+                ai_local_request_fn=ai_local_request_fn,
+            )
+            ctx.bound_port = actual_port
+            bound_srv.RequestHandlerClass = make_request_handler(ctx)
+            bound_srv.server_activate()
+            _confirm_pending_update_boot(ctx.app_dir, APP_VERSION)
+
+            # Phase 2 Commit & Legacy Retirement Gate (B1):
+            # Proceed ONLY if `.update_state.json` is gone and on-disk build still matches boot build.
+            if mig_plan is not None:
+                notices: List[str] = list(mig_plan.get("notices") or [])
+                warnings_log: List[str] = list(mig_plan.get("warnings") or [])
+                if mig_plan.get("needs_commit"):
+                    pending_state_p = os.path.join(ctx.app_dir, _UPDATE_STATE_FILENAME)
+                    if os.path.exists(pending_state_p):
+                        raise RuntimeError(
+                            "Update state file still present after boot confirmation; aborting legacy retirement."
+                        )
+                    if _compute_build_id(ctx.app_dir) != expected_build_id:
+                        raise RuntimeError(
+                            "Application files changed on disk during boot (rollback detected); aborting legacy retirement."
+                        )
+                    commit_res = commit_legacy_migration(
+                        plan=mig_plan,
+                        migrate_db=eff_mig_db,
+                        migrate_aux=eff_mig_aux,
+                    )
+                    ctx.reload_adapters()
+                    notices.extend(commit_res.get("notices") or [])
+                    warnings_log.extend(commit_res.get("warnings") or [])
+                    if log_path:
+                        moved_bits = []
+                        if commit_res.get("retired_db"):
+                            moved_bits.append(f"db_retired={commit_res['retired_db']}")
+                        if commit_res.get("retired_aux"):
+                            moved_bits.append(f"aux={','.join(commit_res['retired_aux'])}")
+                        if commit_res.get("moved_logs"):
+                            moved_bits.append(f"logs={','.join(commit_res['moved_logs'])}")
+                        if commit_res.get("swept_backups"):
+                            moved_bits.append(f"backups={len(commit_res['swept_backups'])}")
+                        if moved_bits:
+                            _append_journal_log(
+                                "Completed ~/.pnl_journal/ migration (" + "; ".join(moved_bits) + ").",
+                                log_path=log_path,
+                            )
+                dedup_notices: List[str] = []
+                for n in notices:
+                    ns = str(n or "").strip()
+                    if ns and ns not in dedup_notices:
+                        dedup_notices.append(ns)
+                ctx.migration_notices = dedup_notices
+                if log_path:
+                    for w in warnings_log:
+                        _append_journal_log(f"Migration notice: {w}", log_path=log_path)
+
         return bound_srv, ctx
     except Exception:
         try:
@@ -18439,15 +18672,16 @@ def main(
     _ensure_safe_stdio()
 
     dyn_home = os.path.expanduser("~")
-    dyn_default_db = resolve_default_db_path()
-    dyn_default_log = os.path.join(dyn_home, "pnl_journal.log")
+    dyn_data_dir = resolve_journal_data_dir(dyn_home)
+    dyn_default_db = resolve_default_db_path(dyn_home)
+    dyn_default_log = os.path.join(dyn_data_dir, "pnl_journal.log")
 
     parser = argparse.ArgumentParser(description="PnL Journal local 127.0.0.1 web server")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Localhost port (default: 8765)")
     parser.add_argument(
         "--db",
-        default=dyn_default_db,
-        help="SQLite database path (default: ~/pnl_journal.db, with ~/enforcer_journal.db fallback)",
+        default=None,
+        help="SQLite database path (default: ~/.pnl_journal/pnl_journal.db)",
     )
     parser.add_argument("--no-browser", action="store_true", help="Do not open browser automatically on launch")
     parser.add_argument(
@@ -18466,6 +18700,8 @@ def main(
         help="Gracefully stop a running PnL Journal server for --db and exit",
     )
     parser.add_argument("--background-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--migrate-legacy-db", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--migrate-legacy-aux", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--self-check", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--complete-update-takeover", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
@@ -18481,8 +18717,8 @@ def main(
     )
     parser.add_argument(
         "--log-file",
-        default=dyn_default_log,
-        help="Redacted size-capped background log path (default: ~/pnl_journal.log)",
+        default=None,
+        help="Redacted size-capped background log path (default: ~/.pnl_journal/pnl_journal.log)",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -18504,25 +18740,79 @@ def main(
         print(f"[ERROR] Invalid --port {args.port} (expected 1..65535, or 0 for ephemeral).", file=sys.stderr)
         return 1
 
-    target_db_id = _compute_db_id(args.db)
-    log_path = str(args.log_file or "")
-    # Enable Tier-1 confidential JSONL & Tier-2 bug buffer in `~/` ONLY when disk logging is enabled
-    diag_path = os.path.join(dyn_home, DEFAULT_DIAGNOSTICS_FILENAME) if log_path else ""
-    bug_buf_path = os.path.join(dyn_home, DEFAULT_BUG_BUFFER_FILENAME) if log_path else ""
+    # Preserve verbatim CLI args for .prev rollback respawn (B3)
+    orig_db_arg = args.db
+    orig_log_arg = args.log_file
+
+    v22_leg_db = resolve_v22_legacy_db_path(dyn_home)
+    if args.db is None:
+        is_default_db_mode = True
+    elif (
+        args.complete_update_takeover
+        and v22_leg_db is not None
+        and _paths_point_to_same_target_hardened(args.db, v22_leg_db)
+    ):
+        # Takeover from v2.2.0 default DB -> seamlessly remap into ~/.pnl_journal/ (B3)
+        is_default_db_mode = True
+    else:
+        is_default_db_mode = False
+
+    eff_db_path = dyn_default_db if is_default_db_mode else (
+        ":memory:" if args.db == ":memory:" else os.path.abspath(str(args.db))
+    )
+
+    legacy_log_path = os.path.join(dyn_home, "pnl_journal.log")
+    if args.log_file is None:
+        log_path = dyn_default_log
+    elif str(args.log_file) == "":
+        log_path = ""
+    elif args.complete_update_takeover and _paths_point_to_same_target_hardened(args.log_file, legacy_log_path):
+        log_path = dyn_default_log
+    else:
+        log_path = os.path.abspath(str(args.log_file))
+
+    # Guard --db and --log-file against protected Enforcer paths (H4)
+    try:
+        if eff_db_path != ":memory:":
+            _assert_never_enforcer_path(eff_db_path)
+        if log_path:
+            _assert_never_enforcer_path(log_path)
+    except PermissionError as perm_exc:
+        print(f"[ERROR] {perm_exc}", file=sys.stderr)
+        return 1
+
+    # Compute effective target_db_id and single scoped legacy alias (B3)
+    target_db_id = _compute_db_id(eff_db_path)
+    legacy_db_ids: Tuple[str, ...] = (
+        (_compute_db_id(v22_leg_db),) if (is_default_db_mode and v22_leg_db is not None) else ()
+    )
+    rollback_db_path = os.path.abspath(str(orig_db_arg)) if orig_db_arg else eff_db_path
+    rollback_log_path = (
+        (os.path.abspath(str(orig_log_arg)) if str(orig_log_arg) else "")
+        if orig_log_arg is not None
+        else log_path
+    )
+
+    # Enable Tier-1 confidential JSONL & Tier-2 bug buffer in `~/.pnl_journal/` ONLY when disk logging is enabled
+    diag_path = os.path.join(dyn_data_dir, DEFAULT_DIAGNOSTICS_FILENAME) if log_path else ""
+    bug_buf_path = os.path.join(dyn_data_dir, DEFAULT_BUG_BUFFER_FILENAME) if log_path else ""
 
     # ------------------------------------------------------------------
     # CLI Stop Mode (`python journal_server.py --stop` or `Launch_Journal.bat --stop`)
     # Must execute FIRST before `--background-worker` or `--detach` startup!
+    # NEVER creates `~/.pnl_journal/` or writes logs when `~/.pnl_journal/` does not yet exist (H6).
     # ------------------------------------------------------------------
     if args.stop:
         stop_res = _stop_running_journal_instances(
-            db_path=args.db,
+            db_path=eff_db_path,
             preferred_port=args.port,
             max_port_tries=11,
+            default_db_path=dyn_default_db,
+            legacy_db_ids=legacy_db_ids,
         )
         out_stream = sys.stdout if stop_res["ok"] else sys.stderr
         print(f"[PnL Journal] {stop_res['message']}", file=out_stream)
-        if not stop_res["ok"] and log_path:
+        if not stop_res["ok"] and log_path and os.path.isdir(os.path.dirname(os.path.abspath(log_path))):
             _append_journal_log(f"CLI --stop error: {stop_res['message']}", log_path=log_path)
         return int(stop_res["exit_code"])
 
@@ -18534,12 +18824,14 @@ def main(
         sys.stderr = _NullTextIO()  # type: ignore[assignment]
         try:
             server, ctx = create_journal_server(
-                db_path=args.db,
+                db_path=eff_db_path,
                 port=args.port,
                 max_port_tries=1,
                 log_path=log_path,
                 diagnostics_path=diag_path,
                 bug_buffer_path=bug_buf_path,
+                migrate_legacy_db=bool(args.migrate_legacy_db),
+                migrate_legacy_aux=bool(args.migrate_legacy_aux),
             )
         except RuntimeError as bind_exc:
             if isinstance(bind_exc.__cause__, OSError) and args.port > 0:
@@ -18587,10 +18879,12 @@ def main(
     chosen_port = args.port
     if args.port > 0:
         plan = _resolve_startup_port_and_handoff(
-            db_path=args.db,
+            db_path=eff_db_path,
             preferred_port=args.port,
             max_port_tries=1 if args.complete_update_takeover else 11,
             app_version=APP_VERSION,
+            default_db_path=dyn_default_db,
+            legacy_db_ids=legacy_db_ids,
         )
         action = plan["action"]
         if action in ("reuse", "reuse_busy"):
@@ -18608,7 +18902,8 @@ def main(
         if action == "error":
             if args.complete_update_takeover:
                 _rollback_pending_update_state(_MODULE_DIR, f"Port takeover handoff failed: {plan['message']}")
-            _append_journal_log(f"Startup port resolution error: {plan['message']}", log_path=log_path)
+            if log_path and os.path.isdir(os.path.dirname(os.path.abspath(log_path))):
+                _append_journal_log(f"Startup port resolution error: {plan['message']}", log_path=log_path)
             print(f"[ERROR] {plan['message']}", file=sys.stderr)
             return 1
         chosen_port = int(plan["port"])
@@ -18622,20 +18917,26 @@ def main(
         try:
             proc = _spawn_detached_background_worker(
                 port=chosen_port,
-                db_path=args.db,
+                db_path=eff_db_path,
                 log_path=log_path,
                 popen_fn=popen_fn,
+                migrate_legacy_db=is_default_db_mode,
+                migrate_legacy_aux=True,
             )
         except Exception as exc:
             if args.complete_update_takeover:
                 if _rollback_pending_update_state(_MODULE_DIR, f"Failed spawning updated worker: {type(exc).__name__}"):
                     try:
                         _spawn_detached_background_worker(
-                            port=chosen_port, db_path=args.db, log_path=log_path, popen_fn=popen_fn
+                            port=chosen_port,
+                            db_path=rollback_db_path,
+                            log_path=rollback_log_path,
+                            popen_fn=popen_fn,
                         )
                     except Exception:
                         pass
-            _append_journal_log(f"Failed to spawn detached background worker: {exc}", log_path=log_path)
+            if log_path and os.path.isdir(os.path.dirname(os.path.abspath(log_path))):
+                _append_journal_log(f"Failed to spawn detached background worker: {exc}", log_path=log_path)
             print(f"[ERROR] Failed to launch background worker: {exc}", file=sys.stderr)
             return 1
 
@@ -18643,8 +18944,10 @@ def main(
             port=chosen_port,
             expected_db_id=target_db_id,
             min_version=APP_VERSION,
-            timeout_sec=8.0,
+            timeout_sec=10.0,
             proc=proc,
+            lock_home_dir=dyn_home if is_default_db_mode else None,
+            max_migration_timeout_sec=45.0,
         )
         if not healthy:
             if proc.poll() is None:
@@ -18657,13 +18960,17 @@ def main(
                     _MODULE_DIR,
                     f"Updated background worker v{APP_VERSION} failed health ping (exit_code={exit_rc})",
                 ):
-                    _append_journal_log(
-                        f"Rolled back failed v{APP_VERSION} update to .prev backups and respawning previous server.",
-                        log_path=log_path,
-                    )
+                    if rollback_log_path and os.path.isdir(os.path.dirname(os.path.abspath(rollback_log_path))):
+                        _append_journal_log(
+                            f"Rolled back failed v{APP_VERSION} update to .prev backups and respawning previous server.",
+                            log_path=rollback_log_path,
+                        )
                     try:
                         _spawn_detached_background_worker(
-                            port=chosen_port, db_path=args.db, log_path=log_path, popen_fn=popen_fn
+                            port=chosen_port,
+                            db_path=rollback_db_path,
+                            log_path=rollback_log_path,
+                            popen_fn=popen_fn,
                         )
                     except Exception:
                         pass
@@ -18671,7 +18978,8 @@ def main(
                 f"Background server failed to start on http://127.0.0.1:{chosen_port}/ "
                 f"(exit_code={exit_rc}). Check {log_path} for details."
             )
-            _append_journal_log(err_msg, log_path=log_path)
+            if log_path and os.path.isdir(os.path.dirname(os.path.abspath(log_path))):
+                _append_journal_log(err_msg, log_path=log_path)
             print(f"[ERROR] {err_msg}", file=sys.stderr)
             return int(exit_rc) if exit_rc else 1
 
@@ -18685,12 +18993,14 @@ def main(
     # ------------------------------------------------------------------
     try:
         server, ctx = create_journal_server(
-            db_path=args.db,
+            db_path=eff_db_path,
             port=chosen_port,
             max_port_tries=1 if chosen_port > 0 else 11,
             log_path=log_path,
             diagnostics_path=diag_path,
             bug_buffer_path=bug_buf_path,
+            migrate_legacy_db=is_default_db_mode,
+            migrate_legacy_aux=True,
         )
     except RuntimeError as bind_exc:
         if isinstance(bind_exc.__cause__, OSError) and chosen_port > 0:
