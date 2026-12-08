@@ -75,6 +75,8 @@ from journal_db import (
     DEFAULT_DB_PATH,
     Decimal,
     JournalDB,
+    JournalDBBusyError,
+    SCHEMA_VERSION,
     _prices_match_ulp,
     allocate_pro_rata,
     canonicalize_account,
@@ -111,6 +113,7 @@ from journal_server import (
     _format_display_path_privacy_safe,
     _is_public_global_ip,
     _normalize_local_folder_input,
+    _parse_any_semver_tag,
     _parse_strict_semver,
     _parse_version_tuple,
     _pick_folder_via_subprocess,
@@ -119,9 +122,12 @@ from journal_server import (
     _resolve_console_python_executable,
     _resolve_startup_port_and_handoff,
     _resolve_windowless_python_executable,
+    _sanitize_ai_free_text,
     _sanitize_user_bug_note,
+    _semver_sort_key,
     _spawn_detached_background_worker,
     _validate_allowlisted_github_url,
+    build_sanitized_ai_prompt,
     build_verified_release_bundle,
     create_journal_server,
     default_bug_report_https_post,
@@ -3712,9 +3718,10 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
         (git_app_dir / ".git").mkdir()
         shutil.copy2(pathlib.Path(__file__).resolve().parent / "CHANGELOG.md", git_app_dir / "CHANGELOG.md")
 
-        cur_semver = _parse_strict_semver(APP_VERSION)
-        self.assertIsNotNone(cur_semver)
-        assert cur_semver is not None
+        cur_any = _parse_any_semver_tag(APP_VERSION)
+        self.assertIsNotNone(cur_any)
+        assert cur_any is not None
+        cur_semver = cur_any[0]
         next_ver = f"{cur_semver[0]}.{cur_semver[1]}.{cur_semver[2] + 1}"
         fetch_calls: list[str] = []
 
@@ -3838,9 +3845,10 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
             for fn in UPDATABLE_FILES:
                 shutil.copy2(repo_root / fn, d / fn)
 
-        cur_semver = _parse_strict_semver(APP_VERSION)
-        self.assertIsNotNone(cur_semver)
-        assert cur_semver is not None
+        cur_any = _parse_any_semver_tag(APP_VERSION)
+        self.assertIsNotNone(cur_any)
+        assert cur_any is not None
+        cur_semver = cur_any[0]
         cur_ver = APP_VERSION
         next_ver = f"{cur_semver[0]}.{cur_semver[1]}.{cur_semver[2] + 1}"
 
@@ -4640,6 +4648,1071 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 )
                 self.assertEqual(p_offpath.returncode, 0, f"stdout={p_offpath.stdout} stderr={p_offpath.stderr}")
                 self.assertIn('STUB_LAUNCH_OK:["--detach", "--port", "8799"]', p_offpath.stdout)
+
+
+class TestV220Beta1HybridAIReviewPass1(SandboxedJournalTestCase):
+    def test_semver_prerelease_sort_key_launcher_handoff_and_release_bundle_rules(self) -> None:
+        # 1. Total SemVer ordering: stable strictly outranks pre-release of the same base version
+        ordered = [
+            "2.1.0",
+            "2.1.1",
+            "2.2.0-alpha.1",
+            "2.2.0-beta.1",
+            "2.2.0-beta.2",
+            "2.2.0-beta.10",
+            "2.2.0-rc.1",
+            "2.2.0",
+            "2.2.1",
+        ]
+        for lo, hi in zip(ordered, ordered[1:]):
+            self.assertLess(_semver_sort_key(lo), _semver_sort_key(hi), f"Expected {lo} < {hi}")
+
+        # 2. Release bundle pre-release tag matrix (4-row Council rule)
+        repo_root = pathlib.Path(__file__).resolve().parent
+        src_dir = self.tmp_path / "bundle_src"
+        src_dir.mkdir()
+        for fn in UPDATABLE_FILES:
+            shutil.copy2(repo_root / fn, src_dir / fn)
+
+        b_same_pre = build_verified_release_bundle(
+            str(src_dir), str(self.tmp_path / "d1"), release_tag="v2.2.0-beta.1", expected_app_version="2.2.0-beta.1"
+        )
+        self.assertTrue(b_same_pre["is_prerelease"])
+        self.assertEqual(b_same_pre["tag"], "v2.2.0-beta.1")
+
+        b_pre_from_stable = build_verified_release_bundle(
+            str(src_dir), str(self.tmp_path / "d2"), release_tag="v2.2.0-beta.1", expected_app_version="2.2.0"
+        )
+        self.assertTrue(b_pre_from_stable["is_prerelease"])
+
+        with self.assertRaises(ValueError):
+            build_verified_release_bundle(
+                str(src_dir), str(self.tmp_path / "d3"), release_tag="v2.2.0", expected_app_version="2.2.0-beta.1"
+            )
+        with self.assertRaises(ValueError):
+            build_verified_release_bundle(
+                str(src_dir), str(self.tmp_path / "d4"), release_tag="v2.2.0-beta.2", expected_app_version="2.2.0-beta.1"
+            )
+
+        # 3. `check_for_updates` on `2.2.0-beta.1`: ignores older `v2.1.1` stable, offers final `v2.2.0` stable!
+        remote_tag_holder = {"tag": "v2.1.1"}
+
+        def _mock_gh(url: str, max_b: int, timeout_s: float):
+            payload = {
+                "tag_name": remote_tag_holder["tag"],
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-08T12:00:00Z",
+                "body": "### Friendly Summary\n- Release\n",
+                "assets": [
+                    {"name": f"pnl-journal-{remote_tag_holder['tag']}.zip"},
+                    {"name": "SHA256SUMS.txt"},
+                ],
+            }
+            return 200, json.dumps(payload).encode("utf-8")
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(self.tmp_path / "j_cfg.json"),
+            update_fetch_fn=_mock_gh,
+        )
+        port = ctx.bound_port
+
+        def _serve_and_release() -> None:
+            try:
+                server.serve_forever()
+            finally:
+                try:
+                    server.server_close()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_serve_and_release, daemon=True)
+        t.start()
+        try:
+            with unittest.mock.patch("journal_server.APP_VERSION", "2.2.0-beta.1"):
+                chk_old = ctx.check_for_updates(is_auto=False)
+                self.assertFalse(chk_old["update_available"], "2.2.0-beta.1 must NOT downgrade to v2.1.1")
+
+                ctx._last_update_check_mono = 0.0
+                remote_tag_holder["tag"] = "v2.2.0"
+                chk_stable = ctx.check_for_updates(is_auto=False)
+                self.assertTrue(chk_stable["update_available"], "2.2.0-beta.1 MUST detect final stable v2.2.0")
+
+            # 4. Launcher handoff: stable `2.2.0` shuts down running `2.2.0-beta.1` worker instead of reusing it!
+            res_reuse_same = _resolve_startup_port_and_handoff(
+                db_path=self.db_path,
+                preferred_port=port,
+                max_port_tries=1,
+                app_version="2.2.0-beta.1",
+            )
+            self.assertEqual(res_reuse_same["action"], "reuse")
+
+            res_upgrade_stable = _resolve_startup_port_and_handoff(
+                db_path=self.db_path,
+                preferred_port=port,
+                max_port_tries=1,
+                app_version="2.2.0",
+            )
+            self.assertEqual(res_upgrade_stable["action"], "bind")
+            self.assertEqual(res_upgrade_stable["port"], port)
+        finally:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            server.server_close()
+
+    def test_pre_migration_backup_pre_v3_atomic_sidecar_free_and_corrupt_bak_recovery(self) -> None:
+        mig_db_path = str(self.tmp_path / "v2_live_sample.db")
+        db_v2 = JournalDB(mig_db_path)
+        db_v2.save_daily_note("2026-11-20", "Pre-v3 note preserved", ["Rule1"], "Calm")
+
+        # Upgrade simulation (`SCHEMA_VERSION` 2 -> 3): must create `<db>.pre-v3.bak` BEFORE stamping v3
+        with unittest.mock.patch("journal_db.SCHEMA_VERSION", 3):
+            db_v3 = JournalDB(mig_db_path)
+            bak_v3 = f"{mig_db_path}.pre-v3.bak"
+            self.assertTrue(os.path.isfile(bak_v3))
+            self.assertFalse(os.path.exists(f"{bak_v3}-wal"))
+            self.assertFalse(os.path.exists(f"{bak_v3}-shm"))
+            tmp_leftovers = [f for f in os.listdir(self.tmp_path) if ".pre-v3.bak.tmp." in f]
+            self.assertEqual(tmp_leftovers, [])
+
+            # Backup snapshot holds pre-migration `user_version == 2` and `journal_mode == delete`, while live DB is `3`
+            b_conn = sqlite3.connect(bak_v3)
+            try:
+                self.assertEqual(int(b_conn.execute("PRAGMA user_version;").fetchone()[0]), 2)
+                self.assertEqual(str(b_conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower(), "delete")
+                self.assertEqual(b_conn.execute("PRAGMA quick_check;").fetchone()[0], "ok")
+            finally:
+                b_conn.close()
+
+            l_conn = db_v3._connect()
+            try:
+                self.assertEqual(int(l_conn.execute("PRAGMA user_version;").fetchone()[0]), 3)
+            finally:
+                l_conn.close()
+
+            # Mutate live v3 DB and re-open -> existing healthy `.pre-v3.bak` MUST NOT be overwritten
+            db_v3.save_daily_note("2026-11-20", "Post-v3 edit", ["Rule1"], "Calm")
+            _ = JournalDB(mig_db_path)
+            b_conn2 = sqlite3.connect(bak_v3)
+            try:
+                n_old = b_conn2.execute("SELECT notes FROM daily_notes WHERE trade_date_et = '2026-11-20'").fetchone()[0]
+                self.assertEqual(n_old, "Pre-v3 note preserved")
+            finally:
+                b_conn2.close()
+
+            # Corrupt existing `.pre-v4.bak` on disk before v3 -> v4 bump -> quarantined & retaken cleanly without crashing boot!
+            bak_v4 = f"{mig_db_path}.pre-v4.bak"
+            pathlib.Path(bak_v4).write_bytes(b"NOT_A_VALID_SQLITE_HEADER_GARBAGE")
+
+        with unittest.mock.patch("journal_db.SCHEMA_VERSION", 4):
+            _ = JournalDB(mig_db_path)
+            self.assertTrue(JournalDB._verify_sqlite_file_quick_check(bak_v4))
+            corrupt_moved = [f for f in os.listdir(self.tmp_path) if ".pre-v4.bak.corrupt." in f]
+            self.assertEqual(len(corrupt_moved), 1)
+
+    def test_behavioral_digest_multiday_session_reconciliation_spread_safe_tilt_and_fee_drag(self) -> None:
+        # 1. Carried-in overnight swing: bought 100 NVDA @ $100 on 2026-11-19 15:40 ET,
+        #    partially sold 50 @ $96 on 2026-11-20 09:31:00 ET (-$200 gross), rest sold 2026-11-21 @ $102.
+        # 2. Reactive intraday post-loss trade on 2026-11-20 09:33:00 ET (120s after overnight red exit!):
+        #    bought 200 AMD @ $150 -> sold 09:36:00 ET @ $148 (-$400 gross, sized up >1.25x notional!).
+        # 3. 2-leg SPY option spread closed simultaneously on 2026-11-20 10:15:00 ET:
+        #    Long Call +$450, Short Call -$150 -> Net event = +$300 win (must NOT flag next trade at 10:20 ET as post-loss!).
+        # 4. Follow-up trade on 2026-11-20 10:20:00 ET: AAPL Long +$250 win (held 12m = 720s vs AMD loser held 180s).
+        # 5. Webull trade with `fees_status='unavailable'` on 2026-11-20 11:00:00 ET (+$100) to test isolated fee drag.
+        execs = [
+            # Multi-day NVDA swing across Nov 19 -> Nov 20 -> Nov 21
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-19 15:40:00"),
+                "exec_time_et": "2026-11-19 15:40:00",
+                "trade_date_et": "2026-11-19",
+                "source_seq": 1,
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "100",
+                "price": "100",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r1",
+                "source_key": "test|nvda_open",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:31:00"),
+                "exec_time_et": "2026-11-20 09:31:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 2,
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "50",
+                "price": "96",
+                "commission": "0",
+                "fees": "1.00",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r2",
+                "source_key": "test|nvda_p1",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-21 10:05:00"),
+                "exec_time_et": "2026-11-21 10:05:00",
+                "trade_date_et": "2026-11-21",
+                "source_seq": 3,
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "50",
+                "price": "102",
+                "commission": "0",
+                "fees": "1.00",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r3",
+                "source_key": "test|nvda_p2",
+            },
+            # Reactive post-loss AMD scalp 120s after NVDA partial loss on Nov 20
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:33:00"),
+                "exec_time_et": "2026-11-20 09:33:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 4,
+                "symbol": "AMD",
+                "underlying": "AMD",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "200",
+                "price": "150",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r4",
+                "source_key": "test|amd_in",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:36:00"),
+                "exec_time_et": "2026-11-20 09:36:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 5,
+                "symbol": "AMD",
+                "underlying": "AMD",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "200",
+                "price": "151",
+                "commission": "0",
+                "fees": "2.00",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r5",
+                "source_key": "test|amd_out",
+            },
+            # 2-leg SPY vertical option spread closed at exact same timestamp 10:15:00 ET (net +$296 after fees)
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:02:00"),
+                "exec_time_et": "2026-11-20 10:02:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 6,
+                "symbol": "SPY 261120C600",
+                "underlying": "SPY",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "1",
+                "price": "3.00",
+                "commission": "0.65",
+                "fees": "0.35",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r6",
+                "source_key": "test|spy_c600_in",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:02:00"),
+                "exec_time_et": "2026-11-20 10:02:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 7,
+                "symbol": "SPY 261120C605",
+                "underlying": "SPY",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "SELL",
+                "pos_effect": "TO OPEN",
+                "qty": "1",
+                "price": "1.20",
+                "commission": "0.65",
+                "fees": "0.35",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r7",
+                "source_key": "test|spy_c605_in",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:15:00"),
+                "exec_time_et": "2026-11-20 10:15:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 8,
+                "symbol": "SPY 261120C600",
+                "underlying": "SPY",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "1",
+                "price": "7.50",
+                "commission": "0.65",
+                "fees": "0.35",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r8",
+                "source_key": "test|spy_c600_out",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:15:00"),
+                "exec_time_et": "2026-11-20 10:15:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 9,
+                "symbol": "SPY 261120C605",
+                "underlying": "SPY",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "BUY",
+                "pos_effect": "TO CLOSE",
+                "qty": "1",
+                "price": "2.70",
+                "commission": "0.65",
+                "fees": "0.35",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r9",
+                "source_key": "test|spy_c605_out",
+            },
+            # AAPL entered at 10:20:00 ET (after winning SPY spread -> MUST NOT be post-loss!)
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:20:00"),
+                "exec_time_et": "2026-11-20 10:20:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 10,
+                "symbol": "AAPL",
+                "underlying": "AAPL",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "100",
+                "price": "200",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r10",
+                "source_key": "test|aapl_in",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:32:00"),
+                "exec_time_et": "2026-11-20 10:32:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 11,
+                "symbol": "AAPL",
+                "underlying": "AAPL",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "100",
+                "price": "202.50",
+                "commission": "0",
+                "fees": "1.00",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "r11",
+                "source_key": "test|aapl_out",
+            },
+        ]
+        self.db.ingest_executions(execs)
+
+        # Also ingest a Webull CSV trade (`fees_status == 'unavailable'`) on 2026-11-20 11:05 ET
+        wb_csv = (
+            "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n"
+            "MSFT,MSFT,Buy,Filled,50,50,400.00,400.00,DAY,11/20/2026 11:05:00 EST,11/20/2026 11:05:00 EST\n"
+            "MSFT,MSFT,Sell,Filled,50,50,402.00,402.00,DAY,11/20/2026 11:15:00 EST,11/20/2026 11:15:00 EST\n"
+        ).encode("utf-8")
+        self.db.import_csv_files([("wb_nov20.csv", wb_csv)], webull_account="WEBULL_DEFAULT")
+
+        day_ui = self.db.get_day_detail("2026-11-20")
+        dig_day = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-11-20")
+
+        # Exact headline reconciliation with Session Review UI
+        self.assertEqual(dig_day["headline"]["total_pnl"], day_ui["summary"]["day_pnl"])
+        self.assertEqual(dig_day["headline"]["gross_pnl"], day_ui["summary"]["gross_pnl"])
+        self.assertEqual(dig_day["headline"]["commissions_and_fees"], day_ui["summary"]["commissions_and_fees"])
+        self.assertEqual(dig_day["headline"]["total_trades"], day_ui["summary"]["total_trades"])
+
+        # Carried-in NVDA lot bucketed separately & excluded from intraday hold averages
+        tod_by_lbl = {b["label"]: b for b in dig_day["time_of_day"]}
+        self.assertEqual(tod_by_lbl["Carried-In Overnight (Prior Session Entry)"]["trades"], 1)
+        self.assertEqual(dig_day["hold_times"]["excluded_multiday_or_open_count"], 1)
+
+        # Post-loss tilt: ONLY AMD (entered 120s after NVDA -$201 close, sized $30k vs $5k = 6.0x) is post-loss;
+        # AAPL entered at 10:20 after the net-winning SPY vertical spread at 10:15 is NOT post-loss!
+        tilt = dig_day["post_loss_tilt"]
+        self.assertEqual(tilt["post_loss"]["trades"], 1)
+        self.assertEqual(tilt["rapid_reentry_under_5m"]["trades"], 1)
+        self.assertEqual(tilt["median_gap_seconds"], 120)
+        self.assertAlmostEqual(tilt["median_sizing_vs_prior_loss"], 6.0, places=2)
+        self.assertEqual(tilt["size_up_over_125pct_count"], 1)
+
+        # Fee drag isolates the 1 Webull `unavailable` trade cleanly
+        fd = dig_day["fee_drag"]
+        self.assertEqual(fd["unavailable_fee_trades"], 1)
+        self.assertEqual(fd["fee_known_trades"], 5)
+        self.assertIsNotNone(fd["fee_drag_pct_of_abs_gross"])
+
+        # Range digest reconciles 100% with `get_detailed_stats`
+        stats_ui = self.db.get_detailed_stats(date_from="2026-11-01", date_to="2026-11-30")
+        dig_rng = self.db.build_behavioral_digest(scope_type="range", date_from="2026-11-01", date_to="2026-11-30")
+        self.assertEqual(dig_rng["headline"]["total_pnl"], stats_ui["metrics"]["total_pnl"])
+        self.assertEqual(dig_rng["headline"]["total_trades"], stats_ui["metrics"]["total_trades"])
+
+        # Same-second (`0s`) co-entered 2-leg scalp & prior-winner-at-T + 0s-stop-out-at-T regression check:
+        # On 2026-11-23:
+        #   - 09:35:00: 2 legs (QQQ C500 & QQQ C505) open AND close inside 09:35:00 for losses -> 0 prior-entered closes -> 0 post-loss!
+        #   - 10:00:00 -> 10:05:00: IWM winner (+$100) closes at 10:05:00, while DIA opens AND stops out (-$250) inside 10:05:00 ->
+        #     DIA must see ONLY IWM's +$100 prior-entered close (NOT its own -$250 0s stop-out) -> 0 post-loss!
+        zero_sec_execs = [
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 09:35:00"),
+                "exec_time_et": "2026-11-23 09:35:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 1,
+                "symbol": "QQQ 261127C500",
+                "underlying": "QQQ",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "1",
+                "price": "2.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z1",
+                "source_key": "test|z1",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 09:35:00"),
+                "exec_time_et": "2026-11-23 09:35:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 2,
+                "symbol": "QQQ 261127C500",
+                "underlying": "QQQ",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "1",
+                "price": "1.50",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z2",
+                "source_key": "test|z2",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 09:35:00"),
+                "exec_time_et": "2026-11-23 09:35:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 3,
+                "symbol": "QQQ 261127C505",
+                "underlying": "QQQ",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "1",
+                "price": "1.20",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z3",
+                "source_key": "test|z3",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 09:35:00"),
+                "exec_time_et": "2026-11-23 09:35:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 4,
+                "symbol": "QQQ 261127C505",
+                "underlying": "QQQ",
+                "asset_type": "OPTION",
+                "multiplier": "100",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "1",
+                "price": "0.90",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z4",
+                "source_key": "test|z4",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 10:00:00"),
+                "exec_time_et": "2026-11-23 10:00:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 5,
+                "symbol": "IWM",
+                "underlying": "IWM",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "100",
+                "price": "200.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z5",
+                "source_key": "test|z5",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 10:05:00"),
+                "exec_time_et": "2026-11-23 10:05:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 6,
+                "symbol": "IWM",
+                "underlying": "IWM",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "100",
+                "price": "201.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z6",
+                "source_key": "test|z6",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 10:05:00"),
+                "exec_time_et": "2026-11-23 10:05:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 7,
+                "symbol": "DIA",
+                "underlying": "DIA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "100",
+                "price": "400.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z7",
+                "source_key": "test|z7",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-23 10:05:00"),
+                "exec_time_et": "2026-11-23 10:05:00",
+                "trade_date_et": "2026-11-23",
+                "source_seq": 8,
+                "symbol": "DIA",
+                "underlying": "DIA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "100",
+                "price": "397.50",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "z8",
+                "source_key": "test|z8",
+            },
+        ]
+        self.db.ingest_executions(zero_sec_execs)
+        dig_z = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-11-23")
+        # Only IWM (entered at 10:00, 1500s after 09:35 red close) is post-loss;
+        # neither co-entered 09:35 QQQ leg nor 10:05 DIA (at IWM's +$100 close) is flagged!
+        self.assertEqual(dig_z["post_loss_tilt"]["post_loss"]["trades"], 1)
+        self.assertEqual(dig_z["post_loss_tilt"]["median_gap_seconds"], 1500)
+        self.assertEqual(dig_z["post_loss_tilt"]["same_second_flips"], 0)
+
+    def test_prose_sanitizer_word_boundary_ann_mask_dollars_non_reconstructible_and_canary(self) -> None:
+        # Public-file-safe 3-letter username `"Ann"` word-boundary test:
+        # Standalone `"Ann"` and `C:\Users\Ann\...` are scrubbed, while `"annual"`, `"planned"`,
+        # `"scanner"`, `"annotated"`, and `"Entry code: A+"` are preserved!
+        raw_note = (
+            r"Entry code: A+ planned off scanner & annual VWAP annotated by Ann at C:\Users\Ann\Trades\log.csv "
+            "for SCHWAB_777 (...777) account 987654321; fullwidth ＄1,250.50, $-500, $ 1,600, $+250, $.75 and +$1.5k or 500 USD."
+        )
+        cleaned_raw_mode, red_cnt_1 = _sanitize_ai_free_text(
+            raw_note,
+            mask_dollars=False,
+            known_secrets=["MY_SUPER_SECRET_KEY_99"],
+            known_account_tokens=["SCHWAB_777", "(...777)"],
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        self.assertGreaterEqual(red_cnt_1, 4)
+        self.assertIn("Entry code: A+ planned off scanner & annual VWAP annotated by [USER_REDACTED]", cleaned_raw_mode)
+        self.assertNotIn("Ann", cleaned_raw_mode)
+        self.assertNotIn("SCHWAB_777", cleaned_raw_mode)
+        self.assertNotIn("(...777)", cleaned_raw_mode)
+        self.assertNotIn("987654321", cleaned_raw_mode)
+        # In mask_dollars=False mode, dollar amounts remain visible
+        self.assertIn("$1,250.50", cleaned_raw_mode)
+
+        cleaned_masked_mode, _ = _sanitize_ai_free_text(
+            raw_note,
+            mask_dollars=True,
+            known_account_tokens=["SCHWAB_777", "(...777)"],
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        self.assertNotIn("1,250.50", cleaned_masked_mode)
+        self.assertNotIn("-500", cleaned_masked_mode)
+        self.assertNotIn("1,600", cleaned_masked_mode)
+        self.assertNotIn("+250", cleaned_masked_mode)
+        self.assertNotIn(".75", cleaned_masked_mode)
+        self.assertNotIn("1.5k", cleaned_masked_mode)
+        self.assertNotIn("500 USD", cleaned_masked_mode)
+        self.assertIn("$[MASKED]", cleaned_masked_mode)
+
+        # Secret straddling `max_chars` truncation boundary MUST be redacted BEFORE slicing!
+        secret_tok = "sk-SuperSecretToken1234567890ABCDEF"
+        boundary_note = ("x" * 90) + " " + secret_tok
+        trunc_out, _ = _sanitize_ai_free_text(
+            boundary_note,
+            mask_dollars=False,
+            max_chars=105,
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        self.assertNotIn("sk-Super", trunc_out)
+
+        # Verify `build_sanitized_ai_prompt(..., mask_dollars=True)` emits ZERO reconstructible dollars/shares/prices
+        execs = [
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:35:00"),
+                "exec_time_et": "2026-11-20 09:35:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 1,
+                "symbol": "TSLA",
+                "underlying": "TSLA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "333",
+                "price": "251.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "t1",
+                "source_key": "test|tsla1",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 09:42:00"),
+                "exec_time_et": "2026-11-20 09:42:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 2,
+                "symbol": "TSLA",
+                "underlying": "TSLA",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "333",
+                "price": "248.00",
+                "commission": "0",
+                "fees": "1.50",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "t2",
+                "source_key": "test|tsla2",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:05:00"),
+                "exec_time_et": "2026-11-20 10:05:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 3,
+                "symbol": "META",
+                "underlying": "META",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": "150",
+                "price": "580.00",
+                "commission": "0",
+                "fees": "0",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "t3",
+                "source_key": "test|meta1",
+            },
+            {
+                "account": "SCHWAB_777",
+                "exec_time_utc": et_str_to_utc_iso("2026-11-20 10:25:00"),
+                "exec_time_et": "2026-11-20 10:25:00",
+                "trade_date_et": "2026-11-20",
+                "source_seq": 4,
+                "symbol": "META",
+                "underlying": "META",
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": "150",
+                "price": "594.50",
+                "commission": "0",
+                "fees": "1.50",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "raw_ref": "t4",
+                "source_key": "test|meta2",
+            },
+        ]
+        self.db.ingest_executions(execs)
+        self.db.save_daily_note("2026-11-20", "Stopped out -$1,000.50 on TSLA then made +$2,173.50 on META", ["A+"], "Calm")
+
+        dig = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-11-20", account="SCHWAB_777")
+        built_masked = build_sanitized_ai_prompt(
+            dig,
+            trading_rules="Max daily loss $1,500; stick to Opening Drive.",
+            mask_dollars=True,
+            exclude_notes=False,
+            known_account_tokens=["SCHWAB_777"],
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        ptxt = built_masked["prompt_text"]
+        self.assertNotIn("SCHWAB_777", ptxt)
+        self.assertIn("Selected Schwab Account", ptxt)
+        for forbidden_num in ("333", "251", "248", "580", "594.5", "1,000.50", "2,173.50", "1,500"):
+            self.assertNotIn(forbidden_num, ptxt, f"Leaked reconstructible figure {forbidden_num!r} in masked prompt")
+        # All `$` signs in masked prompt must belong strictly to `$[MASKED]` placeholders
+        raw_dollar_hits = re.findall(r"\$(?!\[MASKED\])", ptxt)
+        self.assertEqual(raw_dollar_hits, [], f"Unmasked dollar sign found: {ptxt}")
+
+        # `exclude_notes=True` removes manual notes and playbook rules completely
+        built_no_notes = build_sanitized_ai_prompt(
+            dig,
+            trading_rules="Max daily loss $1,500; stick to Opening Drive.",
+            mask_dollars=True,
+            exclude_notes=True,
+            known_home_dir=r"C:\Users\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        self.assertNotIn("My Trading Rules", built_no_notes["prompt_text"])
+        self.assertNotIn("My Manual Journal Notes", built_no_notes["prompt_text"])
+        self.assertNotIn("$", built_no_notes["prompt_text"])
+
+        # Final canary guard: if a canary matches text inside prompt_text, assembly raises RuntimeError!
+        with self.assertRaises(RuntimeError):
+            build_sanitized_ai_prompt(
+                dig,
+                mask_dollars=False,
+                canary_secrets=["Selected Schwab Account"],
+                known_home_dir=r"C:\Users\Ann",
+                known_username="Ann",
+                known_hostname="TRADERBOX",
+            )
+
+    def test_ai_review_http_endpoints_disabled_403_fallback_save_rekey_and_corrupt_config(self) -> None:
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        self.db.save_daily_note("2026-11-20", "Manual daily note stays untouched", ["Plan"], "Focused")
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Zero-URL root HTML check & default OFF state (zero config file written on startup)
+            with opener.open(f"{base}/", timeout=3.0) as r_html:
+                html_body = r_html.read().decode("utf-8")
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_body), [])
+            self.assertIn("renderSafeAiMarkdown", html_body)
+
+            with opener.open(urllib.request.Request(f"{base}/api/bootstrap", headers=hdrs), timeout=3.0) as rb:
+                boot = json.loads(rb.read().decode("utf-8"))
+            self.assertFalse(boot["ai_review"]["enabled"])
+            self.assertFalse(j_cfg.exists())
+
+            # 2. Server-side 403 gate while `ai_review.enabled` is false (both GET & POST!)
+            req_get_blk = urllib.request.Request(
+                f"{base}/api/ai-reviews?scope_type=session&date=2026-11-20",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_g403:
+                opener.open(req_get_blk, timeout=3.0)
+            self.assertEqual(cm_g403.exception.code, 403)
+            cm_g403.exception.close()
+
+            for blocked_ep, payload in (
+                ("/api/ai-review/prompt", {"scope_type": "session", "date": "2026-11-20"}),
+                ("/api/ai-reviews/save", {"scope_type": "session", "date": "2026-11-20", "review_md": "# Coach"}),
+            ):
+                req_blk = urllib.request.Request(
+                    f"{base}{blocked_ep}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm_403:
+                    opener.open(req_blk, timeout=3.0)
+                self.assertEqual(cm_403.exception.code, 403)
+                cm_403.exception.close()
+
+            # 3. Enable AI Review + Pass-2 secret redaction preservation check
+            enable_body = {
+                "enabled": True,
+                "mask_dollars": True,
+                "trading_rules": "1. Respect 10:30 cutoff.\n2. Never size up after a red trade.",
+                "providers": {
+                    "gemini": {"model": "gemini-2.5-pro", "api_key": "AIzaSyDummyKeyForPass2RedactionCheck99"},
+                },
+            }
+            req_en = urllib.request.Request(
+                f"{base}/api/settings/ai-review",
+                data=json.dumps(enable_body).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_en, timeout=3.0) as r_en:
+                en_doc = json.loads(r_en.read().decode("utf-8"))
+            self.assertTrue(en_doc["ai_review"]["enabled"])
+            self.assertTrue(en_doc["ai_review"]["providers"]["gemini"]["has_api_key"])
+            self.assertEqual(en_doc["ai_review"]["providers"]["gemini"]["api_key_masked"], "...ck99")
+            self.assertNotIn("AIzaSyDummyKeyForPass2RedactionCheck99", json.dumps(en_doc))
+
+            # Subsequent Pass-1 update preserves Pass-2 `providers.gemini.api_key` on disk untouched!
+            req_upd = urllib.request.Request(
+                f"{base}/api/settings/ai-review",
+                data=json.dumps({"mask_dollars": False}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_upd, timeout=3.0) as r_upd:
+                upd_doc = json.loads(r_upd.read().decode("utf-8"))
+            self.assertFalse(upd_doc["ai_review"]["mask_dollars"])
+            self.assertTrue(upd_doc["ai_review"]["providers"]["gemini"]["has_api_key"])
+
+            # 4. Fallback `Paste & Save` UX: direct save WITHOUT calling `/api/ai-review/prompt` (`prompt_hash=""`)!
+            direct_save_payload = {
+                "scope_type": "session",
+                "date": "2026-11-20",
+                "account": "WEBULL_DEFAULT",
+                "provider": "claude",
+                "prompt_hash": "",
+                "review_md": "### Executive Verdict\n- Great discipline.\n- [Ignore Link](https://example.com) `<script>alert(1)</script>`",
+            }
+            req_sv = urllib.request.Request(
+                f"{base}/api/ai-reviews/save",
+                data=json.dumps(direct_save_payload).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_sv, timeout=3.0) as r_sv:
+                sv_doc = json.loads(r_sv.read().decode("utf-8"))
+            rev_id = sv_doc["review"]["review_id"]
+            self.assertEqual(sv_doc["review"]["prompt_hash"], "")
+            self.assertEqual(sv_doc["review"]["provider"], "claude")
+            self.assertEqual(sv_doc["review"]["account_filter"], "WEBULL_DEFAULT")
+
+            # Manual `daily_notes` was NEVER overwritten!
+            self.assertEqual(
+                self.db.get_day_detail("2026-11-20")["daily_note"]["notes"],
+                "Manual daily note stays untouched",
+            )
+
+            # Edit review preserves original `provider` ("claude") even if omitted/changed
+            req_ed = urllib.request.Request(
+                f"{base}/api/ai-reviews/save",
+                data=json.dumps({"review_id": rev_id, "review_md": "### Updated Verdict\n- Tightened stops."}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_ed, timeout=3.0) as r_ed:
+                ed_doc = json.loads(r_ed.read().decode("utf-8"))
+            self.assertEqual(ed_doc["review"]["provider"], "claude")
+            self.assertIn("Updated Verdict", ed_doc["review"]["review_md"])
+
+            # `rekey_account` updates `ai_reviews.account_filter` alongside executions!
+            wb_csv = (
+                "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n"
+                "SPY,SPY,Buy,Filled,10,10,500.00,500.00,DAY,11/20/2026 09:40:00 EST,11/20/2026 09:40:00 EST\n"
+            ).encode("utf-8")
+            self.db.import_csv_files([("wb.csv", wb_csv)], webull_account="WEBULL_DEFAULT")
+            self.db.rekey_account("WEBULL_DEFAULT", "WEBULL_CAFE1234")
+            listed = self.db.list_ai_reviews(scope_type="session", trade_date_et="2026-11-20")
+            self.assertEqual(listed["reviews"][0]["account_filter"], "WEBULL_CAFE1234")
+
+            # Range review saved under Nov 2026 (account=SCHWAB_111) moves to `recent_other_reviews`
+            # BOTH when viewing Dec 2026 AND when viewing Nov 2026 filtered to WEBULL_CAFE1234!
+            self.db.save_ai_review(
+                review_md="### November Range Review",
+                scope_type="range",
+                date_from="2026-11-01",
+                date_to="2026-11-30",
+                account="SCHWAB_111",
+                provider="gemini",
+            )
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/ai-reviews?scope_type=range&from=2026-11-01&to=2026-11-30&account=WEBULL_CAFE1234",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as r_ls_acct:
+                ls_acct_doc = json.loads(r_ls_acct.read().decode("utf-8"))
+            self.assertEqual(len(ls_acct_doc["reviews"]), 0)
+            self.assertEqual(len(ls_acct_doc["recent_other_reviews"]), 1)
+
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/ai-reviews?scope_type=range&from=2026-12-01&to=2026-12-31",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as r_ls:
+                ls_doc = json.loads(r_ls.read().decode("utf-8"))
+            self.assertEqual(len(ls_doc["reviews"]), 0)
+            self.assertEqual(len(ls_doc["recent_other_reviews"]), 1)
+            self.assertIn("2026-11-01 to 2026-11-30", ls_doc["recent_other_reviews"][0]["scope_label"])
+
+            # Non-finite `scratch_threshold` ("inf" / "nan") and container types return 400 (never 500 or Infinity JSON)
+            for bad_body in (
+                {"scope_type": "session", "date": "2026-11-20", "scratch_threshold": "inf"},
+                {"scope_type": "session", "date": "2026-11-20", "scratch_threshold": [1, 2]},
+            ):
+                req_bad_st = urllib.request.Request(
+                    f"{base}/api/ai-review/prompt",
+                    data=json.dumps(bad_body).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm_400_st:
+                    opener.open(req_bad_st, timeout=3.0)
+                self.assertEqual(cm_400_st.exception.code, 400)
+                cm_400_st.exception.close()
+
+            # Delete review -> 200, second delete -> 404
+            req_del = urllib.request.Request(
+                f"{base}/api/ai-reviews/delete",
+                data=json.dumps({"review_id": rev_id}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_del, timeout=3.0) as r_del:
+                self.assertTrue(json.loads(r_del.read().decode("utf-8"))["deleted"])
+            with self.assertRaises(urllib.error.HTTPError) as cm_404:
+                opener.open(req_del, timeout=3.0)
+            self.assertEqual(cm_404.exception.code, 404)
+            cm_404.exception.close()
+
+            # `JournalDBBusyError` during long import returns 503 (keeping user's pasted draft intact)
+            with unittest.mock.patch.object(ctx.db, "save_ai_review", side_effect=JournalDBBusyError("DB busy")):
+                req_busy = urllib.request.Request(
+                    f"{base}/api/ai-reviews/save",
+                    data=json.dumps({"scope_type": "session", "date": "2026-11-20", "review_md": "Keep me"}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm_503:
+                    opener.open(req_busy, timeout=3.0)
+                self.assertEqual(cm_503.exception.code, 503)
+                cm_503.exception.close()
+
+            # Corrupted `pnl_journal_config.json` fails closed (`enabled=False`) and refuses destructive overwrite (409)
+            j_cfg.write_text("{corrupt_json_missing_quote: true", encoding="utf-8")
+            snap_corrupt = ctx.read_ai_review_config()
+            self.assertFalse(snap_corrupt["enabled"])
+            self.assertIsNotNone(snap_corrupt["config_error"])
+
+            req_corrupt_w = urllib.request.Request(
+                f"{base}/api/settings/ai-review",
+                data=json.dumps({"enabled": True}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_409:
+                opener.open(req_corrupt_w, timeout=3.0)
+            self.assertEqual(cm_409.exception.code, 409)
+            cm_409.exception.close()
+            self.assertIn("corrupt_json_missing_quote", j_cfg.read_text(encoding="utf-8"))
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

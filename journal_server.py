@@ -252,8 +252,11 @@ try:
         validate_schwab_callback_url,
     )
     from journal_db import (
+        AI_PROMPT_SCHEMA_VERSION,
         DEFAULT_DB_PATH,
         JournalDB,
+        JournalDBBusyError,
+        MAX_AI_REVIEW_CHARS,
         SCHEMA_VERSION,
         canonicalize_account,
         now_et_date_str,
@@ -273,9 +276,12 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0-beta.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
+MAX_TRADING_RULES_CHARS = 8_000
+ALLOWED_AI_CONFIG_PROVIDERS = frozenset({"handoff", "gemini", "anthropic", "openai", "ollama"})
 DEFAULT_LOG_PATH = os.path.join(os.path.expanduser("~"), "pnl_journal.log")
 MAX_LOG_BYTES = 262_144
 KEEP_LOG_TAIL_BYTES = 131_072
@@ -404,6 +410,37 @@ def _parse_strict_semver(ver_str: Any) -> Optional[Tuple[int, int, int]]:
     if not m:
         return None
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _parse_any_semver_tag(ver_str: Any) -> Optional[Tuple[Tuple[int, int, int], str]]:
+    """Parses either a stable (`v2.2.0`) or pre-release (`v2.2.0-beta.1`) ASCII SemVer string
+    into `((major, minor, patch), prerelease_suffix)`."""
+    if not isinstance(ver_str, str):
+        return None
+    s = ver_str.strip()
+    if not s or not s.isascii():
+        return None
+    m = _STRICT_ANY_SEMVER_TAG_RE.fullmatch(s)
+    if not m:
+        return None
+    return ((int(m.group(1)), int(m.group(2)), int(m.group(3))), m.group(4) or "")
+
+
+def _semver_sort_key(ver_str: Any) -> Tuple[int, int, int, int, Tuple[Tuple[int, Any], ...]]:
+    """SemVer 2.0.0 §11 total-order key where stable `(X, Y, Z, 1, ())` strictly outranks
+    any pre-release `(X, Y, Z, 0, (...))` of the same base version (`2.1.1 < 2.2.0-beta.1 < 2.2.0`)."""
+    parsed = _parse_any_semver_tag(ver_str)
+    if parsed is not None:
+        (maj, min_v, pat), pre = parsed
+        if not pre:
+            return (maj, min_v, pat, 1, ())
+        pre_tokens = tuple(
+            (0, int(tok)) if tok.isdigit() else (1, tok)
+            for tok in pre.split(".")
+        )
+        return (maj, min_v, pat, 0, pre_tokens)
+    base = _parse_version_tuple(ver_str)
+    return (base[0], base[1], base[2], 1, ())
 
 
 # ==============================================================================
@@ -1011,6 +1048,7 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/bootstrap",
         "/api/settings",
         "/api/settings/preferences",
+        "/api/settings/ai-review",
         "/api/settings/mode",
         "/api/settings/schwab/save",
         "/api/settings/schwab/auth-url",
@@ -1018,6 +1056,10 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/settings/schwab/disconnect",
         "/api/settings/webull/save",
         "/api/settings/webull/disconnect",
+        "/api/ai-review/prompt",
+        "/api/ai-reviews",
+        "/api/ai-reviews/save",
+        "/api/ai-reviews/delete",
         "/api/calendar",
         "/api/day/:date",
         "/api/day/:date/notes",
@@ -1214,9 +1256,19 @@ def build_verified_release_bundle(
     prerelease_suffix = m_tag.group(4) or ""
     norm_tag = f"v{base_ver}-{prerelease_suffix}" if prerelease_suffix else f"v{base_ver}"
 
-    if base_ver != eff_ver:
+    eff_parsed = _parse_any_semver_tag(eff_ver)
+    if eff_parsed is None:
+        raise ValueError(f"Invalid expected_app_version '{eff_ver}' in journal_server.py.")
+    eff_base = f"{eff_parsed[0][0]}.{eff_parsed[0][1]}.{eff_parsed[0][2]}"
+    eff_pre = eff_parsed[1]
+
+    if base_ver != eff_base:
         raise ValueError(
             f"Release tag base version '{base_ver}' does not match APP_VERSION '{eff_ver}' in journal_server.py."
+        )
+    if eff_pre and prerelease_suffix != eff_pre:
+        raise ValueError(
+            f"Release tag '{norm_tag}' cannot be built from pre-release APP_VERSION '{eff_ver}' unless pre-release suffixes match."
         )
 
     os.makedirs(out_dir, exist_ok=True)
@@ -1255,7 +1307,9 @@ def build_verified_release_bundle(
     sums_lines = [f"{zip_sha}  {zip_name}"] + [f"{f_sha}  {fname}" for fname, _, f_sha in prepared_files]
     sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
 
-    cl_info = parse_local_changelog_latest(app_dir, target_version=base_ver)
+    cl_info = parse_local_changelog_latest(app_dir, target_version=norm_tag)
+    if not cl_info.get("section_markdown") and prerelease_suffix:
+        cl_info = parse_local_changelog_latest(app_dir, target_version=base_ver)
     notes_md = cl_info.get("section_markdown") or f"### Friendly Summary\n- PnL Journal {norm_tag} release.\n"
     notes_bytes = (notes_md.strip() + "\n").encode("utf-8")
 
@@ -2031,6 +2085,482 @@ def _sanitize_user_bug_note(
     s = _sub_count(_NOTE_DECIMAL_PRICE_RE, "[NUM_REDACTED]", s)
     s = _sub_count(_NOTE_LONG_DIGITS_RE, "[ID_REDACTED]", s)
     return s.strip(), redactions
+
+
+_AI_PROSE_SECRET_KV_RE = re.compile(
+    r"""(["']?(?:refresh_token|access_token|id_token|client_secret|client_id|x-app-key|x-signature|app_secret|app_key|x-api-key|x-goog-api-key|anthropic-api-key|openai_api_key|api_key)["']?\s*[:=]\s*["']?)[^\s,;\"'&}]+""",
+    re.IGNORECASE,
+)
+_AI_PROSE_BEARER_RE = re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE)
+_AI_PROSE_SK_KEY_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})\b")
+_AI_PROSE_ACCT_NUMBER_RE = re.compile(r"\b[0-9]{8,}\b")
+_AI_PROSE_DOLLAR_SHORTHAND_RE = re.compile(
+    r"(?:[+-]?\s*\$\s*[+-]?\s*(?:[0-9][0-9,]*(?:\.[0-9]+)?|\.[0-9]+)\s*[kKmM]?(?![A-Za-z0-9])|\b[+-]?[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:usd|dollars?|bucks)\b)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_ai_free_text(
+    raw_text: Any,
+    *,
+    mask_dollars: bool = False,
+    known_secrets: Sequence[str] = (),
+    known_account_tokens: Sequence[str] = (),
+    max_chars: int = 1200,
+    known_home_dir: Optional[str] = None,
+    known_username: Optional[str] = None,
+    known_hostname: Optional[str] = None,
+) -> Tuple[str, int]:
+    """Prose-safe free-text scrubber for user Trading Rules, Daily Notes, and Trade Notes:
+      1. NFKC normalizes FIRST (converts fullwidth `＄` -> `$`) and strips control/bidi chars.
+      2. Scrubs exact known secrets, account keys/labels, OS paths, `\\b` word-boundary OS username &
+         hostname (`len >= 3`, preserving words like 'annual'/'median'), emails, query URLs, and 8+ digit IDs
+         BEFORE truncating to `max_chars` (never slicing a secret in half before matching).
+      3. Preserves normal trading prose like 'Entry code: A+' or '142.50 VWAP' (when `mask_dollars=False`).
+      4. When `mask_dollars=True`, scrubs `$` amounts (`+$1,250.50`, `$1.2k`, `500 USD`) to `$[MASKED]`."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return "", 0
+    s = unicodedata.normalize("NFKC", raw_text)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = _strip_control_and_bidi(s, allow_newlines=True).strip()
+    if not s:
+        return "", 0
+    redactions = 0
+
+    def _sub_count(pattern: re.Pattern[str], repl: str, text: str) -> str:
+        nonlocal redactions
+        new_txt, n = pattern.subn(repl, text)
+        redactions += n
+        return new_txt
+
+    # 1. Exact known secrets (longest first)
+    seen_sec: set[str] = set()
+    for sec in sorted((str(x or "").strip() for x in known_secrets), key=len, reverse=True):
+        if len(sec) >= 5 and sec not in seen_sec:
+            seen_sec.add(sec)
+            s = _sub_count(re.compile(re.escape(sec)), "[SECRET_REDACTED]", s)
+            enc = urllib.parse.quote(sec, safe="")
+            if enc != sec and len(enc) >= 5:
+                s = _sub_count(re.compile(re.escape(enc)), "[SECRET_REDACTED]", s)
+
+    # 2. Exact canonical account keys & masked suffix labels (case-insensitive, longest first)
+    seen_acct: set[str] = set()
+    for acct_tok in sorted((str(x or "").strip() for x in known_account_tokens), key=len, reverse=True):
+        low_tok = acct_tok.lower()
+        if len(acct_tok) >= 5 and low_tok not in seen_acct and low_tok not in ("schwab", "webull", "all accounts"):
+            seen_acct.add(low_tok)
+            if re.match(r"^[A-Za-z0-9_]+$", acct_tok):
+                pat = re.compile(rf"\b{re.escape(acct_tok)}\b", re.IGNORECASE)
+            else:
+                pat = re.compile(re.escape(acct_tok), re.IGNORECASE)
+            s = _sub_count(pat, "[ACCT_REDACTED]", s)
+
+    # 3. OS home paths, Windows/POSIX user paths, UNC shares
+    home_raw = os.path.abspath(known_home_dir or os.path.expanduser("~"))
+    for home_variant in sorted({home_raw, home_raw.replace("\\", "/"), home_raw.replace("/", "\\")}, key=len, reverse=True):
+        hv = home_variant.strip()
+        if len(hv) >= 4:
+            s = _sub_count(re.compile(re.escape(hv), re.IGNORECASE), "~", s)
+
+    s = _sub_count(_NOTE_WIN_USER_PATH_RE, "~/[PATH_REDACTED]", s)
+    s = _sub_count(_NOTE_POSIX_USER_PATH_RE, "~/[PATH_REDACTED]", s)
+    s = _sub_count(_NOTE_UNC_PATH_RE, "[UNC_PATH_REDACTED]", s)
+
+    # 4. Strict word-boundary OS username & hostname (`len >= 3`)
+    uname = str(known_username if known_username is not None else os.path.basename(home_raw)).strip()
+    if len(uname) >= 3:
+        s = _sub_count(re.compile(rf"\b{re.escape(uname)}\b", re.IGNORECASE), "[USER_REDACTED]", s)
+
+    hname = str(known_hostname if known_hostname is not None else socket.gethostname()).strip()
+    if len(hname) >= 3 and hname.lower() != "localhost":
+        s = _sub_count(re.compile(rf"\b{re.escape(hname)}\b", re.IGNORECASE), "[HOST_REDACTED]", s)
+
+    # 5. Prose-safe token / key / email / query-URL / 8+ digit account-number patterns
+    s = _sub_count(_AI_PROSE_BEARER_RE, "[SECRET_REDACTED]", s)
+    s = _sub_count(_AI_PROSE_SK_KEY_RE, "[SECRET_REDACTED]", s)
+    s = _sub_count(_AI_PROSE_SECRET_KV_RE, r"\1[SECRET_REDACTED]", s)
+    s = _sub_count(_NOTE_QUERY_URL_RE, "[URL_REDACTED]", s)
+    s = _sub_count(_NOTE_EMAIL_RE, "[EMAIL_REDACTED]", s)
+    s = _sub_count(_AI_PROSE_ACCT_NUMBER_RE, "[ID_REDACTED]", s)
+
+    # 6. Dollar masking in free text when `mask_dollars=True`
+    if mask_dollars:
+        s = _sub_count(_AI_PROSE_DOLLAR_SHORTHAND_RE, "$[MASKED]", s)
+
+    s = s.strip()
+    if len(s) > max_chars:
+        s = s[: max(1, max_chars - 1)].rstrip() + "…"
+    return s, redactions
+
+
+def _fmt_hold_compact_py(seconds: Optional[int]) -> str:
+    if seconds is None:
+        return "multi-day/open"
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        m, rem = divmod(s, 60)
+        return f"{m}m {rem}s" if rem else f"{m}m"
+    h, rem = divmod(s, 3600)
+    m = rem // 60
+    return f"{h}h {m}m" if m else f"{h}h"
+
+
+def _fmt_money_py(val: Optional[float], signed: bool = True) -> str:
+    if val is None:
+        return "N/A"
+    v = float(val)
+    abs_s = f"{abs(v):,.2f}"
+    if v < -1e-9:
+        return f"-${abs_s}"
+    if v > 1e-9 and signed:
+        return f"+${abs_s}"
+    return f"${abs_s}"
+
+
+def _fmt_r_multiple_py(val: Optional[float], unit_r: Optional[float], unit_sym: str, signed: bool = True) -> str:
+    if val is None or unit_r is None or unit_r <= 0 or not unit_sym:
+        return "N/A"
+    ratio = float(val) / float(unit_r)
+    if abs(ratio) < 0.005:
+        return f"0.00{unit_sym}"
+    if ratio > 0 and signed:
+        return f"+{ratio:.2f}{unit_sym}"
+    return f"{ratio:.2f}{unit_sym}"
+
+
+def build_sanitized_ai_prompt(
+    digest: Dict[str, Any],
+    *,
+    trading_rules: str = "",
+    mask_dollars: bool = False,
+    exclude_notes: bool = False,
+    known_secrets: Sequence[str] = (),
+    known_account_tokens: Sequence[str] = (),
+    canary_secrets: Sequence[str] = (),
+    known_home_dir: Optional[str] = None,
+    known_username: Optional[str] = None,
+    known_hostname: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Assembles the structured Behavioral Coaching Digest prompt from typed Python stats +
+    prose-sanitized free-text fields, enforcing non-reconstructible `mask_dollars` formatting
+    and running a final zero-secret canary check."""
+    scope = digest["scope"]
+    h = digest["headline"]
+    ur = digest["unit_r"]
+    unit_val: Optional[float] = ur.get("value")
+    unit_sym: str = str(ur.get("symbol") or "")
+    unit_lbl: str = str(ur.get("label") or "")
+
+    total_redactions = 0
+
+    def _clean_prose(txt: str, cap: int) -> str:
+        nonlocal total_redactions
+        if exclude_notes:
+            return ""
+        cleaned, cnt = _sanitize_ai_free_text(
+            txt,
+            mask_dollars=mask_dollars,
+            known_secrets=known_secrets,
+            known_account_tokens=known_account_tokens,
+            max_chars=cap,
+            known_home_dir=known_home_dir,
+            known_username=known_username,
+            known_hostname=known_hostname,
+        )
+        total_redactions += cnt
+        return cleaned
+
+    def _fmt_pnl(val: Optional[float], signed: bool = True) -> str:
+        if mask_dollars:
+            return _fmt_r_multiple_py(val, unit_val, unit_sym, signed=signed)
+        money_s = _fmt_money_py(val, signed=signed)
+        if unit_val and unit_sym and val is not None:
+            return f"{money_s} ({_fmt_r_multiple_py(val, unit_val, unit_sym, signed=signed)})"
+        return money_s
+
+    lines: List[str] = []
+    lines.append("# Trading Execution & Behavioral Coaching Review Request")
+    lines.append("")
+    lines.append(
+        "You are an objective, evidence-driven trading execution & behavioral coach. "
+        "Grade my execution strictly against my playbook rules (if provided) and the pre-computed "
+        "behavioral statistics below. Do not invent trades or speculate on market news outside this data."
+    )
+    lines.append(
+        "Structure your response in concise Markdown with: "
+        "(1) **Executive Verdict & Rule Adherence**, "
+        "(2) **What Worked (2–3 Concrete Edges)**, "
+        "(3) **Behavioral Leaks & Tilt / Hold / Timing Diagnosis (2–3 Concrete Findings)**, and "
+        "(4) **Next-Session Action Plan (1–2 Measurable Rules)**."
+    )
+    lines.append("")
+
+    # Playbook section
+    rules_clean = _clean_prose(trading_rules, MAX_TRADING_RULES_CHARS)
+    if rules_clean:
+        lines.append("## My Trading Rules (Playbook)")
+        lines.append(rules_clean)
+        lines.append("")
+
+    # Scope & Headline Summary
+    mode_tag = "Gross P&L" if scope["pnl_mode"] == "gross" else "Net P&L"
+    pf_s = "∞" if h.get("profit_factor_infinite") else (
+        f"{h['profit_factor']:.2f}" if h.get("profit_factor") is not None else "N/A"
+    )
+    lines.append(f"## Scope & Headline Summary ({scope['scope_label']} · {mode_tag})")
+    if mask_dollars:
+        lines.append(f"- **Privacy Mode:** Dollar Amounts Masked — Relative Ratios Only ({unit_lbl})")
+    elif unit_val and unit_sym:
+        lines.append(
+            f"- **Empirical Risk Unit:** {_fmt_money_py(unit_val, signed=False)} = 1.00{unit_sym} ({unit_lbl})"
+        )
+    lines.append(
+        f"- **Trades:** {h['total_trades']} ({h['wins']}W / {h['losses']}L / {h['scratches']}S · "
+        f"Win Rate: {h['win_rate']:.1f}% · Profit Factor: {pf_s})"
+    )
+    lines.append(
+        f"- **Headline Result ({mode_tag}):** {_fmt_pnl(h['total_pnl'], signed=True)} "
+        f"| Trading Days: {h['trading_days']} ({h['winning_days']}W / {h['losing_days']}L"
+        + (f" · Avg Day: {_fmt_pnl(h['avg_daily_pnl'], signed=True)}" if h["trading_days"] > 1 else "")
+        + ")"
+    )
+    if h.get("sqn") is not None or h.get("max_consecutive_wins") is not None:
+        sqn_part = f"SQN: {h['sqn']:.2f}" if h.get("sqn") is not None else "SQN: N/A (n<2)"
+        strk_part = (
+            f"Max Streaks: {h['max_consecutive_wins']}W / {h['max_consecutive_losses']}L"
+            if h.get("max_consecutive_wins") is not None
+            else ""
+        )
+        lines.append(f"- **Consistency:** {sqn_part}" + (f" · {strk_part}" if strk_part else ""))
+    lines.append("")
+
+    # Time-of-Day Buckets
+    lines.append("## Time-of-Day Performance (US Eastern Entry Windows)")
+    active_tod = [b for b in digest["time_of_day"] if b["trades"] > 0]
+    if not active_tod:
+        lines.append("- No trades recorded in this scope.")
+    else:
+        for b in active_tod:
+            pf_b = "∞" if b["profit_factor_infinite"] else (
+                f"{b['profit_factor']:.2f}" if b["profit_factor"] is not None else "N/A"
+            )
+            lines.append(
+                f"- **{b['label']}:** {b['trades']} trades ({b['wins']}W/{b['losses']}L, "
+                f"WR {b['win_rate']:.1f}%, PF {pf_b}) -> Total: {_fmt_pnl(b['pnl'])} "
+                f"(Avg: {_fmt_pnl(b['avg_pnl'])})"
+            )
+    lines.append("")
+
+    # Post-Loss Tilt Check
+    tilt = digest["post_loss_tilt"]
+    pl = tilt["post_loss"]
+    base = tilt["baseline_non_post_loss"]
+    rapid = tilt["rapid_reentry_under_5m"]
+    lines.append("## Same-Day Post-Loss Tilt & Sizing Check")
+    if pl["trades"] == 0:
+        lines.append("- **Post-Loss Entries:** 0 intraday trades taken after a realized red close.")
+    else:
+        pl_wr = f"{pl['win_rate']:.1f}%" if pl["win_rate"] is not None else "N/A"
+        base_wr = f"{base['win_rate']:.1f}%" if base["win_rate"] is not None else "N/A"
+        sample_note = "" if tilt["sufficient_sample"] else " *(small sample n<5 — treat rate delta cautiously)*"
+        lines.append(
+            f"- **Trades After a Same-Day Loss:** n={pl['trades']} ({pl['wins']}W/{pl['losses']}L, WR {pl_wr}, "
+            f"P&L {_fmt_pnl(pl['pnl'])}) vs. Baseline Non-Post-Loss n={base['trades']} (WR {base_wr}){sample_note}"
+        )
+        gap_parts: List[str] = []
+        if tilt["median_gap_seconds"] is not None:
+            gap_parts.append(f"Median cooldown gap: {_fmt_hold_compact_py(tilt['median_gap_seconds'])}")
+            gap_parts.append(f"Fastest re-entry: {_fmt_hold_compact_py(tilt['min_gap_seconds'])}")
+        if rapid["trades"] > 0:
+            r_wr = f"{rapid['win_rate']:.1f}%" if rapid["win_rate"] is not None else "N/A"
+            gap_parts.append(
+                f"Rapid re-entries (<5m): n={rapid['trades']} (WR {r_wr}, P&L {_fmt_pnl(rapid['pnl'])})"
+            )
+        if tilt["same_second_flips"] > 0:
+            gap_parts.append(f"Same-second flips (0s gap): {tilt['same_second_flips']}")
+        if gap_parts:
+            lines.append("- **Cooldown Timing:** " + " · ".join(gap_parts))
+
+        sz_parts: List[str] = []
+        if tilt["median_sizing_vs_prior_loss"] is not None:
+            sz_parts.append(
+                f"Median total entry notional vs prior loss (same asset type): {tilt['median_sizing_vs_prior_loss']:.2f}x "
+                f"(Max: {tilt['max_sizing_vs_prior_loss']:.2f}x)"
+            )
+        if tilt["median_sizing_vs_scope_median"] is not None:
+            sz_parts.append(f"vs scope median notional: {tilt['median_sizing_vs_scope_median']:.2f}x")
+        if tilt["size_up_over_125pct_count"] > 0:
+            sz_parts.append(f"Size-ups >1.25x right after a loss: {tilt['size_up_over_125pct_count']} trade(s)")
+        if sz_parts:
+            lines.append("- **Post-Loss Sizing:** " + " · ".join(sz_parts))
+    lines.append("")
+
+    # Winner vs. Loser Hold Times
+    ht = digest["hold_times"]
+    lines.append("## Winner vs. Loser Hold Duration")
+    lines.append(
+        f"- **Winners (n={ht['win_count']}):** Median {_fmt_hold_compact_py(ht['median_win_seconds'])} "
+        f"· Mean {_fmt_hold_compact_py(ht['avg_win_seconds'])}"
+    )
+    lines.append(
+        f"- **Losers (n={ht['loss_count']}):** Median {_fmt_hold_compact_py(ht['median_loss_seconds'])} "
+        f"· Mean {_fmt_hold_compact_py(ht['avg_loss_seconds'])}"
+    )
+    if ht["loss_to_win_median_ratio"] is not None or ht["loss_to_win_mean_ratio"] is not None:
+        med_r = f"{ht['loss_to_win_median_ratio']:.2f}x" if ht["loss_to_win_median_ratio"] is not None else "N/A"
+        mean_r = f"{ht['loss_to_win_mean_ratio']:.2f}x" if ht["loss_to_win_mean_ratio"] is not None else "N/A"
+        lines.append(f"- **Loser / Winner Hold Ratio:** {med_r} (median) · {mean_r} (mean)")
+    if ht["excluded_multiday_or_open_count"] > 0:
+        lines.append(
+            f"- *Note:* Excluded {ht['excluded_multiday_or_open_count']} multi-day/partial lot trade(s) from intraday hold averages."
+        )
+    lines.append("")
+
+    # Commission & Fee Drag
+    fd = digest["fee_drag"]
+    lines.append("## Commission & Fee Drag")
+    if fd["fee_known_trades"] > 0:
+        drag_s = (
+            f" ({fd['fee_drag_pct_of_abs_gross']:.1f}% of |Gross P&L|)"
+            if fd["fee_drag_pct_of_abs_gross"] is not None
+            else ""
+        )
+        lines.append(
+            f"- **Fee-Tracked Trades (n={fd['fee_known_trades']}):** Gross {_fmt_pnl(fd['known_gross_pnl'])} "
+            f"-> Fees {_fmt_pnl(-abs(fd['known_fees_total']), signed=True) if mask_dollars else _fmt_money_py(fd['known_fees_total'], signed=False)}{drag_s} "
+            f"-> Net {_fmt_pnl(fd['known_net_pnl'])}"
+            + (
+                f" (Avg fee/trade: {_fmt_r_multiple_py(fd['avg_fee_per_known_trade'], unit_val, unit_sym, signed=False) if mask_dollars else _fmt_money_py(fd['avg_fee_per_known_trade'], signed=False)})"
+                if fd["avg_fee_per_known_trade"] is not None
+                else ""
+            )
+        )
+    if fd["unavailable_fee_trades"] > 0:
+        lines.append(
+            f"- **Untracked Fees:** {fd['unavailable_fee_trades']} Webull trade(s) report fees as N/A (gross == net on those rows)."
+        )
+    if fd["provisional_fee_trades"] > 0:
+        lines.append(f"- **Provisional Fees:** {fd['provisional_fee_trades']} trade(s) have unsettled provisional fees.")
+    lines.append("")
+
+    def _format_trade_bullet(tr: Dict[str, Any]) -> str:
+        t_in = tr["entry_time_et"].split(" ")[1] if (scope["scope_type"] == "session" and not tr["carried_in"] and " " in tr["entry_time_et"]) else tr["entry_time_et"]
+        t_out = tr["exit_time_et"].split(" ")[1] if (scope["scope_type"] == "session" and " " in tr["exit_time_et"]) else (tr["exit_time_et"] or "OPEN")
+        hold_s = "carried-in/partial" if (scope["scope_type"] == "session" and tr["is_partial_multiday"]) else _fmt_hold_compact_py(tr["hold_seconds"])
+        if mask_dollars:
+            mv_s = f"{tr['price_move_pct']:+.2f}% move" if tr["price_move_pct"] is not None else "move N/A"
+            sz_s = f", Size {tr['rel_notional_vs_median']:.2f}x med" if tr["rel_notional_vs_median"] is not None else ""
+            res_s = _fmt_r_multiple_py(tr["pnl"], unit_val, unit_sym, signed=True)
+            if res_s == "N/A":
+                res_s = tr["outcome"]
+            core = f"**{tr['symbol']}** ({tr['side']}) | {t_in} -> {t_out} ET ({hold_s}) | {mv_s}{sz_s} | Result: **{res_s}**"
+        else:
+            qty_f = float(tr["shares"] or 0.0)
+            qty_s = f"{int(qty_f):,}" if qty_f.is_integer() else f"{qty_f:,.4f}".rstrip("0").rstrip(".")
+            unit_noun = "ct" if tr["asset_type"] == "OPTION" else "sh"
+            ex_p = f"${tr['avg_exit']:,.4f}".rstrip("0").rstrip(".") if tr["avg_exit"] is not None else "OPEN"
+            en_p = f"${tr['avg_entry']:,.4f}".rstrip("0").rstrip(".")
+            core = (
+                f"**{tr['symbol']}** ({tr['side']}, {qty_s} {unit_noun}) | {t_in} -> {t_out} ET ({hold_s}) | "
+                f"{en_p} -> {ex_p} | P&L: **{_fmt_pnl(tr['pnl'])}**"
+            )
+        if not exclude_notes:
+            tag_items = [_clean_prose(str(tg), 40) for tg in (tr.get("tags") or [])]
+            tag_items = [x for x in tag_items if x]
+            note_s = _clean_prose(str(tr.get("notes") or ""), 220)
+            extras: List[str] = []
+            if tag_items:
+                extras.append("Tags: " + ", ".join(tag_items[:6]))
+            if note_s:
+                extras.append(f'Note: "{note_s}"')
+            if extras:
+                core += " — " + " | ".join(extras)
+        return f"- {core}"
+
+    # Chronological session tape (<= 12 trades) + Top Best/Worst
+    if digest["chronological_tape"]:
+        lines.append(f"## Chronological Session Trade Tape ({len(digest['chronological_tape'])} Trades)")
+        for tr in digest["chronological_tape"]:
+            lines.append(_format_trade_bullet(tr))
+        lines.append("")
+
+    if digest["top_best_trades"] or digest["top_worst_trades"]:
+        lines.append("## Best & Worst Outlier Trades")
+        if digest["top_best_trades"]:
+            lines.append("### Top Winners")
+            for tr in digest["top_best_trades"]:
+                lines.append(_format_trade_bullet(tr))
+        if digest["top_worst_trades"]:
+            lines.append("### Top Losers")
+            for tr in digest["top_worst_trades"]:
+                lines.append(_format_trade_bullet(tr))
+        lines.append("")
+
+    if scope["scope_type"] == "range" and (digest["top_tickers_best"] or digest["top_tickers_worst"]):
+        lines.append("## Top Best & Worst Symbols in Range")
+        if digest["top_tickers_best"]:
+            b_syms = [
+                f"**{tk['symbol'] if 'symbol' in tk else tk['label']}** ({tk['trades']}t, WR {tk['win_rate']:.1f}%, {_fmt_pnl(tk.get('pnl', tk.get('display_pnl', 0.0)))})"
+                for tk in digest["top_tickers_best"]
+            ]
+            lines.append("- **Best Tickers:** " + " · ".join(b_syms))
+        if digest["top_tickers_worst"]:
+            w_syms = [
+                f"**{tk['symbol'] if 'symbol' in tk else tk['label']}** ({tk['trades']}t, WR {tk['win_rate']:.1f}%, {_fmt_pnl(tk.get('pnl', tk.get('display_pnl', 0.0)))})"
+                for tk in digest["top_tickers_worst"]
+            ]
+            lines.append("- **Worst Tickers:** " + " · ".join(w_syms))
+        lines.append("")
+
+    # User Session Notes
+    if not exclude_notes and digest["session_notes"]:
+        cleaned_day_notes: List[str] = []
+        for sn in digest["session_notes"]:
+            n_txt = _clean_prose(str(sn.get("notes") or ""), 450)
+            m_txt = _clean_prose(str(sn.get("mood_discipline") or ""), 80)
+            tg_list = [_clean_prose(str(t), 40) for t in (sn.get("tags") or [])]
+            tg_list = [x for x in tg_list if x]
+            parts_n: List[str] = []
+            if m_txt:
+                parts_n.append(f"Mood/Discipline: {m_txt}")
+            if tg_list:
+                parts_n.append("Tags: " + ", ".join(tg_list[:8]))
+            if n_txt:
+                parts_n.append(n_txt)
+            if parts_n:
+                cleaned_day_notes.append(f"- **{sn['date']}:** " + " | ".join(parts_n))
+        if cleaned_day_notes:
+            lines.append("## My Manual Journal Notes")
+            lines.extend(cleaned_day_notes)
+            lines.append("")
+
+    prompt_text = "\n".join(lines).strip() + "\n"
+
+    # Final hard safety canary check: refuse output if any known credential/raw account ID survived
+    for canary in canary_secrets:
+        c_s = str(canary or "").strip()
+        if len(c_s) >= 6 and c_s in prompt_text:
+            raise RuntimeError("Safety canary blocked prompt assembly due to unredacted credential match.")
+
+    prompt_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+    return {
+        "prompt_text": prompt_text,
+        "prompt_hash": prompt_sha[:16],
+        "prompt_version": int(digest["prompt_version"]),
+        "scope": scope,
+        "trade_count": int(h["total_trades"]),
+        "char_count": len(prompt_text),
+        "approx_tokens": max(1, (len(prompt_text) + 3) // 4),
+        "privacy_status": {
+            "pii_stripped": True,
+            "redaction_count": total_redactions,
+            "mask_dollars": bool(mask_dollars),
+            "notes_excluded": bool(exclude_notes),
+            "unit_r_label": unit_lbl,
+        },
+    }
 
 
 def _is_public_global_ip(ip_str: str) -> bool:
@@ -3104,7 +3634,9 @@ class JournalAppContext:
 
         raw_tag = str(rel_doc.get("tag_name") or "").strip()
         remote_sem = _parse_strict_semver(raw_tag)
-        local_sem = _parse_strict_semver(APP_VERSION) or (2, 1, 0)
+        local_any = _parse_any_semver_tag(APP_VERSION)
+        local_sem = local_any[0] if local_any else (2, 1, 0)
+        local_is_pre = bool(local_any and local_any[1])
         if remote_sem is None:
             return {
                 "ok": True,
@@ -3124,7 +3656,7 @@ class JournalAppContext:
 
         latest_ver = f"{remote_sem[0]}.{remote_sem[1]}.{remote_sem[2]}"
         norm_tag = f"v{latest_ver}"
-        update_avail = bool(remote_sem > local_sem)
+        update_avail = bool(remote_sem > local_sem or (remote_sem == local_sem and local_is_pre))
 
         expected_zip_name = f"pnl-journal-{norm_tag}.zip"
         has_zip_asset = False
@@ -3414,6 +3946,159 @@ class JournalAppContext:
 
         threading.Thread(target=_bg_daily_send, name="JournalDailyBugReport", daemon=True).start()
 
+    def read_ai_review_config(self) -> Dict[str, Any]:
+        """Reads `ai_review` block from `~/pnl_journal_config.json` strictly fail-closed:
+        - Returns `enabled: False` defaults with ZERO disk writes when config is absent.
+        - Returns `enabled: False` + `config_error` (without crashing or wiping) if JSON is corrupt.
+        - Never exposes raw `api_key` values in returned dictionaries."""
+        default_providers: Dict[str, Dict[str, Any]] = {
+            "gemini": {"model": "", "has_api_key": False, "api_key_masked": ""},
+            "anthropic": {"model": "", "has_api_key": False, "api_key_masked": ""},
+            "openai": {"model": "", "has_api_key": False, "api_key_masked": ""},
+            "ollama": {"model": "", "base_url": DEFAULT_OLLAMA_LOOPBACK_URL},
+        }
+        if not os.path.isfile(self.journal_config_path):
+            return {
+                "enabled": False,
+                "mask_dollars": False,
+                "trading_rules": "",
+                "has_trading_rules": False,
+                "active_provider": "handoff",
+                "providers": default_providers,
+                "config_error": None,
+            }
+        try:
+            doc = read_journal_config_strict(self.journal_config_path)
+        except Exception as exc:
+            return {
+                "enabled": False,
+                "mask_dollars": False,
+                "trading_rules": "",
+                "has_trading_rules": False,
+                "active_provider": "handoff",
+                "providers": default_providers,
+                "config_error": _redact_sensitive(str(exc)),
+            }
+
+        ai_raw = doc.get("ai_review")
+        if not isinstance(ai_raw, dict):
+            ai_raw = {}
+
+        enabled = ai_raw.get("enabled") is True
+        mask_dollars = ai_raw.get("mask_dollars") is True
+        raw_rules = ai_raw.get("trading_rules")
+        clean_rules = ""
+        if isinstance(raw_rules, str):
+            clean_rules = _strip_control_and_bidi(
+                raw_rules.replace("\r\n", "\n").replace("\r", "\n"),
+                allow_newlines=True,
+            ).strip()[:MAX_TRADING_RULES_CHARS]
+
+        act_prov = str(ai_raw.get("active_provider") or ai_raw.get("provider") or "handoff").strip().lower()
+        if act_prov not in ALLOWED_AI_CONFIG_PROVIDERS:
+            act_prov = "handoff"
+
+        raw_provs = ai_raw.get("providers") if isinstance(ai_raw.get("providers"), dict) else {}
+        out_provs: Dict[str, Dict[str, Any]] = {}
+        for p_key in ("gemini", "anthropic", "openai"):
+            p_doc = raw_provs.get(p_key) if isinstance(raw_provs.get(p_key), dict) else {}
+            p_mod = _strip_control_and_bidi(str(p_doc.get("model") or "")).strip()[:120]
+            p_api = str(p_doc.get("api_key") or "").strip()
+            out_provs[p_key] = {
+                "model": p_mod,
+                "has_api_key": bool(p_api),
+                "api_key_masked": mask_key_tail(p_api),
+            }
+        ol_doc = raw_provs.get("ollama") if isinstance(raw_provs.get("ollama"), dict) else {}
+        ol_mod = _strip_control_and_bidi(str(ol_doc.get("model") or "")).strip()[:120]
+        ol_url = _strip_control_and_bidi(str(ol_doc.get("base_url") or DEFAULT_OLLAMA_LOOPBACK_URL)).strip()[:200]
+        out_provs["ollama"] = {
+            "model": ol_mod,
+            "base_url": ol_url or DEFAULT_OLLAMA_LOOPBACK_URL,
+        }
+
+        return {
+            "enabled": enabled,
+            "mask_dollars": mask_dollars,
+            "trading_rules": clean_rules,
+            "has_trading_rules": bool(clean_rules),
+            "active_provider": act_prov,
+            "providers": out_provs,
+            "config_error": None,
+        }
+
+    def collect_known_redaction_tokens(self) -> Tuple[List[str], List[str], List[str]]:
+        """Collects `(known_secrets, known_account_tokens, canary_secrets)` from local configs,
+        token files (read-only one-shot), and SQLite account catalog so free-text scrubbing and
+        the final prompt canary catch any accidental credential or account-ID paste."""
+        secrets_set: set[str] = set()
+        canaries_set: set[str] = set()
+        acct_tokens_set: set[str] = set()
+
+        def _add_secret(val: Any, is_canary: bool = True) -> None:
+            s = str(val or "").strip()
+            if len(s) >= 5:
+                secrets_set.add(s)
+                if is_canary and len(s) >= 6:
+                    canaries_set.add(s)
+
+        for cfg_p in (self.journal_config_path, self.enforcer_config_path):
+            if cfg_p and os.path.isfile(cfg_p):
+                try:
+                    c_doc = _read_json_one_shot(cfg_p)
+                except Exception:
+                    c_doc = {}
+                brokers = c_doc.get("brokers") if isinstance(c_doc.get("brokers"), dict) else {}
+                for b_name in ("SCHWAB", "WEBULL"):
+                    b_doc = brokers.get(b_name) if isinstance(brokers.get(b_name), dict) else {}
+                    _add_secret(b_doc.get("app_key"), is_canary=True)
+                    _add_secret(b_doc.get("app_secret"), is_canary=True)
+                    _add_secret(b_doc.get("selected_account_id"), is_canary=True)
+                    cached_a = b_doc.get("cached_accounts")
+                    if isinstance(cached_a, list):
+                        for item in cached_a:
+                            if isinstance(item, dict):
+                                _add_secret(item.get("id"), is_canary=True)
+                                _add_secret(item.get("hashValue"), is_canary=True)
+                                if item.get("account"):
+                                    acct_tokens_set.add(str(item["account"]).strip())
+                                if item.get("label"):
+                                    acct_tokens_set.add(str(item["label"]).strip())
+                ai_d = c_doc.get("ai_review") if isinstance(c_doc.get("ai_review"), dict) else {}
+                _add_secret(ai_d.get("api_key"), is_canary=True)
+                provs = ai_d.get("providers") if isinstance(ai_d.get("providers"), dict) else {}
+                for p_doc in provs.values():
+                    if isinstance(p_doc, dict):
+                        _add_secret(p_doc.get("api_key"), is_canary=True)
+
+        for tok_p in (self.journal_token_path, self.enforcer_token_path):
+            if tok_p and os.path.isfile(tok_p):
+                try:
+                    t_doc = _read_json_one_shot(tok_p)
+                except Exception:
+                    t_doc = {}
+                inner = t_doc.get("token") if isinstance(t_doc.get("token"), dict) else t_doc
+                if isinstance(inner, dict):
+                    _add_secret(inner.get("access_token"), is_canary=True)
+                    _add_secret(inner.get("refresh_token"), is_canary=True)
+
+        try:
+            catalog, _ = self.build_accounts_catalog()
+            for entry in catalog:
+                ak = str(entry.get("account") or "").strip()
+                al = str(entry.get("label") or "").strip()
+                if ak and ak not in ("ALL", "SCHWAB", "WEBULL"):
+                    acct_tokens_set.add(ak)
+                if al and al not in ("All Accounts", "All Schwab Accounts", "All Webull Accounts", "Schwab", "Webull"):
+                    acct_tokens_set.add(al)
+                    m_paren = re.search(r"\(([^)]+)\)", al)
+                    if m_paren and len(m_paren.group(0)) >= 5:
+                        acct_tokens_set.add(m_paren.group(0))
+        except Exception:
+            pass
+
+        return sorted(secrets_set), sorted(acct_tokens_set), sorted(canaries_set)
+
     def build_settings_snapshot(self) -> Dict[str, Any]:
         """Builds a secret-redacted settings state snapshot for `GET /api/settings`."""
         with self._settings_lock:
@@ -3437,6 +4122,7 @@ class JournalAppContext:
         upd_snap = self.get_update_status_snapshot()
         cached_chk = upd_snap["cached_check"]
         bug_summary = self.bug_buffer.get_summary_counts()
+        ai_cfg = self.read_ai_review_config()
 
         return {
             "app_version": APP_VERSION,
@@ -3454,6 +4140,7 @@ class JournalAppContext:
             "issues_url": GITHUB_ISSUES_NEW_URL,
             "support_url": SUPPORT_BUYMEACOFFEE_URL,
             "preferences": pref_bundle["preferences"],
+            "ai_review": ai_cfg,
             "updater": {
                 "git_checkout_detected": upd_snap["git_checkout_detected"],
                 "last_rollback_notice": upd_snap["last_rollback_notice"],
@@ -3743,6 +4430,31 @@ def make_request_handler(ctx: JournalAppContext):
                         pnl_mode=_q("pnl_mode", "net"),
                         scratch_threshold=scratch_t,
                         account=_q("account") or None,
+                    )
+                    self._send_json(200, {"ok": True, **data})
+                elif path == "/api/ai-reviews":
+                    ai_cfg_g = ctx.read_ai_review_config()
+                    if not ai_cfg_g["enabled"]:
+                        self._send_json(
+                            403,
+                            {
+                                "ok": False,
+                                "code": "ai_review_disabled",
+                                "error": "AI Review is currently turned OFF — enable it in Settings > AI Review (Optional) first.",
+                            },
+                        )
+                        return
+                    data = ctx.db.list_ai_reviews(
+                        scope_type=_q("scope_type", "session"),
+                        trade_date_et=_q("date") or None,
+                        year=_q("year") or None,
+                        date_from=_q("from") or None,
+                        date_to=_q("to") or None,
+                        account=_q("account") or None,
+                        symbol=_q("symbol") or None,
+                        pnl_mode=_q("pnl_mode", "net"),
+                        scratch_threshold=_q("scratch_threshold", "0"),  # type: ignore[arg-type]
+                        limit=_q("limit", "30"),  # type: ignore[arg-type]
                     )
                     self._send_json(200, {"ok": True, **data})
                 else:
@@ -4402,6 +5114,9 @@ def make_request_handler(ctx: JournalAppContext):
                         },
                     )
 
+                elif path in ("/api/ai-review/prompt", "/api/ai-reviews/save", "/api/ai-reviews/delete"):
+                    self._handle_ai_review_action_post(path, body)
+
                 else:
                     self._send_json(404, {"ok": False, "error": f"Unknown POST endpoint: {path}"})
             except ValueError as ve:
@@ -4541,6 +5256,10 @@ def make_request_handler(ctx: JournalAppContext):
 
             if path == "/api/settings/preferences":
                 self._handle_preferences_post(body)
+                return
+
+            if path == "/api/settings/ai-review":
+                self._handle_ai_review_settings_post(body)
                 return
 
             # `/api/settings/schwab/exchange` is intentionally EXEMPT from `jobs.running` 409 lockout
@@ -5037,6 +5756,280 @@ def make_request_handler(ctx: JournalAppContext):
                 if "WEBULL_DEFAULT" in existing and resolved_wb_acct not in existing and not other_wb_hex:
                     ctx.db.rekey_account("WEBULL_DEFAULT", resolved_wb_acct)
 
+        def _handle_ai_review_settings_post(self, body: Dict[str, Any]) -> None:
+            """Updates `ai_review` block in `~/pnl_journal_config.json` atomically without touching
+            broker adapters or wiping Pass-2 provider subkeys, failing closed if existing JSON is corrupt."""
+            allowed_keys = {"enabled", "mask_dollars", "trading_rules", "active_provider", "providers"}
+            if not body or not set(body.keys()).issubset(allowed_keys):
+                unknown = sorted(set(body.keys()) - allowed_keys)
+                self._send_json(
+                    400,
+                    {"ok": False, "error": f"Unsupported ai_review key(s): {', '.join(unknown) or 'empty'}"},
+                )
+                return
+
+            for bk in ("enabled", "mask_dollars"):
+                if bk in body and type(body[bk]) is not bool:
+                    self._send_json(400, {"ok": False, "error": f"Expected strict boolean for '{bk}'."})
+                    return
+
+            cleaned_rules: Optional[str] = None
+            if "trading_rules" in body:
+                raw_r = body["trading_rules"]
+                if not isinstance(raw_r, str):
+                    self._send_json(400, {"ok": False, "error": "Expected string for 'trading_rules'."})
+                    return
+                norm_r = _strip_control_and_bidi(
+                    raw_r.replace("\r\n", "\n").replace("\r", "\n"),
+                    allow_newlines=True,
+                ).strip()
+                if len(norm_r) > MAX_TRADING_RULES_CHARS:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"Trading Rules exceed {MAX_TRADING_RULES_CHARS:,} character limit."},
+                    )
+                    return
+                cleaned_rules = norm_r
+
+            act_prov_in: Optional[str] = None
+            if "active_provider" in body:
+                ap = body["active_provider"]
+                if not isinstance(ap, str) or ap.strip().lower() not in ALLOWED_AI_CONFIG_PROVIDERS:
+                    self._send_json(400, {"ok": False, "error": "Invalid 'active_provider'."})
+                    return
+                act_prov_in = ap.strip().lower()
+
+            provs_in: Optional[Dict[str, Dict[str, str]]] = None
+            if "providers" in body:
+                rp = body["providers"]
+                if not isinstance(rp, dict):
+                    self._send_json(400, {"ok": False, "error": "Expected object for 'providers'."})
+                    return
+                provs_in = {}
+                for pk, pv in rp.items():
+                    if pk not in ("gemini", "anthropic", "openai", "ollama") or not isinstance(pv, dict):
+                        self._send_json(400, {"ok": False, "error": f"Invalid provider entry '{pk}'."})
+                        return
+                    entry_u: Dict[str, str] = {}
+                    if "model" in pv:
+                        if not isinstance(pv["model"], str):
+                            self._send_json(400, {"ok": False, "error": f"Invalid model string for '{pk}'."})
+                            return
+                        entry_u["model"] = _strip_control_and_bidi(pv["model"]).strip()[:120]
+                    if pk == "ollama" and "base_url" in pv:
+                        if not isinstance(pv["base_url"], str):
+                            self._send_json(400, {"ok": False, "error": "Invalid base_url for 'ollama'."})
+                            return
+                        bu = pv["base_url"].strip()
+                        if bu:
+                            parsed_ol = urllib.parse.urlparse(bu)
+                            if parsed_ol.scheme != "http" or parsed_ol.hostname not in ("127.0.0.1", "localhost"):
+                                self._send_json(
+                                    400,
+                                    {"ok": False, "error": "Ollama base_url must use loopback http on 127.0.0.1 or localhost."},
+                                )
+                                return
+                        entry_u["base_url"] = bu or DEFAULT_OLLAMA_LOOPBACK_URL
+                    elif pk != "ollama" and "api_key" in pv:
+                        if not isinstance(pv["api_key"], str):
+                            self._send_json(400, {"ok": False, "error": f"Invalid api_key for '{pk}'."})
+                            return
+                        ak = pv["api_key"].strip()
+                        if ak and (not ak.isascii() or re.search(r"\s", ak)):
+                            self._send_json(400, {"ok": False, "error": f"API key for '{pk}' must be non-whitespace ASCII."})
+                            return
+                        entry_u["api_key"] = ak
+                    provs_in[pk] = entry_u
+
+            def _ai_mutator(doc: Dict[str, Any]) -> None:
+                ai_d = doc.get("ai_review")
+                if not isinstance(ai_d, dict):
+                    ai_d = {}
+                if "enabled" in body:
+                    ai_d["enabled"] = body["enabled"]
+                elif "enabled" not in ai_d:
+                    ai_d["enabled"] = False
+                if "mask_dollars" in body:
+                    ai_d["mask_dollars"] = body["mask_dollars"]
+                elif "mask_dollars" not in ai_d:
+                    ai_d["mask_dollars"] = False
+                if cleaned_rules is not None:
+                    ai_d["trading_rules"] = cleaned_rules
+                elif "trading_rules" not in ai_d:
+                    ai_d["trading_rules"] = ""
+                if act_prov_in is not None:
+                    ai_d["active_provider"] = act_prov_in
+                elif "active_provider" not in ai_d:
+                    ai_d["active_provider"] = "handoff"
+                ex_provs = ai_d.get("providers")
+                if not isinstance(ex_provs, dict):
+                    ex_provs = {}
+                if provs_in is not None:
+                    for pk, p_upd in provs_in.items():
+                        cur_p = ex_provs.get(pk)
+                        if not isinstance(cur_p, dict):
+                            cur_p = {}
+                        for uk, uv in p_upd.items():
+                            cur_p[uk] = uv
+                        ex_provs[pk] = cur_p
+                ai_d["providers"] = ex_provs
+                doc["ai_review"] = ai_d
+
+            try:
+                update_journal_config(
+                    ctx.journal_config_path,
+                    _ai_mutator,
+                    extra_forbidden=ctx.forbidden_enforcer_paths,
+                )
+            except RuntimeError as rte:
+                self._send_json(
+                    409,
+                    {
+                        "ok": False,
+                        "code": "corrupt_config",
+                        "error": f"Refusing to overwrite unreadable ~/pnl_journal_config.json ({_redact_sensitive(str(rte))}).",
+                    },
+                )
+                return
+
+            ai_after = ctx.read_ai_review_config()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "message": "Saved AI Review settings.",
+                    "ai_review": ai_after,
+                },
+            )
+
+        def _handle_ai_review_action_post(self, path: str, body: Dict[str, Any]) -> None:
+            """Handles `/api/ai-review/prompt`, `/api/ai-reviews/save`, and `/api/ai-reviews/delete`
+            with strict privacy isolation (zero user text ever recorded in diagnostics or bug_buffer)."""
+            if ctx.jobs.is_closing() or ctx.jobs.is_updating():
+                self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+                return
+
+            ai_cfg = ctx.read_ai_review_config()
+            if not ai_cfg["enabled"]:
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "code": "ai_review_disabled",
+                        "error": "AI Review is currently turned OFF — enable it in Settings > AI Review (Optional) first.",
+                    },
+                )
+                return
+
+            try:
+                if path == "/api/ai-review/prompt":
+                    scope_type = str(body.get("scope_type") or "session").strip().lower()
+                    exclude_notes = body.get("exclude_notes") is True
+                    if "exclude_notes" in body and type(body["exclude_notes"]) is not bool:
+                        self._send_json(400, {"ok": False, "error": "Expected strict boolean for 'exclude_notes'."})
+                        return
+                    digest = ctx.db.build_behavioral_digest(
+                        scope_type=scope_type,
+                        trade_date_et=str(body.get("date") or "").strip() or None,
+                        symbol=str(body.get("symbol") or "").strip() or None,
+                        year=str(body.get("year") or "").strip() or None,
+                        date_from=str(body.get("from") or "").strip() or None,
+                        date_to=str(body.get("to") or "").strip() or None,
+                        pnl_mode=str(body.get("pnl_mode") or "net"),
+                        scratch_threshold=body.get("scratch_threshold", 0.0),
+                        account=str(body.get("account") or "").strip() or None,
+                    )
+                    known_sec, known_accts, canaries = ctx.collect_known_redaction_tokens()
+                    built = build_sanitized_ai_prompt(
+                        digest,
+                        trading_rules=ai_cfg["trading_rules"],
+                        mask_dollars=bool(ai_cfg["mask_dollars"]),
+                        exclude_notes=exclude_notes,
+                        known_secrets=known_sec,
+                        known_account_tokens=known_accts,
+                        canary_secrets=canaries,
+                    )
+                    self._send_json(200, {"ok": True, **built})
+                    return
+
+                if path == "/api/ai-reviews/save":
+                    raw_rid = body.get("review_id")
+                    rid_opt: Optional[int] = None
+                    if raw_rid is not None and raw_rid != "":
+                        if isinstance(raw_rid, bool) or not isinstance(raw_rid, int) or raw_rid <= 0:
+                            self._send_json(400, {"ok": False, "error": "Invalid integer 'review_id'."})
+                            return
+                        rid_opt = raw_rid
+
+                    raw_md = body.get("review_md")
+                    if not isinstance(raw_md, str):
+                        self._send_json(400, {"ok": False, "error": "Expected string 'review_md'."})
+                        return
+                    clean_md = _strip_control_and_bidi(raw_md, allow_newlines=True).strip()
+                    mask_flag = (
+                        bool(body["mask_dollars"])
+                        if isinstance(body.get("mask_dollars"), bool)
+                        else bool(ai_cfg["mask_dollars"])
+                    )
+                    saved = ctx.db.save_ai_review(
+                        review_md=clean_md,
+                        review_id=rid_opt,
+                        scope_type=str(body.get("scope_type") or "session"),
+                        trade_date_et=str(body.get("date") or "").strip() or None,
+                        year=str(body.get("year") or "").strip() or None,
+                        date_from=str(body.get("from") or "").strip() or None,
+                        date_to=str(body.get("to") or "").strip() or None,
+                        account=str(body.get("account") or "").strip() or None,
+                        symbol=str(body.get("symbol") or "").strip() or None,
+                        pnl_mode=str(body.get("pnl_mode") or "net"),
+                        scratch_threshold=body.get("scratch_threshold", 0.0),
+                        source="handoff",
+                        provider=str(body.get("provider") or "manual"),
+                        model=str(body.get("model") or ""),
+                        mask_dollars=mask_flag,
+                        prompt_version=body.get("prompt_version", AI_PROMPT_SCHEMA_VERSION),
+                        prompt_hash=str(body.get("prompt_hash") or ""),
+                    )
+                    self._send_json(200, {"ok": True, "review": saved})
+                    return
+
+                if path == "/api/ai-reviews/delete":
+                    raw_rid = body.get("review_id")
+                    if isinstance(raw_rid, bool) or not isinstance(raw_rid, int) or raw_rid <= 0:
+                        self._send_json(400, {"ok": False, "error": "Valid positive integer 'review_id' is required."})
+                        return
+                    deleted = ctx.db.delete_ai_review(raw_rid)
+                    if not deleted:
+                        self._send_json(404, {"ok": False, "error": f"AI review #{raw_rid} not found."})
+                        return
+                    self._send_json(200, {"ok": True, "deleted": True, "review_id": raw_rid})
+                    return
+            except JournalDBBusyError as busy_err:
+                self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+            except KeyError as ke:
+                self._send_json(404, {"ok": False, "error": str(ke.args[0]) if ke.args else "Review not found."})
+            except ValueError as ve:
+                self._send_json(400, {"ok": False, "error": _redact_sensitive(str(ve))})
+            except Exception as exc:
+                # Privacy invariant: log ONLY closed class/route identifiers — NEVER prompt/note/review text
+                ctx.diagnostics.record(
+                    "ERROR",
+                    "ai_review",
+                    "endpoint_error",
+                    {"route": _normalize_api_route_for_bug_signature(path), "exc_type": type(exc).__name__},
+                )
+                ctx.bug_buffer.record_bug_signature(
+                    "http_5xx",
+                    type(exc).__name__,
+                    _extract_safe_app_location(exc.__traceback__),
+                    path,
+                    flush_now=True,
+                )
+                self._send_json(
+                    500,
+                    {"ok": False, "error": f"AI Review error ({type(exc).__name__}). No user data was transmitted."},
+                )
+
         def _handle_bootstrap(self, account: Optional[str] = None) -> None:
             mode_info = ctx.reload_adapters()
             active_dates = ctx.db.list_active_dates(account=account)
@@ -5070,6 +6063,7 @@ def make_request_handler(ctx: JournalAppContext):
                 or wb_st.get("ready")
             )
             pref_b = ctx.read_user_preferences_and_relay()
+            ai_cfg = ctx.read_ai_review_config()
             ctx.maybe_trigger_daily_auto_bug_report_async()
             self._send_json(
                 200,
@@ -5093,6 +6087,12 @@ def make_request_handler(ctx: JournalAppContext):
                     "broker_sync_configured": broker_sync_configured,
                     "auto_check_updates": pref_b["preferences"]["auto_check_updates"],
                     "hide_support_prompt": pref_b["preferences"]["hide_support_prompt"],
+                    "ai_review": {
+                        "enabled": ai_cfg["enabled"],
+                        "mask_dollars": ai_cfg["mask_dollars"],
+                        "has_trading_rules": ai_cfg["has_trading_rules"],
+                        "active_provider": ai_cfg["active_provider"],
+                    },
                     "last_rollback_notice": ctx.read_last_rollback_notice(),
                     "schwab": sc_st,
                     "webull": wb_st,
@@ -5954,6 +6954,124 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     margin: 6px 0 10px;
   }
 
+  /* Hybrid AI Coaching Review Drawer & Safe DOM Markdown Styles */
+  .ai-drawer-card {
+    border-color: rgba(125, 211, 252, 0.28);
+    background: linear-gradient(180deg, rgba(16, 26, 40, 0.98) 0%, rgba(12, 20, 31, 0.98) 100%);
+  }
+  .ai-drawer-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .ai-drawer-body {
+    display: none;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .ai-drawer-body.open { display: block; }
+  .ai-handoff-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 960px) {
+    .ai-handoff-grid { grid-template-columns: 1fr; }
+  }
+  .ai-subcard {
+    background: #0b131f;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 11px 13px;
+  }
+  .ai-review-item {
+    background: #0b131f;
+    border: 1px solid rgba(56, 80, 110, 0.65);
+    border-radius: 8px;
+    padding: 11px 14px;
+    margin-bottom: 10px;
+  }
+  .ai-review-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid rgba(31, 47, 69, 0.65);
+  }
+  .ai-md-body {
+    color: var(--text-primary);
+    font-size: 13px;
+    line-height: 1.58;
+    word-break: break-word;
+  }
+  .ai-md-body h3, .ai-md-body h4 {
+    margin: 10px 0 5px;
+    color: var(--accent-sky);
+    font-size: 13.5px;
+    font-weight: 700;
+  }
+  .ai-md-body h3:first-child, .ai-md-body h4:first-child { margin-top: 0; }
+  .ai-md-body p { margin: 0 0 8px; }
+  .ai-md-body p:last-child { margin-bottom: 0; }
+  .ai-md-body ul, .ai-md-body ol {
+    margin: 4px 0 9px;
+    padding-left: 20px;
+  }
+  .ai-md-body li { margin-bottom: 4px; }
+  .ai-md-body code {
+    font-family: Consolas, "SF Mono", Menlo, monospace;
+    font-size: 12px;
+    background: rgba(30, 46, 68, 0.72);
+    border-radius: 4px;
+    padding: 1px 5px;
+    color: #e2e8f0;
+  }
+  .ai-md-body pre {
+    background: #070c14;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 9px 11px;
+    overflow-x: auto;
+    margin: 6px 0 9px;
+  }
+  .ai-md-body pre code {
+    background: transparent;
+    padding: 0;
+  }
+  .ai-md-body blockquote {
+    margin: 6px 0 9px;
+    padding: 5px 10px;
+    border-left: 3px solid var(--accent-sky);
+    background: rgba(56, 189, 248, 0.06);
+    color: var(--text-secondary);
+  }
+  .ai-md-body hr {
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    margin: 10px 0;
+  }
+  .ai-md-body table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 6px 0 10px;
+    font-size: 12px;
+  }
+  .ai-md-body th, .ai-md-body td {
+    border: 1px solid var(--border-subtle);
+    padding: 5px 8px;
+    text-align: left;
+  }
+  .ai-md-body th {
+    background: rgba(30, 46, 68, 0.55);
+    color: var(--text-primary);
+  }
+
   /* Full-Screen Offline / Server Stopped Overlay */
   .offline-backdrop {
     position: fixed;
@@ -6224,6 +7342,73 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- Optional Session AI Coaching Review Drawer (strictly hidden when ai_review.enabled is false) -->
+    <div class="card ai-drawer-card" id="dayAiReviewCard" style="display:none;">
+      <div class="ai-drawer-hdr">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-weight:700;font-size:13.5px;color:var(--text-primary);">AI Coaching Review</span>
+          <span class="settings-badge" id="dayAiScopeBadge">Session</span>
+          <span class="settings-badge ok" id="dayAiPrivacyBadge">PII Stripped</span>
+          <span class="num" id="dayAiSavedCountText" style="font-size:11.5px;color:var(--text-muted);">0 saved</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+          <button class="btn btn-subtle" id="dayOpenAiSettingsBtn" type="button" style="padding:4px 9px;font-size:11.5px;">AI Settings</button>
+          <button class="btn" id="dayAiToggleBtn" type="button" aria-expanded="false" aria-controls="dayAiDrawerBody" style="padding:4px 11px;font-size:12px;">Open AI Review</button>
+        </div>
+      </div>
+
+      <div class="ai-drawer-body" id="dayAiDrawerBody">
+        <div id="dayAiSavedWrap" style="display:none;margin-bottom:12px;">
+          <div class="ctrl-label" style="margin-bottom:6px;color:var(--accent-sky);">Saved Session Coaching Reviews</div>
+          <div id="dayAiSavedList"></div>
+        </div>
+
+        <div class="ai-handoff-grid">
+          <!-- Step 1: Preview & Copy Sanitized Behavioral Prompt -->
+          <div class="ai-subcard">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">1. Preview &amp; Copy Prompt</span>
+              <span class="num" id="dayAiRedactionStatus" style="font-size:11px;color:var(--accent-sky);">Click Preview to build</span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;" title="Omit your manual session/trade notes and Trading Rules text from this prompt">
+                <input type="checkbox" id="dayAiExcludeNotesChk" style="margin:0;cursor:pointer;">
+                <span>Exclude free-text notes &amp; rules</span>
+              </label>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button class="btn btn-subtle" id="dayAiPreviewBtn" type="button" style="padding:4px 9px;font-size:11.5px;">Preview Prompt</button>
+                <button class="btn" id="dayAiCopyBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Copy Prompt</button>
+              </div>
+            </div>
+            <pre class="json-preview-pre num" id="dayAiPromptPre" style="max-height:230px;margin:0;">Click "Preview Prompt" (or "Copy Prompt") to generate the sanitized Behavioral Coaching Digest for this session.</pre>
+          </div>
+
+          <!-- Step 2: Paste & Save Coaching Response -->
+          <div class="ai-subcard">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">2. Paste &amp; Save Review</span>
+              <span class="num" id="dayAiTargetScopeText" style="font-size:11px;color:var(--text-muted);"></span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="ctrl-label" style="font-size:11px;">Thread Source</span>
+                <select id="dayAiProviderSel" style="padding:3px 7px;font-size:11.5px;">
+                  <option value="claude">Claude</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="chatgpt">ChatGPT</option>
+                  <option value="local">Local LLM</option>
+                  <option value="manual">Manual / Other</option>
+                </select>
+              </div>
+              <button class="btn" id="dayAiSaveReviewBtn" type="button" style="padding:4px 11px;font-size:11.5px;">Save Review</button>
+            </div>
+            <textarea id="dayAiPasteInput" class="note-field" rows="8" style="margin-bottom:0;resize:vertical;font-size:12.5px;" placeholder="Paste the Markdown coaching response from your Claude, Gemini, ChatGPT, or Local LLM thread and click Save Review..."></textarea>
+          </div>
+        </div>
+        <div id="dayAiDrawerMsg" role="status" aria-live="polite" style="display:none;font-size:12px;border-radius:7px;padding:7px 10px;margin-top:9px;"></div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="sec-title">
         <span>Round-Trip Trades (Click Any Trade to Expand Raw Fills &amp; Trade Notes)</span>
@@ -6262,6 +7447,76 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="metrics-grid" id="statsMetricsGrid"></div>
+
+    <!-- Optional Filtered Range AI Coaching Review Drawer (strictly hidden when ai_review.enabled is false) -->
+    <div class="card ai-drawer-card" id="statsAiReviewCard" style="display:none;">
+      <div class="ai-drawer-hdr">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-weight:700;font-size:13.5px;color:var(--text-primary);">AI Range Coaching Review</span>
+          <span class="settings-badge" id="statsAiScopeBadge">All Dates</span>
+          <span class="settings-badge ok" id="statsAiPrivacyBadge">PII Stripped</span>
+          <span class="num" id="statsAiSavedCountText" style="font-size:11.5px;color:var(--text-muted);">0 saved</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+          <button class="btn btn-subtle" id="statsOpenAiSettingsBtn" type="button" style="padding:4px 9px;font-size:11.5px;">AI Settings</button>
+          <button class="btn" id="statsAiToggleBtn" type="button" aria-expanded="false" aria-controls="statsAiDrawerBody" style="padding:4px 11px;font-size:12px;">Open AI Review</button>
+        </div>
+      </div>
+
+      <div class="ai-drawer-body" id="statsAiDrawerBody">
+        <div id="statsAiSavedWrap" style="display:none;margin-bottom:12px;">
+          <div class="ctrl-label" style="margin-bottom:6px;color:var(--accent-sky);">Saved Reviews for Active Range</div>
+          <div id="statsAiSavedList"></div>
+        </div>
+
+        <details id="statsAiOtherSavedWrap" style="display:none;background:#0b131f;border:1px solid var(--border-subtle);border-radius:8px;padding:8px 12px;margin-bottom:12px;">
+          <summary id="statsAiOtherSavedSummary" style="cursor:pointer;font-size:12px;font-weight:700;color:var(--text-secondary);user-select:none;">Other Saved Range Reviews</summary>
+          <div id="statsAiOtherSavedList" style="margin-top:10px;"></div>
+        </details>
+
+        <div class="ai-handoff-grid">
+          <div class="ai-subcard">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">1. Preview &amp; Copy Range Prompt</span>
+              <span class="num" id="statsAiRedactionStatus" style="font-size:11px;color:var(--accent-sky);">Click Preview to build</span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;" title="Omit your manual session/trade notes and Trading Rules text from this prompt">
+                <input type="checkbox" id="statsAiExcludeNotesChk" style="margin:0;cursor:pointer;">
+                <span>Exclude free-text notes &amp; rules</span>
+              </label>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button class="btn btn-subtle" id="statsAiPreviewBtn" type="button" style="padding:4px 9px;font-size:11.5px;">Preview Prompt</button>
+                <button class="btn" id="statsAiCopyBtn" type="button" style="padding:4px 10px;font-size:11.5px;">Copy Prompt</button>
+              </div>
+            </div>
+            <pre class="json-preview-pre num" id="statsAiPromptPre" style="max-height:230px;margin:0;">Click "Preview Prompt" (or "Copy Prompt") to generate the sanitized Behavioral Coaching Digest for the active filter range.</pre>
+          </div>
+
+          <div class="ai-subcard">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">2. Paste &amp; Save Range Review</span>
+              <span class="num" id="statsAiTargetScopeText" style="font-size:11px;color:var(--text-muted);"></span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="ctrl-label" style="font-size:11px;">Thread Source</span>
+                <select id="statsAiProviderSel" style="padding:3px 7px;font-size:11.5px;">
+                  <option value="claude">Claude</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="chatgpt">ChatGPT</option>
+                  <option value="local">Local LLM</option>
+                  <option value="manual">Manual / Other</option>
+                </select>
+              </div>
+              <button class="btn" id="statsAiSaveReviewBtn" type="button" style="padding:4px 11px;font-size:11.5px;">Save Review</button>
+            </div>
+            <textarea id="statsAiPasteInput" class="note-field" rows="8" style="margin-bottom:0;resize:vertical;font-size:12.5px;" placeholder="Paste the Markdown coaching response for this filtered date range and click Save Review..."></textarea>
+          </div>
+        </div>
+        <div id="statsAiDrawerMsg" role="status" aria-live="polite" style="display:none;font-size:12px;border-radius:7px;padding:7px 10px;margin-top:9px;"></div>
+      </div>
+    </div>
 
     <div class="card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
@@ -6392,6 +7647,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button type="button" class="subtab active" role="tab" aria-selected="true" data-stab="general" id="stabGeneralBtn">General &amp; Local CSV</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="schwab" id="stabSchwabBtn">Schwab Sync (Optional)</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="webull" id="stabWebullBtn">Webull Sync (Optional)</button>
+      <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="ai_review" id="stabAiReviewBtn">AI Review (Optional)</button>
     </div>
 
     <!-- SETTINGS PANE 1: SCHWAB STANDALONE OAUTH 2.0 -->
@@ -6604,6 +7860,69 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="btn btn-subtle" id="hideSupportForeverGenBtn" type="button" style="padding:3px 9px;font-size:11px;color:var(--text-muted);">
             Keep my $5 for commissions &mdash; hide forever
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- SETTINGS PANE 4: HYBRID AI COACHING REVIEW (STRICTLY OPT-IN, OFF BY DEFAULT) -->
+    <div class="settings-pane" id="spaneAiReview" data-spane="ai_review">
+      <div class="settings-status-card" id="aiSettingsStatusCard">
+        <div style="display:flex;align-items:center;gap:9px;flex:1;min-width:220px;">
+          <span class="settings-badge" id="aiSettingsStatusBadge">Off by Default</span>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:700;color:var(--text-primary);">
+            <input type="checkbox" id="aiReviewEnabledChk" style="margin:0;cursor:pointer;">
+            <span>Enable AI Coaching Review Drawers</span>
+          </label>
+        </div>
+      </div>
+      <div style="font-size:11.5px;color:var(--text-muted);line-height:1.48;margin:-6px 0 11px;">
+        When OFF, all AI buttons and drawers stay completely hidden across Session Review and Detailed Stats, and zero prompts or calls run.
+      </div>
+
+      <!-- Privacy & Dollar-Masking Controls -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 13px;margin-bottom:10px;">
+        <div style="font-size:12.5px;font-weight:700;color:var(--text-primary);margin-bottom:4px;">Privacy &amp; Redaction Controls</div>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45;margin-bottom:8px;">
+          Account numbers, masked suffixes (<code>...123</code>, <code>#A1B2</code>), OS file paths, local usernames/hostnames, and broker secrets are <strong>always</strong> stripped automatically before preview.
+        </div>
+        <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;color:var(--text-primary);">
+          <input type="checkbox" id="aiMaskDollarsChk" style="margin-top:2px;cursor:pointer;">
+          <div>
+            <div style="font-weight:600;">Mask Raw Dollar Amounts (Use Relative <code>R</code> &amp; <code>%</code> Ratios)</div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+              Replaces structured dollar P&amp;L, fees, share counts, and entry/exit prices with empirical <code>R</code>-multiples, <code>%</code> price moves, and relative sizing, and scrubs <code>$</code>/<code>USD</code> figures in notes. (You can also exclude free-text notes per prompt in the Preview drawer.)
+            </div>
+          </div>
+        </label>
+      </div>
+
+      <!-- My Trading Rules Playbook -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 13px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+          <label for="aiTradingRulesInput" style="font-size:12.5px;font-weight:700;color:var(--text-primary);">My Trading Rules (Playbook)</label>
+          <span class="num" id="aiRulesCharCount" style="font-size:11px;color:var(--text-muted);">0 / 8,000</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:7px;">
+          Included at the top of generated prompts so the AI grades your execution against your own setups, max loss rules, time cutoffs, and sizing limits.
+        </div>
+        <textarea id="aiTradingRulesInput" class="note-field" rows="5" maxlength="8000" style="margin-bottom:8px;resize:vertical;font-size:12.5px;" placeholder="Example:&#10;1. Only trade A+ Opening Drive or VWAP reclaim setups before 11:00 ET.&#10;2. Hard 15-minute cooldown after any -1R loss; never size up on the trade after a loss.&#10;3. Cut losers fast; never hold a red trade longer than my average winner."></textarea>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span id="aiRulesDirtyHint" style="font-size:11.5px;color:var(--text-muted);"></span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button class="btn btn-subtle" id="discardAiRulesBtn" type="button" style="display:none;padding:5px 10px;font-size:11.5px;">Discard</button>
+            <button class="btn" id="saveAiRulesBtn" type="button" style="padding:5px 12px;font-size:12px;">Save Playbook Rules</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pass 2 Drop-In Provider Architecture Slot (Zero External URLs in HTML) -->
+      <div id="aiPass2ProviderSlot" style="background:rgba(56,189,248,0.05);border:1px solid rgba(125,211,252,0.24);border-radius:8px;padding:10px 13px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+          <span style="font-size:12.5px;font-weight:700;color:var(--text-primary);">Execution Engine</span>
+          <span class="settings-badge ok" id="aiActiveProviderBadge">Thread Handoff (Zero Network)</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45;">
+          <strong>Pass 1 Active:</strong> 1-click Preview &amp; Copy Sanitized Prompt + Paste &amp; Save Review into your dedicated SQLite <code>ai_reviews</code> history (works with any Claude, Gemini, ChatGPT, or Local LLM chat thread with zero API keys). Optional 1-click BYOK &amp; Local Ollama loopback execution plugs directly into this slot in Pass 2.
         </div>
       </div>
     </div>
@@ -6830,6 +8149,38 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     activePreviewHash: "",
     activePreviewJson: "",
     hideSupportPrompt: false,
+    aiReview: {
+      enabled: false,
+      mask_dollars: false,
+      has_trading_rules: false,
+      trading_rules: "",
+      active_provider: "handoff",
+      config_error: ""
+    },
+    aiRulesDirty: false,
+    aiDay: {
+      open: false,
+      userToggled: false,
+      loadSeq: 0,
+      previewSnap: null,
+      promptText: "",
+      latchedSaveScope: null,
+      reviews: [],
+      editingId: null,
+      confirmDeleteId: null
+    },
+    aiStats: {
+      open: false,
+      userToggled: false,
+      loadSeq: 0,
+      previewSnap: null,
+      promptText: "",
+      latchedSaveScope: null,
+      reviews: [],
+      otherReviews: [],
+      editingId: null,
+      confirmDeleteId: null
+    },
     offlineSinceMs: 0,
     offlinePollTimer: null,
     offlineProbePromise: null,
@@ -7626,6 +8977,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
       });
 
+      trBody.querySelectorAll(".tr-note-in, .tr-tags-in").forEach(function(inpEl) {
+        inpEl.addEventListener("input", function() {
+          invalidateAiPromptPreviews("session");
+        });
+      });
+
       trBody.querySelectorAll(".save-tr-note-btn").forEach(function(btn) {
         btn.addEventListener("click", async function(ev) {
           ev.stopPropagation();
@@ -7638,6 +8995,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               notes: noteIn ? noteIn.value : "",
               tags: tagsIn ? tagsIn.value : ""
             });
+            invalidateAiPromptPreviews("both");
             if (msgEl) msgEl.textContent = "Saved";
           } catch (e) {
             if (!e || !e.isOffline) {
@@ -7646,6 +9004,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
         });
       });
+    }
+    if (state.aiReview.enabled) {
+      await loadAiReviewsForScope("session");
     }
     return true;
   }
@@ -7773,6 +9134,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }).join("");
 
     renderActiveBreakdown();
+    if (state.aiReview.enabled) {
+      await loadAiReviewsForScope("range");
+    }
     return true;
   }
 
@@ -7886,6 +9250,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       emptyCard.style.display = state.hasTrades ? "none" : "block";
     }
     applyBrokerSyncToolbarVisibility(boot);
+    if (boot.ai_review) {
+      state.aiReview.enabled = Boolean(boot.ai_review.enabled);
+      state.aiReview.mask_dollars = Boolean(boot.ai_review.mask_dollars);
+      state.aiReview.has_trading_rules = Boolean(boot.ai_review.has_trading_rules);
+      state.aiReview.active_provider = boot.ai_review.active_provider || "handoff";
+    }
+    syncAiReviewVisibility();
 
     const wbCfg = boot.webull_config || {};
     state.webullAccounts = wbCfg.accounts || [];
@@ -8305,6 +9676,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!state.loadedNoteDate) return;
       state.noteEditSeq += 1;
       state.dayNoteDirty = true;
+      invalidateAiPromptPreviews("both");
       const statusEl = document.getElementById("dayNoteSaveStatus");
       if (statusEl) statusEl.textContent = "Unsaved...";
     });
@@ -9100,8 +10472,35 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     bindSafeExternalAnchor(document.getElementById("openGithubIssuesLink"), snap.issues_url, "github.com");
     applySupportVisibility(state.hideSupportPrompt);
 
+    // AI Review Pane
+    const aiSnap = snap.ai_review || {};
+    state.aiReview.enabled = Boolean(aiSnap.enabled);
+    state.aiReview.mask_dollars = Boolean(aiSnap.mask_dollars);
+    state.aiReview.has_trading_rules = Boolean(aiSnap.has_trading_rules);
+    state.aiReview.active_provider = aiSnap.active_provider || "handoff";
+    state.aiReview.config_error = aiSnap.config_error || "";
+    if (typeof aiSnap.trading_rules === "string" && !state.aiRulesDirty) {
+      state.aiReview.trading_rules = aiSnap.trading_rules;
+      const rulesEl = document.getElementById("aiTradingRulesInput");
+      if (rulesEl) rulesEl.value = aiSnap.trading_rules;
+      syncAiRulesDirtyUi();
+      updateAiRulesCharCounter();
+    }
+    const aiEnChk = document.getElementById("aiReviewEnabledChk");
+    if (aiEnChk) aiEnChk.checked = state.aiReview.enabled;
+    const aiMaskChk = document.getElementById("aiMaskDollarsChk");
+    if (aiMaskChk) aiMaskChk.checked = state.aiReview.mask_dollars;
+    const aiBadge = document.getElementById("aiSettingsStatusBadge");
+    if (aiBadge) {
+      aiBadge.className = state.aiReview.enabled ? "settings-badge ok" : "settings-badge";
+      aiBadge.textContent = state.aiReview.enabled ? "Enabled" : "Off by Default";
+    }
+    syncAiReviewVisibility();
+
     if (snap.journal_config_error) {
       setSettingsModalMsg("Config warning: " + snap.journal_config_error, "err");
+    } else if (aiSnap.config_error) {
+      setSettingsModalMsg("AI config warning: " + aiSnap.config_error, "err");
     } else if (bugMeta.relay_error) {
       setSettingsModalMsg("Bug report relay URL warning: " + bugMeta.relay_error, "warn");
     }
@@ -9148,7 +10547,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
-  function closeSettingsModal(restoreFocus) {
+  async function closeSettingsModal(restoreFocus) {
+    if (state.aiRulesDirty && !state.serverStopped && !state.aiReview.config_error) {
+      const savedOk = await saveAiTradingRulesFromModal(true);
+      if (!savedOk) {
+        switchSettingsTab("ai_review");
+        return;
+      }
+    }
     settingsModal.classList.remove("open");
     collapseSettingsManualFolderRow(false);
     document.getElementById("scAppSecretInput").value = "";
@@ -10049,6 +11455,1042 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   });
 
+  /* ---------------- HYBRID AI COACHING REVIEW (THREAD HANDOFF + DOM MARKDOWN) ---------------- */
+  function syncAiRulesDirtyUi() {
+    const inp = document.getElementById("aiTradingRulesInput");
+    const hint = document.getElementById("aiRulesDirtyHint");
+    const discBtn = document.getElementById("discardAiRulesBtn");
+    const curVal = inp ? inp.value : "";
+    const baseVal = state.aiReview.trading_rules || "";
+    state.aiRulesDirty = (curVal !== baseVal);
+    if (discBtn) {
+      discBtn.style.display = state.aiRulesDirty ? "inline-flex" : "none";
+    }
+    if (hint && !state.aiRulesDirty && hint.textContent === "Unsaved changes...") {
+      hint.textContent = "";
+    }
+  }
+
+  function invalidateAiPromptPreviews(targetScope, customNotice) {
+    const targets = targetScope === "session" ? ["session"] : (targetScope === "range" ? ["range"] : ["session", "range"]);
+    targets.forEach(function(sc) {
+      const slot = aiSlot(sc);
+      const pfx = aiPrefix(sc);
+      const hadPreview = Boolean(slot.previewSnap || slot.promptText);
+      slot.previewSnap = null;
+      slot.promptText = "";
+      if (hadPreview) {
+        const preEl = document.getElementById(pfx + "AiPromptPre");
+        const redEl = document.getElementById(pfx + "AiRedactionStatus");
+        if (preEl) {
+          preEl.textContent = customNotice || 'Settings or notes changed — click "Preview Prompt" (or "Copy Prompt") to rebuild a fresh prompt.';
+        }
+        if (redEl) {
+          redEl.textContent = "Click Preview to build";
+        }
+      }
+    });
+  }
+
+  function updateAiRulesCharCounter() {
+    const inp = document.getElementById("aiTradingRulesInput");
+    const cnt = document.getElementById("aiRulesCharCount");
+    if (!inp || !cnt) return;
+    cnt.textContent = fmtInt((inp.value || "").length) + " / 8,000";
+  }
+
+  function aiPrefix(scopeType) {
+    return scopeType === "session" ? "day" : "stats";
+  }
+
+  function aiSlot(scopeType) {
+    return scopeType === "session" ? state.aiDay : state.aiStats;
+  }
+
+  function setAiDrawerMsg(scopeType, msg, tone) {
+    const el = document.getElementById(aiPrefix(scopeType) + "AiDrawerMsg");
+    if (!el) return;
+    if (!msg) {
+      el.style.display = "none";
+      el.textContent = "";
+      return;
+    }
+    el.style.display = "block";
+    el.textContent = msg;
+    if (tone === "ok") {
+      el.style.color = "var(--green-fg)";
+      el.style.background = "var(--green-bg)";
+      el.style.border = "1px solid var(--green-border)";
+    } else if (tone === "err") {
+      el.style.color = "var(--red-fg)";
+      el.style.background = "var(--red-bg)";
+      el.style.border = "1px solid var(--red-border)";
+    } else {
+      el.style.color = "var(--amber-fg)";
+      el.style.background = "var(--amber-bg)";
+      el.style.border = "1px solid rgba(251, 191, 36, 0.36)";
+    }
+  }
+
+  function setAiDrawerOpen(scopeType, openBool, byUser) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    slot.open = Boolean(openBool);
+    if (byUser) slot.userToggled = true;
+    const bodyEl = document.getElementById(pfx + "AiDrawerBody");
+    const btnEl = document.getElementById(pfx + "AiToggleBtn");
+    if (bodyEl) bodyEl.classList.toggle("open", slot.open);
+    if (btnEl) {
+      btnEl.setAttribute("aria-expanded", slot.open ? "true" : "false");
+      btnEl.textContent = slot.open ? "Collapse" : "Open AI Review";
+    }
+  }
+
+  function buildFallbackAiScope(scopeType) {
+    if (scopeType === "session") {
+      const d = state.selectedDate || state.latestTradeDate || state.todayEt || "";
+      const lblParts = [d ? ("Session " + d) : "Session"];
+      if (state.symbol) lblParts.push(state.symbol);
+      return {
+        scope_type: "session",
+        date: d,
+        year: "",
+        from: d,
+        to: d,
+        account: state.accountFilter || "ALL",
+        symbol: state.symbol || "",
+        pnl_mode: state.pnlMode || "net",
+        scratch_threshold: Number(state.scratchThreshold || 0),
+        scope_label: lblParts.join(" · "),
+        mask_dollars: Boolean(state.aiReview.mask_dollars),
+        prompt_version: 1,
+        prompt_hash: ""
+      };
+    }
+    let spanLbl = "All Dates";
+    if (state.dateFrom && state.dateTo) {
+      spanLbl = state.dateFrom === state.dateTo ? state.dateFrom : (state.dateFrom + " to " + state.dateTo);
+    } else if (state.dateFrom) {
+      spanLbl = "From " + state.dateFrom;
+    } else if (state.dateTo) {
+      spanLbl = "Through " + state.dateTo;
+    } else if (state.yearFilter && state.yearFilter !== "ALL") {
+      spanLbl = "Year " + state.yearFilter;
+    }
+    const rParts = [spanLbl];
+    if (state.symbol) rParts.push(state.symbol);
+    return {
+      scope_type: "range",
+      date: "",
+      year: (state.yearFilter && state.yearFilter !== "ALL") ? state.yearFilter : "",
+      from: state.dateFrom || "",
+      to: state.dateTo || "",
+      account: state.accountFilter || "ALL",
+      symbol: state.symbol || "",
+      pnl_mode: state.pnlMode || "net",
+      scratch_threshold: Number(state.scratchThreshold || 0),
+      scope_label: rParts.join(" · "),
+      mask_dollars: Boolean(state.aiReview.mask_dollars),
+      prompt_version: 1,
+      prompt_hash: ""
+    };
+  }
+
+  function previewMatchesActiveView(scopeType, snap) {
+    if (!snap || snap.scope_type !== scopeType) return false;
+    const cur = buildFallbackAiScope(scopeType);
+    if (scopeType === "session") {
+      return (
+        snap.date === cur.date &&
+        snap.account === cur.account &&
+        snap.symbol === cur.symbol &&
+        snap.pnl_mode === cur.pnl_mode &&
+        Math.abs(Number(snap.scratch_threshold || 0) - Number(cur.scratch_threshold || 0)) < 1e-6
+      );
+    }
+    return (
+      snap.year === cur.year &&
+      snap.from === cur.from &&
+      snap.to === cur.to &&
+      snap.account === cur.account &&
+      snap.symbol === cur.symbol &&
+      snap.pnl_mode === cur.pnl_mode &&
+      Math.abs(Number(snap.scratch_threshold || 0) - Number(cur.scratch_threshold || 0)) < 1e-6
+    );
+  }
+
+  function resolveEffectiveSaveScope(scopeType) {
+    const slot = aiSlot(scopeType);
+    if (slot.latchedSaveScope) {
+      return slot.latchedSaveScope;
+    }
+    if (slot.previewSnap && previewMatchesActiveView(scopeType, slot.previewSnap)) {
+      return slot.previewSnap;
+    }
+    return buildFallbackAiScope(scopeType);
+  }
+
+  function updateAiTargetScopeCaption(scopeType) {
+    const capEl = document.getElementById(aiPrefix(scopeType) + "AiTargetScopeText");
+    if (!capEl) return;
+    const eff = resolveEffectiveSaveScope(scopeType);
+    capEl.textContent = eff && eff.scope_label ? ("Target: " + eff.scope_label) : "";
+  }
+
+  function syncAiReviewVisibility() {
+    const on = Boolean(state.aiReview.enabled);
+    const dayCard = document.getElementById("dayAiReviewCard");
+    const statsCard = document.getElementById("statsAiReviewCard");
+    if (dayCard) dayCard.style.display = on ? "block" : "none";
+    if (statsCard) statsCard.style.display = on ? "block" : "none";
+    const privTxt = state.aiReview.mask_dollars ? "PII Stripped · $-Masked (R-Mode)" : "PII Stripped · Raw $";
+    ["dayAiPrivacyBadge", "statsAiPrivacyBadge"].forEach(function(id) {
+      const b = document.getElementById(id);
+      if (b) b.textContent = privTxt;
+    });
+  }
+
+  // Strictly DOM-node Markdown formatter (zero `innerHTML`, zero `<a href>`, zero `<img>`)
+  function appendSafeInlineMarkdown(parentEl, rawLine) {
+    const flattened = String(rawLine || "").replace(/!?\[([^\]]{0,240})\]\(([^)\n]{0,400})\)/g, function(_, lbl) {
+      return lbl || "";
+    });
+    let idx = 0;
+    const n = flattened.length;
+    while (idx < n) {
+      const nextTick = flattened.indexOf("`", idx);
+      const nextBold = flattened.indexOf("**", idx);
+      const nextStar = flattened.indexOf("*", idx);
+
+      let bestPos = -1;
+      let bestKind = "";
+      if (nextTick >= 0) {
+        bestPos = nextTick;
+        bestKind = "code";
+      }
+      if (nextBold >= 0 && (bestPos < 0 || nextBold < bestPos)) {
+        bestPos = nextBold;
+        bestKind = "bold";
+      }
+      if (nextStar >= 0 && nextStar !== nextBold && (bestPos < 0 || nextStar < bestPos)) {
+        bestPos = nextStar;
+        bestKind = "em";
+      }
+
+      if (bestPos < 0) {
+        parentEl.appendChild(document.createTextNode(flattened.slice(idx)));
+        break;
+      }
+      if (bestPos > idx) {
+        parentEl.appendChild(document.createTextNode(flattened.slice(idx, bestPos)));
+      }
+
+      if (bestKind === "code") {
+        const endTick = flattened.indexOf("`", bestPos + 1);
+        if (endTick > bestPos + 1 && (endTick - bestPos) <= 300) {
+          const codeEl = document.createElement("code");
+          codeEl.textContent = flattened.slice(bestPos + 1, endTick);
+          parentEl.appendChild(codeEl);
+          idx = endTick + 1;
+          continue;
+        }
+        parentEl.appendChild(document.createTextNode("`"));
+        idx = bestPos + 1;
+      } else if (bestKind === "bold") {
+        const endBold = flattened.indexOf("**", bestPos + 2);
+        if (endBold > bestPos + 2 && (endBold - bestPos) <= 400) {
+          const strongEl = document.createElement("strong");
+          strongEl.textContent = flattened.slice(bestPos + 2, endBold);
+          parentEl.appendChild(strongEl);
+          idx = endBold + 2;
+          continue;
+        }
+        parentEl.appendChild(document.createTextNode("**"));
+        idx = bestPos + 2;
+      } else {
+        const endStar = flattened.indexOf("*", bestPos + 1);
+        if (endStar > bestPos + 1 && (endStar - bestPos) <= 300) {
+          const emEl = document.createElement("em");
+          emEl.textContent = flattened.slice(bestPos + 1, endStar);
+          parentEl.appendChild(emEl);
+          idx = endStar + 1;
+          continue;
+        }
+        parentEl.appendChild(document.createTextNode("*"));
+        idx = bestPos + 1;
+      }
+    }
+  }
+
+  function renderSafeAiMarkdown(hostEl, mdText) {
+    if (!hostEl) return;
+    hostEl.textContent = "";
+    const src = String(mdText || "").slice(0, 100000).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const lines = src.split("\n");
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+
+      // Fenced code block
+      if (trimmed.indexOf("```") === 0) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && lines[i].trim().indexOf("```") !== 0) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\n");
+        pre.appendChild(code);
+        hostEl.appendChild(pre);
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+        hostEl.appendChild(document.createElement("hr"));
+        i += 1;
+        continue;
+      }
+
+      // Heading (# .. #### -> h3/h4)
+      const mHead = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+      if (mHead) {
+        const hTag = mHead[1].length <= 2 ? "h3" : "h4";
+        const hEl = document.createElement(hTag);
+        appendSafeInlineMarkdown(hEl, mHead[2].trim());
+        hostEl.appendChild(hEl);
+        i += 1;
+        continue;
+      }
+
+      // Compact Markdown table (`| col1 | col2 |` followed by `| --- | --- |`)
+      if (
+        trimmed.indexOf("|") >= 0 &&
+        (i + 1) < lines.length &&
+        /^\|?[\s:-]+\|[\s|:-]+$/.test(lines[i + 1].trim())
+      ) {
+        const parseRow = function(rowStr) {
+          let s = rowStr.trim();
+          if (s.charAt(0) === "|") s = s.slice(1);
+          if (s.charAt(s.length - 1) === "|") s = s.slice(0, -1);
+          return s.split("|").map(function(c) { return c.trim(); });
+        };
+        const headers = parseRow(trimmed);
+        i += 2;
+        const tbl = document.createElement("table");
+        const thead = document.createElement("thead");
+        const trH = document.createElement("tr");
+        headers.forEach(function(hTxt) {
+          const th = document.createElement("th");
+          appendSafeInlineMarkdown(th, hTxt);
+          trH.appendChild(th);
+        });
+        thead.appendChild(trH);
+        tbl.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        while (i < lines.length && lines[i].trim().indexOf("|") >= 0) {
+          const cells = parseRow(lines[i]);
+          const trB = document.createElement("tr");
+          for (let cIdx = 0; cIdx < headers.length; cIdx++) {
+            const td = document.createElement("td");
+            appendSafeInlineMarkdown(td, cells[cIdx] || "");
+            trB.appendChild(td);
+          }
+          tbody.appendChild(trB);
+          i += 1;
+        }
+        tbl.appendChild(tbody);
+        hostEl.appendChild(tbl);
+        continue;
+      }
+
+      // Blockquote
+      if (trimmed.charAt(0) === ">") {
+        const bqLines = [];
+        while (i < lines.length && lines[i].trim().charAt(0) === ">") {
+          bqLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i += 1;
+        }
+        const bq = document.createElement("blockquote");
+        appendSafeInlineMarkdown(bq, bqLines.join(" "));
+        hostEl.appendChild(bq);
+        continue;
+      }
+
+      // Unordered list
+      if (/^[-*+]\s+/.test(trimmed)) {
+        const ul = document.createElement("ul");
+        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+          const li = document.createElement("li");
+          appendSafeInlineMarkdown(li, lines[i].trim().replace(/^[-*+]\s+/, ""));
+          ul.appendChild(li);
+          i += 1;
+        }
+        hostEl.appendChild(ul);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\d+[.)]\s+/.test(trimmed)) {
+        const ol = document.createElement("ol");
+        while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+          const li = document.createElement("li");
+          appendSafeInlineMarkdown(li, lines[i].trim().replace(/^\d+[.)]\s+/, ""));
+          ol.appendChild(li);
+          i += 1;
+        }
+        hostEl.appendChild(ol);
+        continue;
+      }
+
+      // Paragraph
+      const pLines = [trimmed];
+      i += 1;
+      while (i < lines.length) {
+        const nxt = lines[i].trim();
+        if (
+          !nxt ||
+          nxt.indexOf("```") === 0 ||
+          /^(#{1,4})\s+/.test(nxt) ||
+          /^[-*+]\s+/.test(nxt) ||
+          /^\d+[.)]\s+/.test(nxt) ||
+          nxt.charAt(0) === ">" ||
+          /^(?:-{3,}|\*{3,}|_{3,})$/.test(nxt)
+        ) {
+          break;
+        }
+        pLines.push(nxt);
+        i += 1;
+      }
+      const pEl = document.createElement("p");
+      appendSafeInlineMarkdown(pEl, pLines.join(" "));
+      hostEl.appendChild(pEl);
+    }
+  }
+
+  function formatProviderLabel(prov) {
+    const p = String(prov || "manual").toLowerCase();
+    if (p === "claude" || p === "anthropic") return "Claude";
+    if (p === "gemini") return "Gemini";
+    if (p === "chatgpt" || p === "openai") return "ChatGPT";
+    if (p === "local" || p === "ollama") return "Local LLM";
+    return "Saved Review";
+  }
+
+  function formatReviewTimestamp(isoUtc) {
+    const s = String(isoUtc || "").trim();
+    if (!s) return "";
+    return s.replace("T", " ").replace("Z", " UTC");
+  }
+
+  function buildAiReviewDomCard(scopeType, rev, showScopeBadge) {
+    const slot = aiSlot(scopeType);
+    const card = document.createElement("div");
+    card.className = "ai-review-item";
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "ai-review-meta";
+
+    const leftMeta = document.createElement("div");
+    leftMeta.style.display = "flex";
+    leftMeta.style.alignItems = "center";
+    leftMeta.style.gap = "6px";
+    leftMeta.style.flexWrap = "wrap";
+
+    const provBadge = document.createElement("span");
+    provBadge.className = "settings-badge ok";
+    provBadge.textContent = formatProviderLabel(rev.provider);
+    leftMeta.appendChild(provBadge);
+
+    if (showScopeBadge && rev.scope_label) {
+      const scBadge = document.createElement("span");
+      scBadge.className = "settings-badge";
+      scBadge.textContent = rev.scope_label;
+      leftMeta.appendChild(scBadge);
+    }
+    if (rev.mask_dollars) {
+      const mBadge = document.createElement("span");
+      mBadge.className = "settings-badge";
+      mBadge.textContent = "$-Masked";
+      leftMeta.appendChild(mBadge);
+    }
+
+    const tsSpan = document.createElement("span");
+    tsSpan.className = "num";
+    tsSpan.style.fontSize = "11px";
+    tsSpan.style.color = "var(--text-muted)";
+    tsSpan.textContent = formatReviewTimestamp(rev.updated_at_utc || rev.created_at_utc);
+    leftMeta.appendChild(tsSpan);
+
+    const rightActs = document.createElement("div");
+    rightActs.style.display = "flex";
+    rightActs.style.alignItems = "center";
+    rightActs.style.gap = "6px";
+
+    if (slot.editingId === rev.review_id) {
+      const cancelEditBtn = document.createElement("button");
+      cancelEditBtn.type = "button";
+      cancelEditBtn.className = "btn btn-subtle";
+      cancelEditBtn.style.padding = "3px 8px";
+      cancelEditBtn.style.fontSize = "11px";
+      cancelEditBtn.textContent = "Cancel";
+      cancelEditBtn.addEventListener("click", function() {
+        slot.editingId = null;
+        renderAiReviewsLists(scopeType);
+      });
+      rightActs.appendChild(cancelEditBtn);
+    } else if (slot.confirmDeleteId === rev.review_id) {
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "btn btn-danger-subtle";
+      confirmBtn.style.padding = "3px 8px";
+      confirmBtn.style.fontSize = "11px";
+      confirmBtn.textContent = "Confirm Delete";
+      confirmBtn.addEventListener("click", async function() {
+        confirmBtn.disabled = true;
+        try {
+          await apiCall("/api/ai-reviews/delete", "POST", { review_id: rev.review_id });
+          slot.confirmDeleteId = null;
+          setAiDrawerMsg(scopeType, "Deleted saved review.", "ok");
+          await loadAiReviewsForScope(scopeType);
+        } catch (e) {
+          confirmBtn.disabled = false;
+          if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+        }
+      });
+
+      const cancelDelBtn = document.createElement("button");
+      cancelDelBtn.type = "button";
+      cancelDelBtn.className = "btn btn-subtle";
+      cancelDelBtn.style.padding = "3px 8px";
+      cancelDelBtn.style.fontSize = "11px";
+      cancelDelBtn.textContent = "Cancel";
+      cancelDelBtn.addEventListener("click", function() {
+        slot.confirmDeleteId = null;
+        renderAiReviewsLists(scopeType);
+      });
+      rightActs.appendChild(confirmBtn);
+      rightActs.appendChild(cancelDelBtn);
+    } else {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-subtle";
+      editBtn.style.padding = "3px 8px";
+      editBtn.style.fontSize = "11px";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", function() {
+        slot.confirmDeleteId = null;
+        slot.editingId = rev.review_id;
+        renderAiReviewsLists(scopeType);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-subtle";
+      delBtn.style.padding = "3px 8px";
+      delBtn.style.fontSize = "11px";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", function() {
+        slot.editingId = null;
+        slot.confirmDeleteId = rev.review_id;
+        renderAiReviewsLists(scopeType);
+      });
+
+      rightActs.appendChild(editBtn);
+      rightActs.appendChild(delBtn);
+    }
+
+    metaRow.appendChild(leftMeta);
+    metaRow.appendChild(rightActs);
+    card.appendChild(metaRow);
+
+    if (slot.editingId === rev.review_id) {
+      const editTa = document.createElement("textarea");
+      editTa.className = "note-field";
+      editTa.rows = 7;
+      editTa.style.marginBottom = "8px";
+      editTa.style.fontSize = "12.5px";
+      editTa.value = rev.review_md || "";
+      card.appendChild(editTa);
+
+      const saveRow = document.createElement("div");
+      saveRow.style.display = "flex";
+      saveRow.style.justifyContent = "flex-end";
+      const saveEditBtn = document.createElement("button");
+      saveEditBtn.type = "button";
+      saveEditBtn.className = "btn";
+      saveEditBtn.style.padding = "4px 11px";
+      saveEditBtn.style.fontSize = "11.5px";
+      saveEditBtn.textContent = "Save Changes";
+      saveEditBtn.addEventListener("click", async function() {
+        const nextMd = (editTa.value || "").trim();
+        if (!nextMd) {
+          setAiDrawerMsg(scopeType, "Review text cannot be empty.", "warn");
+          return;
+        }
+        saveEditBtn.disabled = true;
+        try {
+          await apiCall("/api/ai-reviews/save", "POST", {
+            review_id: rev.review_id,
+            review_md: nextMd
+          });
+          slot.editingId = null;
+          setAiDrawerMsg(scopeType, "Updated saved coaching review.", "ok");
+          await loadAiReviewsForScope(scopeType);
+        } catch (e) {
+          saveEditBtn.disabled = false;
+          if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+        }
+      });
+      saveRow.appendChild(saveEditBtn);
+      card.appendChild(saveRow);
+    } else {
+      const mdHost = document.createElement("div");
+      mdHost.className = "ai-md-body";
+      renderSafeAiMarkdown(mdHost, rev.review_md || "");
+      card.appendChild(mdHost);
+    }
+
+    return card;
+  }
+
+  function renderAiReviewsLists(scopeType) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const wrap = document.getElementById(pfx + "AiSavedWrap");
+    const listEl = document.getElementById(pfx + "AiSavedList");
+    const cntEl = document.getElementById(pfx + "AiSavedCountText");
+
+    const exact = slot.reviews || [];
+    if (cntEl) {
+      cntEl.textContent = exact.length + (exact.length === 1 ? " saved review" : " saved reviews");
+    }
+    if (wrap && listEl) {
+      listEl.textContent = "";
+      if (exact.length > 0) {
+        wrap.style.display = "block";
+        exact.forEach(function(rev) {
+          const showBadge = Boolean(rev.symbol_filter || (rev.account_filter && rev.account_filter !== "ALL"));
+          listEl.appendChild(buildAiReviewDomCard(scopeType, rev, showBadge));
+        });
+      } else {
+        wrap.style.display = "none";
+      }
+    }
+
+    if (scopeType === "range") {
+      const otherWrap = document.getElementById("statsAiOtherSavedWrap");
+      const otherSum = document.getElementById("statsAiOtherSavedSummary");
+      const otherList = document.getElementById("statsAiOtherSavedList");
+      const others = slot.otherReviews || [];
+      if (otherWrap && otherList) {
+        otherList.textContent = "";
+        if (others.length > 0) {
+          otherWrap.style.display = "block";
+          if (otherSum) {
+            otherSum.textContent = "Other Recent Range Reviews (" + others.length + ")";
+          }
+          others.forEach(function(rev) {
+            otherList.appendChild(buildAiReviewDomCard("range", rev, true));
+          });
+        } else {
+          otherWrap.style.display = "none";
+        }
+      }
+    }
+  }
+
+  async function loadAiReviewsForScope(scopeType) {
+    if (!state.aiReview.enabled) return;
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const curScope = buildFallbackAiScope(scopeType);
+    if (scopeType === "session" && !curScope.date) return;
+    const mySeq = ++slot.loadSeq;
+
+    // Clear stale prompt preview when view/filter scope moved away from last preview
+    if (slot.previewSnap && !previewMatchesActiveView(scopeType, slot.previewSnap)) {
+      invalidateAiPromptPreviews(scopeType, 'Scope changed — click "Preview Prompt" (or "Copy Prompt") to build a fresh Behavioral Coaching Digest.');
+    }
+
+    const params = new URLSearchParams();
+    params.set("scope_type", scopeType);
+    if (scopeType === "session") params.set("date", curScope.date);
+    if (curScope.year) params.set("year", curScope.year);
+    if (curScope.from) params.set("from", curScope.from);
+    if (curScope.to) params.set("to", curScope.to);
+    if (curScope.account) params.set("account", curScope.account);
+    if (curScope.symbol) params.set("symbol", curScope.symbol);
+    params.set("pnl_mode", curScope.pnl_mode);
+    params.set("scratch_threshold", String(curScope.scratch_threshold));
+
+    try {
+      const res = await apiCall("/api/ai-reviews?" + params.toString(), "GET");
+      if (mySeq !== slot.loadSeq) return;
+      slot.reviews = res.reviews || [];
+      if (scopeType === "range") {
+        slot.otherReviews = res.recent_other_reviews || [];
+      }
+      slot.editingId = null;
+      slot.confirmDeleteId = null;
+      const scopeBadge = document.getElementById(pfx + "AiScopeBadge");
+      if (scopeBadge && res.scope && res.scope.scope_label) {
+        scopeBadge.textContent = res.scope.scope_label;
+      }
+      renderAiReviewsLists(scopeType);
+      updateAiTargetScopeCaption(scopeType);
+
+      if (!slot.userToggled) {
+        setAiDrawerOpen(scopeType, slot.reviews.length > 0, false);
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+    }
+  }
+
+  async function copyTextToClipboardSafe(txt) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      return true;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  }
+
+  async function generateAiPromptPreview(scopeType, copyAfter) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    setAiDrawerMsg(scopeType, "", "");
+
+    // Flush unsaved manual session notes first so newly typed notes are included in SQLite digest
+    if (scopeType === "session" && state.dayNoteDirty) {
+      const flushed = await flushDayNote();
+      if (!flushed) {
+        setAiDrawerMsg("session", "Could not save your unsaved session note — fix note save before building prompt.", "err");
+        return;
+      }
+    }
+
+    const reqScope = buildFallbackAiScope(scopeType);
+    if (scopeType === "session" && !reqScope.date) {
+      setAiDrawerMsg("session", "Select a trading session date first.", "warn");
+      return;
+    }
+    const exclChk = document.getElementById(pfx + "AiExcludeNotesChk");
+    const excludeNotes = Boolean(exclChk && exclChk.checked);
+
+    const prevBtn = document.getElementById(pfx + "AiPreviewBtn");
+    const copyBtn = document.getElementById(pfx + "AiCopyBtn");
+    if (prevBtn) prevBtn.disabled = true;
+    if (copyBtn) copyBtn.disabled = true;
+
+    try {
+      const res = await apiCall("/api/ai-review/prompt", "POST", {
+        scope_type: scopeType,
+        date: reqScope.date,
+        year: reqScope.year,
+        from: reqScope.from,
+        to: reqScope.to,
+        account: reqScope.account,
+        symbol: reqScope.symbol,
+        pnl_mode: reqScope.pnl_mode,
+        scratch_threshold: reqScope.scratch_threshold,
+        exclude_notes: excludeNotes
+      });
+
+      const priv = res.privacy_status || {};
+      const srvScope = res.scope || {};
+      const snap = {
+        scope_type: scopeType,
+        date: reqScope.date,
+        year: reqScope.year,
+        from: srvScope.date_from || reqScope.from,
+        to: srvScope.date_to || reqScope.to,
+        account: srvScope.account_filter || reqScope.account,
+        symbol: srvScope.symbol_filter || reqScope.symbol,
+        pnl_mode: srvScope.pnl_mode || reqScope.pnl_mode,
+        scratch_threshold: Number(srvScope.scratch_threshold !== undefined ? srvScope.scratch_threshold : reqScope.scratch_threshold),
+        scope_label: srvScope.scope_label || reqScope.scope_label,
+        mask_dollars: Boolean(priv.mask_dollars),
+        prompt_version: Number(res.prompt_version || 1),
+        prompt_hash: String(res.prompt_hash || "")
+      };
+      slot.previewSnap = snap;
+      slot.promptText = String(res.prompt_text || "");
+
+      const pasteIn = document.getElementById(pfx + "AiPasteInput");
+      if (!pasteIn || !pasteIn.value.trim()) {
+        slot.latchedSaveScope = null;
+      }
+      updateAiTargetScopeCaption(scopeType);
+
+      const preEl = document.getElementById(pfx + "AiPromptPre");
+      if (preEl) preEl.textContent = slot.promptText;
+
+      const redEl = document.getElementById(pfx + "AiRedactionStatus");
+      if (redEl) {
+        const rCnt = Number(priv.redaction_count || 0);
+        const maskLbl = priv.mask_dollars ? "$-Masked" : "Raw $";
+        const noteLbl = priv.notes_excluded ? " · Notes excluded" : "";
+        redEl.textContent =
+          maskLbl + " · " + rCnt + (rCnt === 1 ? " redaction" : " redactions") + noteLbl + " · ~" + fmtInt(res.approx_tokens || 0) + " tok";
+      }
+
+      if (copyAfter) {
+        try {
+          await copyTextToClipboardSafe(slot.promptText);
+          setAiDrawerMsg(
+            scopeType,
+            "Copied sanitized Behavioral Coaching Prompt to clipboard — paste into your AI thread, then paste the reply on the right.",
+            "ok"
+          );
+        } catch (_) {
+          setAiDrawerMsg(scopeType, "Prompt generated — select the preview box and press Ctrl+C to copy.", "warn");
+        }
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+    } finally {
+      if (prevBtn) prevBtn.disabled = false;
+      if (copyBtn) copyBtn.disabled = false;
+    }
+  }
+
+  async function savePastedAiReview(scopeType) {
+    const slot = aiSlot(scopeType);
+    const pfx = aiPrefix(scopeType);
+    const pasteIn = document.getElementById(pfx + "AiPasteInput");
+    const provSel = document.getElementById(pfx + "AiProviderSel");
+    const saveBtn = document.getElementById(pfx + "AiSaveReviewBtn");
+    const rawMd = pasteIn ? pasteIn.value.trim() : "";
+    if (!rawMd) {
+      setAiDrawerMsg(scopeType, "Paste the Markdown coaching response from your AI thread first.", "warn");
+      return;
+    }
+
+    const effScope = resolveEffectiveSaveScope(scopeType);
+    if (effScope.scope_type === "session" && !effScope.date) {
+      setAiDrawerMsg("session", "No active session date selected.", "err");
+      return;
+    }
+
+    if (saveBtn) saveBtn.disabled = true;
+    setAiDrawerMsg(scopeType, "Saving coaching review...", "");
+    try {
+      await apiCall("/api/ai-reviews/save", "POST", {
+        scope_type: effScope.scope_type,
+        date: effScope.date,
+        year: effScope.year,
+        from: effScope.from,
+        to: effScope.to,
+        account: effScope.account,
+        symbol: effScope.symbol,
+        pnl_mode: effScope.pnl_mode,
+        scratch_threshold: effScope.scratch_threshold,
+        provider: provSel ? provSel.value : "manual",
+        mask_dollars: Boolean(effScope.mask_dollars),
+        prompt_version: Number(effScope.prompt_version || 1),
+        prompt_hash: String(effScope.prompt_hash || ""),
+        review_md: rawMd
+      });
+      // Clear textarea & latched scope ONLY after HTTP 200 save succeeds
+      if (pasteIn) pasteIn.value = "";
+      slot.latchedSaveScope = null;
+      updateAiTargetScopeCaption(scopeType);
+      setAiDrawerMsg(scopeType, "Saved AI coaching review (" + (effScope.scope_label || effScope.scope_type) + ").", "ok");
+      await loadAiReviewsForScope(scopeType);
+    } catch (e) {
+      if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  ["session", "range"].forEach(function(scType) {
+    const pfx = aiPrefix(scType);
+    const slot = aiSlot(scType);
+
+    document.getElementById(pfx + "AiToggleBtn").addEventListener("click", function() {
+      setAiDrawerOpen(scType, !slot.open, true);
+      updateAiTargetScopeCaption(scType);
+    });
+    document.getElementById(pfx + "OpenAiSettingsBtn").addEventListener("click", function() {
+      openSettingsModal("ai_review");
+    });
+    document.getElementById(pfx + "AiPreviewBtn").addEventListener("click", function() {
+      generateAiPromptPreview(scType, false);
+    });
+    document.getElementById(pfx + "AiCopyBtn").addEventListener("click", async function() {
+      if (slot.promptText && slot.previewSnap && previewMatchesActiveView(scType, slot.previewSnap)) {
+        try {
+          await copyTextToClipboardSafe(slot.promptText);
+          setAiDrawerMsg(
+            scType,
+            "Copied sanitized Behavioral Coaching Prompt to clipboard — paste into your AI thread, then paste the reply on the right.",
+            "ok"
+          );
+        } catch (_) {
+          setAiDrawerMsg(scType, "Select the preview box and press Ctrl+C to copy.", "warn");
+        }
+      } else {
+        await generateAiPromptPreview(scType, true);
+      }
+    });
+    document.getElementById(pfx + "AiExcludeNotesChk").addEventListener("change", function() {
+      if (slot.previewSnap) {
+        generateAiPromptPreview(scType, false);
+      }
+    });
+    const pasteEl = document.getElementById(pfx + "AiPasteInput");
+    pasteEl.addEventListener("input", function() {
+      if (!pasteEl.value.trim()) {
+        slot.latchedSaveScope = null;
+      } else if (!slot.latchedSaveScope) {
+        const baseSnap = (slot.previewSnap && previewMatchesActiveView(scType, slot.previewSnap))
+          ? slot.previewSnap
+          : buildFallbackAiScope(scType);
+        slot.latchedSaveScope = Object.assign({}, baseSnap);
+      }
+      updateAiTargetScopeCaption(scType);
+    });
+    document.getElementById(pfx + "AiSaveReviewBtn").addEventListener("click", function() {
+      savePastedAiReview(scType);
+    });
+  });
+
+  async function saveAiTradingRulesFromModal(silentSuccess) {
+    const inp = document.getElementById("aiTradingRulesInput");
+    const btn = document.getElementById("saveAiRulesBtn");
+    const hint = document.getElementById("aiRulesDirtyHint");
+    if (!inp) return true;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/ai-review", "POST", {
+        trading_rules: inp.value
+      });
+      if (res && res.ai_review) {
+        state.aiReview.trading_rules = res.ai_review.trading_rules || "";
+        state.aiReview.has_trading_rules = Boolean(res.ai_review.has_trading_rules);
+      }
+      state.aiRulesDirty = false;
+      syncAiRulesDirtyUi();
+      invalidateAiPromptPreviews("both", 'Playbook rules updated — click "Preview Prompt" (or "Copy Prompt") to rebuild prompt.');
+      if (hint) hint.textContent = "Saved \u2713";
+      if (!silentSuccess) {
+        setSettingsModalMsg("Saved My Trading Rules playbook.", "ok");
+      }
+      return true;
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+      return false;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  document.getElementById("aiTradingRulesInput").addEventListener("input", function() {
+    updateAiRulesCharCounter();
+    syncAiRulesDirtyUi();
+    const hint = document.getElementById("aiRulesDirtyHint");
+    if (hint && state.aiRulesDirty) hint.textContent = "Unsaved changes...";
+  });
+  document.getElementById("discardAiRulesBtn").addEventListener("click", function() {
+    const inp = document.getElementById("aiTradingRulesInput");
+    const hint = document.getElementById("aiRulesDirtyHint");
+    if (inp) inp.value = state.aiReview.trading_rules || "";
+    updateAiRulesCharCounter();
+    syncAiRulesDirtyUi();
+    if (hint) hint.textContent = "";
+    setSettingsModalMsg("Reverted unsaved Trading Rules edits.", "info");
+  });
+  document.getElementById("saveAiRulesBtn").addEventListener("click", function() {
+    saveAiTradingRulesFromModal(false);
+  });
+
+  document.getElementById("aiReviewEnabledChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/ai-review", "POST", { enabled: desired });
+      if (res && res.ai_review) {
+        state.aiReview.enabled = Boolean(res.ai_review.enabled);
+        state.aiReview.mask_dollars = Boolean(res.ai_review.mask_dollars);
+      } else {
+        state.aiReview.enabled = desired;
+      }
+      const aiBadge = document.getElementById("aiSettingsStatusBadge");
+      if (aiBadge) {
+        aiBadge.className = state.aiReview.enabled ? "settings-badge ok" : "settings-badge";
+        aiBadge.textContent = state.aiReview.enabled ? "Enabled" : "Off by Default";
+      }
+      syncAiReviewVisibility();
+      if (state.aiReview.enabled) {
+        if (state.activeView === "day" && state.selectedDate) {
+          await loadAiReviewsForScope("session");
+        } else if (state.activeView === "stats") {
+          await loadAiReviewsForScope("range");
+        }
+      }
+      setSettingsModalMsg(
+        state.aiReview.enabled
+          ? "Enabled Hybrid AI Coaching Review drawers in Session Review and Detailed Stats."
+          : "Disabled AI Coaching Review (all AI drawers hidden).",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  document.getElementById("aiMaskDollarsChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/ai-review", "POST", { mask_dollars: desired });
+      state.aiReview.mask_dollars = Boolean(res && res.ai_review ? res.ai_review.mask_dollars : desired);
+      invalidateAiPromptPreviews(
+        "both",
+        'Privacy mode updated — click "Preview Prompt" (or "Copy Prompt") to rebuild with ' +
+          (state.aiReview.mask_dollars ? "masked R-ratios." : "raw dollar values.")
+      );
+      syncAiReviewVisibility();
+      setSettingsModalMsg(
+        state.aiReview.mask_dollars
+          ? "Enabled dollar masking — prompts will use relative R-multiples, % price moves, and relative sizing."
+          : "Disabled dollar masking — prompts will include raw dollar P&L alongside R-multiples.",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
   /* ---------------- OFFLINE RECONNECT & MODAL ESCAPE WIRING ---------------- */
   document.getElementById("openMismatchedDbBtn").addEventListener("click", function() {
     try { window.sessionStorage.removeItem(CSRF_RELOAD_TS_KEY); } catch (_) {}
@@ -10225,7 +12667,7 @@ def _probe_existing_journal_instance(port: int, db_path: Optional[str] = None) -
     if db_path is not None and ping.get("db_id") is not None:
         if ping["db_id"] != _compute_db_id(db_path):
             return False
-    return _parse_version_tuple(ping.get("version")) >= _parse_version_tuple(APP_VERSION)
+    return _semver_sort_key(ping.get("version")) >= _semver_sort_key(APP_VERSION)
 
 
 _META_CSRF_RE = re.compile(
@@ -10324,7 +12766,7 @@ def _resolve_startup_port_and_handoff(
     abs_default_db = os.path.normcase(os.path.abspath(eff_default_db))
     is_default_db = abs_target_db == abs_default_db
     target_db_id = _compute_db_id(db_path or eff_default_db)
-    target_ver = _parse_version_tuple(app_version)
+    target_ver = _semver_sort_key(app_version)
     candidate_ports = [
         p for p in range(preferred_port, preferred_port + max(1, max_port_tries)) if 1 <= p <= 65535
     ]
@@ -10339,7 +12781,7 @@ def _resolve_startup_port_and_handoff(
         if ping is None:
             continue
         p_db_id = ping.get("db_id")
-        p_ver = _parse_version_tuple(ping.get("version"))
+        p_ver = _semver_sort_key(ping.get("version"))
         if p_db_id == target_db_id:
             if p_ver >= target_ver:
                 return {"action": "reuse", "port": p, "version": ping["version"]}
@@ -10552,14 +12994,14 @@ def _wait_for_matching_journal_ping(
     proc: Optional[Any] = None,
 ) -> Tuple[bool, Optional[int]]:
     """Polls `GET /api/ping` until the background worker (or a double-click race winner) answers."""
-    min_ver_t = _parse_version_tuple(min_version)
+    min_ver_t = _semver_sort_key(min_version)
     deadline = time.monotonic() + max(0.2, timeout_sec)
     while time.monotonic() < deadline:
         ping = _probe_journal_ping(port, timeout=0.45)
         if (
             ping is not None
             and ping.get("db_id") == expected_db_id
-            and _parse_version_tuple(ping.get("version")) >= min_ver_t
+            and _semver_sort_key(ping.get("version")) >= min_ver_t
         ):
             return True, None
         if proc is not None:
@@ -10570,7 +13012,7 @@ def _wait_for_matching_journal_ping(
                 if (
                     ping_after is not None
                     and ping_after.get("db_id") == expected_db_id
-                    and _parse_version_tuple(ping_after.get("version")) >= min_ver_t
+                    and _semver_sort_key(ping_after.get("version")) >= min_ver_t
                 ):
                     return True, 0
                 return False, int(rc)
