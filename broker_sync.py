@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """
-PnL Journal — Broker Sync, Standalone OAuth/HMAC Config & Read-Only Enforcer Link (`broker_sync.py`).
+PnL Journal — Broker Sync, Standalone OAuth/HMAC Config & PnL Enforcer Link (`broker_sync.py`).
 
 Implements:
-  1. Standalone Configuration (`~/pnl_journal_config.json`) & Dual-Mode Credential Resolver
-     (CSV-Only Mode, Standalone Schwab/Webull Mode, or strictly Read-Only PnL Enforcer Link
-     with hard realpath/samefile write & delete guards protecting `~/enforcer_config.json`
-     and `~/schwab_token.json`).
-  2. `SchwabSyncAdapter` — Schwab Trader API sync supporting both strictly read-only shared
-     tokens (`owns_token=False`) and standalone OAuth 2.0 authorization-code exchange +
-     thread-safe 7-day auto-refresh (`owns_token=True` on `~/pnl_journal_schwab_token.json`),
-     ET-midnight window anchoring, canceled `$0` order-leg rejection, in-batch `/transactions`
-     vs `/orders` dedup, and bidirectional day-granularity reconciliation.
+  1. Standalone Configuration (`~/.pnl_journal/pnl_journal_config.json`) & Dual-Mode Credential Resolver
+     (CSV-Only Mode, Standalone Schwab/Webull Mode, or PnL Enforcer Link with hard realpath/samefile
+     write & delete guards protecting `enforcer_config.json`, Enforcer DBs/logs, and `conf/token.txt`,
+     plus a narrowly-scoped `.lock`-coordinated shared `schwab_token.json` 30-min refresh writer).
+  2. `SchwabSyncAdapter` — Schwab Trader API sync supporting strictly read-only shared tokens,
+     Check-Lock-Recheck shared Enforcer `schwab_token.json` auto-refresh within Schwab's 7-day OAuth
+     window (`owns_token=False, allow_shared_token_refresh=True`), and standalone OAuth 2.0
+     authorization-code exchange + thread-safe 7-day auto-refresh (`owns_token=True` on
+     `~/.pnl_journal/pnl_journal_schwab_token.json`), ET-midnight window anchoring, canceled `$0`
+     order-leg rejection, in-batch `/transactions` vs `/orders` dedup, and bidirectional
+     day-granularity reconciliation.
   3. `WebullSyncAdapter` — pure-stdlib Webull OpenAPI v2/v3 GET-only HMAC-SHA256 client
      allowlisted strictly to `https://api.webull.com` (zero third-party SDK imports),
      standalone account discovery, live PnL Enforcer mutex pacing (`>= 1.0s` while Enforcer
@@ -27,14 +29,18 @@ from __future__ import annotations
 import abc
 import base64
 import collections
+import contextlib
+import copy
 import ctypes
 from ctypes import wintypes
 import datetime as dt
 from decimal import Decimal
+import errno
 import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import pathlib
 import re
@@ -43,12 +49,22 @@ import ssl
 import stat
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import zlib
+
+try:
+    import msvcrt as _msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    _msvcrt = None  # type: ignore[assignment]
+
+try:
+    import fcntl as _fcntl  # type: ignore[import-not-found]
+except ImportError:
+    _fcntl = None  # type: ignore[assignment]
 
 from journal_db import (
     DEC_HUNDRED,
@@ -59,8 +75,10 @@ from journal_db import (
     JournalDB,
     PRICE_QUANT,
     QTY_QUANT,
+    _has_windows_ads,
     _paths_point_to_same_target_hardened,
     _prices_match_ulp,
+    _strip_win_extended_prefix,
     allocate_pro_rata,
     assert_never_enforcer_path_base,
     canonicalize_account,
@@ -175,6 +193,45 @@ _CONFIG_LOCK = threading.RLock()
 _TOKEN_LOCKS_GUARD = threading.Lock()
 _TOKEN_LOCKS: Dict[str, threading.Lock] = {}
 _TOKEN_BACKOFF_UNTIL: Dict[str, float] = {}
+
+_SHARED_SCHWAB_TOKEN_MAX_BYTES = 65_536
+_SCHWAB_OAUTH_MAX_SUCCESS_BYTES = 262_144
+_SCHWAB_OAUTH_MAX_ERROR_BYTES = 65_536
+_SHARED_SCHWAB_TMP_RE = re.compile(
+    r"^schwab_token\.json\.tmp\.\d+\.\d+(?:\.[0-9a-f]{8,16})?$",
+    re.IGNORECASE if os.name == "nt" else 0,
+)
+_SCHWAB_ALLOWED_TOKEN_MUTATION_KEYS = frozenset({
+    "access_token",
+    "refresh_token",
+    "expires_at",
+    "expires_in",
+    "token_type",
+    "scope",
+    "id_token",
+})
+_SCHWAB_INVALID_GRANT_TAGS = frozenset({
+    "invalid_grant",
+    "refresh_token_authentication_error",
+    "unsupported_token_type",
+})
+_SCHWAB_INVALID_CLIENT_TAGS = frozenset({
+    "invalid_client",
+    "unauthorized_client",
+})
+_SHARED_INVALID_GRANT_MANUAL_COOLDOWN_SEC = 600.0
+_SHARED_FORCED_REFRESH_MIN_INTERVAL_SEC = 60.0
+_SHARED_ORPHAN_TMP_MAX_AGE_SEC = 600.0
+_SHARED_OAUTH_POST_TIMEOUT_SEC = 5.0
+
+_SHARED_STATE_GUARD = threading.Lock()
+_SHARED_LOCK_HELD_LOCAL = threading.local()
+# lock_key -> (sha256(refresh_token), latched_monotonic_ts)
+_SHARED_REFRESH_INVALID_GRANT: Dict[str, Tuple[str, float]] = {}
+# lock_key -> (sha256(access_token), minted_monotonic_ts)
+_SHARED_TOKEN_MINTED_AT: Dict[str, Tuple[str, float]] = {}
+# lock_key -> {"access_token", "expires_at", "disk_mtime_ns", "needs_recovery_promote", "warning", "write_warning_code"}
+_SHARED_INMEM_FALLBACK_CACHE: Dict[str, Dict[str, Any]] = {}
 
 _WEBULL_TERMINAL_STATUSES = {
     "FILLED",
@@ -477,6 +534,827 @@ def _remove_file_guarded(
     raise RuntimeError(f"Could not remove {os.path.basename(abs_target)}: {type(last_err).__name__}")
 
 
+# ==============================================================================
+# Narrowly-Scoped Shared PnL Enforcer `schwab_token.json` Lock & Atomic Writer
+# (Everything Else in `~/.pnl_enforcer/` and Legacy `~/` Stays 100% Read-Only)
+# ==============================================================================
+
+def _is_finite_positive_number(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+        and float(val) > 0
+    )
+
+
+def _parse_epoch_int(val: Any) -> int:
+    if val is None or val == "" or isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return val if val > 0 else 0
+    if isinstance(val, float):
+        return int(val) if (math.isfinite(val) and val > 0) else 0
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return 0
+        try:
+            f = float(s)
+            return int(f) if (math.isfinite(f) and f > 0) else 0
+        except ValueError:
+            return 0
+    return 0
+
+
+def _is_header_safe_oauth_token_str(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    if len(val) < 8 or len(val) > 8192 or not val.isascii():
+        return False
+    return not any(ord(ch) <= 32 or ord(ch) == 127 for ch in val)
+
+
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    """Type-strict JSON deep equality (`int(1) != float(1.0)` and `int(1) != True`)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return False
+        return all(_strict_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return not math.isnan(a) and not math.isnan(b) and a == b
+    return a == b
+
+
+def _locate_schwab_token_dict(doc: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """Locates the single token dict `(inner_dict, is_wrapped)` across wrapped (`{"token": {...}}`)
+    and flat (`{"access_token": ...}`) envelopes. Fails closed on hybrid docs or non-numeric `expires_at`."""
+    if not isinstance(doc, dict) or not doc:
+        raise ValueError("Invalid schwab_token.json: expected non-empty JSON object.")
+    if "token" in doc and not isinstance(doc.get("token"), dict):
+        raise ValueError("Invalid schwab_token.json: 'token' field is not a JSON object.")
+    is_wrapped = isinstance(doc.get("token"), dict)
+    if is_wrapped:
+        if "access_token" in doc or "refresh_token" in doc:
+            raise ValueError(
+                "Ambiguous hybrid schwab_token.json with token keys at both top-level and nested 'token'."
+            )
+        inner = doc["token"]
+    else:
+        inner = doc
+
+    for num_k in ("expires_at", "expires_in"):
+        if num_k in inner and inner[num_k] is not None:
+            v = inner[num_k]
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)):
+                raise ValueError(f"Non-numeric {num_k} in schwab_token.json.")
+    return inner, is_wrapped
+
+
+def _merge_refreshed_schwab_token_envelope(
+    existing_doc: Dict[str, Any],
+    refreshed_fields: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Merges refreshed OAuth fields into a deep copy of `existing_doc` while preserving
+    Enforcer's exact JSON envelope verbatim (`creation_timestamp`, wrapped vs flat structure,
+    `int` vs `float` numeric types, and all unknown keys — never injecting optional keys)."""
+    _locate_schwab_token_dict(existing_doc)
+    merged = copy.deepcopy(existing_doc)
+    target, _ = _locate_schwab_token_dict(merged)
+
+    new_access = str(refreshed_fields.get("access_token") or "").strip()
+    old_refresh = str(target.get("refresh_token") or "").strip()
+    new_refresh = str(refreshed_fields.get("refresh_token") or old_refresh).strip()
+    target["access_token"] = new_access
+    target["refresh_token"] = new_refresh
+
+    raw_exp_at = int(refreshed_fields["expires_at"])
+    if "expires_at" in target and isinstance(target["expires_at"], float):
+        target["expires_at"] = float(raw_exp_at)
+    else:
+        target["expires_at"] = int(raw_exp_at)
+
+    if "expires_in" in target and refreshed_fields.get("expires_in") is not None:
+        raw_exp_in = int(refreshed_fields["expires_in"])
+        target["expires_in"] = (
+            float(raw_exp_in) if isinstance(target["expires_in"], float) else int(raw_exp_in)
+        )
+
+    for opt_key in ("token_type", "scope", "id_token"):
+        if opt_key in target:
+            cand_v = str(refreshed_fields.get(opt_key) or "").strip()
+            if cand_v:
+                target[opt_key] = cand_v
+
+    return merged
+
+
+def _validate_shared_schwab_token_schema(
+    payload: Dict[str, Any],
+    *,
+    existing_doc: Dict[str, Any],
+) -> bytes:
+    """Validates schema + generic type-strict deep-equal diff outside `_SCHWAB_ALLOWED_TOKEN_MUTATION_KEYS`
+    and returns UTF-8 serialized JSON bytes (`allow_nan=False`, `<= 64 KB`)."""
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("Shared Schwab token payload must be a non-empty dict.")
+    if not isinstance(existing_doc, dict) or not existing_doc:
+        raise ValueError("Existing Schwab token document must be a non-empty dict.")
+
+    ex_inner, ex_wrapped = _locate_schwab_token_dict(existing_doc)
+    new_inner, new_wrapped = _locate_schwab_token_dict(payload)
+    if new_wrapped != ex_wrapped:
+        raise ValueError("Shared Schwab token envelope shape (wrapped vs flat) must not change.")
+
+    if not _is_header_safe_oauth_token_str(new_inner.get("access_token")):
+        raise ValueError("Refusing to write invalid shared Schwab access_token.")
+    if not _is_header_safe_oauth_token_str(new_inner.get("refresh_token")):
+        raise ValueError("Refusing to write invalid shared Schwab refresh_token.")
+    if not _is_finite_positive_number(new_inner.get("expires_at")):
+        raise ValueError("Refusing to write non-positive or non-finite expires_at.")
+    if "expires_in" in new_inner and new_inner["expires_in"] is not None:
+        if not _is_finite_positive_number(new_inner["expires_in"]):
+            raise ValueError("Refusing to write non-positive or non-finite expires_in.")
+    if "token_type" in new_inner and new_inner["token_type"] is not None:
+        if not isinstance(new_inner["token_type"], str) or not new_inner["token_type"].strip():
+            raise ValueError("Refusing to write invalid token_type.")
+
+    if ex_wrapped:
+        if set(payload.keys()) != set(existing_doc.keys()):
+            raise ValueError("Top-level keys of wrapped schwab_token.json must not be added or removed.")
+        for top_k in existing_doc:
+            if top_k != "token" and not _strict_json_equal(payload[top_k], existing_doc[top_k]):
+                raise ValueError(f"Unrelated top-level key '{top_k}' must remain byte/type-identical.")
+
+    added_inner = set(new_inner.keys()) - set(ex_inner.keys())
+    removed_inner = set(ex_inner.keys()) - set(new_inner.keys())
+    if removed_inner:
+        raise ValueError("Shared token refresh must never delete existing token keys.")
+    if not added_inner.issubset({"expires_at"}):
+        raise ValueError(f"Shared token refresh must not inject unexpected keys: {sorted(added_inner)}")
+
+    for k, ex_val in ex_inner.items():
+        if k not in _SCHWAB_ALLOWED_TOKEN_MUTATION_KEYS:
+            if not _strict_json_equal(new_inner[k], ex_val):
+                raise ValueError(f"Unknown inner token key '{k}' must remain verbatim.")
+        elif k in ("expires_at", "expires_in") and ex_val is not None:
+            if type(new_inner[k]) is not type(ex_val):
+                raise ValueError(f"Numeric type of '{k}' must be preserved verbatim.")
+
+    raw_txt = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    raw_bytes = raw_txt.encode("utf-8")
+    if len(raw_bytes) > _SHARED_SCHWAB_TOKEN_MAX_BYTES:
+        raise ValueError("Serialized shared schwab_token.json exceeds 64 KB safety limit.")
+    roundtrip = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(roundtrip, dict):
+        raise ValueError("Serialized shared schwab_token.json failed JSON round-trip check.")
+    return raw_bytes
+
+
+def _check_no_reparse_or_symlink_dir(dir_path: str) -> None:
+    try:
+        plst = os.lstat(dir_path)
+    except FileNotFoundError as exc:
+        raise PermissionError("Shared Schwab token parent directory does not exist.") from exc
+    except OSError as exc:
+        raise PermissionError(f"Could not inspect shared token directory ({type(exc).__name__}).") from exc
+
+    if stat.S_ISLNK(plst.st_mode) or not stat.S_ISDIR(plst.st_mode):
+        raise PermissionError("Refusing symlink or non-directory parent for shared Schwab token.")
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    symlink_or_junction_tags = (
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+    )
+    if getattr(plst, "st_file_attributes", 0) & reparse_flag:
+        ptag = getattr(plst, "st_reparse_tag", None)
+        if ptag is None or ptag in symlink_or_junction_tags:
+            raise PermissionError("Refusing junction or reparse-point parent directory for shared Schwab token.")
+
+
+def _check_existing_regular_no_symlink_file(file_path: str) -> os.stat_result:
+    try:
+        lst = os.lstat(file_path)
+    except FileNotFoundError as exc:
+        raise PermissionError(f"Shared Schwab token file does not exist: {os.path.basename(file_path)}") from exc
+    except OSError as exc:
+        raise PermissionError(f"Could not inspect shared Schwab token file ({type(exc).__name__}).") from exc
+
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise PermissionError("Refusing symlink or non-regular file for shared Schwab token.")
+    if getattr(lst, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400):
+        raise PermissionError("Refusing reparse-point file for shared Schwab token.")
+    return lst
+
+
+def _is_regular_non_symlink_file(file_path: str) -> bool:
+    if not file_path or _has_windows_ads(file_path):
+        return False
+    try:
+        _check_existing_regular_no_symlink_file(file_path)
+        return True
+    except PermissionError:
+        return False
+
+
+def _assert_allowed_shared_enforcer_token_path(
+    target_path: str,
+    *,
+    expected_token_path: str,
+    config_path: Optional[str] = None,
+    require_exists: bool = True,
+) -> str:
+    """Narrow path allowlist for the dedicated shared Enforcer `schwab_token.json` writer & `.lock`."""
+    if not target_path or not str(target_path).strip():
+        raise PermissionError("Shared Schwab token target path cannot be empty.")
+    if not expected_token_path or not str(expected_token_path).strip():
+        raise PermissionError("Expected shared Schwab token path is required.")
+    if _has_windows_ads(target_path) or _has_windows_ads(expected_token_path):
+        raise PermissionError("SAFETY VIOLATION: Refusing Windows alternate data stream on shared Schwab token path.")
+
+    abs_target = os.path.abspath(target_path)
+    base_name = os.path.basename(_strip_win_extended_prefix(abs_target))
+    valid_name = (
+        (base_name.casefold() == "schwab_token.json")
+        if os.name == "nt"
+        else (base_name == "schwab_token.json")
+    )
+    if not valid_name:
+        raise PermissionError("SAFETY VIOLATION: Shared token writer only permits 'schwab_token.json'.")
+
+    if not _paths_point_to_same_target_hardened(abs_target, expected_token_path):
+        raise PermissionError("SAFETY VIOLATION: Target path does not match resolved shared Enforcer token path.")
+
+    dyn_home = os.path.expanduser("~")
+    forbidden_non_token: List[str] = [
+        *list_enforcer_candidate_paths("enforcer_config.json", home_dir=dyn_home),
+        DEFAULT_ENFORCER_CONFIG_PATH,
+        LEGACY_ENFORCER_CONFIG_PATH,
+        DEFAULT_WEBULL_SDK_TOKEN_PATH,
+        os.path.join(dyn_home, "conf", "token.txt"),
+        os.path.join(dyn_home, ENFORCER_DATA_DIR_NAME, "conf", "token.txt"),
+        resolve_journal_config_path(dyn_home),
+        resolve_journal_schwab_token_path(dyn_home),
+        DEFAULT_JOURNAL_CONFIG_PATH,
+        DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH,
+    ]
+    if config_path:
+        forbidden_non_token.append(os.path.abspath(config_path))
+    env_wb_dir = str(os.environ.get("WEBULL_OPENAPI_TOKEN_DIR") or "").strip()
+    if env_wb_dir and not env_wb_dir.startswith(("\\\\", "//")) and os.path.isabs(env_wb_dir):
+        forbidden_non_token.append(os.path.join(os.path.normpath(env_wb_dir), "token.txt"))
+
+    for fb in forbidden_non_token:
+        if fb and _paths_point_to_same_target_hardened(abs_target, fb):
+            raise PermissionError("SAFETY VIOLATION: Shared token writer refused config, Webull SDK, or Journal path.")
+
+    if is_protected_enforcer_path(abs_target):
+        allowed_enforcer_cands = (
+            *list_enforcer_candidate_paths("schwab_token.json", home_dir=dyn_home),
+            DEFAULT_SCHWAB_TOKEN_PATH,
+            LEGACY_SCHWAB_TOKEN_PATH,
+        )
+        if not any(_paths_point_to_same_target_hardened(abs_target, c) for c in allowed_enforcer_cands):
+            raise PermissionError(
+                "SAFETY VIOLATION: Shared token writer refused unexpected path inside protected Enforcer directory."
+            )
+
+    parent_dir = os.path.dirname(abs_target)
+    if not parent_dir:
+        raise PermissionError("Shared Schwab token path must have a valid parent directory.")
+    if require_exists or os.path.lexists(parent_dir):
+        _check_no_reparse_or_symlink_dir(parent_dir)
+        if os.path.basename(_strip_win_extended_prefix(parent_dir)).casefold() == ENFORCER_DATA_DIR_NAME.casefold():
+            grandparent = os.path.dirname(parent_dir)
+            if grandparent and os.path.lexists(grandparent):
+                _check_no_reparse_or_symlink_dir(grandparent)
+
+    if require_exists:
+        _check_existing_regular_no_symlink_file(abs_target)
+
+    return abs_target
+
+
+def _assert_safe_secondary_enforcer_token_candidate(cand_token_path: str) -> str:
+    """Lock-only validator for the non-selected dual-path Enforcer `schwab_token.json` candidate."""
+    if not cand_token_path or _has_windows_ads(cand_token_path):
+        raise PermissionError("Invalid secondary Enforcer token path.")
+    abs_cand = os.path.abspath(cand_token_path)
+    allowed_cands = (
+        *list_enforcer_candidate_paths("schwab_token.json"),
+        DEFAULT_SCHWAB_TOKEN_PATH,
+        LEGACY_SCHWAB_TOKEN_PATH,
+    )
+    if not any(_paths_point_to_same_target_hardened(abs_cand, c) for c in allowed_cands):
+        raise PermissionError("Secondary lock target is not a canonical Enforcer schwab_token.json candidate.")
+    parent_dir = os.path.dirname(abs_cand)
+    _check_no_reparse_or_symlink_dir(parent_dir)
+    _check_existing_regular_no_symlink_file(abs_cand)
+    return abs_cand
+
+
+def _acquire_os_lock_byte_nonblocking(fd: int) -> None:
+    if os.name == "nt" and _msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+    elif _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+
+
+def _release_os_lock_byte(fd: int) -> None:
+    if os.name == "nt" and _msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+    elif _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+
+
+def _is_lock_contention_error(exc: OSError) -> bool:
+    if isinstance(exc, (BlockingIOError, PermissionError)):
+        return True
+    return exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK)
+
+
+def _is_shared_token_lock_held_by_current_thread(target_path: str) -> bool:
+    held: Dict[str, int] = getattr(_SHARED_LOCK_HELD_LOCAL, "held", None) or {}
+    return held.get(_canonical_lock_key(target_path), 0) > 0
+
+
+@contextlib.contextmanager
+def _shared_schwab_token_lock(
+    target_path: str,
+    *,
+    expected_token_path: str,
+    config_path: Optional[str] = None,
+    use_enforcer_credentials_enabled: bool = False,
+    timeout_sec: float = 20.0,
+) -> Iterator[str]:
+    """Coordinates on sibling `<schwab_token_path>.lock` using PnL Enforcer's exact lock protocol:
+      - In-process `_get_token_lock` acquired first, then OS 1-byte lock (`msvcrt.locking` on Windows
+        with explicit `os.lseek(fd, 0, os.SEEK_SET)`, `fcntl.flock` on POSIX).
+      - When both `~/.pnl_enforcer/schwab_token.json` and `~/schwab_token.json` exist on disk, acquires
+        in canonical order (`~/.pnl_enforcer/` first) and opens the secondary `.lock` with plain `O_RDWR`
+        (no `O_CREAT`) so an unused legacy `~/` is never polluted with a new `.lock` file.
+      - Leak-free nested `try/finally`; NEVER truncates, `fchmod`s, or unlinks `.lock`."""
+    if not use_enforcer_credentials_enabled:
+        raise PermissionError("Shared Schwab token lock requires 'Use PnL Enforcer Credentials' to be enabled.")
+
+    abs_primary = _assert_allowed_shared_enforcer_token_path(
+        target_path,
+        expected_token_path=expected_token_path,
+        config_path=config_path,
+        require_exists=True,
+    )
+
+    eff_timeout = max(0.05, float(timeout_sec))
+    deadline = time.monotonic() + eff_timeout
+
+    # Determine lock plan: `[(token_abs_path, create_if_missing), ...]` in deadlock-free canonical order
+    new_cand, leg_cand = list_enforcer_candidate_paths("schwab_token.json")
+    primary_is_new = _paths_point_to_same_target_hardened(abs_primary, new_cand)
+    primary_is_leg = _paths_point_to_same_target_hardened(abs_primary, leg_cand)
+
+    lock_plan: List[Tuple[str, bool]] = []
+    if (
+        (primary_is_new or primary_is_leg)
+        and not _paths_point_to_same_target_hardened(new_cand, leg_cand)
+        and _is_regular_non_symlink_file(new_cand)
+        and _is_regular_non_symlink_file(leg_cand)
+    ):
+        if primary_is_new:
+            sec_abs = _assert_safe_secondary_enforcer_token_candidate(leg_cand)
+            lock_plan = [(abs_primary, True), (sec_abs, False)]
+        else:
+            sec_abs = _assert_safe_secondary_enforcer_token_candidate(new_cand)
+            lock_plan = [(sec_abs, False), (abs_primary, True)]
+    else:
+        lock_plan = [(abs_primary, True)]
+
+    inproc_locks: List[threading.Lock] = []
+    seen_keys: set[str] = set()
+    for tok_p, _ in lock_plan:
+        k = _canonical_lock_key(tok_p)
+        if k not in seen_keys:
+            seen_keys.add(k)
+            inproc_locks.append(_get_token_lock(tok_p))
+
+    acquired_inproc: List[threading.Lock] = []
+    opened_fds: List[Tuple[int, bool]] = []  # (fd, is_os_locked)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    try:
+        for lk in inproc_locks:
+            rem = max(0.001, deadline - time.monotonic())
+            if not lk.acquire(timeout=rem):
+                raise TimeoutError("Timed out waiting for in-process Schwab token lock.")
+            acquired_inproc.append(lk)
+
+        for tok_p, create_lock in lock_plan:
+            lock_path = f"{tok_p}.lock"
+            if _has_windows_ads(lock_path):
+                raise PermissionError("Refusing ADS path on Schwab token lock file.")
+
+            pre_lst: Optional[os.stat_result] = None
+            if os.path.lexists(lock_path):
+                pre_lst = _check_existing_regular_no_symlink_file(lock_path)
+
+            if create_lock:
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
+            else:
+                try:
+                    fd = os.open(lock_path, os.O_RDWR | o_nofollow)
+                except FileNotFoundError:
+                    continue
+
+            # Track `fd` immediately so any subsequent validation/timeout closes it cleanly
+            opened_fds.append((fd, False))
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise PermissionError("Shared Schwab token lock is not a regular file.")
+            if pre_lst is not None and pre_lst.st_ino != 0:
+                if fst.st_dev != pre_lst.st_dev or fst.st_ino != pre_lst.st_ino:
+                    raise PermissionError("TOCTOU swap detected on shared Schwab token lock file.")
+
+            while True:
+                try:
+                    _acquire_os_lock_byte_nonblocking(fd)
+                    opened_fds[-1] = (fd, True)
+                    break
+                except OSError as exc:
+                    if not _is_lock_contention_error(exc):
+                        raise
+                    now_m = time.monotonic()
+                    if now_m >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for shared Schwab token lock ({os.path.basename(lock_path)})."
+                        ) from exc
+                    time.sleep(min(0.05, max(0.005, deadline - now_m)))
+
+        held_map: Dict[str, int] = getattr(_SHARED_LOCK_HELD_LOCAL, "held", None)  # type: ignore[assignment]
+        if held_map is None:
+            held_map = {}
+            _SHARED_LOCK_HELD_LOCAL.held = held_map
+        primary_lock_key = _canonical_lock_key(abs_primary)
+        held_map[primary_lock_key] = held_map.get(primary_lock_key, 0) + 1
+        try:
+            yield abs_primary
+        finally:
+            rem_cnt = held_map.get(primary_lock_key, 0) - 1
+            if rem_cnt > 0:
+                held_map[primary_lock_key] = rem_cnt
+            else:
+                held_map.pop(primary_lock_key, None)
+    finally:
+        for fd, is_locked in reversed(opened_fds):
+            if is_locked:
+                try:
+                    _release_os_lock_byte(fd)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for lk in reversed(acquired_inproc):
+            try:
+                lk.release()
+            except RuntimeError:
+                pass
+
+
+def _is_windows_sharing_or_permission_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if os.name == "nt" and getattr(exc, "winerror", None) in (5, 32, 33):
+        return True
+    return False
+
+
+def _fsync_parent_dir_posix_best_effort(target_path: str) -> None:
+    if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
+        return
+    parent = os.path.dirname(os.path.abspath(target_path))
+    if not parent:
+        return
+    dfd: Optional[int] = None
+    try:
+        dfd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
+def _replace_shared_token_with_retry_and_mtime(
+    tmp_path: str,
+    abs_target: str,
+    *,
+    prev_mtime_ns: int = 0,
+    retries: int = 40,
+    delay_sec: float = 0.1,
+) -> int:
+    """Atomically replaces `abs_target` with `tmp_path` while guaranteeing `st_mtime_ns > prev_mtime_ns`
+    so PnL Enforcer's `st_mtime_ns` watcher always hot-reloads the refreshed token."""
+    try:
+        tmp_st = os.stat(tmp_path)
+        if prev_mtime_ns > 0 and tmp_st.st_mtime_ns <= prev_mtime_ns:
+            bump_ns = prev_mtime_ns + 10_000_000  # +10ms before replace
+            os.utime(tmp_path, ns=(max(tmp_st.st_atime_ns, bump_ns), bump_ns))
+    except (OSError, OverflowError):
+        pass
+
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, int(retries))):
+        try:
+            os.replace(tmp_path, abs_target)
+            last_err = None
+            break
+        except OSError as exc:
+            last_err = exc
+            if not _is_windows_sharing_or_permission_error(exc):
+                break
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+
+    if last_err is not None:
+        raise RuntimeError(
+            f"Could not atomically replace shared {os.path.basename(abs_target)}: {type(last_err).__name__}"
+        ) from last_err
+
+    new_mtime_ns = 0
+    try:
+        post_st = os.stat(abs_target)
+        new_mtime_ns = int(post_st.st_mtime_ns)
+        if prev_mtime_ns > 0 and new_mtime_ns <= prev_mtime_ns:
+            # Coarse-granularity filesystem rounded down -> bump by +1s while still holding `.lock`
+            coarse_ns = prev_mtime_ns + 1_000_000_000
+            os.utime(abs_target, ns=(max(post_st.st_atime_ns, coarse_ns), coarse_ns))
+            new_mtime_ns = int(os.stat(abs_target).st_mtime_ns)
+    except (OSError, OverflowError):
+        pass
+
+    _fsync_parent_dir_posix_best_effort(abs_target)
+    return new_mtime_ns
+
+
+def _open_shared_token_preflight_tmp(abs_target: str) -> Tuple[int, str]:
+    """Pre-creates `<token_path>.tmp.<pid>.<tid>` with `O_CREAT | O_EXCL | O_RDWR` (`0o600`)
+    before calling `/v1/oauth/token` so directory/ACL failures fail cleanly prior to token rotation."""
+    tmp_path = f"{abs_target}.tmp.{os.getpid()}.{threading.get_ident()}"
+    if _has_windows_ads(tmp_path):
+        raise PermissionError("Refusing ADS path on shared Schwab token temp file.")
+    o_flags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_RDWR
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(tmp_path, o_flags, 0o600)
+    except FileExistsError:
+        # Verify regular non-symlink first; NEVER overwrite/delete a non-empty file (could hold a staged rotated token!)
+        ex_lst = _check_existing_regular_no_symlink_file(tmp_path)
+        if ex_lst.st_size == 0:
+            os.remove(tmp_path)
+            fd = os.open(tmp_path, o_flags, 0o600)
+        else:
+            tmp_path = f"{abs_target}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}"
+            fd = os.open(tmp_path, o_flags, 0o600)
+
+    if hasattr(os, "fchmod"):
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+    return fd, tmp_path
+
+
+def _commit_shared_enforcer_schwab_token_from_tmp(
+    tmp_fd: int,
+    tmp_path: str,
+    abs_target: str,
+    payload: Dict[str, Any],
+    *,
+    config_path: Optional[str] = None,
+    existing_doc: Dict[str, Any],
+    prev_mtime_ns: int = 0,
+    retries: int = 40,
+    delay_sec: float = 0.1,
+    preserve_tmp_on_replace_error: bool = False,
+) -> Tuple[int, bool]:
+    """Schema-validates, writes, `O_RDWR` `os.fsync`s, and atomically replaces `abs_target`.
+    Re-checks path safety ONLY (never re-checks the UI toggle after HTTP 200 — B1).
+    Returns `(new_mtime_ns, tmp_preserved_for_recovery)`."""
+    fd_open = True
+    wrote_and_synced = False
+    replaced = False
+    try:
+        _assert_allowed_shared_enforcer_token_path(
+            abs_target,
+            expected_token_path=abs_target,
+            config_path=config_path,
+            require_exists=True,
+        )
+        if not _is_shared_token_lock_held_by_current_thread(abs_target):
+            raise PermissionError(
+                "SAFETY VIOLATION: Shared Schwab token writer requires holding _shared_schwab_token_lock."
+            )
+        raw_bytes = _validate_shared_schwab_token_schema(payload, existing_doc=existing_doc)
+        written = 0
+        while written < len(raw_bytes):
+            written += os.write(tmp_fd, raw_bytes[written:])
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        fd_open = False
+        wrote_and_synced = True
+
+        new_mt = _replace_shared_token_with_retry_and_mtime(
+            tmp_path,
+            abs_target,
+            prev_mtime_ns=prev_mtime_ns,
+            retries=retries,
+            delay_sec=delay_sec,
+        )
+        replaced = True
+        return new_mt, False
+    finally:
+        if fd_open:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if not replaced:
+            if not (preserve_tmp_on_replace_error and wrote_and_synced):
+                if os.path.lexists(tmp_path):
+                    try:
+                        if _is_regular_non_symlink_file(tmp_path):
+                            os.remove(tmp_path)
+                    except OSError:
+                        pass
+
+
+def _write_shared_enforcer_schwab_token_atomic(
+    target_path: str,
+    payload: Dict[str, Any],
+    *,
+    expected_token_path: str,
+    config_path: Optional[str] = None,
+    use_enforcer_credentials_enabled: bool = False,
+    existing_doc: Dict[str, Any],
+    prev_mtime_ns: int = 0,
+    retries: int = 40,
+    delay_sec: float = 0.1,
+) -> int:
+    """Dedicated, narrowly-scoped, schema-validated atomic writer exclusively for PnL Enforcer's
+    resolved shared `schwab_token.json` when `Use PnL Enforcer Credentials` is enabled.
+    Caller must hold `_shared_schwab_token_lock`."""
+    if not use_enforcer_credentials_enabled:
+        raise PermissionError(
+            "SAFETY VIOLATION: Shared schwab_token.json write refused because 'Use PnL Enforcer Credentials' is disabled."
+        )
+    abs_target = _assert_allowed_shared_enforcer_token_path(
+        target_path,
+        expected_token_path=expected_token_path,
+        config_path=config_path,
+        require_exists=True,
+    )
+    if not _is_shared_token_lock_held_by_current_thread(abs_target):
+        raise PermissionError(
+            "SAFETY VIOLATION: Shared Schwab token writer requires holding _shared_schwab_token_lock."
+        )
+    # Validate schema & diff BEFORE creating any temp file on disk
+    _validate_shared_schwab_token_schema(payload, existing_doc=existing_doc)
+    tmp_fd, tmp_path = _open_shared_token_preflight_tmp(abs_target)
+    new_mt, _ = _commit_shared_enforcer_schwab_token_from_tmp(
+        tmp_fd,
+        tmp_path,
+        abs_target,
+        payload,
+        config_path=config_path,
+        existing_doc=existing_doc,
+        prev_mtime_ns=prev_mtime_ns,
+        retries=retries,
+        delay_sec=delay_sec,
+        preserve_tmp_on_replace_error=False,
+    )
+    return new_mt
+
+
+def _read_shared_token_json_hardened(path: str) -> Tuple[Dict[str, Any], int]:
+    """Reads `schwab_token.json` and its `st_mtime_ns` from a single hardened `fd` (rejecting
+    parent/leaf symlinks, junctions, TOCTOU swaps, and files `> 64 KB`)."""
+    st, raw_b, mtime_ns = _read_file_bytes_and_mtime_short_readonly(
+        path, max_bytes=_SHARED_SCHWAB_TOKEN_MAX_BYTES
+    )
+    if st == "missing":
+        raise FileNotFoundError(f"File not found: {os.path.basename(path)}")
+    if st != "ok" or raw_b is None:
+        raise RuntimeError(f"Could not read {os.path.basename(path)} safely ({st}).")
+    doc = json.loads(raw_b.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Expected JSON object in {os.path.basename(path)}.")
+    return doc, mtime_ns
+
+
+def _recover_or_sweep_shared_token_tmps(
+    abs_target: str,
+    disk_doc: Dict[str, Any],
+    disk_mtime_ns: int,
+) -> Tuple[Dict[str, Any], int, bool, Optional[Dict[str, Any]]]:
+    """Runs inside `_shared_schwab_token_lock`:
+      1. Promotes a staged recovery `<token_path>.tmp.<pid>.<tid>` ONLY if all three hold (Round 2 B2):
+         (a) `tmp.st_mtime_ns > disk_mtime_ns` (never overwrites a newer Enforcer re-auth),
+         (b) passes `_validate_shared_schwab_token_schema` against `disk_doc`, AND
+         (c) strict structural diff stays inside `_SCHWAB_ALLOWED_TOKEN_MUTATION_KEYS`.
+         Newest qualifying candidate wins. If `os.replace` is still blocked, returns `best_unpromoted_doc`
+         so callers never fall back to POSTing a revoked `disk_doc` `refresh_token` (Audit H1).
+      2. Sweeps non-qualifying regular files matching `_SHARED_SCHWAB_TMP_RE` older than 10 minutes."""
+    parent_dir = os.path.dirname(abs_target)
+    if not parent_dir or not os.path.isdir(parent_dir):
+        return disk_doc, disk_mtime_ns, False, None
+
+    qualifying: List[Tuple[int, str, Dict[str, Any]]] = []
+    non_qualifying: List[Tuple[float, str]] = []
+
+    try:
+        names = os.listdir(parent_dir)
+    except OSError:
+        return disk_doc, disk_mtime_ns, False, None
+
+    for name in names:
+        if not _SHARED_SCHWAB_TMP_RE.fullmatch(name):
+            continue
+        cand_p = os.path.join(parent_dir, name)
+        if not _is_regular_non_symlink_file(cand_p):
+            continue
+        try:
+            lst = os.lstat(cand_p)
+        except OSError:
+            continue
+
+        st_r, raw_b, cand_mt_ns = _read_file_bytes_and_mtime_short_readonly(
+            cand_p, max_bytes=_SHARED_SCHWAB_TOKEN_MAX_BYTES
+        )
+        if st_r == "ok" and raw_b is not None and cand_mt_ns > disk_mtime_ns:
+            try:
+                cand_doc = json.loads(raw_b.decode("utf-8"))
+                if isinstance(cand_doc, dict):
+                    _validate_shared_schwab_token_schema(cand_doc, existing_doc=disk_doc)
+                    qualifying.append((cand_mt_ns, cand_p, cand_doc))
+                    continue
+            except Exception:
+                pass
+        non_qualifying.append((float(lst.st_mtime), cand_p))
+
+    promoted = False
+    best_unpromoted_doc: Optional[Dict[str, Any]] = None
+    if qualifying:
+        qualifying.sort(key=lambda item: item[0], reverse=True)
+        _, best_p, best_doc = qualifying[0]
+        try:
+            _replace_shared_token_with_retry_and_mtime(
+                best_p,
+                abs_target,
+                prev_mtime_ns=disk_mtime_ns,
+                retries=10,
+                delay_sec=0.05,
+            )
+            disk_doc, disk_mtime_ns = _read_shared_token_json_hardened(abs_target)
+            promoted = True
+            for _, older_p, _ in qualifying[1:]:
+                try:
+                    if _is_regular_non_symlink_file(older_p):
+                        os.remove(older_p)
+                except OSError:
+                    pass
+        except Exception:
+            # Leave `best_p` intact on disk and surface `best_doc` so revoked `disk_doc` refresh_token is never POSTed
+            best_unpromoted_doc = best_doc
+
+    now_wall = time.time()
+    for st_mtime, nq_p in non_qualifying:
+        if (now_wall - st_mtime) >= _SHARED_ORPHAN_TMP_MAX_AGE_SEC:
+            try:
+                if _is_regular_non_symlink_file(nq_p):
+                    os.remove(nq_p)
+            except OSError:
+                pass
+
+    return disk_doc, disk_mtime_ns, promoted, best_unpromoted_doc
+
+
 def read_journal_config_strict(journal_config_path: Optional[str] = None) -> Dict[str, Any]:
     """Reads `pnl_journal_config.json` strictly: returns `{}` if absent, or raises `RuntimeError`
     if present on disk with corrupted JSON so user keys or future sections are never wiped."""
@@ -585,6 +1463,7 @@ def resolve_broker_mode(
         active_config_path = e_cfg
         active_token_path = e_tok
         owns_schwab_token = False
+        allow_shared_schwab_refresh = True
         mode_label = "enforcer_readonly"
     else:
         broker_sync_configured = bool(has_standalone_wb or has_standalone_sc)
@@ -594,6 +1473,7 @@ def resolve_broker_mode(
             _paths_point_to_same_target(j_tok, e_tok)
             or is_protected_enforcer_path(j_tok, extra_forbidden=(e_cfg, e_tok))
         )
+        allow_shared_schwab_refresh = False
         mode_label = "standalone" if broker_sync_configured else "csv_only"
 
     return {
@@ -605,6 +1485,7 @@ def resolve_broker_mode(
         "active_config_path": active_config_path,
         "active_token_path": active_token_path,
         "owns_schwab_token": owns_schwab_token,
+        "allow_shared_schwab_refresh": allow_shared_schwab_refresh,
         "journal_config_path": j_cfg,
         "journal_token_path": j_tok,
         "enforcer_config_path": e_cfg,
@@ -753,6 +1634,8 @@ def default_schwab_oauth_post(
     url: str,
     headers: Dict[str, str],
     form_params: Dict[str, str],
+    *,
+    timeout_sec: float = 15.0,
 ) -> Tuple[int, Any]:
     """Hardened stdlib HTTPS POST strictly allowlisted to `https://api.schwabapi.com/v1/oauth/token`."""
     if url != SCHWAB_OAUTH_TOKEN_URL:
@@ -761,6 +1644,7 @@ def default_schwab_oauth_post(
     if parsed.scheme != "https" or parsed.hostname != SCHWAB_API_HOST:
         raise ValueError("Refusing non-Schwab OAuth host")
 
+    eff_timeout = max(1.0, float(timeout_sec or 15.0))
     body_bytes = urllib.parse.urlencode(form_params).encode("utf-8")
     ssl_ctx = ssl.create_default_context()
     opener = urllib.request.build_opener(
@@ -770,16 +1654,19 @@ def default_schwab_oauth_post(
     )
     req = urllib.request.Request(url, data=body_bytes, method="POST", headers=headers)
     try:
-        with opener.open(req, timeout=15.0) as resp:
+        with opener.open(req, timeout=eff_timeout) as resp:
             status = int(getattr(resp, "status", 200))
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw_b = resp.read(_SCHWAB_OAUTH_MAX_SUCCESS_BYTES + 1)
+            if len(raw_b) > _SCHWAB_OAUTH_MAX_SUCCESS_BYTES:
+                raise ValueError("Schwab OAuth response exceeded 256 KB safety limit.")
+            raw = raw_b.decode("utf-8", errors="replace")
             payload = json.loads(raw) if raw.strip() else {}
             return status, payload
     except urllib.error.HTTPError as he:
         code = int(he.code)
         err_payload: Any = None
         try:
-            raw_err = he.read().decode("utf-8", errors="replace")
+            raw_err = he.read(_SCHWAB_OAUTH_MAX_ERROR_BYTES).decode("utf-8", errors="replace")
             if raw_err.strip():
                 err_payload = json.loads(raw_err)
         except Exception:
@@ -805,7 +1692,8 @@ def exchange_schwab_oauth_token(
     oauth_post_fn: Optional[Callable[[str, Dict[str, str], Dict[str, str]], Tuple[int, Any]]] = None,
 ) -> Dict[str, Any]:
     """Exchanges an `authorization_code` or `refresh_token` against Schwab OAuth2 (`/v1/oauth/token`).
-    Never stores `id_token`, and preserves the original 7-day `refresh_expires_at` across token refreshes."""
+    Standalone `token_doc` deliberately omits `id_token` and preserves 7-day `refresh_expires_at`;
+    `refreshed_fields` exposes normalized response fields for verbatim shared-envelope merging."""
     key_s = str(app_key or "").strip()
     sec_s = str(app_secret or "").strip()
     if not key_s or not sec_s:
@@ -843,6 +1731,7 @@ def exchange_schwab_oauth_token(
             return {
                 "ok": False,
                 "status": "reauth_required",
+                "invalid_grant": True,
                 "http_status": 0,
                 "message": "Schwab refresh token is missing — open Settings > Schwab Sync to authenticate.",
             }
@@ -854,13 +1743,14 @@ def exchange_schwab_oauth_token(
     else:
         raise ValueError(f"Unsupported grant_type: {grant_type}")
 
-    post_fn = oauth_post_fn or default_schwab_oauth_post
+    post_fn = oauth_post_fn if oauth_post_fn is not None else default_schwab_oauth_post
     try:
         st_code, resp_obj = post_fn(SCHWAB_OAUTH_TOKEN_URL, headers, form)
     except Exception as exc:
         return {
             "ok": False,
             "status": "oauth_network_error",
+            "invalid_grant": False,
             "http_status": 0,
             "transient": True,
             "message": f"Schwab OAuth network error: {_redact_sensitive(str(exc), extra_secrets)}",
@@ -872,7 +1762,7 @@ def exchange_schwab_oauth_token(
     if st_code != 200 or not resp_dict.get("access_token"):
         if grant_type == "authorization_code":
             if st_code in (400, 401):
-                if err_tag == "invalid_client" or st_code == 401:
+                if err_tag in _SCHWAB_INVALID_CLIENT_TAGS or st_code == 401:
                     msg = (
                         "Schwab rejected App Key / App Secret (HTTP 401 invalid_client). "
                         "Verify your Schwab Developer App Key and App Secret."
@@ -891,25 +1781,101 @@ def exchange_schwab_oauth_token(
                 "transient": st_code >= 500,
                 "message": f"Schwab OAuth token exchange returned HTTP {st_code}.",
             }
-        else:
-            if st_code in (400, 401, 403):
+
+        # Strict `refresh_token` error classification matrix (Council B5):
+        if err_tag in _SCHWAB_INVALID_GRANT_TAGS:
+            return {
+                "ok": False,
+                "status": "reauth_required",
+                "invalid_grant": True,
+                "oauth_error": err_tag,
+                "http_status": st_code,
+                "transient": False,
+                "message": (
+                    "Schwab 7-day session expired or was revoked — "
+                    "open Settings > Schwab Sync to re-authenticate."
+                ),
+            }
+        if err_tag in _SCHWAB_INVALID_CLIENT_TAGS:
+            return {
+                "ok": False,
+                "status": "oauth_client_error",
+                "invalid_grant": False,
+                "oauth_error": err_tag,
+                "http_status": st_code,
+                "transient": False,
+                "message": (
+                    "Schwab rejected App Key / App Secret (invalid_client). "
+                    "Verify your configured Schwab App Key and App Secret."
+                ),
+            }
+        if not err_tag:
+            if st_code == 400:
                 return {
                     "ok": False,
                     "status": "reauth_required",
-                    "http_status": st_code,
+                    "invalid_grant": True,
+                    "oauth_error": "http_400_untagged",
+                    "http_status": 400,
                     "transient": False,
                     "message": (
                         "Schwab 7-day session expired or was revoked — "
                         "open Settings > Schwab Sync to re-authenticate."
                     ),
                 }
+            if st_code == 401:
+                return {
+                    "ok": False,
+                    "status": "oauth_client_error",
+                    "invalid_grant": False,
+                    "oauth_error": "http_401_untagged",
+                    "http_status": 401,
+                    "transient": False,
+                    "message": (
+                        "Schwab rejected OAuth client credentials (HTTP 401). "
+                        "Verify your Schwab App Key and App Secret."
+                    ),
+                }
+            if st_code in (403, 429) or st_code >= 500 or st_code == 200:
+                return {
+                    "ok": False,
+                    "status": "oauth_transient_error",
+                    "invalid_grant": False,
+                    "oauth_error": f"http_{st_code}",
+                    "http_status": st_code,
+                    "transient": True,
+                    "message": f"Schwab token refresh temporarily unavailable (HTTP {st_code}).",
+                }
+            return {
+                "ok": False,
+                "status": "oauth_request_error",
+                "invalid_grant": False,
+                "oauth_error": f"http_{st_code}",
+                "http_status": st_code,
+                "transient": False,
+                "message": f"Schwab OAuth token refresh rejected request (HTTP {st_code}).",
+            }
+
+        if st_code in (403, 429) or st_code >= 500:
             return {
                 "ok": False,
                 "status": "oauth_transient_error",
+                "invalid_grant": False,
+                "oauth_error": err_tag,
                 "http_status": st_code,
                 "transient": True,
                 "message": f"Schwab token refresh temporarily unavailable (HTTP {st_code}).",
             }
+        safe_tag = re.sub(r"[^a-z0-9_.-]", "_", _redact_sensitive(err_tag, extra_secrets).lower())[:64] or "unknown_error"
+        return {
+            "ok": False,
+            "status": "oauth_request_error",
+            "invalid_grant": False,
+            "oauth_error": safe_tag,
+            "http_status": st_code,
+            "transient": False,
+            "message": f"Schwab OAuth token refresh returned error ({safe_tag}).",
+        }
 
     now_ts = int(time.time())
     access_tok = str(resp_dict["access_token"]).strip()
@@ -930,23 +1896,37 @@ def exchange_schwab_oauth_token(
         else now_ts
     )
 
-    # Deliberately omit `id_token` so no user identity JWT is persisted to disk
+    tok_type_raw = str(resp_dict.get("token_type") or "").strip()
+    scope_raw = str(resp_dict.get("scope") or "").strip()
+    id_tok_raw = str(resp_dict.get("id_token") or "").strip()
+
+    # Standalone `token_doc` deliberately omits `id_token` so no user identity JWT is persisted
     token_doc = {
         "creation_timestamp": created_ts,
         "refresh_expires_at": refresh_exp,
         "token": {
             "access_token": access_tok,
             "refresh_token": new_ref,
-            "token_type": str(resp_dict.get("token_type") or "Bearer"),
+            "token_type": tok_type_raw or "Bearer",
             "expires_in": expires_in,
             "expires_at": now_ts + expires_in,
         },
+    }
+    refreshed_fields = {
+        "access_token": access_tok,
+        "refresh_token": new_ref,
+        "token_type": tok_type_raw,
+        "expires_in": expires_in,
+        "expires_at": now_ts + expires_in,
+        "scope": scope_raw,
+        "id_token": id_tok_raw,
     }
     return {
         "ok": True,
         "status": "ok",
         "http_status": 200,
         "token_doc": token_doc,
+        "refreshed_fields": refreshed_fields,
     }
 
 
@@ -1085,10 +2065,25 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         enforcer_running_fn: Optional[Callable[[], bool]] = None,
         *,
         owns_token: bool = False,
+        allow_shared_token_refresh: bool = False,
+        shared_refresh_gate_fn: Optional[Callable[[], Optional[str]]] = None,
+        shared_lock_timeout_sec: float = 20.0,
+        enforcer_wait_sec: float = 1.5,
+        shared_replace_retries: int = 40,
+        shared_replace_delay_sec: float = 0.1,
         oauth_post_fn: Optional[Callable[[str, Dict[str, str], Dict[str, str]], Tuple[int, Any]]] = None,
         forbidden_write_paths: Any = (),
     ):
         self.owns_token = bool(owns_token)
+        self.allow_shared_token_refresh = bool(allow_shared_token_refresh)
+        if self.owns_token and self.allow_shared_token_refresh:
+            raise ValueError("owns_token and allow_shared_token_refresh are mutually exclusive.")
+        self._shared_refresh_gate_fn = shared_refresh_gate_fn
+        self._shared_lock_timeout_sec = max(0.05, float(shared_lock_timeout_sec))
+        self._enforcer_wait_sec = max(0.0, float(enforcer_wait_sec))
+        self._shared_replace_retries = max(1, int(shared_replace_retries))
+        self._shared_replace_delay_sec = max(0.005, float(shared_replace_delay_sec))
+        self._shared_refresh_disabled_reason: str = ""
         self._forbidden_paths_source = (
             forbidden_write_paths if callable(forbidden_write_paths) else tuple(forbidden_write_paths or ())
         )
@@ -1098,6 +2093,17 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         self.config_path = os.path.abspath(config_path or default_cfg)
         if self.owns_token:
             _assert_never_enforcer_path(self.token_path, self._forbidden_paths)
+        elif self.allow_shared_token_refresh:
+            # Never crash `reload_adapters()` on environment issues — record reason and degrade read-only (SF5)
+            try:
+                _assert_allowed_shared_enforcer_token_path(
+                    self.token_path,
+                    expected_token_path=self.token_path,
+                    config_path=self.config_path,
+                    require_exists=False,
+                )
+            except Exception as exc:
+                self._shared_refresh_disabled_reason = _redact_sensitive(str(exc))
         self._http_get_fn = http_get_fn
         self._oauth_post_fn = oauth_post_fn
         self._enforcer_running_fn = enforcer_running_fn or is_pnl_enforcer_running
@@ -1112,6 +2118,32 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         except Exception:
             return False
 
+    def _is_shared_refresh_active(self) -> bool:
+        if self.owns_token or not self.allow_shared_token_refresh:
+            return False
+        if self._shared_refresh_disabled_reason:
+            return False
+        if self._shared_refresh_gate_fn is not None:
+            try:
+                resolved = self._shared_refresh_gate_fn()
+            except Exception:
+                return False
+            if not resolved:
+                return False
+        return True
+
+    @staticmethod
+    def _format_relogin_hint(ref_rem: Optional[int]) -> str:
+        if ref_rem is None:
+            return ""
+        if 0 < ref_rem < 86400:
+            hrs_left = max(1, int(round(ref_rem / 3600.0)))
+            return f" (7-day login expires in ~{hrs_left}h)"
+        if 86400 <= ref_rem < 2 * 86400:
+            days_left = max(1, int(round(ref_rem / 86400.0)))
+            return f" (re-login needed in ~{days_left}d)"
+        return ""
+
     def _read_schwab_config_fields(self) -> Dict[str, Any]:
         app_key = ""
         app_secret = ""
@@ -1119,16 +2151,18 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         selected_hash = ""
         cached_label_map: Dict[str, str] = {}
         cached_accounts_public: List[Dict[str, str]] = []
+        read_oauth_client_keys = bool(self.owns_token or self._is_shared_refresh_active())
 
         if os.path.isfile(self.config_path):
             try:
                 cfg_doc = _read_json_one_shot(self.config_path)
                 sc_cfg = ((cfg_doc.get("brokers") or {}).get("SCHWAB") or {})
                 if isinstance(sc_cfg, dict):
-                    if self.owns_token:
+                    if read_oauth_client_keys:
                         app_key = str(sc_cfg.get("app_key") or "").strip()
                         app_secret = str(sc_cfg.get("app_secret") or "").strip()
-                        callback_url = str(sc_cfg.get("callback_url") or "").strip() or DEFAULT_SCHWAB_CALLBACK_URL
+                        if self.owns_token:
+                            callback_url = str(sc_cfg.get("callback_url") or "").strip() or DEFAULT_SCHWAB_CALLBACK_URL
                     selected_hash = str(sc_cfg.get("selected_account_id") or "").strip()
                     for item in (sc_cfg.get("cached_accounts") or []):
                         if isinstance(item, dict) and item.get("id"):
@@ -1155,8 +2189,8 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         }
 
     def _load_readonly_credentials(self, allow_enforcer_wait: bool = True) -> Dict[str, Any]:
-        """Reads `access_token`, `expires_at`, and target Schwab `account_hash` strictly read-only.
-        NEVER reads `app_secret` in shared Enforcer mode and NEVER modifies `schwab_token.json`."""
+        """Reads readiness & active `access_token` strictly read-only (zero disk writes, zero `.lock`
+        creation, zero network I/O). Tolerates symlinked home directories on the read path (SF4)."""
         enforcer_open = self._is_enforcer_open()
         cfg_fields = self._read_schwab_config_fields()
 
@@ -1192,24 +2226,31 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
             access_token = str(tok_inner.get("access_token") or "").strip()
             refresh_token = str(tok_inner.get("refresh_token") or "").strip()
-            expires_at = int(tok_inner.get("expires_at") or 0)
-            refresh_expires_at = int(tok_doc.get("refresh_expires_at") or 0)
+            expires_at = _parse_epoch_int(tok_inner.get("expires_at"))
+            refresh_expires_at = _parse_epoch_int(tok_doc.get("refresh_expires_at"))
             now_ts = int(time.time())
 
             ref_rem: Optional[int] = (
                 max(0, refresh_expires_at - now_ts) if refresh_expires_at > 0 else None
             )
-            relogin_hint = ""
-            if ref_rem is not None and 0 < ref_rem < 86400:
-                hrs_left = max(1, int(round(ref_rem / 3600.0)))
-                relogin_hint = f" (7-day login expires in ~{hrs_left}h)"
-            elif ref_rem is not None and 86400 <= ref_rem < 2 * 86400:
-                days_left = max(1, int(round(ref_rem / 86400.0)))
-                relogin_hint = f" (re-login needed in ~{days_left}d)"
+            relogin_hint = self._format_relogin_hint(ref_rem)
+
+            lock_key = _canonical_lock_key(self.token_path)
+            ref_latched = False
+            if refresh_token:
+                ref_hash = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
+                with _SHARED_STATE_GUARD:
+                    latched = _SHARED_REFRESH_INVALID_GRANT.get(lock_key)
+                    if latched is not None:
+                        if latched[0] == ref_hash:
+                            ref_latched = True
+                        else:
+                            _SHARED_REFRESH_INVALID_GRANT.pop(lock_key, None)
 
             can_refresh = bool(
                 has_keys
                 and refresh_token
+                and not ref_latched
                 and (refresh_expires_at == 0 or now_ts < (refresh_expires_at - 60))
             )
             access_valid = bool(access_token and (expires_at == 0 or now_ts < (expires_at - 30)))
@@ -1252,13 +2293,14 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 "message": "Schwab 7-day session expired — open Settings > Schwab Sync to re-authenticate.",
             }
 
-        # Shared Read-Only PnL Enforcer Token Mode (`owns_token=False`)
+        # Shared PnL Enforcer Token Mode (`owns_token=False`)
         tok_disp = format_home_relative_display_path(self.token_path) or "~/.pnl_enforcer/schwab_token.json"
         if not os.path.isfile(self.token_path):
             return {
                 "ready": False,
                 "status": "missing_token",
                 "enforcer_running": enforcer_open,
+                "accounts": cfg_fields["cached_accounts_public"],
                 "message": f"Schwab token file ({tok_disp}) not found. Authenticate in PnL Enforcer or import CSVs.",
             }
 
@@ -1269,69 +2311,195 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 "ready": False,
                 "status": "token_unreadable",
                 "enforcer_running": enforcer_open,
+                "accounts": cfg_fields["cached_accounts_public"],
                 "message": f"Could not read {tok_disp} ({_redact_sensitive(str(exc))}).",
             }
 
-        tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
+        envelope_valid_for_refresh = True
+        try:
+            tok_inner, _ = _locate_schwab_token_dict(tok_doc)
+        except ValueError:
+            envelope_valid_for_refresh = False
+            tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
+
         access_token = str(tok_inner.get("access_token") or "").strip()
-        expires_at = int(tok_inner.get("expires_at") or 0)
+        refresh_token = str(tok_inner.get("refresh_token") or "").strip()
+        expires_at = _parse_epoch_int(tok_inner.get("expires_at"))
         now_ts = int(time.time())
 
-        if allow_enforcer_wait and enforcer_open and expires_at > 0 and now_ts >= (expires_at - 10):
-            time.sleep(1.5)
+        shared_refresh_on = self._is_shared_refresh_active() and envelope_valid_for_refresh
+        expiry_margin = 30 if shared_refresh_on else 5
+
+        if (
+            allow_enforcer_wait
+            and enforcer_open
+            and expires_at > 0
+            and now_ts >= (expires_at - max(10, expiry_margin))
+            and self._enforcer_wait_sec > 0
+        ):
+            time.sleep(self._enforcer_wait_sec)
             try:
                 tok_doc = _read_json_one_shot(self.token_path)
-                tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
+                try:
+                    tok_inner, _ = _locate_schwab_token_dict(tok_doc)
+                    envelope_valid_for_refresh = True
+                except ValueError:
+                    envelope_valid_for_refresh = False
+                    tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
                 access_token = str(tok_inner.get("access_token") or "").strip()
-                expires_at = int(tok_inner.get("expires_at") or 0)
+                refresh_token = str(tok_inner.get("refresh_token") or "").strip()
+                expires_at = _parse_epoch_int(tok_inner.get("expires_at"))
                 now_ts = int(time.time())
             except Exception:
                 pass
+
+        # Informational 7-day remaining window hint (never blocks refresh — Schwab's `/token` is authoritative)
+        raw_ref_exp = _parse_epoch_int(tok_doc.get("refresh_expires_at"))
+        raw_created = _parse_epoch_int(
+            tok_doc.get("creation_timestamp")
+            if tok_doc.get("creation_timestamp") is not None
+            else tok_inner.get("creation_timestamp")
+        )
+        shared_ref_rem: Optional[int] = None
+        if raw_ref_exp > 0:
+            shared_ref_rem = max(0, raw_ref_exp - now_ts)
+        elif raw_created > 0:
+            shared_ref_rem = max(0, (raw_created + SCHWAB_REFRESH_TTL_SEC) - now_ts)
+        relogin_hint = self._format_relogin_hint(shared_ref_rem)
+
+        lock_key = _canonical_lock_key(self.token_path)
+        try:
+            cur_disk_mt = int(os.stat(self.token_path).st_mtime_ns)
+        except OSError:
+            cur_disk_mt = 0
+        with _SHARED_STATE_GUARD:
+            fb_entry = _SHARED_INMEM_FALLBACK_CACHE.get(lock_key)
+            if fb_entry is not None and fb_entry.get("disk_mtime_ns") != cur_disk_mt:
+                _SHARED_INMEM_FALLBACK_CACHE.pop(lock_key, None)
+                fb_entry = None
+        if fb_entry is not None:
+            fb_acc = str(fb_entry.get("access_token") or "").strip()
+            fb_exp = _parse_epoch_int(fb_entry.get("expires_at"))
+            if fb_acc and (fb_exp == 0 or now_ts < (fb_exp - 30)):
+                out_fb: Dict[str, Any] = {
+                    "ready": True,
+                    "status": "ready",
+                    "enforcer_running": enforcer_open,
+                    "access_token": fb_acc,
+                    "expires_at": fb_exp,
+                    "seconds_remaining": max(0, fb_exp - now_ts) if fb_exp else None,
+                    "selected_hash": cfg_fields["selected_hash"],
+                    "cached_label_map": cfg_fields["cached_label_map"],
+                    "accounts": cfg_fields["cached_accounts_public"],
+                    "message": f"Schwab token active (PnL Enforcer link).{relogin_hint}",
+                }
+                if shared_ref_rem is not None:
+                    out_fb["refresh_seconds_remaining"] = shared_ref_rem
+                return out_fb
+
+        access_valid = bool(access_token and (expires_at == 0 or now_ts < (expires_at - expiry_margin)))
+        if access_valid:
+            out_ok: Dict[str, Any] = {
+                "ready": True,
+                "status": "ready",
+                "enforcer_running": enforcer_open,
+                "access_token": access_token,
+                "expires_at": expires_at,
+                "seconds_remaining": max(0, expires_at - now_ts) if expires_at else None,
+                "selected_hash": cfg_fields["selected_hash"],
+                "cached_label_map": cfg_fields["cached_label_map"],
+                "accounts": cfg_fields["cached_accounts_public"],
+                "message": (
+                    f"Schwab token active (PnL Enforcer link).{relogin_hint}"
+                    if shared_refresh_on
+                    else "Schwab token active (read-only)."
+                ),
+            }
+            if shared_ref_rem is not None:
+                out_ok["refresh_seconds_remaining"] = shared_ref_rem
+            return out_ok
+
+        if shared_refresh_on:
+            # Legacy pre-`.lock` live Enforcer guard: stay read-only if live Enforcer has no sibling `.lock`
+            can_coord_live = (not enforcer_open) or os.path.lexists(f"{self.token_path}.lock")
+            has_keys = bool(cfg_fields["app_key"] and cfg_fields["app_secret"])
+            if can_coord_live and has_keys and refresh_token:
+                ref_hash = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
+                is_latched = False
+                with _SHARED_STATE_GUARD:
+                    latched_rec = _SHARED_REFRESH_INVALID_GRANT.get(lock_key)
+                    if latched_rec is not None:
+                        if latched_rec[0] == ref_hash:
+                            is_latched = True
+                        else:
+                            _SHARED_REFRESH_INVALID_GRANT.pop(lock_key, None)
+
+                if is_latched:
+                    return {
+                        "ready": False,
+                        "status": "reauth_required",
+                        "enforcer_running": enforcer_open,
+                        "expires_at": expires_at,
+                        "refresh_seconds_remaining": 0,
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": (
+                            "RE-AUTH NEEDED: Shared Schwab 7-day refresh token expired or was revoked — "
+                            "open PnL Enforcer to re-authenticate (or toggle off 'Use PnL Enforcer Credentials' in Settings)."
+                        ),
+                    }
+
+                out_auto: Dict[str, Any] = {
+                    "ready": True,
+                    "status": "ready_auto_refresh",
+                    "enforcer_running": enforcer_open,
+                    "access_token": access_token,
+                    "expires_at": expires_at,
+                    "seconds_remaining": 0,
+                    "selected_hash": cfg_fields["selected_hash"],
+                    "cached_label_map": cfg_fields["cached_label_map"],
+                    "accounts": cfg_fields["cached_accounts_public"],
+                    "message": f"Schwab linked via PnL Enforcer (30-min token will auto-refresh on sync).{relogin_hint}",
+                }
+                if shared_ref_rem is not None:
+                    out_auto["refresh_seconds_remaining"] = shared_ref_rem
+                return out_auto
 
         if not access_token:
             return {
                 "ready": False,
                 "status": "missing_access_token",
                 "enforcer_running": enforcer_open,
+                "accounts": cfg_fields["cached_accounts_public"],
                 "message": f"No active access_token found in {tok_disp}. Re-authenticate in PnL Enforcer.",
             }
 
-        if expires_at > 0 and now_ts >= (expires_at - 5):
-            if enforcer_open:
-                msg = (
-                    "Schwab access token is awaiting refresh in PnL Enforcer. "
-                    "Try Sync Schwab again in a few seconds once Enforcer's HUD refreshes."
-                )
-            else:
-                msg = (
-                    "Schwab sync skipped (shared 30-min PnL Enforcer token expired while Enforcer is closed). "
-                    "Open PnL Enforcer briefly, import a CSV, or toggle off 'Use PnL Enforcer Credentials' "
-                    "in Settings to connect a separate Schwab App for 24/7 sync."
-                )
-            return {
-                "ready": False,
-                "status": "token_expired",
-                "enforcer_running": enforcer_open,
-                "expires_at": expires_at,
-                "message": msg,
-            }
-
+        if enforcer_open:
+            msg = (
+                "Schwab access token is awaiting refresh in PnL Enforcer. "
+                "Try Sync Schwab again in a few seconds once Enforcer's HUD refreshes."
+            )
+        else:
+            msg = (
+                "Schwab sync skipped (shared 30-min PnL Enforcer token expired and auto-refresh credentials are incomplete). "
+                "Open PnL Enforcer briefly, import a CSV, or toggle off 'Use PnL Enforcer Credentials' "
+                "in Settings to connect a separate Schwab App for 24/7 sync."
+            )
         return {
-            "ready": True,
-            "status": "ready",
+            "ready": False,
+            "status": "token_expired",
             "enforcer_running": enforcer_open,
-            "access_token": access_token,
             "expires_at": expires_at,
-            "seconds_remaining": max(0, expires_at - now_ts) if expires_at else None,
-            "selected_hash": cfg_fields["selected_hash"],
-            "cached_label_map": cfg_fields["cached_label_map"],
             "accounts": cfg_fields["cached_accounts_public"],
-            "message": "Schwab token active (read-only).",
+            "message": msg,
         }
 
-    def _ensure_standalone_access_token(self, force_refresh: bool = False) -> Dict[str, Any]:
-        """Thread-safe standalone OAuth refresh for `~/pnl_journal_schwab_token.json` (`owns_token=True` ONLY).
-        Proactively refreshes at `expires_at - 300s`, re-reading the file inside `_get_token_lock`."""
+    def _ensure_standalone_access_token(
+        self,
+        force_refresh: bool = False,
+        failed_access_token: str = "",
+    ) -> Dict[str, Any]:
+        """Thread-safe standalone OAuth refresh for `~/.pnl_journal/pnl_journal_schwab_token.json`
+        (`owns_token=True` ONLY). Proactively refreshes at `expires_at - 300s`, re-reading inside `_get_token_lock`."""
         if not self.owns_token:
             return self._load_readonly_credentials(allow_enforcer_wait=True)
         _assert_never_enforcer_path(self.token_path, self._forbidden_paths)
@@ -1347,7 +2515,13 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 if st == "awaiting_oauth"
                 else "Schwab sync is not configured. Open Settings > Schwab Sync or use Import CSV / Folder."
             )
-            return {"ready": False, "status": st, "enforcer_running": enforcer_open, "message": msg}
+            return {
+                "ready": False,
+                "status": st,
+                "enforcer_running": enforcer_open,
+                "accounts": cfg_fields["cached_accounts_public"],
+                "message": msg,
+            }
 
         lock_key = _canonical_lock_key(self.token_path)
         tok_lock = _get_token_lock(self.token_path)
@@ -1359,18 +2533,20 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                     "ready": False,
                     "status": "token_unreadable",
                     "enforcer_running": enforcer_open,
+                    "accounts": cfg_fields["cached_accounts_public"],
                     "message": f"Could not read standalone Schwab token ({_redact_sensitive(str(exc))}).",
                 }
 
             tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
             access_token = str(tok_inner.get("access_token") or "").strip()
             refresh_token = str(tok_inner.get("refresh_token") or "").strip()
-            expires_at = int(tok_inner.get("expires_at") or 0)
-            creation_ts = int(tok_doc.get("creation_timestamp") or 0)
-            refresh_expires_at = int(tok_doc.get("refresh_expires_at") or 0)
+            expires_at = _parse_epoch_int(tok_inner.get("expires_at"))
+            creation_ts = _parse_epoch_int(tok_doc.get("creation_timestamp"))
+            refresh_expires_at = _parse_epoch_int(tok_doc.get("refresh_expires_at"))
             now_ts = int(time.time())
 
-            if not force_refresh and access_token and (expires_at == 0 or now_ts < (expires_at - 300)):
+            is_fresh = bool(access_token and (expires_at == 0 or now_ts < (expires_at - 300)))
+            if is_fresh and (not force_refresh or (failed_access_token and access_token != failed_access_token)):
                 return {
                     "ready": True,
                     "status": "ready",
@@ -1378,6 +2554,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                     "access_token": access_token,
                     "selected_hash": cfg_fields["selected_hash"],
                     "cached_label_map": cfg_fields["cached_label_map"],
+                    "accounts": cfg_fields["cached_accounts_public"],
                     "message": "Schwab connected.",
                 }
 
@@ -1386,6 +2563,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                     "ready": False,
                     "status": "reauth_required",
                     "enforcer_running": enforcer_open,
+                    "accounts": cfg_fields["cached_accounts_public"],
                     "message": "Schwab credentials or refresh token missing — open Settings > Schwab Sync to authenticate.",
                 }
 
@@ -1394,11 +2572,28 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                     "ready": False,
                     "status": "reauth_required",
                     "enforcer_running": enforcer_open,
+                    "accounts": cfg_fields["cached_accounts_public"],
                     "message": "Schwab 7-day session expired — open Settings > Schwab Sync to re-authenticate.",
                 }
 
-            backoff_until = _TOKEN_BACKOFF_UNTIL.get(lock_key, 0.0)
+            ref_hash = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
             now_mono = time.monotonic()
+            with _SHARED_STATE_GUARD:
+                latched = _SHARED_REFRESH_INVALID_GRANT.get(lock_key)
+                if latched is not None and latched[0] != ref_hash:
+                    _SHARED_REFRESH_INVALID_GRANT.pop(lock_key, None)
+                    latched = None
+            if latched is not None and (now_mono - latched[1]) < _SHARED_INVALID_GRANT_MANUAL_COOLDOWN_SEC:
+                return {
+                    "ready": False,
+                    "status": "reauth_required",
+                    "enforcer_running": enforcer_open,
+                    "accounts": cfg_fields["cached_accounts_public"],
+                    "message": "Schwab 7-day session expired or was revoked — open Settings > Schwab Sync to re-authenticate.",
+                }
+
+            with _SHARED_STATE_GUARD:
+                backoff_until = _TOKEN_BACKOFF_UNTIL.get(lock_key, 0.0)
             if not force_refresh and now_mono < backoff_until:
                 if access_token and expires_at > (now_ts + 15):
                     return {
@@ -1408,12 +2603,14 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                         "access_token": access_token,
                         "selected_hash": cfg_fields["selected_hash"],
                         "cached_label_map": cfg_fields["cached_label_map"],
+                        "accounts": cfg_fields["cached_accounts_public"],
                         "message": "Schwab connected.",
                     }
                 return {
                     "ready": False,
                     "status": "oauth_transient_error",
                     "enforcer_running": enforcer_open,
+                    "accounts": cfg_fields["cached_accounts_public"],
                     "message": "Schwab token refresh paused briefly after a temporary network/server error — try again shortly.",
                 }
 
@@ -1427,8 +2624,12 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 oauth_post_fn=self._oauth_post_fn,
             )
             if not ex_res.get("ok"):
-                if ex_res.get("transient"):
-                    _TOKEN_BACKOFF_UNTIL[lock_key] = time.monotonic() + 25.0
+                if ex_res.get("invalid_grant"):
+                    with _SHARED_STATE_GUARD:
+                        _SHARED_REFRESH_INVALID_GRANT[lock_key] = (ref_hash, time.monotonic())
+                elif ex_res.get("transient"):
+                    with _SHARED_STATE_GUARD:
+                        _TOKEN_BACKOFF_UNTIL[lock_key] = time.monotonic() + 25.0
                     if not force_refresh and access_token and expires_at > (now_ts + 15):
                         return {
                             "ready": True,
@@ -1437,16 +2638,20 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                             "access_token": access_token,
                             "selected_hash": cfg_fields["selected_hash"],
                             "cached_label_map": cfg_fields["cached_label_map"],
+                            "accounts": cfg_fields["cached_accounts_public"],
                             "message": "Schwab connected.",
                         }
                 return {
                     "ready": False,
                     "status": str(ex_res.get("status") or "reauth_required"),
                     "enforcer_running": enforcer_open,
+                    "accounts": cfg_fields["cached_accounts_public"],
                     "message": str(ex_res.get("message") or "Schwab token refresh failed."),
                 }
 
-            _TOKEN_BACKOFF_UNTIL.pop(lock_key, None)
+            with _SHARED_STATE_GUARD:
+                _TOKEN_BACKOFF_UNTIL.pop(lock_key, None)
+                _SHARED_REFRESH_INVALID_GRANT.pop(lock_key, None)
             new_doc = ex_res["token_doc"]
             _write_json_atomic(self.token_path, new_doc, extra_forbidden=self._forbidden_paths)
             new_access = str(new_doc["token"]["access_token"]).strip()
@@ -1457,8 +2662,573 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 "access_token": new_access,
                 "selected_hash": cfg_fields["selected_hash"],
                 "cached_label_map": cfg_fields["cached_label_map"],
+                "accounts": cfg_fields["cached_accounts_public"],
                 "message": "Schwab token refreshed cleanly.",
             }
+
+    def _ensure_shared_enforcer_access_token(
+        self,
+        force_refresh: bool = False,
+        failed_access_token: str = "",
+    ) -> Dict[str, Any]:
+        """Check-Lock-Recheck shared PnL Enforcer `schwab_token.json` refresh (`owns_token=False`):
+          1. Fast read-only path when 30-min `access_token` is valid (zero writes, zero `.lock`).
+          2. Enforcer-first wait + legacy no-`.lock` guard when PnL Enforcer is live.
+          3. Bounded `<token_path>.lock` -> single pre-POST gate -> recovery promote -> hardened
+             Recheck -> pre-flight `O_EXCL` tmp -> `/v1/oauth/token` (~5s soft socket bound) ->
+             verbatim envelope merge + `O_RDWR` `os.fsync` + `st_mtime_ns` advance + `os.replace` retry."""
+        if self.owns_token:
+            return self._ensure_standalone_access_token(
+                force_refresh=force_refresh, failed_access_token=failed_access_token
+            )
+        if not self.allow_shared_token_refresh or self._shared_refresh_disabled_reason:
+            return self._load_readonly_credentials(allow_enforcer_wait=True)
+
+        enforcer_open = self._is_enforcer_open()
+        cfg_fields = self._read_schwab_config_fields()
+        tok_disp = format_home_relative_display_path(self.token_path) or "~/.pnl_enforcer/schwab_token.json"
+
+        if not os.path.isfile(self.token_path):
+            return {
+                "ready": False,
+                "status": "missing_token",
+                "enforcer_running": enforcer_open,
+                "accounts": cfg_fields["cached_accounts_public"],
+                "message": f"Schwab token file ({tok_disp}) not found. Authenticate in PnL Enforcer or import CSVs.",
+            }
+
+        lock_key = _canonical_lock_key(self.token_path)
+        try:
+            cur_disk_mt = int(os.stat(self.token_path).st_mtime_ns)
+        except OSError:
+            cur_disk_mt = 0
+
+        with _SHARED_STATE_GUARD:
+            fb_entry = _SHARED_INMEM_FALLBACK_CACHE.get(lock_key)
+            if fb_entry is not None and fb_entry.get("disk_mtime_ns") != cur_disk_mt:
+                _SHARED_INMEM_FALLBACK_CACHE.pop(lock_key, None)
+                fb_entry = None
+
+        now_ts = int(time.time())
+        if fb_entry is not None and not fb_entry.get("needs_recovery_promote"):
+            fb_acc = str(fb_entry.get("access_token") or "").strip()
+            fb_exp = _parse_epoch_int(fb_entry.get("expires_at"))
+            if (
+                fb_acc
+                and (fb_exp == 0 or now_ts < (fb_exp - 30))
+                and (not force_refresh or (failed_access_token and fb_acc != failed_access_token))
+            ):
+                return {
+                    "ready": True,
+                    "status": "ready",
+                    "enforcer_running": enforcer_open,
+                    "access_token": fb_acc,
+                    "expires_at": fb_exp,
+                    "selected_hash": cfg_fields["selected_hash"],
+                    "cached_label_map": cfg_fields["cached_label_map"],
+                    "accounts": cfg_fields["cached_accounts_public"],
+                    "warning": fb_entry.get("warning"),
+                    "write_warning_code": fb_entry.get("write_warning_code"),
+                    "message": "Schwab token active (in-memory fallback).",
+                }
+
+        # Step 1: Fast Read-Only Check (ZERO `.lock`, ZERO writes)
+        try:
+            ro_doc = _read_json_one_shot(self.token_path)
+        except Exception as exc:
+            return {
+                "ready": False,
+                "status": "token_unreadable",
+                "enforcer_running": enforcer_open,
+                "accounts": cfg_fields["cached_accounts_public"],
+                "message": f"Could not read {tok_disp} ({_redact_sensitive(str(exc))}).",
+            }
+
+        try:
+            ro_inner, _ = _locate_schwab_token_dict(ro_doc)
+        except ValueError:
+            # Unfamiliar/hybrid envelope -> fail closed to strictly read-only mode
+            return self._load_readonly_credentials(allow_enforcer_wait=True)
+
+        ro_acc = str(ro_inner.get("access_token") or "").strip()
+        ro_exp = _parse_epoch_int(ro_inner.get("expires_at"))
+        now_ts = int(time.time())
+        pending_recovery = bool(fb_entry is not None and fb_entry.get("needs_recovery_promote"))
+
+        if not force_refresh and not pending_recovery and ro_acc and (ro_exp == 0 or now_ts < (ro_exp - 30)):
+            return {
+                "ready": True,
+                "status": "ready",
+                "enforcer_running": enforcer_open,
+                "access_token": ro_acc,
+                "expires_at": ro_exp,
+                "seconds_remaining": max(0, ro_exp - now_ts) if ro_exp else None,
+                "selected_hash": cfg_fields["selected_hash"],
+                "cached_label_map": cfg_fields["cached_label_map"],
+                "accounts": cfg_fields["cached_accounts_public"],
+                "message": "Schwab token active (PnL Enforcer link).",
+            }
+
+        # Step 2: Enforcer-first brief wait + legacy pre-`.lock` live Enforcer guard
+        if enforcer_open and not force_refresh and not pending_recovery and self._enforcer_wait_sec > 0:
+            time.sleep(self._enforcer_wait_sec)
+            enforcer_open = self._is_enforcer_open()
+            try:
+                ro_doc2 = _read_json_one_shot(self.token_path)
+                ro_inner2, _ = _locate_schwab_token_dict(ro_doc2)
+                ro_acc2 = str(ro_inner2.get("access_token") or "").strip()
+                ro_exp2 = _parse_epoch_int(ro_inner2.get("expires_at"))
+                now_ts = int(time.time())
+                if ro_acc2 and (ro_exp2 == 0 or now_ts < (ro_exp2 - 30)):
+                    return {
+                        "ready": True,
+                        "status": "ready",
+                        "enforcer_running": enforcer_open,
+                        "access_token": ro_acc2,
+                        "expires_at": ro_exp2,
+                        "seconds_remaining": max(0, ro_exp2 - now_ts) if ro_exp2 else None,
+                        "selected_hash": cfg_fields["selected_hash"],
+                        "cached_label_map": cfg_fields["cached_label_map"],
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": "Schwab token active (refreshed by PnL Enforcer).",
+                    }
+            except Exception:
+                pass
+
+        if enforcer_open and not os.path.lexists(f"{self.token_path}.lock"):
+            return {
+                "ready": False,
+                "status": "token_expired",
+                "enforcer_running": True,
+                "expires_at": ro_exp,
+                "accounts": cfg_fields["cached_accounts_public"],
+                "message": (
+                    "Schwab access token is awaiting refresh in PnL Enforcer. "
+                    "Try Sync Schwab again in a few seconds once Enforcer's HUD refreshes."
+                ),
+            }
+
+        # Step 3: Pre-lock gate & write-path symlink/junction safety check (never creates `.lock` if toggle is OFF — L1)
+        if self._shared_refresh_gate_fn is not None:
+            try:
+                pre_resolved_tok = self._shared_refresh_gate_fn()
+            except Exception:
+                pre_resolved_tok = None
+            if not pre_resolved_tok:
+                return self._load_readonly_credentials(allow_enforcer_wait=False)
+            if not _paths_point_to_same_target_hardened(self.token_path, pre_resolved_tok):
+                return {
+                    "ready": False,
+                    "status": "token_path_changed",
+                    "enforcer_running": enforcer_open,
+                    "accounts": cfg_fields["cached_accounts_public"],
+                    "message": "PnL Enforcer token path changed during sync — click Sync Schwab again.",
+                }
+
+        try:
+            _assert_allowed_shared_enforcer_token_path(
+                self.token_path,
+                expected_token_path=self.token_path,
+                config_path=self.config_path,
+                require_exists=True,
+            )
+        except PermissionError:
+            return self._load_readonly_credentials(allow_enforcer_wait=False)
+
+        # Step 4: Acquire sibling `<token_path>.lock` (bounded timeout)
+        try:
+            with _shared_schwab_token_lock(
+                self.token_path,
+                expected_token_path=self.token_path,
+                config_path=self.config_path,
+                use_enforcer_credentials_enabled=True,
+                timeout_sec=self._shared_lock_timeout_sec,
+            ):
+                # Authoritative in-lock pre-POST gate check (B1 + B3)
+                if self._shared_refresh_gate_fn is not None:
+                    try:
+                        resolved_tok = self._shared_refresh_gate_fn()
+                    except Exception:
+                        resolved_tok = None
+                    if not resolved_tok:
+                        return self._load_readonly_credentials(allow_enforcer_wait=False)
+                    if not _paths_point_to_same_target_hardened(self.token_path, resolved_tok):
+                        return {
+                            "ready": False,
+                            "status": "token_path_changed",
+                            "enforcer_running": enforcer_open,
+                            "accounts": cfg_fields["cached_accounts_public"],
+                            "message": "PnL Enforcer token path changed during sync — click Sync Schwab again.",
+                        }
+
+                try:
+                    tok_doc, prev_mtime_ns = _read_shared_token_json_hardened(self.token_path)
+                    tok_inner, _ = _locate_schwab_token_dict(tok_doc)
+                except Exception:
+                    return self._load_readonly_credentials(allow_enforcer_wait=False)
+
+                tok_doc, prev_mtime_ns, did_promote, best_unpromoted_doc = _recover_or_sweep_shared_token_tmps(
+                    self.token_path, tok_doc, prev_mtime_ns
+                )
+                if did_promote:
+                    with _SHARED_STATE_GUARD:
+                        _SHARED_INMEM_FALLBACK_CACHE.pop(lock_key, None)
+                    try:
+                        tok_inner, _ = _locate_schwab_token_dict(tok_doc)
+                    except ValueError:
+                        return self._load_readonly_credentials(allow_enforcer_wait=False)
+                elif best_unpromoted_doc is not None:
+                    # Audit H1: A valid newer recovery `.tmp` exists on disk, but `os.replace` onto `schwab_token.json`
+                    # is STILL blocked! NEVER fall back to POSTing `disk_doc`'s already-rotated/revoked refresh_token!
+                    unp_inner, _ = _locate_schwab_token_dict(best_unpromoted_doc)
+                    unp_acc = str(unp_inner.get("access_token") or "").strip()
+                    unp_exp = _parse_epoch_int(unp_inner.get("expires_at"))
+                    now_ts = int(time.time())
+                    unp_warn = (
+                        "TOKEN WRITE ERROR: Schwab rotated the refresh token, but updating schwab_token.json "
+                        "remains blocked by another local process; staged recovery file preserved for next sync."
+                    )
+                    if (
+                        unp_acc
+                        and (unp_exp == 0 or now_ts < (unp_exp - 30))
+                        and (not force_refresh or (failed_access_token and unp_acc != failed_access_token))
+                    ):
+                        with _SHARED_STATE_GUARD:
+                            _SHARED_INMEM_FALLBACK_CACHE[lock_key] = {
+                                "access_token": unp_acc,
+                                "expires_at": unp_exp,
+                                "disk_mtime_ns": prev_mtime_ns,
+                                "needs_recovery_promote": True,
+                                "warning": unp_warn,
+                                "write_warning_code": "token_write_error",
+                            }
+                        return {
+                            "ready": True,
+                            "status": "ready",
+                            "enforcer_running": enforcer_open,
+                            "access_token": unp_acc,
+                            "expires_at": unp_exp,
+                            "selected_hash": cfg_fields["selected_hash"],
+                            "cached_label_map": cfg_fields["cached_label_map"],
+                            "accounts": cfg_fields["cached_accounts_public"],
+                            "warning": unp_warn,
+                            "write_warning_code": "token_write_error",
+                            "message": unp_warn,
+                        }
+                    return {
+                        "ready": False,
+                        "status": "token_write_error",
+                        "enforcer_running": enforcer_open,
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": (
+                            "Cannot refresh shared Schwab token while schwab_token.json is locked by another local "
+                            "process (staged rotated token preserved on disk — close conflicting reader and retry)."
+                        ),
+                    }
+
+                disk_access = str(tok_inner.get("access_token") or "").strip()
+                disk_refresh = str(tok_inner.get("refresh_token") or "").strip()
+                disk_expires_at = _parse_epoch_int(tok_inner.get("expires_at"))
+                now_ts = int(time.time())
+                disk_is_fresh = bool(disk_access and (disk_expires_at == 0 or now_ts < (disk_expires_at - 30)))
+
+                # Recheck: if another process/thread already refreshed on disk, reuse with ZERO network I/O!
+                if disk_is_fresh and (
+                    not force_refresh or (failed_access_token and disk_access != failed_access_token)
+                ):
+                    with _SHARED_STATE_GUARD:
+                        _TOKEN_BACKOFF_UNTIL.pop(lock_key, None)
+                    if disk_refresh:
+                        d_ref_hash = hashlib.sha256(disk_refresh.encode("utf-8")).hexdigest()
+                        with _SHARED_STATE_GUARD:
+                            latched_cur = _SHARED_REFRESH_INVALID_GRANT.get(lock_key)
+                            if latched_cur is not None and latched_cur[0] != d_ref_hash:
+                                _SHARED_REFRESH_INVALID_GRANT.pop(lock_key, None)
+                    return {
+                        "ready": True,
+                        "status": "ready",
+                        "enforcer_running": enforcer_open,
+                        "access_token": disk_access,
+                        "expires_at": disk_expires_at,
+                        "selected_hash": cfg_fields["selected_hash"],
+                        "cached_label_map": cfg_fields["cached_label_map"],
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": "Schwab token active.",
+                    }
+
+                # 60s cross-sync rate limit on forced 401 refresh for a token THIS process just minted (SF8)
+                if force_refresh and disk_access:
+                    disk_acc_hash = hashlib.sha256(disk_access.encode("utf-8")).hexdigest()
+                    with _SHARED_STATE_GUARD:
+                        minted_rec = _SHARED_TOKEN_MINTED_AT.get(lock_key)
+                    if (
+                        minted_rec is not None
+                        and minted_rec[0] == disk_acc_hash
+                        and (time.monotonic() - minted_rec[1]) < _SHARED_FORCED_REFRESH_MIN_INTERVAL_SEC
+                    ):
+                        return {
+                            "ready": False,
+                            "status": "oauth_auth_rejected",
+                            "enforcer_running": enforcer_open,
+                            "accounts": cfg_fields["cached_accounts_public"],
+                            "message": (
+                                "Schwab rejected a freshly refreshed access token (HTTP 401). "
+                                "Verify Schwab account permissions in PnL Enforcer or try again in a minute."
+                            ),
+                        }
+
+                cfg_fields = self._read_schwab_config_fields()
+                app_key = cfg_fields["app_key"]
+                app_secret = cfg_fields["app_secret"]
+                if not app_key or not app_secret or not disk_refresh:
+                    return self._load_readonly_credentials(allow_enforcer_wait=False)
+
+                ref_hash = hashlib.sha256(disk_refresh.encode("utf-8")).hexdigest()
+                now_mono = time.monotonic()
+                with _SHARED_STATE_GUARD:
+                    latched = _SHARED_REFRESH_INVALID_GRANT.get(lock_key)
+                    if latched is not None and latched[0] != ref_hash:
+                        _SHARED_REFRESH_INVALID_GRANT.pop(lock_key, None)
+                        latched = None
+                if latched is not None and (now_mono - latched[1]) < _SHARED_INVALID_GRANT_MANUAL_COOLDOWN_SEC:
+                    return {
+                        "ready": False,
+                        "status": "reauth_required",
+                        "enforcer_running": enforcer_open,
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": (
+                            "RE-AUTH NEEDED: Shared Schwab 7-day refresh token expired or was revoked — "
+                            "open PnL Enforcer to re-authenticate (or toggle off 'Use PnL Enforcer Credentials' in Settings)."
+                        ),
+                    }
+
+                with _SHARED_STATE_GUARD:
+                    backoff_until = _TOKEN_BACKOFF_UNTIL.get(lock_key, 0.0)
+                if not force_refresh and now_mono < backoff_until:
+                    if disk_access and disk_expires_at > (now_ts + 15):
+                        return {
+                            "ready": True,
+                            "status": "ready",
+                            "enforcer_running": enforcer_open,
+                            "access_token": disk_access,
+                            "selected_hash": cfg_fields["selected_hash"],
+                            "cached_label_map": cfg_fields["cached_label_map"],
+                            "accounts": cfg_fields["cached_accounts_public"],
+                            "message": "Schwab token active.",
+                        }
+                    return {
+                        "ready": False,
+                        "status": "oauth_transient_error",
+                        "enforcer_running": enforcer_open,
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": "Schwab token refresh paused briefly after a temporary network/server error — try again shortly.",
+                    }
+
+                # Pre-flight `O_EXCL` temp file open BEFORE POST so directory/ACL failures never lose a rotated token (B2)
+                try:
+                    tmp_fd, tmp_path = _open_shared_token_preflight_tmp(self.token_path)
+                except OSError as pre_exc:
+                    return {
+                        "ready": False,
+                        "status": "token_write_error",
+                        "enforcer_running": enforcer_open,
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": f"Cannot prepare shared Schwab token file for refresh ({type(pre_exc).__name__}).",
+                    }
+
+                # Call-time lookup of `default_schwab_oauth_post` so test-suite tripwires cannot be bypassed (B6)
+                eff_post_fn = (
+                    self._oauth_post_fn
+                    if self._oauth_post_fn is not None
+                    else (
+                        lambda u, h, f: default_schwab_oauth_post(
+                            u, h, f, timeout_sec=_SHARED_OAUTH_POST_TIMEOUT_SEC
+                        )
+                    )
+                )
+
+                ex_res: Optional[Dict[str, Any]] = None
+                try:
+                    ex_res = exchange_schwab_oauth_token(
+                        grant_type="refresh_token",
+                        app_key=app_key,
+                        app_secret=app_secret,
+                        refresh_token=disk_refresh,
+                        oauth_post_fn=eff_post_fn,
+                    )
+                finally:
+                    if ex_res is None or not ex_res.get("ok"):
+                        try:
+                            os.close(tmp_fd)
+                        except OSError:
+                            pass
+                        try:
+                            if os.path.lexists(tmp_path) and _is_regular_non_symlink_file(tmp_path):
+                                os.remove(tmp_path)
+                        except OSError:
+                            pass
+
+                if not ex_res.get("ok"):
+                    if ex_res.get("invalid_grant"):
+                        with _SHARED_STATE_GUARD:
+                            _SHARED_REFRESH_INVALID_GRANT[lock_key] = (ref_hash, time.monotonic())
+                        return {
+                            "ready": False,
+                            "status": "reauth_required",
+                            "enforcer_running": enforcer_open,
+                            "accounts": cfg_fields["cached_accounts_public"],
+                            "message": (
+                                "RE-AUTH NEEDED: Shared Schwab 7-day refresh token expired or was revoked — "
+                                "open PnL Enforcer to re-authenticate (or toggle off 'Use PnL Enforcer Credentials' in Settings)."
+                            ),
+                        }
+                    if ex_res.get("status") == "oauth_client_error":
+                        return {
+                            "ready": False,
+                            "status": "oauth_client_error",
+                            "enforcer_running": enforcer_open,
+                            "accounts": cfg_fields["cached_accounts_public"],
+                            "message": (
+                                "Schwab rejected App Key / App Secret from PnL Enforcer config (invalid_client) — "
+                                "verify Schwab credentials in PnL Enforcer."
+                            ),
+                        }
+                    if ex_res.get("transient"):
+                        with _SHARED_STATE_GUARD:
+                            _TOKEN_BACKOFF_UNTIL[lock_key] = time.monotonic() + 25.0
+                        if not force_refresh and disk_access and disk_expires_at > (now_ts + 15):
+                            return {
+                                "ready": True,
+                                "status": "ready",
+                                "enforcer_running": enforcer_open,
+                                "access_token": disk_access,
+                                "selected_hash": cfg_fields["selected_hash"],
+                                "cached_label_map": cfg_fields["cached_label_map"],
+                                "accounts": cfg_fields["cached_accounts_public"],
+                                "message": "Schwab token active.",
+                            }
+                    return {
+                        "ready": False,
+                        "status": str(ex_res.get("status") or "oauth_transient_error"),
+                        "enforcer_running": enforcer_open,
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": str(ex_res.get("message") or "Schwab token refresh failed."),
+                    }
+
+                with _SHARED_STATE_GUARD:
+                    _TOKEN_BACKOFF_UNTIL.pop(lock_key, None)
+                    _SHARED_REFRESH_INVALID_GRANT.pop(lock_key, None)
+
+                ref_fields = ex_res["refreshed_fields"]
+                new_access = str(ref_fields["access_token"]).strip()
+                new_refresh = str(ref_fields["refresh_token"]).strip()
+                new_exp_at = int(ref_fields["expires_at"])
+                refresh_rotated = bool(new_refresh and new_refresh != disk_refresh)
+
+                with _SHARED_STATE_GUARD:
+                    _SHARED_TOKEN_MINTED_AT[lock_key] = (
+                        hashlib.sha256(new_access.encode("utf-8")).hexdigest(),
+                        time.monotonic(),
+                    )
+
+                try:
+                    merged_doc = _merge_refreshed_schwab_token_envelope(tok_doc, ref_fields)
+                    _commit_shared_enforcer_schwab_token_from_tmp(
+                        tmp_fd,
+                        tmp_path,
+                        self.token_path,
+                        merged_doc,
+                        config_path=self.config_path,
+                        existing_doc=tok_doc,
+                        prev_mtime_ns=prev_mtime_ns,
+                        retries=self._shared_replace_retries,
+                        delay_sec=self._shared_replace_delay_sec,
+                        preserve_tmp_on_replace_error=refresh_rotated,
+                    )
+                    with _SHARED_STATE_GUARD:
+                        _SHARED_INMEM_FALLBACK_CACHE.pop(lock_key, None)
+                    return {
+                        "ready": True,
+                        "status": "ready",
+                        "enforcer_running": enforcer_open,
+                        "access_token": new_access,
+                        "expires_at": new_exp_at,
+                        "selected_hash": cfg_fields["selected_hash"],
+                        "cached_label_map": cfg_fields["cached_label_map"],
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": "Schwab shared token refreshed cleanly.",
+                    }
+                except Exception as w_exc:
+                    tmp_kept = bool(refresh_rotated and os.path.isfile(tmp_path))
+                    if tmp_kept:
+                        warn_msg = (
+                            "TOKEN WRITE ERROR: Schwab rotated the refresh token, but updating schwab_token.json "
+                            "was blocked by another local process; staged recovery file preserved for next sync."
+                        )
+                        warn_code = "token_write_error"
+                    else:
+                        warn_msg = (
+                            f"Schwab token refreshed in memory for this sync, but schwab_token.json "
+                            f"could not be updated ({type(w_exc).__name__})."
+                        )
+                        warn_code = "token_write_error" if refresh_rotated else "token_write_inmem_fallback"
+
+                    with _SHARED_STATE_GUARD:
+                        _SHARED_INMEM_FALLBACK_CACHE[lock_key] = {
+                            "access_token": new_access,
+                            "expires_at": new_exp_at,
+                            "disk_mtime_ns": prev_mtime_ns,
+                            "needs_recovery_promote": tmp_kept,
+                            "warning": warn_msg,
+                            "write_warning_code": warn_code,
+                        }
+                    return {
+                        "ready": True,
+                        "status": "ready",
+                        "enforcer_running": enforcer_open,
+                        "access_token": new_access,
+                        "expires_at": new_exp_at,
+                        "selected_hash": cfg_fields["selected_hash"],
+                        "cached_label_map": cfg_fields["cached_label_map"],
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "warning": warn_msg,
+                        "write_warning_code": warn_code,
+                        "message": warn_msg,
+                    }
+        except TimeoutError:
+            return {
+                "ready": False,
+                "status": "token_lock_busy",
+                "enforcer_running": enforcer_open,
+                "accounts": cfg_fields["cached_accounts_public"],
+                "message": (
+                    "Schwab token refresh is currently busy in another process (PnL Enforcer) — "
+                    "try Sync Schwab again in a moment."
+                ),
+            }
+        except PermissionError:
+            return self._load_readonly_credentials(allow_enforcer_wait=False)
+        except OSError as lock_exc:
+            if lock_exc.errno in (getattr(errno, "ELOOP", -1), getattr(errno, "EMLINK", -1)):
+                return self._load_readonly_credentials(allow_enforcer_wait=False)
+            return {
+                "ready": False,
+                "status": "token_write_error",
+                "enforcer_running": enforcer_open,
+                "accounts": cfg_fields["cached_accounts_public"],
+                "message": f"Cannot open shared Schwab token lock ({type(lock_exc).__name__}).",
+            }
+
+    def _refresh_access_token_on_401(self, failed_access_token: str) -> Dict[str, Any]:
+        if self.owns_token:
+            return self._ensure_standalone_access_token(
+                force_refresh=True, failed_access_token=failed_access_token
+            )
+        if self.allow_shared_token_refresh and not self._shared_refresh_disabled_reason:
+            return self._ensure_shared_enforcer_access_token(
+                force_refresh=True, failed_access_token=failed_access_token
+            )
+        return {"ready": False, "status": "token_expired", "message": "Schwab token expired."}
 
     def get_status(self) -> Dict[str, Any]:
         creds = self._load_readonly_credentials(allow_enforcer_wait=False)
@@ -1547,11 +3317,16 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         return 500, None
 
     def sync_recent(self, db: JournalDB, lookback_days: int = 7) -> Dict[str, Any]:
-        creds = (
-            self._ensure_standalone_access_token(force_refresh=False)
-            if self.owns_token
-            else self._load_readonly_credentials(allow_enforcer_wait=True)
+        can_auto_refresh = bool(
+            self.owns_token or (self.allow_shared_token_refresh and not self._shared_refresh_disabled_reason)
         )
+        if self.owns_token:
+            creds = self._ensure_standalone_access_token(force_refresh=False)
+        elif can_auto_refresh:
+            creds = self._ensure_shared_enforcer_access_token(force_refresh=False)
+        else:
+            creds = self._load_readonly_credentials(allow_enforcer_wait=True)
+
         if not creds["ready"]:
             return {
                 "ok": False,
@@ -1565,10 +3340,16 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             }
 
         access_token: str = creds["access_token"]
-        selected_hash: str = creds["selected_hash"]
-        cached_label_map: Dict[str, str] = creds["cached_label_map"]
+        selected_hash: str = creds.get("selected_hash") or ""
+        cached_label_map: Dict[str, str] = creds.get("cached_label_map") or {}
         extra_secrets = [access_token, selected_hash]
         did_retry_401 = False
+        warnings: List[str] = []
+        write_error_code: Optional[str] = (
+            str(creds["write_warning_code"]) if creds.get("write_warning_code") else None
+        )
+        if creds.get("warning"):
+            warnings.append(str(creds["warning"]))
 
         try:
             st_acc, acc_list = self._http_get_json(f"{SCHWAB_API_BASE}/accounts/accountNumbers", access_token)
@@ -1584,12 +3365,16 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 "upgraded_fills": 0,
             }
 
-        if st_acc == 401 and self.owns_token and not did_retry_401:
+        if st_acc == 401 and can_auto_refresh and not did_retry_401:
             did_retry_401 = True
-            ref_creds = self._ensure_standalone_access_token(force_refresh=True)
+            ref_creds = self._refresh_access_token_on_401(access_token)
             if ref_creds.get("ready") and ref_creds.get("access_token"):
                 access_token = str(ref_creds["access_token"])
                 extra_secrets.append(access_token)
+                if ref_creds.get("warning"):
+                    warnings.append(str(ref_creds["warning"]))
+                if ref_creds.get("write_warning_code"):
+                    write_error_code = str(ref_creds["write_warning_code"])
                 try:
                     st_acc, acc_list = self._http_get_json(f"{SCHWAB_API_BASE}/accounts/accountNumbers", access_token)
                 except Exception as exc:
@@ -1609,25 +3394,32 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                     "broker": self.broker_name,
                     "status": str(ref_creds.get("status") or "reauth_required"),
                     "enforcer_running": creds["enforcer_running"],
-                    "message": str(ref_creds.get("message") or "Schwab session expired — re-authenticate in Settings."),
+                    "message": str(ref_creds.get("message") or "Schwab session expired — re-authenticate."),
                     "new_fills": 0,
                     "skipped_fills": 0,
                     "upgraded_fills": 0,
                 }
 
         if st_acc in (401, 403):
-            unauth_msg = (
-                "Schwab rejected the access token (HTTP 401/403). Open Settings > Schwab Sync to re-authenticate."
-                if self.owns_token
-                else (
+            if self.owns_token:
+                unauth_status = "oauth_auth_rejected" if did_retry_401 else "reauth_required"
+                unauth_msg = "Schwab rejected the access token (HTTP 401/403). Open Settings > Schwab Sync to re-authenticate."
+            elif can_auto_refresh:
+                unauth_status = "oauth_auth_rejected"
+                unauth_msg = (
+                    f"Schwab rejected the current access token (HTTP {st_acc}) despite an active refresh session. "
+                    "Verify account permissions in PnL Enforcer or try Sync Schwab again."
+                )
+            else:
+                unauth_status = "token_expired"
+                unauth_msg = (
                     "Schwab rejected the current access token (HTTP 401/403). "
                     "Open PnL Enforcer to refresh/re-authenticate, or use Import CSV."
                 )
-            )
             return {
                 "ok": False,
                 "broker": self.broker_name,
-                "status": "reauth_required" if self.owns_token else "token_expired",
+                "status": unauth_status,
                 "enforcer_running": creds["enforcer_running"],
                 "message": unauth_msg,
                 "new_fills": 0,
@@ -1673,7 +3465,6 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
 
         all_execs: List[Dict[str, Any]] = []
         all_quarantined: List[Dict[str, Any]] = []
-        warnings: List[str] = []
 
         for acct_hash in target_hashes:
             canon_acct = hash_to_canon.get(acct_hash, "SCHWAB_DEFAULT")
@@ -1683,14 +3474,41 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             if self._http_get_fn is None:
                 time.sleep(0.2)
             tx_q = urllib.parse.urlencode({"startDate": start_iso, "endDate": end_iso, "types": "TRADE"})
+            tx_url = f"{SCHWAB_API_BASE}/accounts/{acct_hash}/transactions?{tx_q}"
             try:
-                st_tx, tx_payload = self._http_get_json(
-                    f"{SCHWAB_API_BASE}/accounts/{acct_hash}/transactions?{tx_q}",
-                    access_token,
-                )
+                st_tx, tx_payload = self._http_get_json(tx_url, access_token)
             except Exception as exc:
                 warnings.append(f"Schwab transactions network error: {_redact_sensitive(str(exc), extra_secrets)}")
                 st_tx, tx_payload = 0, None
+
+            if st_tx == 401 and can_auto_refresh and not did_retry_401:
+                did_retry_401 = True
+                ref_tx = self._refresh_access_token_on_401(access_token)
+                if ref_tx.get("ready") and ref_tx.get("access_token"):
+                    access_token = str(ref_tx["access_token"])
+                    extra_secrets.append(access_token)
+                    if ref_tx.get("warning"):
+                        warnings.append(str(ref_tx["warning"]))
+                    if ref_tx.get("write_warning_code"):
+                        write_error_code = str(ref_tx["write_warning_code"])
+                    try:
+                        st_tx, tx_payload = self._http_get_json(tx_url, access_token)
+                    except Exception as exc:
+                        warnings.append(
+                            f"Schwab transactions network error: {_redact_sensitive(str(exc), extra_secrets)}"
+                        )
+                        st_tx, tx_payload = 0, None
+                else:
+                    return {
+                        "ok": False,
+                        "broker": self.broker_name,
+                        "status": str(ref_tx.get("status") or "reauth_required"),
+                        "enforcer_running": creds["enforcer_running"],
+                        "message": str(ref_tx.get("message") or "Schwab session expired — re-authenticate."),
+                        "new_fills": 0,
+                        "skipped_fills": 0,
+                        "upgraded_fills": 0,
+                    }
 
             if st_tx == 200 and isinstance(tx_payload, list):
                 tx_execs, tx_quar, covered_order_ids, tx_warns = _parse_schwab_transactions(tx_payload, canon_acct)
@@ -1706,14 +3524,39 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             ord_q = urllib.parse.urlencode(
                 {"fromEnteredTime": start_iso, "toEnteredTime": end_iso, "maxResults": 1000}
             )
+            ord_url = f"{SCHWAB_API_BASE}/accounts/{acct_hash}/orders?{ord_q}"
             try:
-                st_ord, ord_payload = self._http_get_json(
-                    f"{SCHWAB_API_BASE}/accounts/{acct_hash}/orders?{ord_q}",
-                    access_token,
-                )
+                st_ord, ord_payload = self._http_get_json(ord_url, access_token)
             except Exception as exc:
                 warnings.append(f"Schwab orders network error: {_redact_sensitive(str(exc), extra_secrets)}")
                 st_ord, ord_payload = 0, None
+
+            if st_ord == 401 and can_auto_refresh and not did_retry_401:
+                did_retry_401 = True
+                ref_ord = self._refresh_access_token_on_401(access_token)
+                if ref_ord.get("ready") and ref_ord.get("access_token"):
+                    access_token = str(ref_ord["access_token"])
+                    extra_secrets.append(access_token)
+                    if ref_ord.get("warning"):
+                        warnings.append(str(ref_ord["warning"]))
+                    if ref_ord.get("write_warning_code"):
+                        write_error_code = str(ref_ord["write_warning_code"])
+                    try:
+                        st_ord, ord_payload = self._http_get_json(ord_url, access_token)
+                    except Exception as exc:
+                        warnings.append(f"Schwab orders network error: {_redact_sensitive(str(exc), extra_secrets)}")
+                        st_ord, ord_payload = 0, None
+                else:
+                    return {
+                        "ok": False,
+                        "broker": self.broker_name,
+                        "status": str(ref_ord.get("status") or "reauth_required"),
+                        "enforcer_running": creds["enforcer_running"],
+                        "message": str(ref_ord.get("message") or "Schwab session expired — re-authenticate."),
+                        "new_fills": 0,
+                        "skipped_fills": 0,
+                        "upgraded_fills": 0,
+                    }
 
             if st_ord == 200 and isinstance(ord_payload, list):
                 ord_execs, ord_quar, ord_warns = _parse_schwab_orders(
@@ -1786,7 +3629,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
 
         sup_sfx = f" ({len(superseded_days)} partial day(s) upgraded)" if superseded_days else ""
         warn_sfx = f" [{len(summary['warnings'])} warning(s)]" if summary["warnings"] else ""
-        return {
+        out_res: Dict[str, Any] = {
             "ok": True,
             "broker": self.broker_name,
             "status": "synced",
@@ -1799,6 +3642,9 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             ),
             **summary,
         }
+        if write_error_code:
+            out_res["write_error_code"] = write_error_code
+        return out_res
 
 
 def _dedup_orders_against_transactions(

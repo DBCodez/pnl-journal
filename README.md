@@ -62,7 +62,8 @@ python journal_server.py --db demo.db
   - **Detailed Stats & Breakdowns:** Net vs. Gross P&L toggle, configurable scratch tolerance, Profit Factor, Win/Loss/Scratch rates, hold durations, chronological win/loss streaks, SQN, Kelly %, K-Ratio, one-tailed Student-t *Probability of Random Chance*, and visual breakdowns by **Time of Day** (session buckets or 15-min bars), **Day of Week**, **Ticker**, **Hold Duration**, and **Entry Price / Volume Tiers**.
 - **Optional Read-Only Broker Sync (`Settings` Modal):**
   - Works 100% offline in CSV-only mode out of the box with zero token prompts.
-  - Optional **Schwab Sync** tab: connect your own Schwab Individual Developer App Key & Secret via 2-step loopback OAuth 2.0 (saved locally to `~/.pnl_journal/pnl_journal_schwab_token.json` with automatic 7-day access-token refresh).
+  - Optional **PnL Enforcer Link (`Use PnL Enforcer Credentials`):** when local `~/.pnl_enforcer/enforcer_config.json` (or legacy `~/enforcer_config.json`) is detected, PnL Journal reads Enforcer's config and Webull `token.txt` strictly read-only, and silently refreshes expired 30-minute shared `schwab_token.json` sessions via Enforcer's sibling `.lock` file anytime within Schwab's 7-day OAuth window — with every other Enforcer file hard-blocked from writes.
+  - Optional **Schwab Sync** tab: connect your own standalone Schwab Individual Developer App Key & Secret via 2-step loopback OAuth 2.0 (saved locally to `~/.pnl_journal/pnl_journal_schwab_token.json` with automatic 7-day access-token refresh).
   - Optional **Webull Sync** tab: connect your Webull OpenAPI App Key & Secret with pure-stdlib HMAC-SHA256 account discovery (saved locally to `~/.pnl_journal/pnl_journal_config.json`).
 - **Optional Hybrid AI Coaching Review (`Settings > AI Review`, Strictly OFF by Default):**
   - Disabled out of the box (`0` background calls; all AI buttons and drawers remain hidden across Session Review and Detailed Stats until explicitly enabled).
@@ -102,7 +103,7 @@ python journal_server.py --db demo.db
 | File | Responsibility |
 | :--- | :--- |
 | `journal_db.py` | SQLite `WAL` schema, US Eastern DST engine, TOS & Webull CSV parsers, `Decimal` FIFO matcher, and statistical analytics. |
-| `broker_sync.py` | Standalone `~/.pnl_journal/pnl_journal_config.json` manager, read-only Enforcer Link (`~/.pnl_enforcer/` + legacy `~/`), Schwab OAuth 2.0 + auto-refresh sync adapter, and pure-stdlib Webull HMAC-SHA256 sync adapter. |
+| `broker_sync.py` | Standalone `~/.pnl_journal/pnl_journal_config.json` manager, PnL Enforcer Link (`~/.pnl_enforcer/` + legacy `~/` with read-only config and `.lock`-coordinated shared `schwab_token.json` refresh), Schwab OAuth 2.0 + auto-refresh sync adapter, and pure-stdlib Webull HMAC-SHA256 sync adapter. |
 | `journal_server.py` | Hardened `127.0.0.1` HTTP server, JSON API endpoints, opt-in release updater, background worker handoff, and embedded dark-mode HTML/CSS/SVG/JS dashboard. |
 | `Launch_Journal.bat` | Windows launcher that starts the silent background server and opens the dashboard. |
 | `sample_trades.csv` | Synthetic multi-day equities & options dataset for instant demoing. |

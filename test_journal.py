@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import atexit
 import base64
+import copy
 import datetime as dt
+import errno
 import gzip
 import hashlib
 import http.client
@@ -60,13 +62,22 @@ os.environ["USERPROFILE"] = _SESSION_TEST_HOME_TMP.name
 os.environ["HOME"] = _SESSION_TEST_HOME_TMP.name
 os.environ.pop("WEBULL_OPENAPI_TOKEN_DIR", None)
 
+import broker_sync
 from broker_sync import (
     SchwabSyncAdapter,
     WebullSyncAdapter,
+    _SHARED_INMEM_FALLBACK_CACHE,
+    _SHARED_REFRESH_INVALID_GRANT,
+    _SHARED_STATE_GUARD,
+    _SHARED_TOKEN_MINTED_AT,
+    _TOKEN_BACKOFF_UNTIL,
+    _assert_allowed_shared_enforcer_token_path,
     _assert_never_enforcer_path,
     _decode_http_body_bounded,
     _extract_webull_error_info,
     _format_webull_auth_error,
+    _locate_schwab_token_dict,
+    _merge_refreshed_schwab_token_envelope,
     _parse_webull_token_details,
     _parse_webull_token_text,
     _read_file_bytes_short_readonly,
@@ -74,10 +85,14 @@ from broker_sync import (
     _redact_sensitive,
     _remove_file_guarded,
     _resolve_webull_token_candidates,
+    _shared_schwab_token_lock,
     _standalone_can_reuse_webull_sdk_token,
+    _validate_shared_schwab_token_schema,
     _write_json_atomic,
+    _write_shared_enforcer_schwab_token_atomic,
     build_schwab_authorize_url,
     build_webull_signed_headers,
+    exchange_schwab_oauth_token,
     is_protected_enforcer_path,
     parse_schwab_redirect_input,
     resolve_broker_mode,
@@ -89,6 +104,22 @@ from broker_sync import (
     update_journal_config,
     validate_schwab_callback_url,
 )
+
+_ORIG_DEFAULT_SCHWAB_OAUTH_POST = broker_sync.default_schwab_oauth_post
+
+
+def _schwab_oauth_network_tripwire(*args, **kwargs):
+    raise AssertionError(
+        "NETWORK SAFETY TRIPWIRE: Unmocked test attempted a real Schwab OAuth POST to api.schwabapi.com!"
+    )
+
+
+def setUpModule() -> None:
+    broker_sync.default_schwab_oauth_post = _schwab_oauth_network_tripwire
+
+
+def tearDownModule() -> None:
+    broker_sync.default_schwab_oauth_post = _ORIG_DEFAULT_SCHWAB_OAUTH_POST
 from journal_db import (
     DEFAULT_DB_PATH,
     Decimal,
@@ -247,6 +278,11 @@ class SandboxedJournalTestCase(unittest.TestCase):
         os.environ["USERPROFILE"] = str(self.tmp_path)
         os.environ["HOME"] = str(self.tmp_path)
         os.environ.pop("WEBULL_OPENAPI_TOKEN_DIR", None)
+        _TOKEN_BACKOFF_UNTIL.clear()
+        with _SHARED_STATE_GUARD:
+            _SHARED_REFRESH_INVALID_GRANT.clear()
+            _SHARED_TOKEN_MINTED_AT.clear()
+            _SHARED_INMEM_FALLBACK_CACHE.clear()
         self.db_path = str(self.tmp_path / "test_journal.db")
         _assert_sandboxed_path(self.db_path)
         self.db = JournalDB(db_path=self.db_path)
@@ -9806,9 +9842,1169 @@ class TestDedicatedDataDirMigrationAndDualEnforcerLink(SandboxedJournalTestCase)
                 )
                 ctx.ensure_adapters_current()
                 self.assertFalse(ctx.schwab_adapter.owns_token)
+                self.assertTrue(ctx.schwab_adapter.allow_shared_token_refresh)
                 self.assertTrue(ctx.schwab_adapter.get_status()["ready"])
             finally:
                 srv.server_close()
+
+
+class TestSharedEnforcerSchwabTokenAutoRefresh(SandboxedJournalTestCase):
+    """Verifies `.lock`-coordinated Check-Lock-Recheck shared Enforcer `schwab_token.json`
+    30-min auto-refresh, verbatim envelope preservation, `st_mtime_ns` hot-reload bump,
+    cross-process subprocess lock contention, B1–B7 Council edge cases, and path isolation."""
+
+    def _make_enforcer_files(
+        self,
+        base_dir: pathlib.Path,
+        *,
+        access_token: str = "enf_old_access_111111",
+        refresh_token: str = "enf_refresh_7d_222222",
+        expires_offset_sec: int = -1800,
+        wrapped: bool = True,
+        float_ts: bool = True,
+    ) -> tuple[pathlib.Path, pathlib.Path]:
+        enf_dir = base_dir / ".pnl_enforcer"
+        enf_dir.mkdir(parents=True, exist_ok=True)
+        cfg_p = enf_dir / "enforcer_config.json"
+        tok_p = enf_dir / "schwab_token.json"
+
+        cfg_doc = {
+            "brokers": {
+                "SCHWAB": {
+                    "app_key": "ENF_SC_APP_KEY_7777",
+                    "app_secret": "ENF_SC_APP_SECRET_8888",
+                    "selected_account_id": "ENF_ACCT_HASH_999999999",
+                    "cached_accounts": [
+                        {"id": "ENF_ACCT_HASH_999999999", "account": "SCHWAB_505", "label": "Schwab (...505)"}
+                    ],
+                }
+            }
+        }
+        cfg_p.write_text(json.dumps(cfg_doc, indent=2) + "\n", encoding="utf-8")
+
+        now_i = int(time.time())
+        c_ts = float(now_i - 7200) + 0.75 if float_ts else (now_i - 7200)
+        exp_ts = float(now_i + expires_offset_sec) + 0.25 if float_ts else (now_i + expires_offset_sec)
+
+        if wrapped:
+            tok_doc = {
+                "creation_timestamp": c_ts,
+                "enforcer_meta": {"layout_v": 3, "keep_flag": True},
+                "token": {
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "token_type": "Bearer",
+                    "expires_in": 1800.0 if float_ts else 1800,
+                    "expires_at": exp_ts,
+                    "scope": "api",
+                    "id_token": "orig_id_jwt_token_abc123",
+                    "unknown_inner": ["keep", 42],
+                },
+            }
+        else:
+            tok_doc = {
+                "creation_timestamp": int(now_i - 7200),
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "expires_at": int(now_i + expires_offset_sec),
+                "flat_custom": "preserve_me",
+            }
+        tok_p.write_text(json.dumps(tok_doc, indent=2) + "\n", encoding="utf-8")
+        return cfg_p, tok_p
+
+    def _mock_schwab_api_one_fill(self, expected_token: str):
+        def _http_get(url: str, tok: str):
+            self.assertEqual(tok, expected_token)
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "99990505", "hashValue": "ENF_ACCT_HASH_999999999"}]
+            if "/transactions?" in url:
+                return 200, []
+            if "/orders?" in url:
+                return 200, [
+                    {
+                        "orderId": 7101,
+                        "status": "FILLED",
+                        "filledQuantity": 10,
+                        "orderLegCollection": [
+                            {
+                                "legId": 1,
+                                "instruction": "BUY",
+                                "positionEffect": "OPENING",
+                                "instrument": {"assetType": "EQUITY", "symbol": "NVDA"},
+                            }
+                        ],
+                        "orderActivityCollection": [
+                            {
+                                "activityType": "EXECUTION",
+                                "executionType": "FILL",
+                                "activityId": 8101,
+                                "executionLegs": [
+                                    {
+                                        "legId": 1,
+                                        "quantity": 10,
+                                        "price": 135.50,
+                                        "time": "2026-12-08T14:35:10+0000",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            return 404, None
+
+        return _http_get
+
+    def test_tripwire_blocks_unmocked_schwab_oauth_post_and_valid_token_is_zero_write(self) -> None:
+        # 1. Negative URL guard on real stdlib function still rejects non-Schwab hosts offline
+        with self.assertRaises(ValueError):
+            _ORIG_DEFAULT_SCHWAB_OAUTH_POST("https://evil.example/v1/oauth/token", {}, {})
+
+        # 2. Module tripwire catches unmocked direct & shared-mode refresh calls (B6)
+        res_trip = exchange_schwab_oauth_token(
+            grant_type="refresh_token",
+            app_key="k123456",
+            app_secret="s123456",
+            refresh_token="ref_tripwire_123456",
+        )
+        self.assertFalse(res_trip["ok"])
+        self.assertEqual(res_trip["status"], "oauth_network_error")
+        self.assertIn("TRIPWIRE", res_trip["message"])
+
+        cfg_p, tok_p = self._make_enforcer_files(self.tmp_path, expires_offset_sec=-900)
+        adapter_unmocked = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            enforcer_running_fn=lambda: False,
+        )
+        res_unmocked = adapter_unmocked.sync_recent(self.db)
+        self.assertFalse(res_unmocked["ok"])
+        self.assertEqual(res_unmocked["status"], "oauth_network_error")
+        self.assertIn("TRIPWIRE", res_unmocked["message"])
+        # Clean up `.lock` created during tripwire verification before testing zero-write fast path
+        lock_p = pathlib.Path(f"{tok_p}.lock")
+        if lock_p.exists():
+            lock_p.unlink()
+
+        # 3. Valid 30-min token fast path: ZERO `.lock` creation, ZERO POSTs, byte-identical files!
+        cfg_p2, tok_p2 = self._make_enforcer_files(
+            self.tmp_path, access_token="enf_valid_fast_9999", expires_offset_sec=1800
+        )
+        cfg_before = cfg_p2.read_bytes()
+        tok_before = tok_p2.read_bytes()
+        post_calls: list = []
+
+        adapter_fast = SchwabSyncAdapter(
+            token_path=str(tok_p2),
+            config_path=str(cfg_p2),
+            allow_shared_token_refresh=True,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (post_calls.append(f) or (500, {})),
+            http_get_fn=self._mock_schwab_api_one_fill("enf_valid_fast_9999"),
+        )
+        st = adapter_fast.get_status()
+        self.assertTrue(st["ready"])
+        self.assertEqual(st["status"], "ready")
+        self.assertNotIn("ENF_SC_APP_SECRET_8888", json.dumps(st))
+        self.assertFalse(pathlib.Path(f"{tok_p2}.lock").exists())
+
+        sync_ok = adapter_fast.sync_recent(self.db)
+        self.assertTrue(sync_ok["ok"])
+        self.assertEqual(sync_ok["new_fills"], 1)
+        self.assertEqual(len(post_calls), 0)
+        self.assertFalse(pathlib.Path(f"{tok_p2}.lock").exists())
+        self.assertEqual(cfg_p2.read_bytes(), cfg_before)
+        self.assertEqual(tok_p2.read_bytes(), tok_before)
+
+    def test_expired_30m_refresh_preserves_wrapped_and_flat_envelopes_advances_future_mtime_and_syncs(self) -> None:
+        # Part A: Wrapped envelope with float timestamps + future mtime + unknown keys
+        cfg_p, tok_p = self._make_enforcer_files(self.tmp_path, expires_offset_sec=-1200, wrapped=True, float_ts=True)
+        cfg_bytes_before = cfg_p.read_bytes()
+        orig_doc = json.loads(tok_p.read_text(encoding="utf-8"))
+        future_ns = time.time_ns() + 5_000_000_000  # +5s in the future
+        os.utime(tok_p, ns=(future_ns, future_ns))
+        prev_mt_ns = tok_p.stat().st_mtime_ns
+
+        oauth_posts: list[dict] = []
+
+        def _mock_post_wrapped(url: str, hdrs: dict, form: dict):
+            oauth_posts.append(dict(form))
+            self.assertEqual(form["grant_type"], "refresh_token")
+            self.assertEqual(form["refresh_token"], "enf_refresh_7d_222222")
+            return 200, {
+                "access_token": "enf_refreshed_access_333333",
+                "refresh_token": "enf_refresh_7d_222222",
+                "token_type": "Bearer",
+                "expires_in": 1800,
+                "scope": "api",
+                "id_token": "updated_id_jwt_token_xyz789",
+            }
+
+        adapter = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=_mock_post_wrapped,
+            http_get_fn=self._mock_schwab_api_one_fill("enf_refreshed_access_333333"),
+        )
+        # get_status() is 100% read-only (zero POSTs, zero `.lock`) and reports `ready_auto_refresh`
+        st = adapter.get_status()
+        self.assertTrue(st["ready"])
+        self.assertEqual(st["status"], "ready_auto_refresh")
+        self.assertEqual(len(oauth_posts), 0)
+        self.assertFalse(pathlib.Path(f"{tok_p}.lock").exists())
+
+        res = adapter.sync_recent(self.db)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["new_fills"], 1)
+        self.assertEqual(len(oauth_posts), 1)
+        # `.lock` exists and is NEVER unlinked!
+        self.assertTrue(pathlib.Path(f"{tok_p}.lock").is_file())
+        # `enforcer_config.json` is byte-for-byte untouched!
+        self.assertEqual(cfg_p.read_bytes(), cfg_bytes_before)
+        # `st_mtime_ns` strictly advanced beyond the future timestamp so Enforcer hot-reloads!
+        self.assertGreater(tok_p.stat().st_mtime_ns, prev_mt_ns)
+
+        new_doc = json.loads(tok_p.read_text(encoding="utf-8"))
+        self.assertIs(type(new_doc["creation_timestamp"]), float)
+        self.assertEqual(new_doc["creation_timestamp"], orig_doc["creation_timestamp"])
+        self.assertEqual(new_doc["enforcer_meta"], {"layout_v": 3, "keep_flag": True})
+        self.assertNotIn("refresh_expires_at", new_doc)
+        self.assertEqual(new_doc["token"]["access_token"], "enf_refreshed_access_333333")
+        self.assertEqual(new_doc["token"]["id_token"], "updated_id_jwt_token_xyz789")
+        self.assertEqual(new_doc["token"]["unknown_inner"], ["keep", 42])
+        self.assertIs(type(new_doc["token"]["expires_at"]), float)
+        self.assertIs(type(new_doc["token"]["expires_in"]), float)
+
+        # Part B: Flat envelope WITHOUT scope/id_token/token_type -> zero optional keys injected (SF1)!
+        h_flat = self.tmp_path / "flat_home"
+        h_flat.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(h_flat), "USERPROFILE": str(h_flat)}):
+            cfg_f, tok_f = self._make_enforcer_files(h_flat, expires_offset_sec=-1200, wrapped=False, float_ts=False)
+            adapter_f = SchwabSyncAdapter(
+                token_path=str(tok_f),
+                config_path=str(cfg_f),
+                allow_shared_token_refresh=True,
+                enforcer_running_fn=lambda: False,
+                oauth_post_fn=lambda u, h, f: (
+                    200,
+                    {
+                        "access_token": "flat_refreshed_access_444444",
+                        "refresh_token": "enf_refresh_7d_222222",
+                        "token_type": "Bearer",
+                        "expires_in": 1800,
+                        "scope": "api",
+                        "id_token": "should_never_be_injected",
+                    },
+                ),
+                http_get_fn=self._mock_schwab_api_one_fill("flat_refreshed_access_444444"),
+            )
+            res_f = adapter_f.sync_recent(self.db)
+            self.assertTrue(res_f["ok"])
+            flat_after = json.loads(tok_f.read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(flat_after.keys()),
+                {"creation_timestamp", "access_token", "refresh_token", "expires_at", "flat_custom"},
+            )
+            self.assertIs(type(flat_after["creation_timestamp"]), int)
+            self.assertIs(type(flat_after["expires_at"]), int)
+            self.assertEqual(flat_after["flat_custom"], "preserve_me")
+
+    def test_cross_process_lock_contention_recovery_and_multithread_subprocess_single_post_race(self) -> None:
+        cfg_p, tok_p = self._make_enforcer_files(self.tmp_path, expires_offset_sec=-1200)
+        tok_bytes_before = tok_p.read_bytes()
+        lock_path = f"{tok_p}.lock"
+
+        holder_script = (
+            "import os, sys\n"
+            "lp = sys.argv[1]\n"
+            "fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "if os.name == 'nt':\n"
+            "    import msvcrt\n"
+            "    os.lseek(fd, 0, os.SEEK_SET)\n"
+            "    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)\n"
+            "else:\n"
+            "    import fcntl\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "sys.stdout.write('LOCKED\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.readline()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder_script, lock_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_line = proc.stdout.readline().strip() if proc.stdout else ""
+            self.assertEqual(ready_line, "LOCKED")
+
+            post_calls: list = []
+            adapter_busy = SchwabSyncAdapter(
+                token_path=str(tok_p),
+                config_path=str(cfg_p),
+                allow_shared_token_refresh=True,
+                shared_lock_timeout_sec=0.2,
+                enforcer_running_fn=lambda: False,
+                oauth_post_fn=lambda u, h, f: (post_calls.append(1) or (200, {"access_token": "x_should_not_run"})),
+            )
+            res_busy = adapter_busy.sync_recent(self.db)
+            self.assertFalse(res_busy["ok"])
+            self.assertEqual(res_busy["status"], "token_lock_busy")
+            self.assertEqual(len(post_calls), 0)
+            self.assertEqual(tok_p.read_bytes(), tok_bytes_before)
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+            if proc.stdin:
+                proc.stdin.close()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        # After holder crash/kill, OS releases lock -> 2 concurrent threads racing produce strictly 1 POST!
+        race_posts: list[int] = []
+        race_guard = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def _slow_post(url: str, hdrs: dict, form: dict):
+            with race_guard:
+                race_posts.append(1)
+            time.sleep(0.08)
+            return 200, {
+                "access_token": "race_winner_access_555555",
+                "refresh_token": "enf_refresh_7d_222222",
+                "expires_in": 1800,
+            }
+
+        results_t: list[dict] = []
+
+        def _worker():
+            ad = SchwabSyncAdapter(
+                token_path=str(tok_p),
+                config_path=str(cfg_p),
+                allow_shared_token_refresh=True,
+                shared_lock_timeout_sec=5.0,
+                enforcer_running_fn=lambda: False,
+                oauth_post_fn=_slow_post,
+                http_get_fn=self._mock_schwab_api_one_fill("race_winner_access_555555"),
+            )
+            barrier.wait(timeout=5.0)
+            results_t.append(ad.sync_recent(self.db))
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        self.assertEqual(len(results_t), 2)
+        self.assertTrue(all(r["ok"] for r in results_t))
+        self.assertEqual(len(race_posts), 1)
+
+    def test_401_recheck_zero_post_on_rotated_token_single_post_and_60s_forced_rate_limit(self) -> None:
+        # 1. Apparent unexpired token hits 401, but Enforcer already rotated disk token -> 0 POSTs!
+        cfg_p, tok_p = self._make_enforcer_files(
+            self.tmp_path, access_token="stale_unexpired_1111", expires_offset_sec=1200
+        )
+        posts_1: list = []
+        calls_1 = {"n": 0}
+
+        def _http_rotated_on_401(url: str, tok: str):
+            if "/accounts/accountNumbers" in url:
+                calls_1["n"] += 1
+                if calls_1["n"] == 1:
+                    self.assertEqual(tok, "stale_unexpired_1111")
+                    # Simulate Enforcer having already refreshed `schwab_token.json` on disk!
+                    d = json.loads(tok_p.read_text(encoding="utf-8"))
+                    d["token"]["access_token"] = "enforcer_rotated_2222"
+                    d["token"]["expires_at"] = float(int(time.time()) + 1800)
+                    tok_p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+                    return 401, None
+                self.assertEqual(tok, "enforcer_rotated_2222")
+                return 200, [{"accountNumber": "99990505", "hashValue": "ENF_ACCT_HASH_999999999"}]
+            return 200, []
+
+        ad1 = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (posts_1.append(1) or (500, {})),
+            http_get_fn=_http_rotated_on_401,
+        )
+        r1 = ad1.sync_recent(self.db)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(len(posts_1), 0)
+
+        # 2. Disk token NOT rotated + persistent 401 -> 1 POST on first sync, then 0 POSTs within 60s rate limit!
+        posts_2: list = []
+        ad2 = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (
+                posts_2.append(1)
+                or (
+                    200,
+                    {
+                        "access_token": "minted_still_401_3333",
+                        "refresh_token": "enf_refresh_7d_222222",
+                        "expires_in": 1800,
+                    },
+                )
+            ),
+            http_get_fn=lambda u, t: (401, None),
+        )
+        r2_a = ad2.sync_recent(self.db)
+        self.assertFalse(r2_a["ok"])
+        self.assertEqual(r2_a["status"], "oauth_auth_rejected")
+        self.assertEqual(len(posts_2), 1)
+
+        # Second sync within 60s sees `minted_still_401_3333` was minted <60s ago -> refuses forced re-POST!
+        r2_b = ad2.sync_recent(self.db)
+        self.assertFalse(r2_b["ok"])
+        self.assertEqual(r2_b["status"], "oauth_auth_rejected")
+        self.assertEqual(len(posts_2), 1)
+
+    def test_mid_post_toggle_flip_still_commits_minted_token_b1_and_dual_path_lock_b3(self) -> None:
+        cfg_p, tok_p = self._make_enforcer_files(self.tmp_path, expires_offset_sec=-1200)
+        gate_state = {"enabled": True}
+
+        def _gate_fn():
+            return str(tok_p) if gate_state["enabled"] else None
+
+        def _post_flips_toggle(url: str, hdrs: dict, form: dict):
+            # Flip toggle OFF mid-POST after gate already approved pre-POST (B1)!
+            gate_state["enabled"] = False
+            return 200, {
+                "access_token": "b1_committed_access_7777",
+                "refresh_token": "b1_rotated_refresh_8888",
+                "expires_in": 1800,
+            }
+
+        ad_b1 = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            shared_refresh_gate_fn=_gate_fn,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=_post_flips_toggle,
+            http_get_fn=self._mock_schwab_api_one_fill("b1_committed_access_7777"),
+        )
+        res_b1 = ad_b1.sync_recent(self.db)
+        self.assertTrue(res_b1["ok"])
+        saved_b1 = json.loads(tok_p.read_text(encoding="utf-8"))
+        self.assertEqual(saved_b1["token"]["access_token"], "b1_committed_access_7777")
+        self.assertEqual(saved_b1["token"]["refresh_token"], "b1_rotated_refresh_8888")
+
+        # B3: Dual-path `~/.pnl_enforcer/schwab_token.json` + legacy `~/schwab_token.json`:
+        # refreshing primary does NOT create stray `~/schwab_token.json.lock`, and path mismatch returns `token_path_changed`!
+        leg_tok = self.tmp_path / "schwab_token.json"
+        leg_tok.write_text(tok_p.read_text(encoding="utf-8"), encoding="utf-8")
+        # Expire primary token again
+        saved_b1["token"]["expires_at"] = float(int(time.time()) - 600)
+        tok_p.write_text(json.dumps(saved_b1, indent=2) + "\n", encoding="utf-8")
+
+        ad_mismatch = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            shared_refresh_gate_fn=lambda: str(leg_tok),
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (_ for _ in ()).throw(AssertionError("Must abort before POST!")),
+        )
+        res_mis = ad_mismatch.sync_recent(self.db)
+        self.assertFalse(res_mis["ok"])
+        self.assertEqual(res_mis["status"], "token_path_changed")
+        self.assertFalse(pathlib.Path(f"{leg_tok}.lock").exists())
+
+        ad_dual = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            shared_refresh_gate_fn=lambda: str(tok_p),
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (
+                200,
+                {"access_token": "dual_ok_access_9999", "refresh_token": "b1_rotated_refresh_8888", "expires_in": 1800},
+            ),
+            http_get_fn=self._mock_schwab_api_one_fill("dual_ok_access_9999"),
+        )
+        self.assertTrue(ad_dual.sync_recent(self.db)["ok"])
+        self.assertFalse(pathlib.Path(f"{leg_tok}.lock").exists())
+
+        # When secondary `~/schwab_token.json.lock` ALREADY exists and is held by another process,
+        # `_shared_schwab_token_lock` acquires it too and cleanly returns `token_lock_busy`!
+        leg_lock_p = f"{leg_tok}.lock"
+        sec_holder = (
+            "import os, sys\n"
+            "lp = sys.argv[1]\n"
+            "fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "if os.name == 'nt':\n"
+            "    import msvcrt\n"
+            "    os.lseek(fd, 0, os.SEEK_SET)\n"
+            "    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)\n"
+            "else:\n"
+            "    import fcntl\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "sys.stdout.write('SEC_LOCKED\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.readline()\n"
+        )
+        d_reexp = json.loads(tok_p.read_text(encoding="utf-8"))
+        d_reexp["token"]["expires_at"] = float(int(time.time()) - 600)
+        tok_p.write_text(json.dumps(d_reexp, indent=2) + "\n", encoding="utf-8")
+        proc_sec = subprocess.Popen(
+            [sys.executable, "-c", sec_holder, leg_lock_p],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.assertEqual((proc_sec.stdout.readline().strip() if proc_sec.stdout else ""), "SEC_LOCKED")
+            ad_dual_busy = SchwabSyncAdapter(
+                token_path=str(tok_p),
+                config_path=str(cfg_p),
+                allow_shared_token_refresh=True,
+                shared_lock_timeout_sec=0.2,
+                shared_refresh_gate_fn=lambda: str(tok_p),
+                enforcer_running_fn=lambda: False,
+                oauth_post_fn=lambda u, h, f: (_ for _ in ()).throw(AssertionError("Must not POST while secondary locked!")),
+            )
+            res_sec_busy = ad_dual_busy.sync_recent(self.db)
+            self.assertFalse(res_sec_busy["ok"])
+            self.assertEqual(res_sec_busy["status"], "token_lock_busy")
+        finally:
+            proc_sec.kill()
+            proc_sec.wait(timeout=5)
+            if proc_sec.stdin:
+                proc_sec.stdin.close()
+            if proc_sec.stdout:
+                proc_sec.stdout.close()
+            if proc_sec.stderr:
+                proc_sec.stderr.close()
+
+    def test_post_200_replace_failure_unrotated_inmem_and_rotated_recovery_promote_rules_b2(self) -> None:
+        cfg_p, tok_p = self._make_enforcer_files(self.tmp_path, expires_offset_sec=-1200)
+        enf_dir = tok_p.parent
+
+        # 1. Unrotated `refresh_token` + `os.replace` blocked -> uses in-memory token, unlinks tmp, 0 POST on Sync 2!
+        unrot_posts: list = []
+        ad_unrot = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            shared_replace_retries=2,
+            shared_replace_delay_sec=0.005,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (
+                unrot_posts.append(1)
+                or (
+                    200,
+                    {
+                        "access_token": "inmem_unrot_access_1111",
+                        "refresh_token": "enf_refresh_7d_222222",
+                        "expires_in": 1800,
+                    },
+                )
+            ),
+            http_get_fn=self._mock_schwab_api_one_fill("inmem_unrot_access_1111"),
+        )
+        with unittest.mock.patch("broker_sync.os.replace", side_effect=PermissionError("locked")):
+            r_u1 = ad_unrot.sync_recent(self.db)
+            self.assertTrue(r_u1["ok"])
+            self.assertTrue(any("in memory" in w for w in r_u1["warnings"]))
+            self.assertEqual([n for n in os.listdir(enf_dir) if ".tmp." in n], [])
+            r_u2 = ad_unrot.sync_recent(self.db)
+            self.assertTrue(r_u2["ok"])
+            self.assertEqual(len(unrot_posts), 1)
+
+        with _SHARED_STATE_GUARD:
+            _SHARED_INMEM_FALLBACK_CACHE.clear()
+            _SHARED_TOKEN_MINTED_AT.clear()
+
+        # 2. Rotated `refresh_token` + `os.replace` blocked -> preserves `0o600` tmp, emits `token_write_error`,
+        #    never re-POSTs stale disk refresh_token while blocked, then self-heals on next unlocked sync!
+        rot_posts: list = []
+        ad_rot = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            shared_replace_retries=2,
+            shared_replace_delay_sec=0.005,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (
+                rot_posts.append(f["refresh_token"])
+                or (
+                    200,
+                    {
+                        "access_token": "inmem_rot_access_2222",
+                        "refresh_token": "rotated_refresh_NEW_3333",
+                        "expires_in": 1800,
+                    },
+                )
+            ),
+            http_get_fn=self._mock_schwab_api_one_fill("inmem_rot_access_2222"),
+        )
+        with unittest.mock.patch("broker_sync.os.replace", side_effect=PermissionError("locked")):
+            r_r1 = ad_rot.sync_recent(self.db)
+            self.assertTrue(r_r1["ok"])
+            self.assertEqual(r_r1.get("write_error_code"), "token_write_error")
+            tmps_on_disk = [n for n in os.listdir(enf_dir) if ".tmp." in n]
+            self.assertEqual(len(tmps_on_disk), 1)
+            # Still blocked on Sync 2 -> reuses in-memory token with ZERO additional POSTs!
+            r_r2 = ad_rot.sync_recent(self.db)
+            self.assertTrue(r_r2["ok"])
+            self.assertEqual(len(rot_posts), 1)
+
+        # Once `os.replace` unblocks, Sync 3 promotes the recovery tmp file onto `schwab_token.json` with 0 POSTs!
+        r_r3 = ad_rot.sync_recent(self.db)
+        self.assertTrue(r_r3["ok"])
+        self.assertEqual(len(rot_posts), 1)
+        self.assertEqual([n for n in os.listdir(enf_dir) if ".tmp." in n], [])
+        healed_doc = json.loads(tok_p.read_text(encoding="utf-8"))
+        self.assertEqual(healed_doc["token"]["refresh_token"], "rotated_refresh_NEW_3333")
+        self.assertEqual(healed_doc["token"]["access_token"], "inmem_rot_access_2222")
+
+        # 3. Negative promote guard: an older recovery tmp MUST NEVER overwrite a newer Enforcer login,
+        #    and stale (>10m) non-qualifying tmp files are swept cleanly!
+        stale_tmp = enf_dir / "schwab_token.json.tmp.99999.88888"
+        old_cand = copy.deepcopy(healed_doc)
+        old_cand["token"]["access_token"] = "stale_recovery_must_not_win"
+        old_cand["token"]["expires_at"] = float(int(time.time()) + 1800)
+        stale_tmp.write_text(json.dumps(old_cand, indent=2) + "\n", encoding="utf-8")
+        old_ns = time.time_ns() - 700_000_000_000  # 700s (>10 min) ago
+        os.utime(stale_tmp, ns=(old_ns, old_ns))
+
+        # Newer Enforcer re-auth on disk (expired 30m so sync enters `.lock` recovery/sweep)
+        fresh_login = copy.deepcopy(healed_doc)
+        fresh_login["token"]["refresh_token"] = "brand_new_enforcer_login_4444"
+        fresh_login["token"]["expires_at"] = float(int(time.time()) - 100)
+        tok_p.write_text(json.dumps(fresh_login, indent=2) + "\n", encoding="utf-8")
+
+        ad_guard = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (
+                self.assertEqual(f["refresh_token"], "brand_new_enforcer_login_4444")
+                or (
+                    200,
+                    {
+                        "access_token": "post_relogin_access_5555",
+                        "refresh_token": "brand_new_enforcer_login_4444",
+                        "expires_in": 1800,
+                    },
+                )
+            ),
+            http_get_fn=self._mock_schwab_api_one_fill("post_relogin_access_5555"),
+        )
+        self.assertTrue(ad_guard.sync_recent(self.db)["ok"])
+        self.assertFalse(stale_tmp.exists())
+        final_doc = json.loads(tok_p.read_text(encoding="utf-8"))
+        self.assertEqual(final_doc["token"]["refresh_token"], "brand_new_enforcer_login_4444")
+
+    def test_legacy_enforcer_open_without_lock_stays_readonly_and_with_lock_refreshes_b7(self) -> None:
+        cfg_p, tok_p = self._make_enforcer_files(self.tmp_path, expires_offset_sec=-1200)
+        tok_before = tok_p.read_bytes()
+        posts: list = []
+
+        ad_live = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            enforcer_wait_sec=0.01,
+            enforcer_running_fn=lambda: True,
+            oauth_post_fn=lambda u, h, f: (
+                posts.append(1)
+                or (
+                    200,
+                    {
+                        "access_token": "modern_live_enforcer_6666",
+                        "refresh_token": "enf_refresh_7d_222222",
+                        "expires_in": 1800,
+                    },
+                )
+            ),
+            http_get_fn=self._mock_schwab_api_one_fill("modern_live_enforcer_6666"),
+        )
+        # No `.lock` on disk while Enforcer is live -> legacy pre-`.lock` guard stays strictly read-only!
+        st_leg = ad_live.get_status()
+        self.assertFalse(st_leg["ready"])
+        self.assertEqual(st_leg["status"], "token_expired")
+        res_leg = ad_live.sync_recent(self.db)
+        self.assertFalse(res_leg["ok"])
+        self.assertEqual(res_leg["status"], "token_expired")
+        self.assertEqual(len(posts), 0)
+        self.assertFalse(pathlib.Path(f"{tok_p}.lock").exists())
+        self.assertEqual(tok_p.read_bytes(), tok_before)
+
+        # Modern Enforcer creates sibling `.lock` on startup -> Journal coordinates and refreshes cleanly!
+        pathlib.Path(f"{tok_p}.lock").write_bytes(b"")
+        st_mod = ad_live.get_status()
+        self.assertTrue(st_mod["ready"])
+        self.assertEqual(st_mod["status"], "ready_auto_refresh")
+        res_mod = ad_live.sync_recent(self.db)
+        self.assertTrue(res_mod["ok"])
+        self.assertEqual(len(posts), 1)
+
+    def test_oauth_error_classification_matrix_invalid_grant_latch_and_server_ui_badges_b5(self) -> None:
+        # 1. Exhaustive B5 classification matrix
+        cases = [
+            ((400, {"error": "invalid_grant"}), "reauth_required", True, False),
+            ((400, {"error": "refresh_token_authentication_error"}), "reauth_required", True, False),
+            ((400, {"error": "unsupported_token_type"}), "reauth_required", True, False),
+            ((400, None), "reauth_required", True, False),
+            ((401, {"error": "invalid_client"}), "oauth_client_error", False, False),
+            ((403, {"error": "unauthorized_client"}), "oauth_client_error", False, False),
+            ((401, None), "oauth_client_error", False, False),
+            ((403, None), "oauth_transient_error", False, True),
+            ((429, {"error": "rate_limit"}), "oauth_transient_error", False, True),
+            ((503, None), "oauth_transient_error", False, True),
+            ((200, {}), "oauth_transient_error", False, True),
+            ((404, None), "oauth_request_error", False, False),
+            ((400, {"error": "invalid_request", "error_description": "bad refresh token param"}), "oauth_request_error", False, False),
+        ]
+        for (http_c, body_obj), exp_status, exp_inv_grant, exp_transient in cases:
+            out = exchange_schwab_oauth_token(
+                grant_type="refresh_token",
+                app_key="k123456",
+                app_secret="s123456",
+                refresh_token="r12345678",
+                oauth_post_fn=lambda u, h, f, hc=http_c, bo=body_obj: (hc, bo),
+            )
+            self.assertFalse(out["ok"])
+            self.assertEqual(out["status"], exp_status, msg=f"Failed for {(http_c, body_obj)}")
+            self.assertEqual(bool(out.get("invalid_grant")), exp_inv_grant, msg=f"Failed for {(http_c, body_obj)}")
+            self.assertEqual(bool(out.get("transient")), exp_transient, msg=f"Failed for {(http_c, body_obj)}")
+
+        # 2. Server end-to-end: auto-sync refresh when Enforcer closed >30m, `invalid_grant` latch & clear,
+        #    bug_buffer exclusions vs `oauth_request_error` inclusion, and ZERO external URLs on `GET /`!
+        cfg_p, tok_p = self._make_enforcer_files(self.tmp_path, expires_offset_sec=-3600)
+        bug_buf_p = self.tmp_path / "bug_buf.json"
+        oauth_mode = {"mode": "ok", "posts": 0}
+
+        def _server_oauth_post(url: str, hdrs: dict, form: dict):
+            oauth_mode["posts"] += 1
+            if oauth_mode["mode"] == "ok":
+                return 200, {
+                    "access_token": "srv_auto_refreshed_8888",
+                    "refresh_token": form["refresh_token"],
+                    "expires_in": 1800,
+                }
+            if oauth_mode["mode"] == "invalid_grant":
+                return 400, {"error": "refresh_token_authentication_error", "error_description": "7d expired"}
+            return 400, {"error": "invalid_request"}
+
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            bug_buffer_path=str(bug_buf_p),
+            schwab_oauth_post_fn=_server_oauth_post,
+            schwab_http_get_fn=self._mock_schwab_api_one_fill("srv_auto_refreshed_8888"),
+            enforcer_running_fn=lambda: False,
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # GET / has ZERO external URLs!
+            with opener.open(f"{base}/", timeout=3.0) as r_root:
+                root_html = r_root.read().decode("utf-8")
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", root_html), [])
+            self.assertIn("Use PnL Enforcer Credentials", root_html)
+            self.assertIn("PnL Enforcer Link (Shared Token Refresh)", root_html)
+
+            # GET /api/settings reports `mode == 'enforcer_readonly'` and `ready_auto_refresh`!
+            with opener.open(urllib.request.Request(f"{base}/api/settings", headers=hdrs), timeout=3.0) as rs1:
+                snap1 = json.loads(rs1.read().decode("utf-8"))["settings"]
+            self.assertEqual(snap1["mode"], "enforcer_readonly")
+            self.assertTrue(snap1["schwab"]["status"]["ready"])
+            self.assertEqual(snap1["schwab"]["status"]["status"], "ready_auto_refresh")
+
+            # Startup auto-sync (`auto: true`) refreshes 30m token silently and ingests fill!
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/sync-brokers",
+                    data=json.dumps({"broker": "SCHWAB", "auto": True}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as ra:
+                self.assertEqual(ra.status, 202)
+            for _ in range(40):
+                with opener.open(urllib.request.Request(f"{base}/api/job-status", headers=hdrs), timeout=3.0) as rj:
+                    jd = json.loads(rj.read().decode("utf-8"))["job"]
+                    if not jd["running"]:
+                        break
+                time.sleep(0.03)
+            self.assertTrue(jd["result"]["ok"])
+            self.assertEqual(jd["result"]["new_fills"], 1)
+            self.assertEqual(oauth_mode["posts"], 1)
+
+            # Expire token & trigger 7-day `invalid_grant` -> latches `reauth_required`, does NOT pollute bug_buffer!
+            d_exp = json.loads(tok_p.read_text(encoding="utf-8"))
+            d_exp["token"]["expires_at"] = float(int(time.time()) - 1200)
+            tok_p.write_text(json.dumps(d_exp, indent=2) + "\n", encoding="utf-8")
+            oauth_mode["mode"] = "invalid_grant"
+
+            res_ig1 = ctx.schwab_adapter.sync_recent(self.db)
+            self.assertFalse(res_ig1["ok"])
+            self.assertEqual(res_ig1["status"], "reauth_required")
+            self.assertIn("RE-AUTH NEEDED", res_ig1["message"])
+            self.assertEqual(oauth_mode["posts"], 2)
+
+            # `get_status()` now honors the latch -> `ready: False, status: 'reauth_required'` -> auto-sync skips!
+            st_latched = ctx.schwab_adapter.get_status()
+            self.assertFalse(st_latched["ready"])
+            self.assertEqual(st_latched["status"], "reauth_required")
+            # Immediate manual retry within 600s cooldown also honors latch (0 extra POSTs)!
+            res_ig2 = ctx.schwab_adapter.sync_recent(self.db)
+            self.assertEqual(res_ig2["status"], "reauth_required")
+            self.assertEqual(oauth_mode["posts"], 2)
+
+            # User re-authenticates in PnL Enforcer (new `refresh_token` hash) -> latch clears immediately!
+            d_exp["token"]["refresh_token"] = "fresh_7d_relogin_refresh_9999"
+            tok_p.write_text(json.dumps(d_exp, indent=2) + "\n", encoding="utf-8")
+            st_cleared = ctx.schwab_adapter.get_status()
+            self.assertTrue(st_cleared["ready"])
+            self.assertEqual(st_cleared["status"], "ready_auto_refresh")
+
+            # `oauth_request_error` DOES reach `bug_buffer` (unlike `reauth_required`)!
+            oauth_mode["mode"] = "bad_req"
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/sync-brokers",
+                    data=json.dumps({"broker": "SCHWAB", "auto": False}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as rb:
+                self.assertEqual(rb.status, 202)
+            for _ in range(40):
+                with opener.open(urllib.request.Request(f"{base}/api/job-status", headers=hdrs), timeout=3.0) as rj2:
+                    jd2 = json.loads(rj2.read().decode("utf-8"))["job"]
+                    if not jd2["running"]:
+                        break
+                time.sleep(0.03)
+            buf_txt = bug_buf_p.read_text(encoding="utf-8") if bug_buf_p.is_file() else ""
+            self.assertIn("schwab_oauth_request_error", buf_txt)
+            self.assertNotIn("reauth_required", buf_txt)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_adversarial_path_and_schema_isolation_guards(self) -> None:
+        cfg_p, tok_p = self._make_enforcer_files(self.tmp_path, expires_offset_sec=-600)
+        cfg_before = cfg_p.read_bytes()
+        tok_before = tok_p.read_bytes()
+        existing_doc = json.loads(tok_before.decode("utf-8"))
+
+        # 1.Mutually exclusive flags raise ValueError; environment issues in __init__ degrade read-only without crashing!
+        with self.assertRaises(ValueError):
+            SchwabSyncAdapter(token_path=str(tok_p), config_path=str(cfg_p), owns_token=True, allow_shared_token_refresh=True)
+        bad_env_ad = SchwabSyncAdapter(
+            token_path=str(cfg_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+        )
+        self.assertTrue(bool(bad_env_ad._shared_refresh_disabled_reason))
+        self.assertFalse(bad_env_ad._is_shared_refresh_active())
+
+        # 2. `use_enforcer_credentials_enabled=False` -> hard PermissionError on both lock and dedicated writer!
+        valid_merged = _merge_refreshed_schwab_token_envelope(
+            existing_doc,
+            {
+                "access_token": "valid_new_access_123456",
+                "refresh_token": "enf_refresh_7d_222222",
+                "expires_in": 1800,
+                "expires_at": int(time.time()) + 1800,
+            },
+        )
+        with self.assertRaises(PermissionError):
+            with _shared_schwab_token_lock(
+                str(tok_p),
+                expected_token_path=str(tok_p),
+                config_path=str(cfg_p),
+                use_enforcer_credentials_enabled=False,
+            ):
+                pass
+        with self.assertRaises(PermissionError):
+            _write_shared_enforcer_schwab_token_atomic(
+                str(tok_p),
+                valid_merged,
+                expected_token_path=str(tok_p),
+                config_path=str(cfg_p),
+                use_enforcer_credentials_enabled=False,
+                existing_doc=existing_doc,
+            )
+
+        # 3. Forbidden paths (`enforcer_config.json`, `conf/token.txt`, `~/.pnl_enforcer/sub/schwab_token.json`, ADS, symlink/junction)
+        sub_dir = tok_p.parent / "sub"
+        sub_dir.mkdir()
+        sub_tok = sub_dir / "schwab_token.json"
+        sub_tok.write_bytes(tok_before)
+        wb_conf = self.tmp_path / "conf"
+        wb_conf.mkdir()
+        wb_tok = wb_conf / "token.txt"
+        wb_tok.write_text("wb_secret_token_123456\n", encoding="utf-8")
+
+        for bad_target in (str(cfg_p), str(wb_tok), str(sub_tok)):
+            with self.assertRaises(PermissionError, msg=f"Must block {bad_target}"):
+                _write_shared_enforcer_schwab_token_atomic(
+                    bad_target,
+                    valid_merged,
+                    expected_token_path=bad_target,
+                    config_path=str(cfg_p),
+                    use_enforcer_credentials_enabled=True,
+                    existing_doc=existing_doc,
+                )
+
+        if os.name == "nt":
+            with self.assertRaises(PermissionError):
+                _assert_allowed_shared_enforcer_token_path(
+                    f"{tok_p}::$DATA",
+                    expected_token_path=str(tok_p),
+                    config_path=str(cfg_p),
+                )
+
+        # Optional junction / directory symlink guard check
+        junc_dir = self.tmp_path / "junc_enf"
+        made_junc = False
+        try:
+            os.symlink(str(tok_p.parent), str(junc_dir), target_is_directory=True)
+            made_junc = True
+        except OSError:
+            if os.name == "nt":
+                cp = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junc_dir), str(tok_p.parent)],
+                    capture_output=True,
+                    timeout=5,
+                )
+                made_junc = cp.returncode == 0 and junc_dir.exists()
+        if made_junc:
+            try:
+                junc_tok = junc_dir / "schwab_token.json"
+                with self.assertRaises(PermissionError):
+                    _assert_allowed_shared_enforcer_token_path(
+                        str(junc_tok),
+                        expected_token_path=str(junc_tok),
+                        config_path=str(cfg_p),
+                        require_exists=True,
+                    )
+            finally:
+                try:
+                    os.rmdir(str(junc_dir)) if os.name == "nt" else os.unlink(str(junc_dir))
+                except OSError:
+                    pass
+
+        # 4. Schema & strict structural diff rejections (hybrid doc, non-numeric expires_at, mutated creation_timestamp,
+        #    injected key, deleted key, int-vs-float drift, NaN)
+        with self.assertRaises(ValueError):
+            _locate_schwab_token_dict({"access_token": "top", "token": {"access_token": "nested"}})
+        with self.assertRaises(ValueError):
+            _locate_schwab_token_dict({"token": {"access_token": "abcdefgh", "expires_at": "bad_str"}})
+
+        mut_ctime = copy.deepcopy(valid_merged)
+        mut_ctime["creation_timestamp"] = int(existing_doc["creation_timestamp"])  # float -> int type drift!
+        with self.assertRaises(ValueError):
+            _validate_shared_schwab_token_schema(mut_ctime, existing_doc=existing_doc)
+
+        inj_top = copy.deepcopy(valid_merged)
+        inj_top["injected_top"] = 1
+        with self.assertRaises(ValueError):
+            _validate_shared_schwab_token_schema(inj_top, existing_doc=existing_doc)
+
+        inj_inner = copy.deepcopy(valid_merged)
+        inj_inner["token"]["injected_inner"] = "nope"
+        with self.assertRaises(ValueError):
+            _validate_shared_schwab_token_schema(inj_inner, existing_doc=existing_doc)
+
+        del_inner = copy.deepcopy(valid_merged)
+        del del_inner["token"]["unknown_inner"]
+        with self.assertRaises(ValueError):
+            _validate_shared_schwab_token_schema(del_inner, existing_doc=existing_doc)
+
+        nan_doc = copy.deepcopy(valid_merged)
+        nan_doc["token"]["expires_at"] = float("nan")
+        with self.assertRaises(ValueError):
+            _validate_shared_schwab_token_schema(nan_doc, existing_doc=existing_doc)
+
+        self.assertEqual(cfg_p.read_bytes(), cfg_before)
+        self.assertEqual(tok_p.read_bytes(), tok_before)
+
+        # 5. Audit L2: Calling `_write_shared_enforcer_schwab_token_atomic` WITHOUT holding `_shared_schwab_token_lock`
+        #    MUST raise `PermissionError` even when flag and path are valid!
+        with self.assertRaises(PermissionError):
+            _write_shared_enforcer_schwab_token_atomic(
+                str(tok_p),
+                valid_merged,
+                expected_token_path=str(tok_p),
+                config_path=str(cfg_p),
+                use_enforcer_credentials_enabled=True,
+                existing_doc=existing_doc,
+            )
+        self.assertEqual(tok_p.read_bytes(), tok_before)
+
+    def test_cold_audit_h1_m1_m2_l1_restart_recovery_mid_sync_401_oserror_and_prelock_gate(self) -> None:
+        cfg_p, tok_p = self._make_enforcer_files(self.tmp_path, expires_offset_sec=-1200)
+        enf_dir = tok_p.parent
+
+        # 1. Audit L1: Pre-lock `shared_refresh_gate_fn` returning `None` must NOT create `<token_path>.lock`!
+        ad_gate_off = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            shared_refresh_gate_fn=lambda: None,
+            enforcer_running_fn=lambda: False,
+        )
+        res_off = ad_gate_off.sync_recent(self.db)
+        self.assertFalse(res_off["ok"])
+        self.assertFalse(pathlib.Path(f"{tok_p}.lock").exists())
+
+        # 2. Audit H1: Staged rotated `.tmp` survives PnL Journal restart (`_SHARED_INMEM_FALLBACK_CACHE` cleared)
+        #    while `os.replace` stays blocked — ZERO POSTs of revoked `disk_refresh`, and if staged `.tmp` also
+        #    expires while `os.replace` is STILL blocked, returns `token_write_error` without clobbering `.tmp`!
+        rot_posts: list[str] = []
+        ad_h1 = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            shared_replace_retries=2,
+            shared_replace_delay_sec=0.005,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (
+                rot_posts.append(f["refresh_token"])
+                or (
+                    200,
+                    {
+                        "access_token": "h1_rot_access_1111",
+                        "refresh_token": "h1_rot_refresh_NEW_2222",
+                        "expires_in": 1800,
+                    },
+                )
+            ),
+            http_get_fn=self._mock_schwab_api_one_fill("h1_rot_access_1111"),
+        )
+        with mock.patch("broker_sync.os.replace", side_effect=PermissionError("still_locked")):
+            self.assertTrue(ad_h1.sync_recent(self.db)["ok"])
+            self.assertEqual(len(rot_posts), 1)
+            tmps = [enf_dir / n for n in os.listdir(enf_dir) if ".tmp." in n]
+            self.assertEqual(len(tmps), 1)
+            staged_tmp = tmps[0]
+
+            # Simulate full PnL Journal process restart -> in-memory cache is cold!
+            with _SHARED_STATE_GUARD:
+                _SHARED_INMEM_FALLBACK_CACHE.clear()
+                _SHARED_TOKEN_MINTED_AT.clear()
+
+            # Sync after restart recovers `h1_rot_access_1111` directly from `staged_tmp` with 0 POSTs!
+            r_restart = ad_h1.sync_recent(self.db)
+            self.assertTrue(r_restart["ok"])
+            self.assertEqual(len(rot_posts), 1)
+            self.assertTrue(staged_tmp.is_file())
+
+            # Now expire `staged_tmp`'s 30m `access_token` while `os.replace` is STILL blocked (keeping mtime > disk):
+            with _SHARED_STATE_GUARD:
+                _SHARED_INMEM_FALLBACK_CACHE.clear()
+            st_doc = json.loads(staged_tmp.read_text(encoding="utf-8"))
+            st_doc["token"]["expires_at"] = float(int(time.time()) - 120)
+            staged_tmp.write_text(json.dumps(st_doc, indent=2) + "\n", encoding="utf-8")
+            bump_ns = tok_p.stat().st_mtime_ns + 50_000_000
+            os.utime(staged_tmp, ns=(bump_ns, bump_ns))
+
+            r_blocked_exp = ad_h1.sync_recent(self.db)
+            self.assertFalse(r_blocked_exp["ok"])
+            self.assertEqual(r_blocked_exp["status"], "token_write_error")
+            self.assertEqual(len(rot_posts), 1)  # NEVER sent revoked `disk_refresh`!
+            self.assertTrue(staged_tmp.is_file())  # NEVER deleted `staged_tmp`!
+            self.assertEqual(
+                json.loads(staged_tmp.read_text(encoding="utf-8"))["token"]["refresh_token"],
+                "h1_rot_refresh_NEW_2222",
+            )
+
+        # Unblock `os.replace` -> next sync promotes `staged_tmp` (now on disk with `h1_rot_refresh_NEW_2222`),
+        # sees its 30m access_token is expired, and refreshes using `h1_rot_refresh_NEW_2222`!
+        ad_healed = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (
+                rot_posts.append(f["refresh_token"])
+                or (
+                    200,
+                    {
+                        "access_token": "h1_healed_access_3333",
+                        "refresh_token": "h1_rot_refresh_NEW_2222",
+                        "expires_in": 1800,
+                    },
+                )
+            ),
+            http_get_fn=self._mock_schwab_api_one_fill("h1_healed_access_3333"),
+        )
+        self.assertTrue(ad_healed.sync_recent(self.db)["ok"])
+        self.assertEqual(rot_posts[-1], "h1_rot_refresh_NEW_2222")
+        self.assertFalse(staged_tmp.exists())
+
+        # 3. Audit M1: Mid-sync HTTP 401 on `/transactions` where refresh fails (`invalid_grant`) MUST return
+        #    `ok: False, status: 'reauth_required'` instead of swallowing the error as a green 0-fill sync!
+        def _http_tx_401(url: str, tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "99990505", "hashValue": "ENF_ACCT_HASH_999999999"}]
+            if "/transactions?" in url:
+                return 401, None
+            return 200, []
+
+        ad_m1 = SchwabSyncAdapter(
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            allow_shared_token_refresh=True,
+            enforcer_running_fn=lambda: False,
+            oauth_post_fn=lambda u, h, f: (400, {"error": "invalid_grant"}),
+            http_get_fn=_http_tx_401,
+        )
+        with _SHARED_STATE_GUARD:
+            _SHARED_TOKEN_MINTED_AT.clear()
+        res_m1 = ad_m1.sync_recent(self.db)
+        self.assertFalse(res_m1["ok"])
+        self.assertEqual(res_m1["status"], "reauth_required")
+
+        # 4. Audit M2: Non-`PermissionError` `OSError` when opening `.lock` returns `token_write_error` cleanly
+        #    with zero raw file-path leak!
+        with _SHARED_STATE_GUARD:
+            _SHARED_REFRESH_INVALID_GRANT.clear()
+        d_exp2 = json.loads(tok_p.read_text(encoding="utf-8"))
+        d_exp2["token"]["expires_at"] = float(int(time.time()) - 900)
+        tok_p.write_text(json.dumps(d_exp2, indent=2) + "\n", encoding="utf-8")
+
+        orig_os_open = os.open
+
+        def _failing_lock_open(p_arg, flags, *a, **kw):
+            if str(p_arg).endswith(".lock"):
+                raise OSError(errno.ENOSPC, "No space left on device", str(p_arg))
+            return orig_os_open(p_arg, flags, *a, **kw)
+
+        with mock.patch("broker_sync.os.open", side_effect=_failing_lock_open):
+            res_m2 = ad_healed.sync_recent(self.db)
+        self.assertFalse(res_m2["ok"])
+        self.assertEqual(res_m2["status"], "token_write_error")
+        self.assertNotIn(str(self.tmp_path), res_m2["message"])
 
 
 if __name__ == "__main__":

@@ -4888,6 +4888,14 @@ class JournalAppContext:
         if cur_sig != self._adapter_enforcer_sig:
             self.reload_adapters()
 
+    def _resolve_shared_schwab_refresh_target(self) -> Optional[str]:
+        """Returns the freshly resolved active Enforcer `schwab_token.json` path when
+        `Use PnL Enforcer Credentials` is active and Enforcer is detected, else `None`."""
+        mode_info = self.get_broker_mode()
+        if mode_info.get("use_enforcer_credentials") and mode_info.get("enforcer_detected"):
+            return str(mode_info["enforcer_token_path"])
+        return None
+
     def reload_adapters(self) -> Dict[str, Any]:
         with self._settings_lock:
             e_cfg, e_tok = self._resolve_enforcer_paths_once()
@@ -4900,6 +4908,7 @@ class JournalAppContext:
             )
             self.config_path = str(mode_info["active_config_path"])
             self.token_path = str(mode_info["active_token_path"])
+            allow_shared_refresh = bool(mode_info.get("allow_shared_schwab_refresh"))
             if self._custom_schwab_adapter is not None:
                 self.schwab_adapter = self._custom_schwab_adapter
             else:
@@ -4909,6 +4918,10 @@ class JournalAppContext:
                     http_get_fn=self._schwab_http_get_fn,
                     enforcer_running_fn=self._enforcer_running_fn,
                     owns_token=bool(mode_info["owns_schwab_token"]),
+                    allow_shared_token_refresh=allow_shared_refresh,
+                    shared_refresh_gate_fn=(
+                        self._resolve_shared_schwab_refresh_target if allow_shared_refresh else None
+                    ),
                     oauth_post_fn=self._schwab_oauth_post_fn,
                     forbidden_write_paths=lambda: self.forbidden_enforcer_paths,
                 )
@@ -6708,6 +6721,24 @@ def make_request_handler(ctx: JournalAppContext):
                                 if res.get("ok"):
                                     any_ok = True
                                     msgs.append(str(res.get("message") or f"{b_name} synced."))
+                                    if res.get("write_error_code") == "token_write_error":
+                                        any_failed = True
+                                        for w_line in (res.get("warnings") or []):
+                                            if "TOKEN WRITE ERROR" in str(w_line):
+                                                msgs.append(str(w_line))
+                                                break
+                                        ctx.diagnostics.record(
+                                            "WARN",
+                                            "broker_sync",
+                                            "shared_token_write_error",
+                                            {"broker": b_name, "status": "token_write_error"},
+                                        )
+                                        ctx.bug_buffer.record_bug_signature(
+                                            "broker_sync_error",
+                                            f"{b_name.lower()}_token_write_error",
+                                            "broker_sync.py:sync_recent:0",
+                                            "/api/sync-brokers",
+                                        )
                                 else:
                                     st_tag = str(res.get("status") or "sync_failed")
                                     # When `ALL` is clicked and one broker isn't configured, keep tone non-alarming if the other succeeded
@@ -6716,7 +6747,17 @@ def make_request_handler(ctx: JournalAppContext):
                                     else:
                                         any_failed = True
                                         msgs.append(str(res.get("message") or f"{b_name} unavailable."))
-                                        if st_tag not in ("token_expired", "awaiting_oauth", "enforcer_live_cooldown"):
+                                        if st_tag not in (
+                                            "token_expired",
+                                            "awaiting_oauth",
+                                            "enforcer_live_cooldown",
+                                            "reauth_required",
+                                            "token_lock_busy",
+                                            "token_path_changed",
+                                            "oauth_transient_error",
+                                            "oauth_network_error",
+                                            "oauth_client_error",
+                                        ):
                                             safe_st = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{b_name.lower()}_{st_tag}")[:64]
                                             ctx.diagnostics.record(
                                                 "WARN",
@@ -7074,7 +7115,7 @@ def make_request_handler(ctx: JournalAppContext):
                     ctx.clear_sync_cooldown()
                     snap = ctx.build_settings_snapshot()
                 msg = (
-                    "Linked read-only to PnL Enforcer credentials."
+                    "Linked to PnL Enforcer credentials (config read-only; lock-coordinated Schwab token refresh)."
                     if raw_toggle
                     else "Switched to standalone PnL Journal configuration."
                 )
@@ -7089,7 +7130,7 @@ def make_request_handler(ctx: JournalAppContext):
                             409,
                             {
                                 "ok": False,
-                                "error": "Turn off 'Use PnL Enforcer Credentials (Read-Only)' before editing standalone Schwab keys.",
+                                "error": "Turn off 'Use PnL Enforcer Credentials' before editing standalone Schwab keys.",
                             },
                         )
                         return
@@ -7131,7 +7172,7 @@ def make_request_handler(ctx: JournalAppContext):
                                 "code": "enforcer_app_key_collision",
                                 "error": (
                                     "This Schwab App Key is already managed by PnL Enforcer. "
-                                    "Enable 'Use PnL Enforcer Credentials (Read-Only)' above to share its session safely "
+                                    "Enable 'Use PnL Enforcer Credentials' above to share its session safely "
                                     "without revoking Enforcer's live token, or enter a separate Schwab Developer App Key."
                                 ),
                             },
@@ -7215,7 +7256,7 @@ def make_request_handler(ctx: JournalAppContext):
                             409,
                             {
                                 "ok": False,
-                                "error": "Disable 'Use PnL Enforcer Credentials (Read-Only)' before completing standalone Schwab OAuth.",
+                                "error": "Disable 'Use PnL Enforcer Credentials' before completing standalone Schwab OAuth.",
                             },
                         )
                         return
@@ -7349,7 +7390,7 @@ def make_request_handler(ctx: JournalAppContext):
                             409,
                             {
                                 "ok": False,
-                                "error": "Cannot modify credentials while linked read-only to PnL Enforcer.",
+                                "error": "Cannot modify standalone credentials while linked to PnL Enforcer.",
                             },
                         )
                         return
@@ -7383,7 +7424,7 @@ def make_request_handler(ctx: JournalAppContext):
                             409,
                             {
                                 "ok": False,
-                                "error": "Turn off 'Use PnL Enforcer Credentials (Read-Only)' before editing standalone Webull keys.",
+                                "error": "Turn off 'Use PnL Enforcer Credentials' before editing standalone Webull keys.",
                             },
                         )
                         return
@@ -7464,7 +7505,7 @@ def make_request_handler(ctx: JournalAppContext):
                             409,
                             {
                                 "ok": False,
-                                "error": "Cannot modify credentials while linked read-only to PnL Enforcer.",
+                                "error": "Cannot modify standalone credentials while linked to PnL Enforcer.",
                             },
                         )
                         return
@@ -10456,14 +10497,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       PnL Journal runs 100% locally off Thinkorswim &amp; Webull CSV exports with zero API setup. Pick a local CSV folder below, or optionally connect Schwab / Webull API sync (stored locally in <code>~/.pnl_journal/pnl_journal_config.json</code>).
     </p>
 
-    <!-- Conditional Enforcer Read-Only Link Card (rendered ONLY when PnL Enforcer config is auto-detected) -->
+    <!-- Conditional PnL Enforcer Link Card (rendered ONLY when PnL Enforcer config is auto-detected) -->
     <div class="enforcer-link-card" id="enforcerLinkCard" style="display:none;">
       <label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer;">
         <input type="checkbox" id="useEnforcerCredsChk" style="margin-top:3px;cursor:pointer;">
         <div>
-          <div style="font-weight:700;color:var(--accent-sky);font-size:13px;">Use PnL Enforcer Credentials (Read-Only)</div>
+          <div style="font-weight:700;color:var(--accent-sky);font-size:13px;">Use PnL Enforcer Credentials</div>
           <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
-            Auto-detected local <code id="enforcerConfigPathCode">~/.pnl_enforcer/enforcer_config.json</code>. Reuses its Schwab &amp; Webull session strictly read-only with zero writes or token rotations.
+            Auto-detected local <code id="enforcerConfigPathCode">~/.pnl_enforcer/enforcer_config.json</code>. Reads Enforcer config &amp; Webull session strictly read-only; if the 30-min Schwab token expires while Enforcer is closed, silently refreshes <code>schwab_token.json</code> via sibling <code>.lock</code> within the 7-day OAuth window.
           </div>
         </div>
       </label>
@@ -10484,7 +10525,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div id="scEnforcerLinkedNote" style="display:none;font-size:12px;color:var(--text-muted);background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 12px;margin-bottom:12px;">
-        Currently linked read-only to PnL Enforcer. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure a standalone Schwab Developer App in <code>~/.pnl_journal/pnl_journal_schwab_token.json</code>.
+        Currently linked to PnL Enforcer (<code>enforcer_config.json</code> read-only; lock-coordinated 30-min <code>schwab_token.json</code> refresh within the 7-day OAuth window). Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure a standalone Schwab Developer App in <code>~/.pnl_journal/pnl_journal_schwab_token.json</code>.
       </div>
 
       <div id="scStandaloneFormWrap">
@@ -10538,7 +10579,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div id="wbEnforcerLinkedNote" style="display:none;font-size:12px;color:var(--text-muted);background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 12px;margin-bottom:12px;">
-        Currently linked read-only to PnL Enforcer. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure standalone Webull OpenAPI keys in <code>~/.pnl_journal/pnl_journal_config.json</code>.
+        Currently linked read-only to PnL Enforcer's Webull credentials. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure standalone Webull OpenAPI keys in <code>~/.pnl_journal/pnl_journal_config.json</code>.
       </div>
 
       <div id="wbStandaloneFormWrap">
@@ -13225,7 +13266,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const scSt = bootOrSnap && (bootOrSnap.schwab && bootOrSnap.schwab.status ? bootOrSnap.schwab.status : bootOrSnap.schwab);
     const wbSt = bootOrSnap && (bootOrSnap.webull && bootOrSnap.webull.status ? bootOrSnap.webull.status : bootOrSnap.webull);
-    const scNeedsAttn = Boolean(isConfigured && scSt && (scSt.status === "reauth_required" || scSt.status === "awaiting_oauth"));
+    const scNeedsAttn = Boolean(
+      isConfigured &&
+      scSt &&
+      (scSt.status === "reauth_required" || scSt.status === "awaiting_oauth" || scSt.status === "oauth_client_error")
+    );
     const wbNeedsAttn = Boolean(isConfigured && wbSt && wbSt.status === "auth_failed");
     state.brokerAlertTab = scNeedsAttn ? "schwab" : (wbNeedsAttn ? "webull" : "");
     const needsAttn = Boolean(scNeedsAttn || wbNeedsAttn);
@@ -14170,9 +14215,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         showStatus(res.message, res.partial ? "warn" : "ok");
         await reloadBootstrapMeta(false);
         await refreshCurrentView();
-      } else if (!isAuto) {
-        const msg = (res && res.message) || (finished && finished.error) || "Broker sync unavailable.";
-        showStatus(msg, "warn");
+      } else {
+        const scRes = res && res.brokers && res.brokers.SCHWAB;
+        if (scRes && (scRes.status === "reauth_required" || scRes.status === "oauth_client_error")) {
+          await reloadBootstrapMeta(false);
+        }
+        if (!isAuto) {
+          const msg = (res && res.message) || (finished && finished.error) || "Broker sync unavailable.";
+          showStatus(msg, "warn");
+        }
       }
     } catch (e) {
       if (!isAuto && (!e || !e.isOffline)) showStatus("Sync error: " + e.message, "err");
@@ -14305,9 +14356,31 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (scSt.ready) {
         scBadge.className = "settings-badge ok";
         scBadge.textContent = isLinked ? "Connected (Enforcer Link)" : "Connected";
-      } else if (scSt.status === "reauth_required" || scSt.status === "awaiting_oauth" || scSt.status === "token_expired") {
+      } else if (scSt.status === "reauth_required") {
         scBadge.className = "settings-badge warn";
-        scBadge.textContent = scSt.status === "awaiting_oauth" ? "Awaiting OAuth" : "Re-Auth Needed";
+        scBadge.textContent = "Re-Auth Needed";
+      } else if (scSt.status === "awaiting_oauth") {
+        scBadge.className = "settings-badge warn";
+        scBadge.textContent = "Awaiting OAuth";
+      } else if (scSt.status === "token_expired") {
+        scBadge.className = "settings-badge warn";
+        scBadge.textContent = "Token Expired";
+      } else if (
+        scSt.status === "oauth_client_error" ||
+        scSt.status === "oauth_request_error" ||
+        scSt.status === "oauth_auth_rejected" ||
+        scSt.status === "token_write_error"
+      ) {
+        scBadge.className = "settings-badge warn";
+        scBadge.textContent = "Auth Error";
+      } else if (
+        scSt.status === "token_lock_busy" ||
+        scSt.status === "token_path_changed" ||
+        scSt.status === "oauth_transient_error" ||
+        scSt.status === "oauth_network_error"
+      ) {
+        scBadge.className = "settings-badge warn";
+        scBadge.textContent = "Retry Sync";
       } else {
         scBadge.className = "settings-badge";
         scBadge.textContent = "Not Configured";
@@ -14390,7 +14463,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     const modeEl = document.getElementById("genSyncModeText");
     if (modeEl) {
-      if (snap.mode === "enforcer_readonly") modeEl.textContent = "PnL Enforcer Read-Only Link";
+      if (snap.mode === "enforcer_readonly") modeEl.textContent = "PnL Enforcer Link (Shared Token Refresh)";
       else if (snap.mode === "standalone") modeEl.textContent = "Standalone Broker Sync";
       else modeEl.textContent = "CSV-Only Mode";
     }
