@@ -472,10 +472,19 @@ def classify_behavioral_tod_bucket(et_datetime_str: str, carried_in: bool = Fals
     return "After-Hours (>= 16:00 ET)"
 
 
+def _parse_et_hhmm(et_datetime_str: str) -> Tuple[int, int]:
+    """Parses hour and minute from 'YYYY-MM-DD HH:MM:SS' or 'HH:MM:SS' (clamped 00:00..23:59)."""
+    s = str(et_datetime_str or "").strip()
+    t_part = s.split(" ")[1] if " " in s else s
+    parts = t_part.split(":")
+    hh = int(parts[0]) if len(parts) >= 1 and parts[0].isdigit() else 9
+    mm = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 30
+    return max(0, min(23, hh)), max(0, min(59, mm))
+
+
 def classify_time_bucket_custom(et_datetime_str: str) -> str:
     """Classifies 'YYYY-MM-DD HH:MM:SS' into the 8 Tradervue session buckets."""
-    t_part = et_datetime_str.split(" ")[1] if " " in et_datetime_str else et_datetime_str
-    hh, mm, _ = (int(x) for x in t_part.split(":"))
+    hh, mm = _parse_et_hhmm(et_datetime_str)
     mins = hh * 60 + mm
     if mins < 9 * 60 + 30:
         return "Premarket (< 09:30)"
@@ -494,9 +503,20 @@ def classify_time_bucket_custom(et_datetime_str: str) -> str:
     return "After-Hours (>= 16:00)"
 
 
+def classify_time_bucket_1h(et_datetime_str: str) -> str:
+    """Classifies 'YYYY-MM-DD HH:MM:SS' into 1-hour entry buckets ('09:00', '10:00', ...)."""
+    hh, _ = _parse_et_hhmm(et_datetime_str)
+    return f"{hh:02d}:00"
+
+
+def classify_time_bucket_30m(et_datetime_str: str) -> str:
+    """Classifies 'YYYY-MM-DD HH:MM:SS' into 30-minute entry buckets ('09:30', '10:00', ...)."""
+    hh, mm = _parse_et_hhmm(et_datetime_str)
+    return f"{hh:02d}:{'30' if mm >= 30 else '00'}"
+
+
 def classify_time_bucket_15m(et_datetime_str: str) -> str:
-    t_part = et_datetime_str.split(" ")[1] if " " in et_datetime_str else et_datetime_str
-    hh, mm, _ = (int(x) for x in t_part.split(":"))
+    hh, mm = _parse_et_hhmm(et_datetime_str)
     q_start = (mm // 15) * 15
     start_m = hh * 60 + q_start
     end_m = start_m + 15
@@ -505,88 +525,217 @@ def classify_time_bucket_15m(et_datetime_str: str) -> str:
     return f"{sh:02d}:{sm:02d}–{eh:02d}:{em:02d}"
 
 
-HOLD_BUCKETS_ORDERED = [
-    "< 1m",
-    "1m – 2m",
-    "2m – 5m",
-    "5m – 15m",
-    "15m – 30m",
-    "30m – 1h",
-    "1h – 4h",
-    "> 4h / Overnight",
+MONTH_NAMES_ORDERED = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ]
 
+SIDE_BUCKETS_ORDERED = ["Long", "Short"]
 
-def classify_hold_bucket(hold_seconds: Optional[int]) -> str:
-    s = int(hold_seconds or 0)
+ASSET_TYPE_BUCKETS_ORDERED = ["Equity", "Option"]
+
+
+def _normalize_asset_type_label(raw_asset_type: Any) -> str:
+    u = str(raw_asset_type or "").strip().upper()
+    if u == "EQUITY":
+        return "Equity"
+    if u == "OPTION":
+        return "Option"
+    if u == "FUTURE":
+        return "Future"
+    return u.title() if u else "Other"
+
+
+HOLD_BUCKETS_ORDERED = [
+    "< 1:00",
+    "1:00 - 1:59",
+    "2:00 - 4:59",
+    "5:00 - 9:59",
+    "10:00 - 19:59",
+    "20:00 - 39:59",
+    "40:00 - 59:59",
+    "1:00:00 - 1:59:59",
+    "2:00:00 - 3:59:59",
+    "4:00:00 >",
+]
+MULTIDAY_HOLD_BUCKET = "Multi-day"
+
+
+def classify_hold_bucket(hold_seconds: Optional[int], is_multiday: bool = False) -> str:
+    if is_multiday:
+        return MULTIDAY_HOLD_BUCKET
+    s = max(0, int(hold_seconds or 0))
     if s < 60:
-        return "< 1m"
+        return "< 1:00"
     if s < 120:
-        return "1m – 2m"
+        return "1:00 - 1:59"
     if s < 300:
-        return "2m – 5m"
-    if s < 900:
-        return "5m – 15m"
-    if s < 1800:
-        return "15m – 30m"
+        return "2:00 - 4:59"
+    if s < 600:
+        return "5:00 - 9:59"
+    if s < 1200:
+        return "10:00 - 19:59"
+    if s < 2400:
+        return "20:00 - 39:59"
     if s < 3600:
-        return "30m – 1h"
+        return "40:00 - 59:59"
+    if s < 7200:
+        return "1:00:00 - 1:59:59"
     if s < 14400:
-        return "1h – 4h"
-    return "> 4h / Overnight"
+        return "2:00:00 - 3:59:59"
+    return "4:00:00 >"
 
 
 PRICE_TIERS_ORDERED = [
     "< $1.00",
-    "$1.00 – $1.99",
-    "$2.00 – $4.99",
-    "$5.00 – $9.99",
-    "$10.00 – $19.99",
-    "$20.00 – $49.99",
-    "$50.00+",
+    "$1.00 - $1.99",
+    "$2 - $4.99",
+    "$5 - $9.99",
+    "$10 - $19.99",
+    "$20 - $49.99",
+    "$50 - $99.99",
+    "$100 - $199.99",
+    "$200 - $499.99",
+    "$500+",
 ]
 
 
-def classify_price_tier(avg_entry: float) -> str:
-    p = float(avg_entry or 0.0)
-    if p < 1.0:
+def classify_price_tier(avg_entry: Any) -> str:
+    p = to_decimal(avg_entry, DEC_ZERO)
+    if p is None:
+        p = DEC_ZERO
+    if p < Decimal("1"):
         return "< $1.00"
-    if p < 2.0:
-        return "$1.00 – $1.99"
-    if p < 5.0:
-        return "$2.00 – $4.99"
-    if p < 10.0:
-        return "$5.00 – $9.99"
-    if p < 20.0:
-        return "$10.00 – $19.99"
-    if p < 50.0:
-        return "$20.00 – $49.99"
-    return "$50.00+"
+    if p < Decimal("2"):
+        return "$1.00 - $1.99"
+    if p < Decimal("5"):
+        return "$2 - $4.99"
+    if p < Decimal("10"):
+        return "$5 - $9.99"
+    if p < Decimal("20"):
+        return "$10 - $19.99"
+    if p < Decimal("50"):
+        return "$20 - $49.99"
+    if p < Decimal("100"):
+        return "$50 - $99.99"
+    if p < Decimal("200"):
+        return "$100 - $199.99"
+    if p < Decimal("500"):
+        return "$200 - $499.99"
+    return "$500+"
 
 
 VOLUME_TIERS_ORDERED = [
-    "< 500 sh",
-    "500 – 1,999 sh",
-    "2,000 – 4,999 sh",
-    "5,000 – 9,999 sh",
-    "10,000 – 24,999 sh",
-    "25,000+ sh",
+    "< 20",
+    "20 - 49",
+    "50 - 99",
+    "100 - 499",
+    "500 - 999",
+    "1,000 - 1,999",
+    "2,000 - 2,999",
+    "3,000 - 4,999",
+    "5,000 - 9,999",
+    "10,000 - 19,999",
+    "20,000 >",
 ]
 
 
-def classify_volume_tier(total_shares: float) -> str:
-    q = float(total_shares or 0.0)
-    if q < 500:
-        return "< 500 sh"
-    if q < 2000:
-        return "500 – 1,999 sh"
-    if q < 5000:
-        return "2,000 – 4,999 sh"
-    if q < 10000:
-        return "5,000 – 9,999 sh"
-    if q < 25000:
-        return "10,000 – 24,999 sh"
-    return "25,000+ sh"
+def classify_volume_tier(round_trip_volume: Any) -> str:
+    """Classifies round-trip traded volume (buy + sell shares/contracts, i.e. 2x entry qty)."""
+    q = to_decimal(round_trip_volume, DEC_ZERO)
+    if q is None:
+        q = DEC_ZERO
+    if q < Decimal("20"):
+        return "< 20"
+    if q < Decimal("50"):
+        return "20 - 49"
+    if q < Decimal("100"):
+        return "50 - 99"
+    if q < Decimal("500"):
+        return "100 - 499"
+    if q < Decimal("1000"):
+        return "500 - 999"
+    if q < Decimal("2000"):
+        return "1,000 - 1,999"
+    if q < Decimal("3000"):
+        return "2,000 - 2,999"
+    if q < Decimal("5000"):
+        return "3,000 - 4,999"
+    if q < Decimal("10000"):
+        return "5,000 - 9,999"
+    if q < Decimal("20000"):
+        return "10,000 - 19,999"
+    return "20,000 >"
+
+
+FILL_SPAN_BUCKETS_ORDERED = [
+    "$0.00 - $0.09",
+    "$0.10 - $0.24",
+    "$0.25 - $0.49",
+    "$0.50 - $0.99",
+    "$1 - $4.99",
+    "$5 - $9.99",
+    "$10+",
+]
+
+
+def classify_fill_price_span(price_span: Any) -> str:
+    """Classifies execution fill-to-fill price span (max fill price - min fill price) in Decimal."""
+    r = to_decimal(price_span, DEC_ZERO)
+    if r is None or r < DEC_ZERO:
+        r = DEC_ZERO
+    if r < Decimal("0.10"):
+        return "$0.00 - $0.09"
+    if r < Decimal("0.25"):
+        return "$0.10 - $0.24"
+    if r < Decimal("0.50"):
+        return "$0.25 - $0.49"
+    if r < Decimal("1"):
+        return "$0.50 - $0.99"
+    if r < Decimal("5"):
+        return "$1 - $4.99"
+    if r < Decimal("10"):
+        return "$5 - $9.99"
+    return "$10+"
+
+
+def _decimate_trade_curve(pts: List[Dict[str, Any]], max_points: int = 800) -> List[Dict[str, Any]]:
+    """Deterministic peak-, trough-, and drawdown-preserving decimation for very large
+    by-trade curves (> 2,000 trades). Always preserves exact start (index 0), exact end
+    (index N-1), and per-bucket cum_pnl min/max + drawdown min in strictly ascending index order."""
+    n = len(pts)
+    if n <= max_points or max_points < 5:
+        return pts
+    inner_count = n - 2
+    n_buckets = max(1, (max_points - 2) // 3)
+    keep_indices = {0, n - 1}
+    for b in range(n_buckets):
+        start_i = 1 + (b * inner_count) // n_buckets
+        end_i = 1 + ((b + 1) * inner_count) // n_buckets
+        if start_i >= end_i:
+            continue
+        min_cum_i = start_i
+        max_cum_i = start_i
+        min_dd_i = start_i
+        min_cum_v = pts[start_i]["cum_pnl"]
+        max_cum_v = pts[start_i]["cum_pnl"]
+        min_dd_v = pts[start_i]["drawdown"]
+        for i in range(start_i + 1, end_i):
+            c_v = pts[i]["cum_pnl"]
+            d_v = pts[i]["drawdown"]
+            if c_v < min_cum_v:
+                min_cum_v = c_v
+                min_cum_i = i
+            if c_v > max_cum_v:
+                max_cum_v = c_v
+                max_cum_i = i
+            if d_v < min_dd_v:
+                min_dd_v = d_v
+                min_dd_i = i
+        keep_indices.add(min_cum_i)
+        keep_indices.add(max_cum_i)
+        keep_indices.add(min_dd_i)
+    return [pts[i] for i in sorted(keep_indices)]
 
 
 # ==============================================================================
@@ -4806,13 +4955,17 @@ class JournalDB:
 
         conn = self._connect()
         try:
+            # Single read-only WAL snapshot across trades (+ inline execution price bounds) and lot_matches
+            conn.execute("BEGIN DEFERRED;")
             closed_trades = conn.execute(
                 f"""
                 SELECT trade_id, account, symbol, underlying, asset_type, multiplier, side,
                        entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
                        entry_date_et, trade_date_et, hold_seconds, total_shares,
                        avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl,
-                       fees_status, mae, mfe, entry_bucket_et
+                       fees_status, mae, mfe, entry_bucket_et,
+                       (SELECT MIN(te.price) FROM trade_executions te WHERE te.trade_id = trades.trade_id) AS min_fill,
+                       (SELECT MAX(te.price) FROM trade_executions te WHERE te.trade_id = trades.trade_id) AS max_fill
                   FROM trades
                  WHERE status = 'CLOSED'
                    {t_where}
@@ -4834,7 +4987,13 @@ class JournalDB:
                 """,
                 l_params,
             ).fetchall()
+            conn.execute("COMMIT;")
         finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except Exception:
+                pass
             conn.close()
 
         n_trades = len(closed_trades)
@@ -4852,47 +5011,82 @@ class JournalDB:
         total_comm_d = DEC_ZERO
         total_fees_d = DEC_ZERO
         total_shares_d = DEC_ZERO
+        total_win_pnl_d = DEC_ZERO
+        total_loss_pnl_d = DEC_ZERO
+        total_scratch_pnl_d = DEC_ZERO
         provisional_trades = 0
         unavailable_fee_trades = 0
+        non_equity_trades = 0
 
         max_consec_wins = 0
         max_consec_losses = 0
         cur_wins = 0
         cur_losses = 0
 
-        # Breakdown accumulators
-        def _make_bucket_map(keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        # Cumulative P&L & drawdown accumulators (exact unrounded Decimal; peak anchored at $0)
+        cum_trade_d = DEC_ZERO
+        peak_trade_d = DEC_ZERO
+        max_dd_trade_d = DEC_ZERO
+        by_trade_curve_full: List[Dict[str, Any]] = []
+        daily_closed_map: Dict[str, Dict[str, Any]] = {}
+
+        # Breakdown accumulators (Decimal for pnl / win_sum / loss_sum to prevent float drift)
+        def _new_bucket(label: str) -> Dict[str, Any]:
             return {
-                k: {"label": k, "trades": 0, "wins": 0, "losses": 0, "scratches": 0, "win_sum": 0.0, "loss_sum": 0.0, "pnl": 0.0, "volume": 0.0}
-                for k in keys
+                "label": label,
+                "trades": 0,
+                "wins": 0,
+                "losses": 0,
+                "scratches": 0,
+                "win_sum": DEC_ZERO,
+                "loss_sum": DEC_ZERO,
+                "pnl": DEC_ZERO,
+                "volume": DEC_ZERO,
             }
 
+        def _make_bucket_map(keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+            return {k: _new_bucket(k) for k in keys}
+
         bd_tod_custom = _make_bucket_map(SESSION_BUCKETS_ORDERED)
+        bd_tod_1h_raw: Dict[str, Dict[str, Any]] = {}
+        bd_tod_30m_raw: Dict[str, Dict[str, Any]] = {}
         bd_tod_15m: Dict[str, Dict[str, Any]] = {}
+        active_hours_1h: List[int] = []
+        active_slots_30m: List[int] = []
         dow_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
         bd_dow = _make_bucket_map(dow_names[:5])
+        bd_month = _make_bucket_map(MONTH_NAMES_ORDERED)
         bd_ticker: Dict[str, Dict[str, Any]] = {}
         bd_hold = _make_bucket_map(HOLD_BUCKETS_ORDERED)
         bd_price = _make_bucket_map(PRICE_TIERS_ORDERED)
         bd_vol = _make_bucket_map(VOLUME_TIERS_ORDERED)
+        bd_fill_span = _make_bucket_map(FILL_SPAN_BUCKETS_ORDERED)
+        bd_side = _make_bucket_map(SIDE_BUCKETS_ORDERED)
+        bd_asset = _make_bucket_map(ASSET_TYPE_BUCKETS_ORDERED)
 
-        def _acc_bucket(bmap: Dict[str, Dict[str, Any]], key: str, p_val: float, outcome: str, vol: float) -> None:
+        def _acc_bucket(
+            bmap: Dict[str, Dict[str, Any]],
+            key: str,
+            p_dec: Decimal,
+            outcome: str,
+            vol_dec: Decimal,
+        ) -> None:
             if key not in bmap:
-                bmap[key] = {"label": key, "trades": 0, "wins": 0, "losses": 0, "scratches": 0, "win_sum": 0.0, "loss_sum": 0.0, "pnl": 0.0, "volume": 0.0}
+                bmap[key] = _new_bucket(key)
             b = bmap[key]
             b["trades"] += 1
-            b["pnl"] += p_val
-            b["volume"] += vol
+            b["pnl"] += p_dec
+            b["volume"] += vol_dec
             if outcome == "W":
                 b["wins"] += 1
-                b["win_sum"] += p_val
+                b["win_sum"] += p_dec
             elif outcome == "L":
                 b["losses"] += 1
-                b["loss_sum"] += abs(p_val)
+                b["loss_sum"] += abs(p_dec)
             else:
                 b["scratches"] += 1
 
-        for tr in closed_trades:
+        for idx_tr, tr in enumerate(closed_trades, start=1):
             g_d = Decimal(str(tr["gross_pnl"]))
             n_d = Decimal(str(tr["net_pnl"]))
             c_d = Decimal(str(tr["commissions"]))
@@ -4909,6 +5103,10 @@ class JournalDB:
             elif tr["fees_status"] == "unavailable":
                 unavailable_fee_trades += 1
 
+            asset_lbl = _normalize_asset_type_label(tr["asset_type"])
+            if asset_lbl != "Equity":
+                non_equity_trades += 1
+
             p_dec = g_d if pnl_col == "gross_pnl" else n_d
             p_val = float(p_dec)
             pnls.append(p_val)
@@ -4917,11 +5115,13 @@ class JournalDB:
             p_cent = round(p_val, 2)
             if abs(p_cent) <= scratch_tol:
                 outcome = "S"
+                total_scratch_pnl_d += p_dec
                 hold_scratches.append(h_sec)
                 cur_wins = 0
                 cur_losses = 0
             elif p_cent > 0:
                 outcome = "W"
+                total_win_pnl_d += p_dec
                 wins_list.append(p_val)
                 hold_wins.append(h_sec)
                 cur_wins += 1
@@ -4930,6 +5130,7 @@ class JournalDB:
                     max_consec_wins = cur_wins
             else:
                 outcome = "L"
+                total_loss_pnl_d += p_dec
                 losses_list.append(p_val)
                 hold_losses.append(h_sec)
                 cur_losses += 1
@@ -4942,24 +5143,146 @@ class JournalDB:
             if tr["mfe"] is not None:
                 mfes.append(float(tr["mfe"]))
 
-            rt_vol = float(sh_d) * 2.0
-            _acc_bucket(bd_tod_custom, classify_time_bucket_custom(tr["entry_time_et"]), p_val, outcome, rt_vol)
-            _acc_bucket(bd_tod_15m, classify_time_bucket_15m(tr["entry_time_et"]), p_val, outcome, rt_vol)
-
             exit_d_str = tr["trade_date_et"] or tr["entry_date_et"]
-            wd_idx = dt.date.fromisoformat(exit_d_str).weekday()
-            _acc_bucket(bd_dow, dow_names[wd_idx], p_val, outcome, rt_vol)
+            entry_d_str = tr["entry_date_et"] or exit_d_str
+            exit_et_str = tr["exit_time_et"] or tr["entry_time_et"] or ""
+            exit_t_part = exit_et_str.split(" ")[1] if " " in exit_et_str else exit_et_str
 
-            _acc_bucket(bd_ticker, tr["symbol"], p_val, outcome, rt_vol)
-            _acc_bucket(bd_hold, classify_hold_bucket(h_sec), p_val, outcome, rt_vol)
-            _acc_bucket(bd_price, classify_price_tier(float(tr["avg_entry"])), p_val, outcome, rt_vol)
-            _acc_bucket(bd_vol, classify_volume_tier(float(tr["total_shares"])), p_val, outcome, rt_vol)
+            # Exact trade-by-trade cumulative P&L and peak-to-trough drawdown
+            cum_trade_d += p_dec
+            if cum_trade_d > peak_trade_d:
+                peak_trade_d = cum_trade_d
+            dd_trade_d = cum_trade_d - peak_trade_d
+            if dd_trade_d < max_dd_trade_d:
+                max_dd_trade_d = dd_trade_d
+
+            by_trade_curve_full.append(
+                {
+                    "idx": idx_tr,
+                    "date": exit_d_str,
+                    "time": exit_t_part,
+                    "symbol": str(tr["symbol"] or ""),
+                    "pnl": round(float(p_dec), 2) or 0.0,
+                    "cum_pnl": round(float(cum_trade_d), 2) or 0.0,
+                    "drawdown": round(float(dd_trade_d), 2) or 0.0,
+                }
+            )
+
+            # Closed-trade daily aggregation (reconciles 100% with total_pnl and by_trade)
+            if exit_d_str not in daily_closed_map:
+                daily_closed_map[exit_d_str] = {
+                    "pnl": DEC_ZERO,
+                    "trades": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "scratches": 0,
+                }
+            dc = daily_closed_map[exit_d_str]
+            dc["pnl"] += p_dec
+            dc["trades"] += 1
+            if outcome == "W":
+                dc["wins"] += 1
+            elif outcome == "L":
+                dc["losses"] += 1
+            else:
+                dc["scratches"] += 1
+
+            rt_vol_d = sh_d * Decimal("2")
+            entry_et = tr["entry_time_et"]
+            ent_hh, ent_mm = _parse_et_hhmm(entry_et)
+            active_hours_1h.append(ent_hh)
+            active_slots_30m.append(ent_hh * 2 + (1 if ent_mm >= 30 else 0))
+
+            _acc_bucket(bd_tod_custom, classify_time_bucket_custom(entry_et), p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_tod_1h_raw, classify_time_bucket_1h(entry_et), p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_tod_30m_raw, classify_time_bucket_30m(entry_et), p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_tod_15m, classify_time_bucket_15m(entry_et), p_dec, outcome, rt_vol_d)
+
+            exit_dt = dt.date.fromisoformat(exit_d_str)
+            _acc_bucket(bd_dow, dow_names[exit_dt.weekday()], p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_month, MONTH_NAMES_ORDERED[exit_dt.month - 1], p_dec, outcome, rt_vol_d)
+
+            _acc_bucket(bd_ticker, tr["symbol"], p_dec, outcome, rt_vol_d)
+            is_multiday_tr = bool(entry_d_str and exit_d_str and entry_d_str != exit_d_str)
+            _acc_bucket(bd_hold, classify_hold_bucket(h_sec, is_multiday=is_multiday_tr), p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_price, classify_price_tier(tr["avg_entry"]), p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_vol, classify_volume_tier(rt_vol_d), p_dec, outcome, rt_vol_d)
+
+            # Execution fill-to-fill price span (max fill - min fill) in Decimal
+            min_fill_v = tr["min_fill"]
+            max_fill_v = tr["max_fill"]
+            if min_fill_v is not None and max_fill_v is not None:
+                span_d = max(DEC_ZERO, Decimal(str(max_fill_v)) - Decimal(str(min_fill_v)))
+            elif tr["avg_exit"] is not None:
+                span_d = abs(Decimal(str(tr["avg_exit"])) - Decimal(str(tr["avg_entry"])))
+            else:
+                span_d = DEC_ZERO
+            _acc_bucket(bd_fill_span, classify_fill_price_span(span_d), p_dec, outcome, rt_vol_d)
+
+            side_lbl = str(tr["side"] or "Long")
+            _acc_bucket(bd_side, side_lbl, p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_asset, asset_lbl, p_dec, outcome, rt_vol_d)
+
+        # Build contiguous RTH-anchored 1-hour and 30-min maps extending to earliest/latest active slot
+        min_h_1h = min([9] + active_hours_1h)
+        max_h_1h = max([15] + active_hours_1h)
+        bd_tod_1h = {
+            f"{h:02d}:00": bd_tod_1h_raw.get(f"{h:02d}:00", _new_bucket(f"{h:02d}:00"))
+            for h in range(min_h_1h, max_h_1h + 1)
+        }
+
+        min_s_30m = min([19] + active_slots_30m)  # 09:30
+        max_s_30m = max([31] + active_slots_30m)  # 15:30
+        bd_tod_30m = {}
+        for slot in range(min_s_30m, max_s_30m + 1):
+            lbl_30 = f"{slot // 2:02d}:{'30' if slot % 2 else '00'}"
+            bd_tod_30m[lbl_30] = bd_tod_30m_raw.get(lbl_30, _new_bucket(lbl_30))
+
+        # Build daily closed-trade cumulative curve & max daily drawdown (exact Decimal accumulation)
+        daily_curve_out: List[Dict[str, Any]] = []
+        cum_day_d = DEC_ZERO
+        peak_day_d = DEC_ZERO
+        max_dd_day_d = DEC_ZERO
+        for d_key in sorted(daily_closed_map.keys()):
+            dc = daily_closed_map[d_key]
+            day_p_d = dc["pnl"]
+            cum_day_d += day_p_d
+            if cum_day_d > peak_day_d:
+                peak_day_d = cum_day_d
+            dd_day_d = cum_day_d - peak_day_d
+            if dd_day_d < max_dd_day_d:
+                max_dd_day_d = dd_day_d
+            daily_curve_out.append(
+                {
+                    "date": d_key,
+                    "pnl": round(float(day_p_d), 2) or 0.0,
+                    "cum_pnl": round(float(cum_day_d), 2) or 0.0,
+                    "drawdown": round(float(dd_day_d), 2) or 0.0,
+                    "trades": dc["trades"],
+                    "wins": dc["wins"],
+                    "losses": dc["losses"],
+                    "scratches": dc["scratches"],
+                }
+            )
+
+        by_trade_downsampled = len(by_trade_curve_full) > 2000
+        by_trade_curve_out = (
+            _decimate_trade_curve(by_trade_curve_full, max_points=800)
+            if by_trade_downsampled
+            else by_trade_curve_full
+        )
 
         active_total_d = total_gross_d if pnl_col == "gross_pnl" else total_net_d
         total_pnl = round(float(active_total_d), 2)
 
+        lot_day_pnl_sum_d = sum(
+            ((to_decimal(r["day_pnl"], DEC_ZERO) or DEC_ZERO) for r in daily_lot_rows),
+            DEC_ZERO,
+        )
+        lot_basis_diff = round(float(lot_day_pnl_sum_d - active_total_d), 2) or 0.0
+
         n_days = len(daily_lot_rows)
-        avg_daily_pnl = round(sum(float(r["day_pnl"] or 0.0) for r in daily_lot_rows) / n_days, 2) if n_days > 0 else 0.0
+        avg_daily_pnl = round(float(lot_day_pnl_sum_d) / n_days, 2) if n_days > 0 else 0.0
         avg_daily_vol = round(sum(float(r["day_vol"] or 0.0) for r in daily_lot_rows) / n_days, 2) if n_days > 0 else 0.0
         win_days = sum(1 for r in daily_lot_rows if float(r["day_pnl"] or 0.0) > 0)
         loss_days = sum(1 for r in daily_lot_rows if float(r["day_pnl"] or 0.0) < 0)
@@ -4971,17 +5294,20 @@ class JournalDB:
         n_losses = len(losses_list)
         n_scratches = n_trades - n_wins - n_losses
 
-        avg_win = round(sum(wins_list) / n_wins, 2) if n_wins > 0 else 0.0
-        avg_loss = round(sum(losses_list) / n_losses, 2) if n_losses > 0 else 0.0
+        avg_win = round(float(total_win_pnl_d) / n_wins, 2) if n_wins > 0 else 0.0
+        avg_loss = round(float(total_loss_pnl_d) / n_losses, 2) if n_losses > 0 else 0.0
         largest_gain = round(max(wins_list), 2) if wins_list else 0.0
         largest_loss = round(min(losses_list), 2) if losses_list else 0.0
 
         win_pct = round(100.0 * n_wins / n_trades, 2) if n_trades > 0 else 0.0
         loss_pct = round(100.0 * n_losses / n_trades, 2) if n_trades > 0 else 0.0
         scratch_pct = round(100.0 * n_scratches / n_trades, 2) if n_trades > 0 else 0.0
+        wl_total = n_wins + n_losses
+        win_pct_ex_scratch = round(100.0 * n_wins / wl_total, 2) if wl_total > 0 else 0.0
+        loss_pct_ex_scratch = round(100.0 * n_losses / wl_total, 2) if wl_total > 0 else 0.0
 
-        sum_wins = sum(wins_list)
-        sum_abs_losses = abs(sum(losses_list))
+        sum_wins = float(total_win_pnl_d)
+        sum_abs_losses = float(abs(total_loss_pnl_d))
         profit_factor: Optional[float] = None
         profit_factor_inf = False
         if sum_abs_losses > 0.0:
@@ -5005,9 +5331,9 @@ class JournalDB:
                 p_one_tail = student_t_one_tailed_pvalue(t_val, n_trades - 1)
                 prob_random_pct = round(100.0 * p_one_tail, 2)
 
-        # Kelly % over non-scratch trades: W - (1 - W) / R
+        # Kelly % and Payoff Ratio (Reward/Risk = Avg Win / |Avg Loss|) over non-scratch trades
         kelly_pct: Optional[float] = None
-        wl_total = n_wins + n_losses
+        payoff_ratio: Optional[float] = None
         if n_wins > 0 and n_losses > 0:
             w_prob = n_wins / wl_total
             mean_win_raw = sum_wins / n_wins
@@ -5015,6 +5341,7 @@ class JournalDB:
             if mean_loss_abs_raw > 0:
                 r_ratio = mean_win_raw / mean_loss_abs_raw
                 if r_ratio > 0:
+                    payoff_ratio = round(r_ratio, 2)
                     kelly_pct = round(100.0 * (w_prob - (1.0 - w_prob) / r_ratio), 2)
 
         # K-Ratio (OLS slope of cumulative P&L C_i over x = 1..N, fitted intercept, N >= 3)
@@ -5040,16 +5367,20 @@ class JournalDB:
 
         def _finalize_breakdown(bmap: Dict[str, Dict[str, Any]], sort_by: Optional[str] = None) -> List[Dict[str, Any]]:
             out: List[Dict[str, Any]] = []
-            for k, b in bmap.items():
+            for _, b in bmap.items():
                 t_c = b["trades"]
                 w_c = b["wins"]
                 l_c = b["losses"]
                 denom = w_c + l_c
+                win_sum_f = float(b["win_sum"])
+                loss_sum_f = float(b["loss_sum"])
+                pnl_f = float(b["pnl"])
+                vol_f = float(b["volume"])
                 pf_b: Optional[float] = None
                 pf_b_inf = False
-                if b["loss_sum"] > 0:
-                    pf_b = round(b["win_sum"] / b["loss_sum"], 2)
-                elif b["win_sum"] > 0:
+                if loss_sum_f > 0.0:
+                    pf_b = round(win_sum_f / loss_sum_f, 2)
+                elif win_sum_f > 0.0:
                     pf_b_inf = True
                 out.append(
                     {
@@ -5061,9 +5392,9 @@ class JournalDB:
                         "win_rate": round(100.0 * w_c / denom, 1) if denom > 0 else 0.0,
                         "profit_factor": pf_b,
                         "profit_factor_infinite": pf_b_inf,
-                        "pnl": round(b["pnl"], 2),
-                        "avg_pnl": round(b["pnl"] / t_c, 2) if t_c > 0 else 0.0,
-                        "volume": round(b["volume"], 2),
+                        "pnl": round(pnl_f, 2),
+                        "avg_pnl": round(pnl_f / t_c, 2) if t_c > 0 else 0.0,
+                        "volume": round(vol_f, 2),
                     }
                 )
             if sort_by == "key_asc":
@@ -5081,6 +5412,9 @@ class JournalDB:
                 "total_pnl": total_pnl,
                 "gross_pnl": round(float(total_gross_d), 2),
                 "net_pnl": round(float(total_net_d), 2),
+                "total_winning_pnl": round(float(total_win_pnl_d), 2),
+                "total_losing_pnl": round(float(total_loss_pnl_d), 2),
+                "total_scratch_pnl": round(float(total_scratch_pnl_d), 2),
                 "avg_daily_pnl": avg_daily_pnl,
                 "avg_daily_volume": avg_daily_vol,
                 "trading_days": n_days,
@@ -5095,12 +5429,17 @@ class JournalDB:
                 "total_trades": n_trades,
                 "winning_trades": n_wins,
                 "winning_pct": win_pct,
+                "winning_pct_ex_scratch": win_pct_ex_scratch,
                 "losing_trades": n_losses,
                 "losing_pct": loss_pct,
+                "losing_pct_ex_scratch": loss_pct_ex_scratch,
                 "scratch_trades": n_scratches,
                 "scratch_pct": scratch_pct,
                 "profit_factor": profit_factor,
                 "profit_factor_infinite": profit_factor_inf,
+                "payoff_ratio": payoff_ratio,
+                "max_drawdown": round(float(max_dd_trade_d), 2) or 0.0,
+                "max_drawdown_daily": round(float(max_dd_day_d), 2) or 0.0,
                 "avg_hold_win_seconds": int(round(sum(hold_wins) / len(hold_wins))) if hold_wins else None,
                 "avg_hold_loss_seconds": int(round(sum(hold_losses) / len(hold_losses))) if hold_losses else None,
                 "avg_hold_scratch_seconds": int(round(sum(hold_scratches) / len(hold_scratches))) if hold_scratches else None,
@@ -5116,17 +5455,32 @@ class JournalDB:
                 "total_commissions_and_fees": round(float(total_comm_d + total_fees_d), 2),
                 "provisional_fee_trades": provisional_trades,
                 "unavailable_fee_trades": unavailable_fee_trades,
+                "non_equity_trades": non_equity_trades,
                 "avg_mae": round(sum(maes) / len(maes), 2) if maes else None,
                 "avg_mfe": round(sum(mfes) / len(mfes), 2) if mfes else None,
             },
             "breakdowns": {
                 "time_of_day_custom": _finalize_breakdown(bd_tod_custom),
+                "time_of_day_1h": _finalize_breakdown(bd_tod_1h),
+                "time_of_day_30m": _finalize_breakdown(bd_tod_30m),
                 "time_of_day_15m": _finalize_breakdown(bd_tod_15m, sort_by="key_asc"),
                 "day_of_week": _finalize_breakdown(bd_dow, sort_by="dow"),
+                "month_of_year": _finalize_breakdown(bd_month),
                 "ticker": _finalize_breakdown(bd_ticker, sort_by="pnl_desc"),
                 "hold_duration": _finalize_breakdown(bd_hold),
                 "price_tiers": _finalize_breakdown(bd_price),
                 "volume_tiers": _finalize_breakdown(bd_vol),
+                "fill_price_span": _finalize_breakdown(bd_fill_span),
+                "side": _finalize_breakdown(bd_side),
+                "asset_type": _finalize_breakdown(bd_asset),
+            },
+            "equity_curve": {
+                "basis": "trade_close",
+                "lot_basis_diff": lot_basis_diff,
+                "daily": daily_curve_out,
+                "by_trade": by_trade_curve_out,
+                "by_trade_total": n_trades,
+                "by_trade_downsampled": by_trade_downsampled,
             },
         }
 

@@ -36,6 +36,7 @@ import re
 import shutil
 import sqlite3
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,13 +56,21 @@ _SESSION_TEST_HOME_TMP = tempfile.TemporaryDirectory(prefix="pnl_journal_session
 atexit.register(_SESSION_TEST_HOME_TMP.cleanup)
 os.environ["USERPROFILE"] = _SESSION_TEST_HOME_TMP.name
 os.environ["HOME"] = _SESSION_TEST_HOME_TMP.name
+os.environ.pop("WEBULL_OPENAPI_TOKEN_DIR", None)
 
 from broker_sync import (
     SchwabSyncAdapter,
     WebullSyncAdapter,
     _assert_never_enforcer_path,
+    _extract_webull_error_info,
+    _format_webull_auth_error,
+    _parse_webull_token_text,
+    _read_file_bytes_short_readonly,
+    _read_webull_token_readonly,
     _redact_sensitive,
     _remove_file_guarded,
+    _resolve_webull_token_candidates,
+    _standalone_can_reuse_webull_sdk_token,
     _write_json_atomic,
     build_schwab_authorize_url,
     build_webull_signed_headers,
@@ -77,10 +86,17 @@ from journal_db import (
     JournalDB,
     JournalDBBusyError,
     SCHEMA_VERSION,
+    _decimate_trade_curve,
     _prices_match_ulp,
     allocate_pro_rata,
     canonicalize_account,
     canonicalize_webull_account,
+    classify_fill_price_span,
+    classify_hold_bucket,
+    classify_price_tier,
+    classify_time_bucket_1h,
+    classify_time_bucket_30m,
+    classify_volume_tier,
     et_naive_to_utc,
     et_str_to_utc_iso,
     parse_iso_to_utc_and_et,
@@ -199,8 +215,10 @@ class SandboxedJournalTestCase(unittest.TestCase):
         self.tmp_path = pathlib.Path(self._tmpdir.name)
         self._prev_userprofile = os.environ.get("USERPROFILE")
         self._prev_home = os.environ.get("HOME")
+        self._prev_wb_tok_dir = os.environ.get("WEBULL_OPENAPI_TOKEN_DIR")
         os.environ["USERPROFILE"] = str(self.tmp_path)
         os.environ["HOME"] = str(self.tmp_path)
+        os.environ.pop("WEBULL_OPENAPI_TOKEN_DIR", None)
         self.db_path = str(self.tmp_path / "test_journal.db")
         _assert_sandboxed_path(self.db_path)
         self.db = JournalDB(db_path=self.db_path)
@@ -214,6 +232,10 @@ class SandboxedJournalTestCase(unittest.TestCase):
             os.environ.pop("HOME", None)
         else:
             os.environ["HOME"] = self._prev_home
+        if self._prev_wb_tok_dir is None:
+            os.environ.pop("WEBULL_OPENAPI_TOKEN_DIR", None)
+        else:
+            os.environ["WEBULL_OPENAPI_TOKEN_DIR"] = self._prev_wb_tok_dir
         self._tmpdir.cleanup()
 
 
@@ -7883,6 +7905,823 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class TestTradervueReportsAndEquityCurve(SandboxedJournalTestCase):
+    """Verifies Tradervue-style report breakdowns, exact Decimal bucket boundaries,
+    closed-trade cumulative P&L & drawdown reconciliation, decimation invariants,
+    lot_basis_diff reporting, and zero-external-URL HTTP rendering."""
+
+    def _exec(
+        self,
+        exec_id: str,
+        et_time: str,
+        symbol: str,
+        side: str,
+        qty: str,
+        price: str,
+        *,
+        asset_type: str = "EQUITY",
+        multiplier: str = "1",
+        account: str = "SCHWAB_101",
+        comm: str = "0",
+        fees: str = "0",
+        seq: int = 1,
+    ) -> dict:
+        return {
+            "exec_id": exec_id,
+            "account": account,
+            "exec_time_utc": et_str_to_utc_iso(et_time),
+            "exec_time_et": et_time,
+            "trade_date_et": et_time[:10],
+            "source_seq": seq,
+            "symbol": symbol,
+            "underlying": symbol.split()[0],
+            "asset_type": asset_type,
+            "multiplier": multiplier,
+            "side": side,
+            "pos_effect": "AUTO",
+            "qty": qty,
+            "price": price,
+            "commission": comm,
+            "fees": fees,
+            "fees_status": "final",
+            "source": "tos_csv",
+            "source_key": f"test_reports|{exec_id}",
+            "raw_ref": f"test:{exec_id}",
+        }
+
+    def test_bucket_boundary_pins(self) -> None:
+        # Hold duration boundaries (10 Tradervue buckets + Multi-day)
+        self.assertEqual(classify_hold_bucket(0), "< 1:00")
+        self.assertEqual(classify_hold_bucket(59), "< 1:00")
+        self.assertEqual(classify_hold_bucket(60), "1:00 - 1:59")
+        self.assertEqual(classify_hold_bucket(119), "1:00 - 1:59")
+        self.assertEqual(classify_hold_bucket(120), "2:00 - 4:59")
+        self.assertEqual(classify_hold_bucket(14399), "2:00:00 - 3:59:59")
+        self.assertEqual(classify_hold_bucket(14400), "4:00:00 >")
+        self.assertEqual(classify_hold_bucket(30, is_multiday=True), "Multi-day")
+
+        # Price tiers (split < $1.00 and $1.00 - $1.99 + Tradervue rungs + $500+)
+        self.assertEqual(classify_price_tier(Decimal("0.9999")), "< $1.00")
+        self.assertEqual(classify_price_tier(Decimal("1.00")), "$1.00 - $1.99")
+        self.assertEqual(classify_price_tier(Decimal("1.9999")), "$1.00 - $1.99")
+        self.assertEqual(classify_price_tier(Decimal("2.00")), "$2 - $4.99")
+        self.assertEqual(classify_price_tier(Decimal("499.99")), "$200 - $499.99")
+        self.assertEqual(classify_price_tier(Decimal("500.00")), "$500+")
+
+        # Volume traded (2x round-trip shares/contracts, non-overlapping)
+        self.assertEqual(classify_volume_tier(19), "< 20")
+        self.assertEqual(classify_volume_tier(20), "20 - 49")
+        self.assertEqual(classify_volume_tier(499), "100 - 499")
+        self.assertEqual(classify_volume_tier(500), "500 - 999")
+        self.assertEqual(classify_volume_tier(2000), "2,000 - 2,999")
+        self.assertEqual(classify_volume_tier(20000), "20,000 >")
+
+        # Fill price span (exact Decimal boundary: 0.29 - 0.19 == 0.10)
+        self.assertEqual(classify_fill_price_span(Decimal("0.0999")), "$0.00 - $0.09")
+        self.assertEqual(classify_fill_price_span(Decimal("0.29") - Decimal("0.19")), "$0.10 - $0.24")
+        self.assertEqual(classify_fill_price_span(Decimal("0.25")), "$0.25 - $0.49")
+        self.assertEqual(classify_fill_price_span(Decimal("9.99")), "$5 - $9.99")
+        self.assertEqual(classify_fill_price_span(Decimal("10.00")), "$10+")
+
+        # 1h & 30m time buckets
+        self.assertEqual(classify_time_bucket_1h("2026-06-03 04:15:00"), "04:00")
+        self.assertEqual(classify_time_bucket_30m("2026-06-03 09:29:59"), "09:00")
+        self.assertEqual(classify_time_bucket_30m("2026-06-03 09:30:00"), "09:30")
+        self.assertEqual(classify_time_bucket_30m("2026-06-03 20:05:00"), "20:00")
+
+    def test_json_serialization_empty_all_wins_all_losses(self) -> None:
+        # 1. Empty DB
+        s_empty = self.db.get_detailed_stats()
+        json.dumps(s_empty, allow_nan=False)
+        self.assertEqual(s_empty["metrics"]["total_trades"], 0)
+        self.assertIsNone(s_empty["metrics"]["payoff_ratio"])
+        self.assertEqual(s_empty["metrics"]["max_drawdown"], 0.0)
+        self.assertEqual(s_empty["equity_curve"]["daily"], [])
+        self.assertEqual(s_empty["equity_curve"]["by_trade"], [])
+
+        # 2. All-wins DB
+        self.db.ingest_executions([
+            self._exec("w1e", "2026-06-02 09:35:00", "AAA", "BUY", "100", "10.00", seq=1),
+            self._exec("w1x", "2026-06-02 09:36:30", "AAA", "SELL", "100", "11.00", seq=2),
+        ])
+        self.db.rebuild_trades()
+        s_wins = self.db.get_detailed_stats()
+        json.dumps(s_wins, allow_nan=False)
+        self.assertIsNone(s_wins["metrics"]["payoff_ratio"])
+        self.assertTrue(s_wins["metrics"]["profit_factor_infinite"])
+        self.assertEqual(s_wins["metrics"]["total_winning_pnl"], 100.0)
+        self.assertEqual(s_wins["metrics"]["total_losing_pnl"], 0.0)
+        self.assertEqual(s_wins["metrics"]["max_drawdown"], 0.0)
+
+        # 3. All-losses DB (fresh sandboxed DB)
+        db_l = JournalDB(str(self.tmp_path / "all_losses.db"))
+        db_l.init_schema()
+        db_l.ingest_executions([
+            self._exec("l1e", "2026-06-02 10:00:00", "BBB", "BUY", "100", "10.00", seq=1),
+            self._exec("l1x", "2026-06-02 10:01:00", "BBB", "SELL", "100", "8.50", seq=2),
+        ])
+        db_l.rebuild_trades()
+        s_loss = db_l.get_detailed_stats()
+        json.dumps(s_loss, allow_nan=False)
+        self.assertIsNone(s_loss["metrics"]["payoff_ratio"])
+        self.assertEqual(s_loss["metrics"]["profit_factor"], 0.0)
+        self.assertEqual(s_loss["metrics"]["total_winning_pnl"], 0.0)
+        self.assertEqual(s_loss["metrics"]["total_losing_pnl"], -150.0)
+        self.assertEqual(s_loss["metrics"]["max_drawdown"], -150.0)
+
+    def test_reconciliation_breakdowns_equity_curve_and_synthetic_future(self) -> None:
+        execs = [
+            # Trade 1 (premarket 04:30, 1,000-share equity round trip -> 2,000 rt_vol -> '2,000 - 2,999', +$200)
+            self._exec("t1e", "2026-06-01 04:30:00", "AAPL", "BUY", "1000", "1.50", seq=1),
+            self._exec("t1x", "2026-06-01 04:30:59", "AAPL", "SELL", "1000", "1.70", seq=2),
+            # Trade 2 (scaled fill prices: 5.00, 5.20, 5.60 -> span $0.60 -> '$0.50 - $0.99'; +$50)
+            self._exec("t2e1", "2026-06-01 09:35:00", "NVDA", "BUY", "100", "5.00", seq=1),
+            self._exec("t2e2", "2026-06-01 09:36:00", "NVDA", "BUY", "100", "5.20", seq=2),
+            self._exec("t2x1", "2026-06-01 09:37:00", "NVDA", "SELL", "100", "5.60", seq=3),
+            self._exec("t2x2", "2026-06-01 09:38:00", "NVDA", "SELL", "100", "5.10", seq=4),
+            # Trade 3 & 4 (same-second exits on 2026-06-02; short loss -$300 + option win +$150)
+            self._exec("t3e", "2026-06-02 10:00:00", "TSLA", "SELL", "100", "10.00", seq=1),
+            self._exec("t3x", "2026-06-02 10:05:00", "TSLA", "BUY", "100", "13.00", seq=2),
+            self._exec("t4e", "2026-06-02 10:02:00", "SPY 260605C500", "BUY", "3", "1.00", asset_type="OPTION", multiplier="100", seq=1),
+            self._exec("t4x", "2026-06-02 10:05:00", "SPY 260605C500", "SELL", "3", "1.50", asset_type="OPTION", multiplier="100", seq=2),
+            # Trade 5 (after-hours entry 19:45, multi-day hold closing next day, +$20 small win for scratch test)
+            self._exec("t5e", "2026-06-02 19:45:00", "AMD", "BUY", "20", "0.80", seq=1),
+            self._exec("t5x", "2026-06-03 09:35:00", "AMD", "SELL", "20", "1.80", seq=2),
+        ]
+        self.db.ingest_executions(execs)
+        self.db.rebuild_trades()
+
+        # Insert a synthetic closed FUTURE row directly into `trades` to ensure dynamic asset_type reconciliation
+        conn = self.db._connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO trades (
+                    trade_id, account, symbol, underlying, asset_type, multiplier, status, side,
+                    entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
+                    entry_date_et, trade_date_et, hold_seconds, total_shares, open_shares,
+                    avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl, fees_status,
+                    is_scratch, mae, mfe, entry_bucket_et, tags_json, notes
+                ) VALUES (
+                    'syn_future_1', 'SCHWAB_101', '/MES', '/MES', 'FUTURE', 5.0, 'CLOSED', 'Long',
+                    ?, ?, '2026-06-03 11:00:00', '2026-06-03 11:10:00',
+                    '2026-06-03', '2026-06-03', 600, 1.0, 0.0,
+                    5500.0, 5502.0, 10.0, 0.0, 0.0, 10.0, 'final',
+                    0, NULL, NULL, '10:30–11:30', '[]', ''
+                )
+                """,
+                (et_str_to_utc_iso("2026-06-03 11:00:00"), et_str_to_utc_iso("2026-06-03 11:10:00")),
+            )
+        finally:
+            conn.close()
+
+        st = self.db.get_detailed_stats()
+        json.dumps(st, allow_nan=False)
+        m = st["metrics"]
+        bds = st["breakdowns"]
+        eq = st["equity_curve"]
+
+        self.assertEqual(m["total_trades"], 6)
+        self.assertEqual(m["non_equity_trades"], 2)  # 1 OPTION + 1 FUTURE
+        self.assertEqual(eq["basis"], "trade_close")
+        self.assertEqual(eq["daily"][-1]["cum_pnl"], m["total_pnl"])
+        self.assertEqual(eq["by_trade"][-1]["cum_pnl"], m["total_pnl"])
+        self.assertGreaterEqual(abs(m["max_drawdown"]), abs(m["max_drawdown_daily"]))
+
+        # Deterministic ordering on same-second exits (2026-06-02 10:05:00)
+        st_repeat = self.db.get_detailed_stats()
+        self.assertEqual(eq["by_trade"], st_repeat["equity_curve"]["by_trade"])
+        self.assertEqual(m["max_drawdown"], st_repeat["metrics"]["max_drawdown"])
+
+        # Every breakdown must sum to total_trades and total_pnl
+        for key, rows in bds.items():
+            self.assertEqual(sum(r["trades"] for r in rows), m["total_trades"], f"trades mismatch in {key}")
+            self.assertAlmostEqual(sum(r["pnl"] for r in rows), m["total_pnl"], places=2, msg=f"pnl mismatch in {key}")
+
+        # Verify specific buckets
+        vol_map = {r["label"]: r for r in bds["volume_tiers"]}
+        self.assertEqual(vol_map["2,000 - 2,999"]["trades"], 1)  # 1,000-share AAPL round trip -> 2,000
+        hold_map = {r["label"]: r for r in bds["hold_duration"]}
+        self.assertEqual(hold_map["< 1:00"]["trades"], 1)       # 59s AAPL
+        self.assertEqual(hold_map["Multi-day"]["trades"], 1)    # AMD overnight
+        span_map = {r["label"]: r for r in bds["fill_price_span"]}
+        self.assertGreaterEqual(span_map["$0.50 - $0.99"]["trades"], 1)  # NVDA 5.60 - 5.00 = 0.60
+        asset_labels = [r["label"] for r in bds["asset_type"]]
+        self.assertIn("Future", asset_labels)
+
+        # Contiguous RTH-extended 1h (04:00..19:00) and 30m (04:30..19:30)
+        h1_labels = [r["label"] for r in bds["time_of_day_1h"]]
+        self.assertEqual(h1_labels[0], "04:00")
+        self.assertEqual(h1_labels[-1], "19:00")
+        self.assertEqual(len(h1_labels), 16)
+        m30_labels = [r["label"] for r in bds["time_of_day_30m"]]
+        self.assertEqual(m30_labels[0], "04:30")
+        self.assertEqual(m30_labels[-1], "19:30")
+
+        # Scratch threshold > 0 must partition win/loss/scratch sums with zero double-counting
+        st_sc = self.db.get_detailed_stats(scratch_threshold=25.0)
+        ms = st_sc["metrics"]
+        self.assertGreater(ms["scratch_trades"], 0)
+        self.assertAlmostEqual(
+            ms["total_winning_pnl"] + ms["total_losing_pnl"] + ms["total_scratch_pnl"],
+            ms["total_pnl"],
+            places=2,
+        )
+
+    def test_multiday_partial_exit_produces_exact_lot_basis_diff(self) -> None:
+        # Buy 200 on May 29 @ $10, sell 100 on May 29 @ $11 (+$100 in May), sell 100 on Jun 2 @ $12 (+$200 in June)
+        self.db.ingest_executions([
+            self._exec("md1", "2026-05-29 10:00:00", "MSFT", "BUY", "200", "10.00", seq=1),
+            self._exec("md2", "2026-05-29 14:00:00", "MSFT", "SELL", "100", "11.00", seq=2),
+            self._exec("md3", "2026-06-02 10:00:00", "MSFT", "SELL", "100", "12.00", seq=3),
+        ])
+        self.db.rebuild_trades()
+
+        st_jun = self.db.get_detailed_stats(date_from="2026-06-01", date_to="2026-06-30")
+        json.dumps(st_jun, allow_nan=False)
+        self.assertAlmostEqual(st_jun["metrics"]["total_pnl"], 300.0, places=2)
+        self.assertAlmostEqual(st_jun["equity_curve"]["daily"][-1]["cum_pnl"], 300.0, places=2)
+        self.assertAlmostEqual(st_jun["equity_curve"]["lot_basis_diff"], -100.0, places=2)
+
+    def test_trade_curve_decimation_over_2000_preserves_extrema_and_order(self) -> None:
+        pts = []
+        cum = 0.0
+        peak = 0.0
+        for i in range(1, 2501):
+            if i == 500:
+                delta = 5000.0   # Global peak
+            elif i == 501:
+                delta = -2000.0  # Worst drawdown (-2000) while cum is still +3000 > 0!
+            elif i == 1500:
+                delta = -4500.0  # Global minimum cum_pnl
+            else:
+                delta = 1.0 if i % 2 == 0 else -0.5
+            cum = round(cum + delta, 2)
+            if cum > peak:
+                peak = cum
+            dd = round(cum - peak, 2)
+            pts.append({"idx": i, "date": "2026-06-01", "time": "10:00:00", "symbol": "SPY", "pnl": delta, "cum_pnl": cum, "drawdown": dd})
+
+        dec = _decimate_trade_curve(pts, max_points=800)
+        self.assertLessEqual(len(dec), 800)
+        self.assertEqual(dec[0]["idx"], 1)
+        self.assertEqual(dec[-1]["idx"], 2500)
+        idxs = [p["idx"] for p in dec]
+        self.assertEqual(idxs, sorted(set(idxs)))
+        self.assertEqual(max(p["cum_pnl"] for p in dec), max(p["cum_pnl"] for p in pts))
+        self.assertEqual(min(p["cum_pnl"] for p in dec), min(p["cum_pnl"] for p in pts))
+        self.assertEqual(min(p["drawdown"] for p in dec), min(p["drawdown"] for p in pts))
+
+    def test_http_stats_endpoint_and_zero_external_urls_on_root(self) -> None:
+        self.db.ingest_executions([
+            self._exec("h1e", "2026-06-03 09:35:00", "AAPL", "BUY", "100", "10.00", seq=1),
+            self._exec("h1x", "2026-06-03 09:37:00", "AAPL", "SELL", "100", "11.50", seq=2),
+            self._exec("h2e", "2026-06-04 10:15:00", "TSLA", "SELL", "50", "20.00", seq=1),
+            self._exec("h2x", "2026-06-04 10:20:00", "TSLA", "BUY", "50", "21.00", seq=2),
+        ])
+        self.db.rebuild_trades()
+
+        server, ctx = create_journal_server(
+            port=0,
+            db_path=self.db_path,
+            log_path="",
+            config_path=str(self.tmp_path / "enforcer_config.json"),
+            token_path=str(self.tmp_path / "schwab_token.json"),
+            journal_config_path=str(self.tmp_path / "pnl_journal_config.json"),
+            journal_token_path=str(self.tmp_path / "pnl_journal_schwab_token.json"),
+        )
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(f"{base}/", timeout=3.0) as r_html:
+                html = r_html.read().decode("utf-8")
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html), [])
+            for dom_id in ("heroEquityCard", "heroEquityChartHost", "reportTabBar", "reportChartsHost", "eqModeDateBtn", "eqModeTradeBtn"):
+                self.assertIn(f'id="{dom_id}"', html)
+
+            hdrs = {"X-Journal-Token": ctx.csrf_token}
+            with opener.open(urllib.request.Request(f"{base}/api/stats", headers=hdrs), timeout=3.0) as r_all:
+                doc_all = json.loads(r_all.read().decode("utf-8"))
+            self.assertTrue(doc_all["ok"])
+            self.assertEqual(len(doc_all["equity_curve"]["daily"]), 2)
+            self.assertAlmostEqual(doc_all["equity_curve"]["daily"][-1]["cum_pnl"], 100.0, places=2)
+            self.assertIn("month_of_year", doc_all["breakdowns"])
+            self.assertIn("time_of_day_1h", doc_all["breakdowns"])
+            self.assertIn("fill_price_span", doc_all["breakdowns"])
+            self.assertIn("side", doc_all["breakdowns"])
+            self.assertIn("asset_type", doc_all["breakdowns"])
+
+            # Filter by symbol updates cumulative curve cleanly
+            with opener.open(urllib.request.Request(f"{base}/api/stats?symbol=AAPL", headers=hdrs), timeout=3.0) as r_sym:
+                doc_sym = json.loads(r_sym.read().decode("utf-8"))
+            self.assertEqual(len(doc_sym["equity_curve"]["daily"]), 1)
+            self.assertAlmostEqual(doc_sym["equity_curve"]["daily"][0]["cum_pnl"], 150.0, places=2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
+    """Verifies read-only Webull SDK `~/conf/token.txt` support, unsigned `x-access-token`
+    signing exclusion, App-Key standalone isolation, paced 1x rotated/stale token retry,
+    key-level INVALID_TOKEN early abort, safe 401 diagnostics, path allowlist, and 1-day 417 window guard."""
+
+    def _write_cfg(self, path: pathlib.Path, app_key: str, app_secret: str, accounts: list) -> None:
+        doc = {
+            "brokers": {
+                "WEBULL": {
+                    "app_key": app_key,
+                    "app_secret": app_secret,
+                    "selected_account_id": accounts[0]["id"] if accounts else "",
+                    "cached_accounts": accounts,
+                }
+            }
+        }
+        path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+    def test_token_parser_unsigned_header_redaction_and_guards(self) -> None:
+        # 1. Parsing: raw single-line, BOM + multi-line, base64 with '=' padding, JSON, anchored KV, JWT > 512 chars
+        tok_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        self.assertEqual(_parse_webull_token_text(f"  {tok_hex}\n"), tok_hex)
+        self.assertEqual(_parse_webull_token_text(f"\ufeff{tok_hex}\n2026-12-23T00:00:00Z\nNORMAL\n"), tok_hex)
+        tok_b64 = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/" + "=="
+        self.assertEqual(_parse_webull_token_text(tok_b64), tok_b64)
+        tok_b64_alnum_2 = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=="
+        tok_b64_alnum_1 = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eX="
+        self.assertEqual(_parse_webull_token_text(tok_b64_alnum_2 + "\n2026-12-23T00:00:00Z\n"), tok_b64_alnum_2)
+        self.assertEqual(_parse_webull_token_text(tok_b64_alnum_1 + "\n"), tok_b64_alnum_1)
+        self.assertEqual(_parse_webull_token_text(json.dumps({"token": tok_hex})), tok_hex)
+        self.assertEqual(_parse_webull_token_text(json.dumps({"data": {"access_token": tok_hex}})), tok_hex)
+        self.assertEqual(_parse_webull_token_text(json.dumps({"us.k1": {"token": tok_hex}}), app_key="us.k1"), tok_hex)
+        self.assertEqual(_parse_webull_token_text(f"x-access-token: {tok_hex}\n"), tok_hex)
+        jwt_tok = "eyJhbGciOiJIUzI1NiJ9." + ("A" * 600) + ".sig_val-123"
+        self.assertEqual(_parse_webull_token_text(jwt_tok), jwt_tok)
+
+        # Reject invalid/injection/corrupt/KV-metadata formats (never fall back to key=value lines)
+        self.assertEqual(_parse_webull_token_text("short"), "")
+        self.assertEqual(_parse_webull_token_text('bad"quote,token123456'), "")
+        self.assertEqual(_parse_webull_token_text("has space inside token value"), "")
+        self.assertEqual(_parse_webull_token_text("{corrupt json"), "")
+        self.assertEqual(_parse_webull_token_text("access_token=short\n"), "")
+        self.assertEqual(_parse_webull_token_text("expires_date=2026-12-23\nstatus=EXPIRED\n"), "")
+        self.assertEqual(_parse_webull_token_text("token: short\n" + tok_hex + "\n"), "")
+
+        # Flat JSON with explicit app_key rejects mismatching app_key
+        flat_json = json.dumps({"app_key": "us.KEY_A", "token": tok_hex})
+        self.assertEqual(_parse_webull_token_text(flat_json, app_key="us.KEY_A"), tok_hex)
+        self.assertEqual(_parse_webull_token_text(flat_json, app_key="us.KEY_B"), "")
+        data_json = json.dumps({"data": {"appKey": "us.KEY_A", "accessToken": tok_hex}})
+        self.assertEqual(_parse_webull_token_text(data_json, app_key="us.KEY_A"), tok_hex)
+        self.assertEqual(_parse_webull_token_text(data_json, app_key="us.KEY_B"), "")
+
+        # 2. Unsigned header invariant: signature must match byte-for-byte with or without access_token
+        h_no = build_webull_signed_headers(
+            "/trading/orders/historical-orders/list",
+            {"account_id": "ACCT1", "start_date": "2026-12-01", "end_date": "2026-12-07"},
+            "us.key1",
+            "sec1",
+            api_version="v2",
+            timestamp_iso="2026-12-07T15:30:00Z",
+            nonce="11111111-2222-3333-4444-555555555555",
+        )
+        h_yes = build_webull_signed_headers(
+            "/trading/orders/historical-orders/list",
+            {"account_id": "ACCT1", "start_date": "2026-12-01", "end_date": "2026-12-07"},
+            "us.key1",
+            "sec1",
+            api_version="v2",
+            timestamp_iso="2026-12-07T15:30:00Z",
+            nonce="11111111-2222-3333-4444-555555555555",
+            access_token=tok_hex,
+        )
+        self.assertEqual(h_no["x-signature"], h_yes["x-signature"])
+        self.assertNotIn("x-access-token", h_no)
+        self.assertEqual(h_yes["x-access-token"], tok_hex)
+
+        # 3. Redaction covers hyphenated x-access-token, access-token, and camelCase accessToken
+        red = _redact_sensitive(f"x-access-token: {tok_b64} access-token={tok_b64} accessToken={tok_b64}")
+        self.assertNotIn(tok_b64, red)
+
+        # Error info extractor drops secret/32-hex error_code and preserves [REDACTED] brackets in message
+        ec_sec, msg_sec = _extract_webull_error_info(
+            {"error_code": tok_hex, "message": f"bad key us.SECRETKEY123 token={tok_b64}"},
+            extra_secrets=["us.SECRETKEY123", tok_b64],
+        )
+        self.assertEqual(ec_sec, "")
+        self.assertIn("[REDACTED]", msg_sec)
+        self.assertNotIn("us.SECRETKEY123", msg_sec)
+        self.assertNotIn(tok_b64, msg_sec)
+
+        # 4. Hard write/delete guard protects ~/conf/token.txt and WEBULL_OPENAPI_TOKEN_DIR/token.txt
+        tok_file = self.tmp_path / "conf" / "token.txt"
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(tok_hex + "\n", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            _assert_never_enforcer_path(str(tok_file))
+
+        env_dir = self.tmp_path / "custom_wb_tok"
+        env_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["WEBULL_OPENAPI_TOKEN_DIR"] = str(env_dir)
+        with self.assertRaises(PermissionError):
+            _assert_never_enforcer_path(str(env_dir / "token.txt"))
+
+        # Oversized token file (> 8 KB) reports bad_format cleanly
+        big_file = env_dir / "token.txt"
+        big_file.write_bytes(b"a" * 9000)
+        r_big = _read_webull_token_readonly(_resolve_webull_token_candidates(), app_key="us.key1")
+        self.assertEqual(r_big["state"], "bad_format")
+        self.assertEqual(r_big["display"], "WEBULL_OPENAPI_TOKEN_DIR/token.txt")
+
+        # Relative and Windows UNC WEBULL_OPENAPI_TOKEN_DIR values are ignored cleanly
+        for bad_dir in ("relative_dir", r"\\evil-smb-host\share\wb", "//evil-smb-host/share/wb"):
+            os.environ["WEBULL_OPENAPI_TOKEN_DIR"] = bad_dir
+            cands = _resolve_webull_token_candidates()
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0][1], "~/conf/token.txt")
+        os.environ.pop("WEBULL_OPENAPI_TOKEN_DIR", None)
+
+        # Short read-only reader retries once on transient PermissionError during os.open()
+        real_open = os.open
+        open_calls = {"n": 0}
+
+        def flaky_open(p, flags, *a, **kw):
+            open_calls["n"] += 1
+            if open_calls["n"] == 1:
+                raise PermissionError("simulated WinError 32 sharing violation")
+            return real_open(p, flags, *a, **kw)
+
+        with mock.patch("broker_sync.os.open", side_effect=flaky_open), mock.patch("broker_sync.time.sleep"):
+            st_r, raw_r = _read_file_bytes_short_readonly(str(tok_file))
+        self.assertEqual(st_r, "ok")
+        self.assertEqual(raw_r, tok_file.read_bytes())
+        self.assertEqual(open_calls["n"], 2)
+
+        # Short read-only reader rejects parent directory junction/symlink reparse point
+        fake_parent_st = mock.Mock(
+            st_mode=stat.S_IFDIR | 0o755,
+            st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400),
+            st_reparse_tag=getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+        )
+        with mock.patch("broker_sync.os.lstat", return_value=fake_parent_st):
+            st_j, raw_j = _read_file_bytes_short_readonly(str(tok_file))
+        self.assertEqual(st_j, "unreadable")
+        self.assertIsNone(raw_j)
+
+        # 5. Path allowlist refuses auth/token-minting endpoints
+        wb = WebullSyncAdapter(config_path=str(self.tmp_path / "enforcer_config.json"))
+        with self.assertRaises(ValueError):
+            wb._http_get_signed("/auth/tokens/create", {}, "us.key1", "sec1")
+        with self.assertRaises(ValueError):
+            wb._http_get_signed("/openapi/auth/tokens/create", {}, "us.key1", "sec1")
+
+    def test_enforcer_readonly_token_attached_and_file_untouched(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        self._write_cfg(cfg_file, "us.testkey123", "testsecret123", [{"id": "WB_A1", "label": "Webull Margin"}])
+
+        tok_val = "f0e1d2c3b4a5968778695a4b3c2d1e0f"
+        tok_file = self.tmp_path / "conf" / "token.txt"
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        orig_bytes = (tok_val + "\n2026-12-23T00:00:00Z\nNORMAL\n").encode("utf-8")
+        tok_file.write_bytes(orig_bytes)
+        orig_mtime_ns = tok_file.stat().st_mtime_ns
+
+        seen_tokens = []
+
+        def fake_get(uri, params, headers):
+            seen_tokens.append(headers.get("x-access-token"))
+            if headers.get("x-access-token") != tok_val:
+                return 401, {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."}
+            return 200, {"data": []}
+
+        adapter = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_get,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+            standalone_mode=False,
+        )
+        res = adapter.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res["ok"])
+        self.assertEqual(seen_tokens, [tok_val])
+        self.assertEqual(tok_file.read_bytes(), orig_bytes)
+        self.assertEqual(tok_file.stat().st_mtime_ns, orig_mtime_ns)
+
+    def test_rotated_token_retry_stale_fallback_and_early_abort(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        self._write_cfg(
+            cfg_file,
+            "us.testkey123",
+            "testsecret123",
+            [{"id": "WB_A1", "label": "Webull A1"}, {"id": "WB_A2", "label": "Webull A2"}],
+        )
+        tok_file = self.tmp_path / "conf" / "token.txt"
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # Case A: Enforcer rotates token.txt between initial 401 and re-read -> retry succeeds with rotated token!
+        old_tok = "11111111222222223333333344444444"
+        new_tok = "aaaaaaaa99999999bbbbbbbb88888888"
+        tok_file.write_text(old_tok + "\n", encoding="utf-8")
+        sleeps_a = []
+        calls_a = []
+
+        def fake_rot(uri, params, headers):
+            t_sent = headers.get("x-access-token")
+            calls_a.append((params.get("account_id"), t_sent))
+            if t_sent == old_tok:
+                tok_file.write_text(new_tok + "\n", encoding="utf-8")
+                return 401, {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."}
+            if t_sent == new_tok:
+                return 200, {"data": []}
+            return 401, {"error_code": "INVALID_TOKEN", "message": "missing"}
+
+        ad_a = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_rot,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda s: sleeps_a.append(s),
+        )
+        res_a = ad_a.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_a["ok"])
+        self.assertEqual(calls_a, [("WB_A1", old_tok), ("WB_A1", new_tok), ("WB_A2", new_tok)])
+        self.assertGreaterEqual(len(sleeps_a), 2)
+
+        # Case B: Non-2FA key with stale token.txt -> 1x retry without token succeeds & latches warning!
+        tok_file.write_text(old_tok + "\n", encoding="utf-8")
+        calls_b = []
+
+        def fake_stale(uri, params, headers):
+            t_sent = headers.get("x-access-token")
+            calls_b.append((params.get("account_id"), t_sent))
+            if t_sent is not None:
+                return 401, {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."}
+            return 200, {"data": []}
+
+        ad_b = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_stale,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_b = ad_b.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(calls_b, [("WB_A1", old_tok), ("WB_A1", None), ("WB_A2", None)])
+        self.assertIn("Ignored stale Webull SDK token cache.", res_b["warnings"])
+
+        # Case C: True 2FA key with rejected token -> retries once without token, then ABORTS immediately (WB_A2 never called!)
+        calls_c = []
+
+        def fake_dead_2fa(uri, params, headers):
+            calls_c.append((params.get("account_id"), headers.get("x-access-token")))
+            return 401, {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."}
+
+        ad_c = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_dead_2fa,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+        )
+        res_c = ad_c.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_c["ok"])
+        self.assertEqual(res_c["status"], "auth_failed")
+        self.assertEqual(calls_c, [("WB_A1", old_tok), ("WB_A1", None)])  # WB_A2 skipped!
+        self.assertIn("INVALID_TOKEN", res_c["message"])
+        self.assertIn("~/conf/token.txt", res_c["message"])
+        self.assertNotIn("signature", res_c["message"].lower())
+
+        # Case D: Discovery 401 maps to status='auth_failed' (not 'http_401')
+        cfg_no_accts = self.tmp_path / "enforcer_no_accts.json"
+        self._write_cfg(cfg_no_accts, "us.testkey123", "testsecret123", [])
+        ad_d = WebullSyncAdapter(
+            config_path=str(cfg_no_accts),
+            http_get_fn=fake_dead_2fa,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_d = ad_d.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_d["ok"])
+        self.assertEqual(res_d["status"], "auth_failed")
+
+    def test_standalone_app_key_isolation_and_error_formatting(self) -> None:
+        e_cfg = self.tmp_path / "enforcer_config.json"
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        self._write_cfg(e_cfg, "us.ENFORCER_KEY_AAA", "sec_e", [{"id": "WB_E1", "label": "Enforcer"}])
+        self._write_cfg(j_cfg, "us.STANDALONE_KEY_BBB", "sec_j", [{"id": "WB_J1", "label": "Standalone"}])
+
+        tok_file = self.tmp_path / "conf" / "token.txt"
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text("abcdef0123456789abcdef0123456789\n", encoding="utf-8")
+
+        seen_hdrs = []
+
+        def capture_get(uri, params, headers):
+            seen_hdrs.append(dict(headers))
+            return 401, {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."}
+
+        # Different App Key in standalone -> MUST NOT attach Enforcer's token.txt
+        ad_diff = WebullSyncAdapter(
+            config_path=str(j_cfg),
+            http_get_fn=capture_get,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+            standalone_mode=True,
+            enforcer_config_path=str(e_cfg),
+        )
+        res_diff = ad_diff.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_diff["ok"])
+        self.assertNotIn("x-access-token", seen_hdrs[0])
+        self.assertIn("Import CSV / Folder", res_diff["message"])
+        self.assertIn("PnL Enforcer or the Webull OpenAPI SDK", res_diff["message"])
+
+        # Same check in discover_accounts()
+        seen_hdrs.clear()
+        ok_d, _, msg_d, code_d = ad_diff.discover_accounts("us.STANDALONE_KEY_BBB", "sec_j")
+        self.assertFalse(ok_d)
+        self.assertEqual(code_d, 401)
+        self.assertNotIn("x-access-token", seen_hdrs[0])
+        self.assertIn("Import CSV / Folder", msg_d)
+
+        # Matching App Key in standalone -> allowed to reuse ~/conf/token.txt read-only
+        seen_hdrs.clear()
+        ad_diff.discover_accounts("us.ENFORCER_KEY_AAA", "sec_e")
+        self.assertEqual(seen_hdrs[0].get("x-access-token"), "abcdef0123456789abcdef0123456789")
+
+        # Standalone bad_format and unreadable messages distinguish parse/read failures from missing cache
+        bf_msg = _format_webull_auth_error(
+            401,
+            {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."},
+            standalone_mode=True,
+            token_info={"state": "bad_format", "display": "~/conf/token.txt"},
+        )
+        self.assertIn("could not be parsed", bf_msg)
+        self.assertIn("Import CSV / Folder", bf_msg)
+
+        un_msg = _format_webull_auth_error(
+            401,
+            {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."},
+            standalone_mode=True,
+            token_info={"state": "unreadable", "display": "~/conf/token.txt"},
+        )
+        self.assertIn("was unreadable", un_msg)
+        self.assertIn("Import CSV / Folder", un_msg)
+
+        # Malformed non-dict `brokers` in enforcer_config.json never crashes standalone token reuse check
+        bad_e_cfg = self.tmp_path / "bad_enforcer_config.json"
+        bad_e_cfg.write_text(json.dumps({"brokers": ["WEBULL"]}), encoding="utf-8")
+        self.assertTrue(_standalone_can_reuse_webull_sdk_token("us.STANDALONE_KEY_BBB", str(bad_e_cfg)))
+
+        # Clock skew error message does not blame signature
+        clk_msg = _format_webull_auth_error(
+            401,
+            {"error_code": "CLOCK_SKEW_EXCEEDED", "message": "x-timestamp drifted"},
+            standalone_mode=False,
+            token_info={"state": "missing", "display": "~/conf/token.txt"},
+        )
+        self.assertIn("system clock", clk_msg.lower())
+        self.assertNotIn("signature", clk_msg.lower())
+
+    def test_one_day_and_evening_tail_window_never_sends_equal_start_end_date(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        self._write_cfg(cfg_file, "us.testkey123", "testsecret123", [{"id": "WB_A1", "label": "Webull A1"}])
+        seen_windows = []
+
+        def fake_get(uri, params, headers):
+            seen_windows.append((params.get("start_date"), params.get("end_date")))
+            return 200, {"data": []}
+
+        adapter = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_get,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+
+        # 1. lookback_days=1 must still emit start_date < end_date
+        seen_windows.clear()
+        res1 = adapter.sync_recent(self.db, lookback_days=1)
+        self.assertTrue(res1["ok"])
+        self.assertGreaterEqual(len(seen_windows), 1)
+        for s_d, e_d in seen_windows:
+            self.assertLess(s_d, e_d, f"Webull v2 rejects start_date == end_date ({s_d}, {e_d})")
+
+        # 2. Evening rollover: today_et=2026-12-08, utc=2026-12-09 with lookback_days=30 -> 31-day span (30d + 1d tail!)
+        seen_windows.clear()
+        fake_now_utc = dt.datetime(2026, 12, 9, 1, 15, 0, tzinfo=dt.timezone.utc)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-08"):
+            with mock.patch("broker_sync.dt.datetime") as m_dt:
+                m_dt.now.return_value = fake_now_utc
+                m_dt.strptime = dt.datetime.strptime
+                res30 = adapter.sync_recent(self.db, lookback_days=30)
+        self.assertTrue(res30["ok"])
+        self.assertEqual(len(seen_windows), 2)
+        for s_d, e_d in seen_windows:
+            self.assertLess(s_d, e_d, f"Tail window must never send start_date == end_date ({s_d}, {e_d})")
+
+    def test_tokenless_retry_error_preservation_and_multi_account_partial_success(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        self._write_cfg(
+            cfg_file,
+            "us.testkey123",
+            "testsecret123",
+            [
+                {"id": "WB_A1", "label": "Webull A1"},
+                {"id": "WB_A2", "label": "Webull A2"},
+                {"id": "WB_A3", "label": "Webull A3"},
+            ],
+        )
+        tok_val = "11111111222222223333333344444444"
+        tok_file = self.tmp_path / "conf" / "token.txt"
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(tok_val + "\n", encoding="utf-8")
+
+        # 1. Call 2 returning 401 with None/empty body MUST NOT latch stale_ignored or clobber 401 INVALID_TOKEN
+        calls_401_none = []
+
+        def fake_401_none(uri, params, headers):
+            t_sent = headers.get("x-access-token")
+            calls_401_none.append((params.get("account_id"), t_sent))
+            if t_sent is not None:
+                return 401, {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."}
+            return 401, None
+
+        ad_1 = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_401_none,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+        )
+        res_1 = ad_1.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_1["ok"])
+        self.assertEqual(res_1["status"], "auth_failed")
+        self.assertEqual(calls_401_none, [("WB_A1", tok_val), ("WB_A1", None)])  # WB_A2 & WB_A3 aborted!
+        self.assertIn("INVALID_TOKEN", res_1["message"])
+        self.assertNotIn("signature", res_1["message"].lower())
+        self.assertNotIn("Ignored stale Webull SDK token cache.", res_1.get("warnings") or [])
+
+        # 2. Call 2 returning 429 or 500 MUST NOT latch stale_ignored or emit stale-cache warning
+        for transient_code in (429, 500):
+            calls_tr = []
+
+            def fake_transient(uri, params, headers, _code=transient_code):
+                t_sent = headers.get("x-access-token")
+                calls_tr.append((params.get("account_id"), t_sent))
+                if t_sent is not None and len(calls_tr) == 1:
+                    return 401, {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."}
+                if t_sent is None:
+                    return _code, {"message": "transient error"}
+                return 200, {"data": []}
+
+            ad_tr = WebullSyncAdapter(
+                config_path=str(cfg_file),
+                http_get_fn=fake_transient,
+                enforcer_running_fn=lambda: True,
+                sleep_fn=lambda _s: None,
+            )
+            res_tr = ad_tr.sync_recent(self.db, lookback_days=7)
+            self.assertNotIn("Ignored stale Webull SDK token cache.", res_tr.get("warnings") or [])
+
+        # 3. Multi-account partial success: WB_A1 succeeds (fill persisted), WB_A2 hits 401 INVALID_TOKEN ->
+        #    preserves WB_A1 fill, aborts WB_A3 early, returns status="partial_synced" with INVALID_TOKEN warning.
+        calls_partial = []
+
+        def fake_partial(uri, params, headers):
+            aid = params.get("account_id")
+            calls_partial.append((aid, headers.get("x-access-token")))
+            if aid == "WB_A1":
+                return 200, {
+                    "data": [
+                        {
+                            "order_id": "ORD_PARTIAL_1",
+                            "symbol": "AAPL",
+                            "instrument_type": "EQUITY",
+                            "side": "BUY",
+                            "status": "FILLED",
+                            "filled_qty": "10",
+                            "filled_price": "200.00",
+                            "filled_time": "2026-12-07T15:00:00Z",
+                            "fee": "0.00",
+                        }
+                    ]
+                }
+            return 401, {"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."}
+
+        ad_p = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_partial,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+        )
+        res_p = ad_p.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_p["ok"])
+        self.assertEqual(res_p["status"], "partial_synced")
+        self.assertTrue(res_p["partial_history"])
+        self.assertEqual(res_p["new_fills"], 1)
+        self.assertEqual(calls_partial, [("WB_A1", tok_val), ("WB_A2", tok_val), ("WB_A2", None)])  # WB_A3 skipped!
+        self.assertTrue(any("INVALID_TOKEN" in w for w in (res_p.get("warnings") or [])))
 
 
 if __name__ == "__main__":

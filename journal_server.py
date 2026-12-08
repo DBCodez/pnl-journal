@@ -4868,6 +4868,7 @@ class JournalAppContext:
                     http_get_fn=self._webull_http_get_fn,
                     enforcer_running_fn=self._enforcer_running_fn,
                     standalone_mode=not bool(mode_info["use_enforcer_credentials"]),
+                    enforcer_config_path=self.enforcer_config_path,
                 )
             return mode_info
 
@@ -7337,6 +7338,7 @@ def make_request_handler(ctx: JournalAppContext):
                     http_get_fn=ctx._webull_http_get_fn,
                     enforcer_running_fn=ctx._enforcer_running_fn,
                     standalone_mode=True,
+                    enforcer_config_path=ctx.enforcer_config_path,
                 )
                 disc_ok, cached_entries, disc_msg, disc_http = probe_wb.discover_accounts(eff_key, eff_sec)
                 if not disc_ok:
@@ -9203,12 +9205,193 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: rgba(56, 189, 248, 0.13);
   }
 
-  /* Detailed Stats Metrics Grid */
+  /* Detailed Stats Metrics Grid & Tradervue-Style Visual Reports */
+  .stats-hdr-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .stats-scope-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent-pill-fg);
+    background: rgba(56, 189, 248, 0.10);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 999px;
+    padding: 3px 10px;
+  }
+  .hero-equity-card {
+    margin-bottom: 16px;
+  }
+  .hero-equity-hdr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .hero-equity-title {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.65px;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+  }
+  .hero-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .hero-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: var(--bg-base);
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 3px 9px;
+    font-size: 12px;
+  }
+  .hero-chip .k {
+    color: var(--text-muted);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    font-weight: 600;
+  }
+  .hero-chip .v {
+    font-weight: 700;
+  }
+  .chart-footnote {
+    margin-top: 8px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
   .metrics-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
     gap: 10px;
-    margin-bottom: 18px;
+    margin-bottom: 16px;
+  }
+  .report-tabs-wrap {
+    display: flex;
+    justify-content: center;
+    margin-bottom: 16px;
+  }
+  .report-tabs-bar {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 4px;
+    background: #0c1420;
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 4px;
+  }
+  .report-tab {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 14px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+  }
+  .report-tab:hover {
+    color: var(--text-primary);
+    background: rgba(31, 46, 66, 0.45);
+  }
+  .report-tab.active {
+    background: var(--bg-elevated);
+    color: var(--accent-pill-fg);
+    border-color: #2f4a6d;
+  }
+  .report-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 960px) {
+    .report-grid-2 { grid-template-columns: 1fr; }
+  }
+  .report-chart-card {
+    background: #0d1522;
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 13px 15px 12px;
+    min-width: 0;
+  }
+  .report-chart-hdr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .report-chart-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.55px;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+  }
+  .report-chart-cap {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .timeframe-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 2px 0 12px;
+  }
+  .timeframe-bar select {
+    background: var(--bg-elevated);
+    border: 1px solid #2e4668;
+    border-radius: 7px;
+    padding: 5px 10px;
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .report-table-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-subtle);
+    margin-bottom: 10px;
+  }
+  .hbar-row-bg {
+    fill: transparent;
+    transition: fill 0.1s ease;
+  }
+  .hbar-row-group:hover .hbar-row-bg {
+    fill: rgba(56, 189, 248, 0.08);
+  }
+  .donut-slice {
+    transition: opacity 0.12s ease;
+    cursor: pointer;
+  }
+  .donut-slice:hover {
+    opacity: 0.85;
   }
   .subtabs {
     display: flex;
@@ -9221,9 +9404,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: var(--bg-base);
     color: var(--text-muted);
     font-family: inherit;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
-    padding: 6px 12px;
+    padding: 5px 11px;
     border-radius: 7px;
     cursor: pointer;
   }
@@ -9978,12 +10161,31 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <!-- VIEW 3: DETAILED STATS & BREAKDOWNS -->
   <section class="view" id="viewStats">
-    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
-      <h2 style="margin:0;font-size:19px;">Detailed Performance Statistics</h2>
+    <div class="stats-hdr-row">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+        <h2 style="margin:0;font-size:19px;">Detailed Performance Statistics &amp; Reports</h2>
+        <span class="stats-scope-pill num" id="statsScopeBadge">All Accounts · All Dates · Net P&amp;L</span>
+      </div>
       <div class="ctrl-group">
         <span class="ctrl-label">Scratch Tolerance ($)</span>
         <input type="number" id="fScratch" value="0.00" min="0" step="0.05" style="width:68px;" class="num">
       </div>
+    </div>
+
+    <!-- HERO CUMULATIVE P&L CARD (Reactive to all global filters & timeframes) -->
+    <div class="card hero-equity-card" id="heroEquityCard">
+      <div class="hero-equity-hdr">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;">
+          <span class="hero-equity-title">Cumulative P&amp;L</span>
+          <div class="hero-chips" id="heroEquityChips"></div>
+        </div>
+        <div class="toggle-pill" title="Switch between daily closed-trade curve and trade-by-trade curve">
+          <button type="button" id="eqModeDateBtn" class="active">By Date</button>
+          <button type="button" id="eqModeTradeBtn">By Trade</button>
+        </div>
+      </div>
+      <div class="chart-wrap" id="heroEquityChartHost"></div>
+      <div class="chart-footnote" id="heroEquityFootnote" style="display:none;"></div>
     </div>
 
     <div class="metrics-grid" id="statsMetricsGrid"></div>
@@ -10077,32 +10279,26 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="card">
-      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
-        <div class="subtabs" id="breakdownTabs" style="margin-bottom:0;">
-          <button class="subtab active" data-bd="time_of_day" type="button">Time of Day</button>
-          <button class="subtab" data-bd="day_of_week" type="button">Day of Week</button>
-          <button class="subtab" data-bd="ticker" type="button">Ticker</button>
-          <button class="subtab" data-bd="hold_duration" type="button">Hold Duration</button>
-          <button class="subtab" data-bd="price_volume" type="button">Price / Volume Tiers</button>
-        </div>
-
-        <div class="toggle-pill" id="todGranularityWrap">
-          <button type="button" id="todCustomBtn" class="active">Session Buckets</button>
-          <button type="button" id="tod15mBtn">15-Min Buckets</button>
-        </div>
-
-        <div class="toggle-pill" id="pvModeWrap" style="display:none;">
-          <button type="button" id="pvPriceBtn" class="active">Entry Price Tiers</button>
-          <button type="button" id="pvVolBtn">Share Volume Tiers</button>
+    <div class="card" id="reportTabsCard">
+      <div class="report-tabs-wrap">
+        <div class="report-tabs-bar" id="reportTabBar" role="tablist" aria-label="Performance Report Categories">
+          <button class="report-tab active" data-rtab="days_times" role="tab" aria-selected="true" type="button">Days/Times</button>
+          <button class="report-tab" data-rtab="price_volume" role="tab" aria-selected="false" type="button">Price/Volume</button>
+          <button class="report-tab" data-rtab="win_loss" role="tab" aria-selected="false" type="button">Win/Loss/Expectation</button>
+          <button class="report-tab" data-rtab="instrument" role="tab" aria-selected="false" type="button">Instrument</button>
         </div>
       </div>
 
-      <div id="breakdownChartHost" style="margin-bottom:16px;"></div>
+      <div id="reportChartsHost"></div>
+
+      <div class="report-table-bar">
+        <span class="report-chart-title" id="breakdownTableTitle">Breakdown Table</span>
+        <div class="subtabs" id="breakdownTablePills" style="margin-bottom:0;"></div>
+      </div>
 
       <div class="table-wrap">
         <table>
-          <thead>
+          <thead id="breakdownTableHead">
             <tr>
               <th>Bucket / Category</th>
               <th class="r">Trades</th>
@@ -10777,9 +10973,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     dateTo: "",
     activePreset: null,
     scratchThreshold: 0.0,
-    breakdownTab: "time_of_day",
-    todMode: "custom", // 'custom' | '15m'
-    pvMode: "price",   // 'price' | 'volume'
+    reportTab: "days_times",      // 'days_times' | 'price_volume' | 'win_loss' | 'instrument'
+    todTimeframe: "1h",           // '1h' | '30m' | '15m' | 'custom'
+    equityMode: "date",           // 'date' | 'trade'
+    equityModeUserSet: false,
+    tableDatasetKey: "day_of_week",
     statsCache: null,
     defaultTosFolder: "",
     brokerSyncConfigured: false,
@@ -11849,7 +12047,1028 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     svgEl.addEventListener("mouseleave", function() { tip.style.display = "none"; });
   }
 
-  /* ---------------- DETAILED STATS & BREAKDOWNS VIEW ---------------- */
+  /* ---------------- DETAILED STATS & TRADERVUE REPORTS ENGINE ---------------- */
+  function formatActiveScopeLabel() {
+    const parts = [];
+    const acctSel = document.getElementById("fAccount");
+    if (state.accountFilter && state.accountFilter !== "ALL") {
+      const opt = acctSel && acctSel.options[acctSel.selectedIndex];
+      parts.push(opt ? opt.textContent : state.accountFilter);
+    } else {
+      parts.push("All Accounts");
+    }
+    if (state.symbol) parts.push(state.symbol);
+    if (state.dateFrom || state.dateTo) {
+      parts.push((state.dateFrom || "Start") + " to " + (state.dateTo || "Now"));
+    } else if (state.yearFilter && state.yearFilter !== "ALL") {
+      parts.push(state.yearFilter);
+    } else {
+      parts.push("All Dates");
+    }
+    parts.push(state.pnlMode === "gross" ? "Gross P&L" : "Net P&L");
+    return parts.join(" · ");
+  }
+
+  function computeNiceTicks(minVal, maxVal, targetCount, integerOnly) {
+    let lo = Number.isFinite(minVal) ? Number(minVal) : 0;
+    let hi = Number.isFinite(maxVal) ? Number(maxVal) : 0;
+    if (lo > hi) { const tmp = lo; lo = hi; hi = tmp; }
+    if (lo === hi) {
+      if (lo === 0) {
+        if (integerOnly) return { min: 0, max: 4, ticks: [0, 1, 2, 3, 4] };
+        return { min: -10, max: 10, ticks: [-10, -5, 0, 5, 10] };
+      }
+      if (lo > 0) { hi = lo * 1.15; lo = 0; }
+      else { lo = lo * 1.15; hi = 0; }
+    }
+    const desired = Math.max(2, targetCount || 5);
+    const rawStep = (hi - lo) / (desired - 1);
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.abs(rawStep) || 1)));
+    const norm = rawStep / mag;
+    let niceMult = 1;
+    if (norm <= 1.0) niceMult = 1;
+    else if (norm <= 2.0) niceMult = 2;
+    else if (norm <= 2.5) niceMult = (integerOnly && mag === 1) ? 5 : 2.5;
+    else if (norm <= 5.0) niceMult = 5;
+    else niceMult = 10;
+    let step = niceMult * mag;
+    if (integerOnly && step < 1) step = 1;
+
+    let niceMin = Math.floor(lo / step) * step;
+    let niceMax = Math.ceil(hi / step) * step;
+    if (niceMin === niceMax) niceMax = niceMin + step;
+
+    const ticks = [];
+    const maxIter = 14;
+    for (let i = 0; i <= maxIter; i++) {
+      const v = niceMin + i * step;
+      const cleanV = Math.abs(v) < step * 1e-9 ? 0 : Number(v.toFixed(6));
+      ticks.push(cleanV);
+      if (v >= niceMax - step * 1e-6) break;
+    }
+    if (ticks.length < 2) {
+      return { min: niceMin, max: niceMax, ticks: [niceMin, niceMax] };
+    }
+    return { min: ticks[0], max: ticks[ticks.length - 1], ticks: ticks };
+  }
+
+  function fmtAxisMoney(val) {
+    const n = Number(val || 0);
+    if (Math.abs(n) < 1e-9) return "$0";
+    const sign = n < 0 ? "-" : "";
+    const abs = Math.abs(n);
+    if (abs >= 1000000) {
+      const m = abs / 1000000;
+      return sign + "$" + (Math.abs(m - Math.round(m)) < 0.05 ? Math.round(m) : m.toFixed(1)) + "M";
+    }
+    if (abs >= 10000) {
+      const k = abs / 1000;
+      return sign + "$" + (Math.abs(k - Math.round(k)) < 0.05 ? Math.round(k) : k.toFixed(1)) + "k";
+    }
+    if (abs >= 100) {
+      return sign + "$" + Math.round(abs).toLocaleString("en-US");
+    }
+    if (abs >= 1) {
+      return sign + "$" + (Math.abs(abs - Math.round(abs)) < 0.005 ? Math.round(abs) : abs.toFixed(2));
+    }
+    return sign + "$" + abs.toFixed(2);
+  }
+
+  function fmtAxisCount(val) {
+    const n = Math.round(Number(val || 0));
+    if (Math.abs(n) >= 10000) {
+      const k = n / 1000;
+      return (Math.abs(k - Math.round(k)) < 0.05 ? Math.round(k) : k.toFixed(1)) + "k";
+    }
+    return n.toLocaleString("en-US");
+  }
+
+  function truncateLabel(text, maxChars) {
+    const s = String(text || "");
+    if (s.length <= maxChars) return s;
+    return s.slice(0, Math.max(1, maxChars - 1)) + "…";
+  }
+
+  function shortDowLabel(lbl) {
+    const map = { Monday: "Mon", Tuesday: "Tue", Wednesday: "Wed", Thursday: "Thu", Friday: "Fri", Saturday: "Sat", Sunday: "Sun" };
+    return map[lbl] || lbl;
+  }
+
+  function formatHourAxisLabel(lbl) {
+    const m = /^0(\d):(\d\d)$/.exec(String(lbl || ""));
+    return m ? (m[1] + ":" + m[2]) : String(lbl || "");
+  }
+
+  function positionChartTooltip(hostEl, tipEl, clientX, clientY) {
+    const rect = hostEl.getBoundingClientRect();
+    tipEl.style.display = "block";
+    const tipW = tipEl.offsetWidth || 190;
+    const tipH = tipEl.offsetHeight || 56;
+    let left = clientX - rect.left + 14;
+    if (left + tipW > rect.width - 6) {
+      left = clientX - rect.left - tipW - 14;
+    }
+    left = Math.max(6, Math.min(Math.max(6, rect.width - tipW - 6), left));
+    let top = clientY - rect.top - tipH - 10;
+    if (top < 6) {
+      top = clientY - rect.top + 14;
+    }
+    top = Math.max(6, Math.min(Math.max(6, rect.height - tipH - 6), top));
+    tipEl.style.left = left.toFixed(0) + "px";
+    tipEl.style.top = top.toFixed(0) + "px";
+  }
+
+  /* Fritsch-Carlson Monotone Cubic Hermite Spline (zero overshoot past actual peaks/troughs) */
+  function buildMonotoneSvgPath(coords) {
+    const n = coords.length;
+    if (n === 0) return "";
+    if (n === 1) return "M " + coords[0].x.toFixed(1) + "," + coords[0].y.toFixed(1);
+    if (n === 2 || n > 200) {
+      let d = "M " + coords[0].x.toFixed(1) + "," + coords[0].y.toFixed(1);
+      for (let i = 1; i < n; i++) {
+        d += " L " + coords[i].x.toFixed(1) + "," + coords[i].y.toFixed(1);
+      }
+      return d;
+    }
+    const dx = new Array(n - 1);
+    const dy = new Array(n - 1);
+    const slopes = new Array(n - 1);
+    for (let i = 0; i < n - 1; i++) {
+      dx[i] = coords[i + 1].x - coords[i].x;
+      dy[i] = coords[i + 1].y - coords[i].y;
+      slopes[i] = Math.abs(dx[i]) > 1e-9 ? (dy[i] / dx[i]) : 0;
+    }
+    const m = new Array(n);
+    m[0] = slopes[0];
+    m[n - 1] = slopes[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      if (slopes[i - 1] * slopes[i] <= 0) {
+        m[i] = 0;
+      } else {
+        m[i] = (slopes[i - 1] + slopes[i]) * 0.5;
+      }
+    }
+    for (let i = 0; i < n - 1; i++) {
+      if (Math.abs(slopes[i]) < 1e-9) {
+        m[i] = 0;
+        m[i + 1] = 0;
+      } else {
+        const a = m[i] / slopes[i];
+        const b = m[i + 1] / slopes[i];
+        const h = Math.hypot(a, b);
+        if (h > 3) {
+          const t = 3 / h;
+          m[i] = t * a * slopes[i];
+          m[i + 1] = t * b * slopes[i];
+        }
+      }
+    }
+    let path = "M " + coords[0].x.toFixed(1) + "," + coords[0].y.toFixed(1);
+    for (let i = 0; i < n - 1; i++) {
+      const h = dx[i] / 3;
+      const cp1x = coords[i].x + h;
+      const cp1y = coords[i].y + m[i] * h;
+      const cp2x = coords[i + 1].x - h;
+      const cp2y = coords[i + 1].y - m[i + 1] * h;
+      path += " C " + cp1x.toFixed(1) + "," + cp1y.toFixed(1)
+            + " " + cp2x.toFixed(1) + "," + cp2y.toFixed(1)
+            + " " + coords[i + 1].x.toFixed(1) + "," + coords[i + 1].y.toFixed(1);
+    }
+    return path;
+  }
+
+  function renderHorizontalBarChart(hostEl, rows, opts) {
+    if (!hostEl) return;
+    const cfg = opts || {};
+    const mode = cfg.mode || "pnl"; // 'count' | 'pnl'
+    const valueKey = cfg.valueKey || (mode === "count" ? "trades" : "pnl");
+    const labelFmt = cfg.labelFormatter || function(l) { return l; };
+    const maxChars = cfg.maxLabelChars || 17;
+
+    if (!rows || !rows.length || (cfg.requireNonEmpty !== false && rows.every(function(r) { return Number(r.trades || 0) === 0 && Math.abs(Number(r[valueKey] || 0)) < 1e-9; }))) {
+      hostEl.innerHTML = '<div style="padding:26px 12px;text-align:center;color:var(--text-muted);font-size:12.5px;">'
+        + esc(cfg.emptyText || "No matching closed trades for this filter.") + '</div>';
+      return;
+    }
+
+    const W = cfg.width || 480;
+    const padL = cfg.padL || 112;
+    const padR = cfg.padR || 20;
+    const padT = 8;
+    const padB = 26;
+    const rowH = cfg.rowHeight || (rows.length <= 2 ? 56 : (rows.length <= 5 ? 30 : 23));
+    const barH = cfg.barHeight || (rows.length <= 2 ? 32 : (rows.length <= 5 ? 16 : 13));
+    const plotW = W - padL - padR;
+    const H = Math.max(cfg.minHeight || 0, padT + padB + rows.length * rowH);
+    const innerTop = padT + Math.max(0, (H - padT - padB - rows.length * rowH) / 2);
+
+    const vals = rows.map(function(r) { return Number(r[valueKey] || 0); });
+    let tickInfo;
+    if (mode === "count") {
+      const maxC = Math.max.apply(null, vals.concat([0]));
+      tickInfo = computeNiceTicks(0, Math.max(1, maxC), 5, true);
+    } else {
+      const minP = Math.min.apply(null, vals.concat([0]));
+      const maxP = Math.max.apply(null, vals.concat([0]));
+      if (Math.abs(minP) < 1e-9 && Math.abs(maxP) < 1e-9) {
+        tickInfo = { min: -10, max: 10, ticks: [-10, -5, 0, 5, 10] };
+      } else {
+        tickInfo = computeNiceTicks(minP, maxP, 5, false);
+      }
+    }
+    const span = (tickInfo.max - tickInfo.min) || 1;
+    function xAt(v) { return padL + ((v - tickInfo.min) / span) * plotW; }
+    const zeroX = Math.max(padL, Math.min(W - padR, xAt(0)));
+
+    let gridSvg = "";
+    const tickCount = tickInfo.ticks.length;
+    const labelStride = tickCount > 6 ? 2 : 1;
+    tickInfo.ticks.forEach(function(tv, ti) {
+      const xx = xAt(tv);
+      const isZero = Math.abs(tv) < 1e-9;
+      gridSvg += '<line x1="' + xx.toFixed(1) + '" y1="' + padT + '" x2="' + xx.toFixed(1) + '" y2="' + (H - padB) + '" stroke="' + (isZero ? "#38506e" : "#1a283b") + '" stroke-width="' + (isZero ? "1.2" : "1") + '"/>';
+      if (ti % labelStride === 0 || ti === tickCount - 1) {
+        const txt = mode === "count" ? fmtAxisCount(tv) : fmtAxisMoney(tv);
+        const anchor = ti === 0 ? "start" : (ti === tickCount - 1 ? "end" : "middle");
+        gridSvg += '<text x="' + xx.toFixed(1) + '" y="' + (H - 8) + '" fill="#7c8fa6" font-size="10.5" font-family="Consolas, monospace" text-anchor="' + anchor + '">' + esc(txt) + '</text>';
+      }
+    });
+
+    let barsSvg = "";
+    rows.forEach(function(r, idx) {
+      const yTop = innerTop + idx * rowH;
+      const barY = yTop + (rowH - barH) / 2;
+      const val = Number(r[valueKey] || 0);
+      const dispLbl = truncateLabel(labelFmt(r.label), maxChars);
+      let barRect = "";
+      if (Math.abs(val) > 1e-9) {
+        const targetX = xAt(val);
+        let bx = Math.min(zeroX, targetX);
+        let bw = Math.abs(targetX - zeroX);
+        if (bw < 2.5) {
+          bw = 2.5;
+          bx = val >= 0 ? zeroX : (zeroX - 2.5);
+        }
+        let col = "#4f8ff7";
+        if (cfg.barColorFn) {
+          col = cfg.barColorFn(r, val);
+        } else if (mode === "pnl") {
+          col = val >= 0 ? "#34d399" : "#f87171";
+        }
+        barRect = '<rect x="' + bx.toFixed(1) + '" y="' + barY.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + barH + '" rx="2.5" fill="' + col + '"/>';
+      }
+      barsSvg += '<g class="hbar-row-group" data-idx="' + idx + '">'
+        + '<rect class="hbar-row-bg" x="0" y="' + yTop.toFixed(1) + '" width="' + W + '" height="' + rowH + '" rx="3"/>'
+        + '<text x="' + (padL - 8) + '" y="' + (yTop + rowH / 2 + 3.5).toFixed(1) + '" fill="#cbd5e1" font-size="11" font-family="Segoe UI, sans-serif" text-anchor="end">' + esc(dispLbl) + '</text>'
+        + barRect
+        + '</g>';
+    });
+
+    hostEl.innerHTML =
+      '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;">'
+      + gridSvg
+      + barsSvg
+      + '</svg>'
+      + '<div class="chart-tooltip"></div>';
+
+    const svgEl = hostEl.querySelector("svg");
+    const tipEl = hostEl.querySelector(".chart-tooltip");
+    if (!svgEl || !tipEl) return;
+
+    svgEl.addEventListener("mousemove", function(ev) {
+      const grp = ev.target && ev.target.closest ? ev.target.closest("[data-idx]") : null;
+      if (!grp) { tipEl.style.display = "none"; return; }
+      const idx = Number(grp.getAttribute("data-idx"));
+      const r = rows[idx];
+      if (!r) { tipEl.style.display = "none"; return; }
+      if (cfg.tooltipHtmlFn) {
+        tipEl.innerHTML = cfg.tooltipHtmlFn(r);
+      } else {
+        const pfTxt = r.profit_factor_infinite ? "∞" : (r.profit_factor !== null && r.profit_factor !== undefined ? Number(r.profit_factor).toFixed(2) : "—");
+        const wrTxt = Number(r.trades || 0) > 0 ? (Number(r.win_rate || 0).toFixed(1) + "%") : "—";
+        const pnlCls = pnlClass(r.pnl);
+        tipEl.innerHTML =
+          '<div style="font-weight:700;color:var(--text-primary);margin-bottom:3px;">' + esc(r.label) + '</div>'
+          + '<div class="num" style="font-size:11.5px;">Trades: <strong>' + esc(fmtInt(r.trades)) + '</strong> (' + esc(fmtInt(r.wins)) + 'W / ' + esc(fmtInt(r.losses)) + 'L' + (r.scratches ? (' / ' + esc(fmtInt(r.scratches)) + 'S') : '') + ')</div>'
+          + '<div class="num" style="font-size:11.5px;">Win Rate: ' + esc(wrTxt) + ' &nbsp;|&nbsp; PF: ' + esc(pfTxt) + '</div>'
+          + '<div class="num" style="font-size:11.5px;">P&amp;L: <strong class="' + pnlCls + '">' + esc(fmtMoney(r.pnl, true)) + '</strong> &nbsp;(Avg ' + esc(fmtMoney(r.avg_pnl, true)) + ')</div>';
+      }
+      positionChartTooltip(hostEl, tipEl, ev.clientX, ev.clientY);
+    });
+    svgEl.addEventListener("mouseleave", function() {
+      tipEl.style.display = "none";
+    });
+  }
+
+  function renderDonutChart(hostEl, metrics) {
+    if (!hostEl) return;
+    const total = Number(metrics.total_trades || 0);
+    if (total <= 0) {
+      hostEl.innerHTML = '<div style="padding:36px 12px;text-align:center;color:var(--text-muted);font-size:12.5px;">No matching closed trades for this filter.</div>';
+      return;
+    }
+    const wins = Number(metrics.winning_trades || 0);
+    const losses = Number(metrics.losing_trades || 0);
+    const scratches = Number(metrics.scratch_trades || 0);
+    const slices = [
+      { key: "wins", label: "Wins", count: wins, color: "#22c55e", pnl: Number(metrics.total_winning_pnl || 0), avg: Number(metrics.avg_winning_trade || 0) },
+      { key: "losses", label: "Losses", count: losses, color: "#ef4444", pnl: Number(metrics.total_losing_pnl || 0), avg: Number(metrics.avg_losing_trade || 0) }
+    ];
+    if (scratches > 0) {
+      slices.push({ key: "scratches", label: "Scratches", count: scratches, color: "#64748b", pnl: Number(metrics.total_scratch_pnl || 0), avg: scratches > 0 ? Number(metrics.total_scratch_pnl || 0) / scratches : 0 });
+    }
+
+    const W = 480, H = 228;
+    const cx = 148, cy = 114, R = 74, sw = 28;
+    let startFrac = 0;
+    let arcsSvg = "";
+    let labelsSvg = "";
+
+    slices.forEach(function(sl, idx) {
+      if (sl.count <= 0) return;
+      const frac = sl.count / total;
+      const startAngle = startFrac * 2 * Math.PI - Math.PI / 2;
+      const endAngle = (startFrac + frac) * 2 * Math.PI - Math.PI / 2;
+      if (frac >= 0.9999) {
+        arcsSvg += '<circle class="donut-slice" data-sidx="' + idx + '" cx="' + cx + '" cy="' + cy + '" r="' + R
+          + '" fill="none" stroke="' + sl.color + '" stroke-width="' + sw + '"/>';
+      } else {
+        const x1 = cx + R * Math.cos(startAngle);
+        const y1 = cy + R * Math.sin(startAngle);
+        const x2 = cx + R * Math.cos(endAngle);
+        const y2 = cy + R * Math.sin(endAngle);
+        const largeArc = frac > 0.5 ? 1 : 0;
+        arcsSvg += '<path class="donut-slice" data-sidx="' + idx + '" d="M ' + x1.toFixed(2) + ',' + y1.toFixed(2)
+          + ' A ' + R + ',' + R + ' 0 ' + largeArc + ',1 ' + x2.toFixed(2) + ',' + y2.toFixed(2)
+          + '" fill="none" stroke="' + sl.color + '" stroke-width="' + sw + '" stroke-linecap="butt"/>';
+      }
+
+      if (frac >= 0.065) {
+        const midAngle = (startAngle + endAngle) / 2;
+        const lx = cx + R * Math.cos(midAngle);
+        const ly = cy + R * Math.sin(midAngle) + 3.5;
+        labelsSvg += '<text x="' + lx.toFixed(1) + '" y="' + ly.toFixed(1) + '" fill="#ffffff" font-size="10.5" font-weight="700" font-family="Consolas, monospace" text-anchor="middle" style="pointer-events:none;">' + esc((frac * 100).toFixed(1)) + '%</text>';
+      }
+      startFrac += frac;
+    });
+
+    const centerPct = (100.0 * wins / total).toFixed(1) + "%";
+    const centerSub = scratches > 0 ? (Number(metrics.winning_pct_ex_scratch || 0).toFixed(1) + "% ex-scratch") : (fmtInt(total) + " trades");
+
+    let legendSvg = "";
+    let legY = 66;
+    slices.forEach(function(sl, idx) {
+      const pctStr = (100.0 * sl.count / total).toFixed(1) + "%";
+      legendSvg += '<g class="donut-slice" data-sidx="' + idx + '">'
+        + '<rect x="262" y="' + (legY - 14) + '" width="206" height="36" rx="4" fill="transparent"/>'
+        + '<rect x="266" y="' + (legY - 9) + '" width="11" height="11" rx="2.5" fill="' + sl.color + '"/>'
+        + '<text x="284" y="' + legY + '" fill="#e2e8f0" font-size="12" font-weight="600">' + esc(sl.label) + '</text>'
+        + '<text x="462" y="' + legY + '" fill="#cbd5e1" font-size="11.5" font-family="Consolas, monospace" text-anchor="end">' + esc(fmtInt(sl.count)) + ' (' + esc(pctStr) + ')</text>'
+        + '<text x="284" y="' + (legY + 15) + '" fill="#7c8fa6" font-size="10.5" font-family="Consolas, monospace">' + esc(fmtMoney(sl.pnl, true)) + '</text>'
+        + '</g>';
+      legY += 44;
+    });
+
+    hostEl.innerHTML =
+      '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;">'
+      + arcsSvg
+      + labelsSvg
+      + '<text x="' + cx + '" y="' + (cy - 4) + '" fill="#e2e8f0" font-size="18" font-weight="700" font-family="Consolas, monospace" text-anchor="middle">' + esc(centerPct) + '</text>'
+      + '<text x="' + cx + '" y="' + (cy + 12) + '" fill="#7c8fa6" font-size="10" font-weight="600" text-anchor="middle">WIN RATE</text>'
+      + '<text x="' + cx + '" y="' + (cy + 26) + '" fill="#94a3b8" font-size="10" font-family="Consolas, monospace" text-anchor="middle">' + esc(centerSub) + '</text>'
+      + legendSvg
+      + '</svg>'
+      + '<div class="chart-tooltip"></div>';
+
+    const svgEl = hostEl.querySelector("svg");
+    const tipEl = hostEl.querySelector(".chart-tooltip");
+    if (!svgEl || !tipEl) return;
+
+    svgEl.addEventListener("mousemove", function(ev) {
+      const target = ev.target && ev.target.closest ? ev.target.closest("[data-sidx]") : null;
+      if (!target) { tipEl.style.display = "none"; return; }
+      const sl = slices[Number(target.getAttribute("data-sidx"))];
+      if (!sl) { tipEl.style.display = "none"; return; }
+      const pct = (100.0 * sl.count / total).toFixed(2) + "%";
+      tipEl.innerHTML =
+        '<div style="font-weight:700;color:var(--text-primary);margin-bottom:3px;">' + esc(sl.label) + '</div>'
+        + '<div class="num" style="font-size:11.5px;">Count: <strong>' + esc(fmtInt(sl.count)) + '</strong> / ' + esc(fmtInt(total)) + ' (' + esc(pct) + ')</div>'
+        + '<div class="num" style="font-size:11.5px;">Total P&amp;L: <strong class="' + pnlClass(sl.pnl) + '">' + esc(fmtMoney(sl.pnl, true)) + '</strong></div>'
+        + '<div class="num" style="font-size:11.5px;">Avg: ' + esc(fmtMoney(sl.avg, true)) + '</div>';
+      positionChartTooltip(hostEl, tipEl, ev.clientX, ev.clientY);
+    });
+    svgEl.addEventListener("mouseleave", function() {
+      tipEl.style.display = "none";
+    });
+  }
+
+  function renderEquityCurveChart(hostEl, rawPoints, opts) {
+    if (!hostEl) return;
+    const cfg = opts || {};
+    const mode = cfg.mode || "cumulative"; // 'cumulative' | 'drawdown'
+    const granularity = cfg.granularity || "date"; // 'date' | 'trade'
+
+    if (!rawPoints || !rawPoints.length) {
+      hostEl.innerHTML = '<div style="padding:32px 12px;text-align:center;color:var(--text-muted);font-size:12.5px;">No closed trades in the selected filter range.</div>';
+      return;
+    }
+
+    const plotPoints = [{ isBaseline: true, date: "Start", time: "", symbol: "", pnl: 0, cum_pnl: 0, drawdown: 0 }].concat(rawPoints);
+    const W = cfg.width || 960;
+    const H = cfg.height || 245;
+    const padL = cfg.padL || 68;
+    const padR = cfg.padR || 20;
+    const padT = 16;
+    const padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const ys = plotPoints.map(function(p) { return mode === "drawdown" ? Number(p.drawdown || 0) : Number(p.cum_pnl || 0); });
+    const rawMinY = Math.min.apply(null, ys.concat([0]));
+    const rawMaxY = Math.max.apply(null, ys.concat([0]));
+    let tickInfo;
+    if (Math.abs(rawMinY) < 1e-9 && Math.abs(rawMaxY) < 1e-9) {
+      tickInfo = mode === "drawdown"
+        ? { min: -10, max: 0, ticks: [-10, -5, 0] }
+        : { min: -10, max: 10, ticks: [-10, -5, 0, 5, 10] };
+    } else {
+      tickInfo = computeNiceTicks(rawMinY, rawMaxY, 5, false);
+    }
+    const spanY = (tickInfo.max - tickInfo.min) || 1;
+    const denomX = Math.max(1, plotPoints.length - 1);
+    const useTradeIdxX = granularity === "trade" && Number(rawPoints[rawPoints.length - 1].idx || 0) > 0;
+    const maxTradeIdx = useTradeIdxX ? Number(rawPoints[rawPoints.length - 1].idx) : denomX;
+    function xAt(i) {
+      if (useTradeIdxX) {
+        const ptIdx = plotPoints[i].isBaseline ? 0 : Number(plotPoints[i].idx || i);
+        return padL + (ptIdx / maxTradeIdx) * plotW;
+      }
+      return padL + (i / denomX) * plotW;
+    }
+    function yAt(v) { return padT + plotH - ((v - tickInfo.min) / spanY) * plotH; }
+
+    const zeroY = Math.max(padT, Math.min(padT + plotH, yAt(0)));
+    const coords = plotPoints.map(function(p, i) {
+      return { x: xAt(i), y: yAt(ys[i]) };
+    });
+    const linePath = buildMonotoneSvgPath(coords);
+    const areaPath = linePath
+      + " L " + coords[coords.length - 1].x.toFixed(1) + "," + zeroY.toFixed(1)
+      + " L " + coords[0].x.toFixed(1) + "," + zeroY.toFixed(1) + " Z";
+
+    const uid = String(hostEl.id || "eq").replace(/[^A-Za-z0-9_-]/g, "_");
+    const clipPosId = "eq_clip_pos_" + uid;
+    const clipNegId = "eq_clip_neg_" + uid;
+    const gradPosId = "eq_grad_pos_" + uid;
+    const gradNegId = "eq_grad_neg_" + uid;
+
+    let yGridSvg = "";
+    tickInfo.ticks.forEach(function(yv) {
+      const yy = yAt(yv);
+      const isZero = Math.abs(yv) < 1e-9;
+      yGridSvg += '<line x1="' + padL + '" y1="' + yy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + yy.toFixed(1) + '" stroke="' + (isZero ? "#38506e" : "#1a2738") + '" stroke-width="' + (isZero ? "1.2" : "1") + '"' + (isZero ? ' stroke-dasharray="4,4"' : '') + '/>'
+        + '<text x="' + (padL - 8) + '" y="' + (yy + 3.5).toFixed(1) + '" fill="#7c8fa6" font-size="10.5" font-family="Consolas, monospace" text-anchor="end">' + esc(fmtAxisMoney(yv)) + '</text>';
+    });
+
+    // X-axis ticks (up to 6 evenly spaced labels, avoiding overlap)
+    const maxXTicks = W < 560 ? 4 : 6;
+    const xIndices = [];
+    if (plotPoints.length <= maxXTicks) {
+      for (let i = 1; i < plotPoints.length; i++) xIndices.push(i);
+    } else {
+      for (let t = 0; t < maxXTicks; t++) {
+        const idx = Math.round(1 + (t / Math.max(1, maxXTicks - 1)) * (plotPoints.length - 2));
+        if (xIndices.indexOf(idx) < 0) xIndices.push(idx);
+      }
+    }
+    const multiDayTrade = granularity === "trade" && rawPoints.length > 1 && rawPoints[0].date !== rawPoints[rawPoints.length - 1].date;
+    let xTicksSvg = "";
+    xIndices.forEach(function(idx, ti) {
+      const pt = plotPoints[idx];
+      let lbl = "";
+      if (granularity === "date") {
+        lbl = String(pt.date || "");
+      } else {
+        const hhmm = String(pt.time || "").slice(0, 5);
+        lbl = multiDayTrade ? (String(pt.date || "").slice(5) + " " + hhmm) : (hhmm || ("#" + pt.idx));
+      }
+      const anchor = (ti === xIndices.length - 1 && xAt(idx) > W - padR - 45) ? "end" : "middle";
+      xTicksSvg += '<text x="' + xAt(idx).toFixed(1) + '" y="' + (H - 8) + '" fill="#7c8fa6" font-size="10.5" font-family="Consolas, monospace" text-anchor="' + anchor + '">' + esc(lbl) + '</text>';
+    });
+
+    const clipX = (padL - 3).toFixed(1);
+    const clipW = (plotW + 6).toFixed(1);
+    const defsSvg =
+      '<defs>'
+      + '<clipPath id="' + clipPosId + '"><rect x="' + clipX + '" y="' + (padT - 4) + '" width="' + clipW + '" height="' + Math.max(0, zeroY - padT + 4).toFixed(1) + '"/></clipPath>'
+      + '<clipPath id="' + clipNegId + '"><rect x="' + clipX + '" y="' + zeroY.toFixed(1) + '" width="' + clipW + '" height="' + Math.max(0, padT + plotH - zeroY + 4).toFixed(1) + '"/></clipPath>'
+      + '<linearGradient id="' + gradPosId + '" x1="0" y1="0" x2="0" y2="1">'
+      + '<stop offset="0%" stop-color="#34d399" stop-opacity="0.24"/><stop offset="100%" stop-color="#34d399" stop-opacity="0.02"/>'
+      + '</linearGradient>'
+      + '<linearGradient id="' + gradNegId + '" x1="0" y1="0" x2="0" y2="1">'
+      + '<stop offset="0%" stop-color="#f87171" stop-opacity="0.03"/><stop offset="100%" stop-color="#f87171" stop-opacity="0.26"/>'
+      + '</linearGradient>'
+      + '</defs>';
+
+    let curveLayers = "";
+    if (mode === "drawdown") {
+      curveLayers = '<path d="' + areaPath + '" fill="url(#' + gradNegId + ')" clip-path="url(#' + clipNegId + ')"/>'
+        + '<path d="' + linePath + '" fill="none" stroke="#f87171" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+    } else if (rawMinY >= 0) {
+      curveLayers = '<path d="' + areaPath + '" fill="url(#' + gradPosId + ')"/>'
+        + '<path d="' + linePath + '" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>';
+    } else if (rawMaxY <= 0) {
+      curveLayers = '<path d="' + areaPath + '" fill="url(#' + gradNegId + ')"/>'
+        + '<path d="' + linePath + '" fill="none" stroke="#f87171" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>';
+    } else {
+      curveLayers = '<path d="' + areaPath + '" fill="url(#' + gradPosId + ')" clip-path="url(#' + clipPosId + ')"/>'
+        + '<path d="' + areaPath + '" fill="url(#' + gradNegId + ')" clip-path="url(#' + clipNegId + ')"/>'
+        + '<path d="' + linePath + '" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" clip-path="url(#' + clipPosId + ')"/>'
+        + '<path d="' + linePath + '" fill="none" stroke="#f87171" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" clip-path="url(#' + clipNegId + ')"/>';
+    }
+
+    hostEl.innerHTML =
+      '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;">'
+      + defsSvg
+      + yGridSvg
+      + curveLayers
+      + xTicksSvg
+      + '<line class="eq-crosshair" x1="0" y1="' + padT + '" x2="0" y2="' + (padT + plotH) + '" stroke="#64748b" stroke-dasharray="3,3" stroke-width="1" style="display:none;pointer-events:none;"/>'
+      + '<circle class="eq-hover-dot" cx="0" cy="0" r="4.5" fill="#38bdf8" stroke="#0b111b" stroke-width="1.5" style="display:none;pointer-events:none;"/>'
+      + '<rect class="eq-overlay" x="' + padL + '" y="' + padT + '" width="' + plotW + '" height="' + plotH + '" fill="transparent" style="cursor:crosshair;"/>'
+      + '</svg>'
+      + '<div class="chart-tooltip"></div>';
+
+    const svgEl = hostEl.querySelector("svg");
+    const overlay = hostEl.querySelector(".eq-overlay");
+    const crosshair = hostEl.querySelector(".eq-crosshair");
+    const dot = hostEl.querySelector(".eq-hover-dot");
+    const tipEl = hostEl.querySelector(".chart-tooltip");
+    if (!svgEl || !overlay || !crosshair || !dot || !tipEl) return;
+
+    overlay.addEventListener("mousemove", function(ev) {
+      const rect = svgEl.getBoundingClientRect();
+      if (!rect.width) return;
+      const relX = ((ev.clientX - rect.left) / rect.width) * W;
+      // Binary search nearest data point by X coordinate (exact for both uniform daily & decimated trade curves)
+      let lo = 1;
+      let hi = coords.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (coords[mid].x < relX) lo = mid + 1;
+        else hi = mid;
+      }
+      let idx = lo;
+      if (idx > 1 && Math.abs(coords[idx - 1].x - relX) <= Math.abs(coords[idx].x - relX)) {
+        idx = idx - 1;
+      }
+      const pt = plotPoints[idx];
+      const coord = coords[idx];
+      if (!pt || !coord) return;
+
+      const val = ys[idx];
+      crosshair.setAttribute("x1", coord.x.toFixed(1));
+      crosshair.setAttribute("x2", coord.x.toFixed(1));
+      crosshair.style.display = "block";
+      dot.setAttribute("cx", coord.x.toFixed(1));
+      dot.setAttribute("cy", coord.y.toFixed(1));
+      dot.setAttribute("fill", mode === "drawdown" ? "#f87171" : (val >= 0 ? "#34d399" : "#f87171"));
+      dot.style.display = "block";
+
+      let hdr = "";
+      let detailLine = "";
+      if (granularity === "date") {
+        hdr = esc(String(pt.date || ""));
+        detailLine = 'Day P&amp;L: <strong class="' + pnlClass(pt.pnl) + '">' + esc(fmtMoney(pt.pnl, true)) + '</strong>'
+          + ' &nbsp;|&nbsp; ' + esc(fmtInt(pt.trades)) + ' tr (' + esc(fmtInt(pt.wins)) + 'W/' + esc(fmtInt(pt.losses)) + 'L)';
+      } else {
+        hdr = '#' + esc(fmtInt(pt.idx)) + ' · ' + esc(pt.symbol) + ' · ' + esc(pt.date) + ' ' + esc(String(pt.time || "").slice(0, 8));
+        detailLine = 'Trade P&amp;L: <strong class="' + pnlClass(pt.pnl) + '">' + esc(fmtMoney(pt.pnl, true)) + '</strong>';
+      }
+      tipEl.innerHTML =
+        '<div style="font-weight:700;color:var(--text-primary);margin-bottom:3px;">' + hdr + '</div>'
+        + '<div class="num" style="font-size:11.5px;">' + detailLine + '</div>'
+        + '<div class="num" style="font-size:11.5px;">Cumulative P&amp;L: <strong class="' + pnlClass(pt.cum_pnl) + '">' + esc(fmtMoney(pt.cum_pnl, true)) + '</strong></div>'
+        + '<div class="num" style="font-size:11.5px;">Drawdown: <span class="' + (Number(pt.drawdown || 0) < 0 ? 'neg' : 'flat') + '">' + esc(fmtMoney(pt.drawdown, false)) + '</span></div>';
+      positionChartTooltip(hostEl, tipEl, ev.clientX, ev.clientY);
+    });
+    overlay.addEventListener("mouseleave", function() {
+      crosshair.style.display = "none";
+      dot.style.display = "none";
+      tipEl.style.display = "none";
+    });
+  }
+
+  function resolveEffectiveEquityMode() {
+    if (!state.statsCache) return "date";
+    if (state.equityModeUserSet) return state.equityMode;
+    const eq = state.statsCache.equity_curve || {};
+    const daily = eq.daily || [];
+    const byTrade = eq.by_trade || [];
+    if (daily.length === 1 && byTrade.length > 1) return "trade";
+    return "date";
+  }
+
+  function renderHeroEquityCurve() {
+    if (!state.statsCache) return;
+    const m = state.statsCache.metrics || {};
+    const eq = state.statsCache.equity_curve || {};
+    const effMode = resolveEffectiveEquityMode();
+
+    const dateBtn = document.getElementById("eqModeDateBtn");
+    const tradeBtn = document.getElementById("eqModeTradeBtn");
+    if (dateBtn) dateBtn.classList.toggle("active", effMode === "date");
+    if (tradeBtn) tradeBtn.classList.toggle("active", effMode === "trade");
+
+    const pts = effMode === "trade" ? (eq.by_trade || []) : (eq.daily || []);
+    const ddVal = effMode === "trade" ? Number(m.max_drawdown || 0) : Number(m.max_drawdown_daily || 0);
+    const chipsEl = document.getElementById("heroEquityChips");
+    if (chipsEl) {
+      chipsEl.innerHTML =
+        '<span class="hero-chip"><span class="k">Total</span><span class="v num ' + pnlClass(m.total_pnl) + '">' + esc(fmtMoney(m.total_pnl, true)) + '</span></span>'
+        + '<span class="hero-chip"><span class="k">Max DD (in range)</span><span class="v num ' + (ddVal < 0 ? "neg" : "flat") + '">' + esc(fmtMoney(ddVal, false)) + '</span></span>'
+        + '<span class="hero-chip"><span class="k">' + (effMode === "trade" ? "Closed Trades" : "Closed-Trade Days") + '</span><span class="v num">' + esc(fmtInt(effMode === "trade" ? (eq.by_trade_total || m.total_trades || 0) : (eq.daily || []).length)) + '</span></span>';
+    }
+
+    const host = document.getElementById("heroEquityChartHost");
+    renderEquityCurveChart(host, pts, {
+      mode: "cumulative",
+      granularity: effMode,
+      width: 960,
+      height: 245,
+      padL: 72
+    });
+
+    const footEl = document.getElementById("heroEquityFootnote");
+    if (footEl) {
+      const notes = [];
+      const diff = Number(eq.lot_basis_diff || 0);
+      if (Math.abs(diff) >= 0.01) {
+        notes.push("Closed-trade basis: curve sums trades closing inside this range (Calendar lot-realized P&L is " + fmtMoney(diff, true) + " vs. this closed-trade total due to multi-day or still-open partial exits).");
+      }
+      if (effMode === "trade" && eq.by_trade_downsampled) {
+        notes.push("Showing peak/trough/drawdown-preserving sample of " + fmtInt(pts.length) + " points from " + fmtInt(eq.by_trade_total) + " closed trades.");
+      }
+      if (notes.length) {
+        footEl.textContent = notes.join(" ");
+        footEl.style.display = "block";
+      } else {
+        footEl.style.display = "none";
+      }
+    }
+  }
+
+  function buildTopSymbolsChartRows(allTickers, maxTop) {
+    if (!allTickers || !allTickers.length) return [];
+    const ranked = allTickers.slice().sort(function(a, b) {
+      if (b.trades !== a.trades) return b.trades - a.trades;
+      return Math.abs(Number(b.pnl || 0)) - Math.abs(Number(a.pnl || 0));
+    });
+    if (ranked.length <= maxTop) return ranked;
+    const top = ranked.slice(0, maxTop);
+    const rest = ranked.slice(maxTop);
+    let trades = 0, wins = 0, losses = 0, scratches = 0, pnl = 0, volume = 0;
+    rest.forEach(function(r) {
+      trades += Number(r.trades || 0);
+      wins += Number(r.wins || 0);
+      losses += Number(r.losses || 0);
+      scratches += Number(r.scratches || 0);
+      pnl += Number(r.pnl || 0);
+      volume += Number(r.volume || 0);
+    });
+    const denom = wins + losses;
+    top.push({
+      label: "Other (" + rest.length + " symbols)",
+      trades: trades,
+      wins: wins,
+      losses: losses,
+      scratches: scratches,
+      win_rate: denom > 0 ? Number((100.0 * wins / denom).toFixed(1)) : 0.0,
+      profit_factor: null,
+      profit_factor_infinite: false,
+      pnl: Number(pnl.toFixed(2)),
+      avg_pnl: trades > 0 ? Number((pnl / trades).toFixed(2)) : 0.0,
+      volume: Number(volume.toFixed(2))
+    });
+    return top;
+  }
+
+  function getReportTableSpecs(tabKey) {
+    if (tabKey === "days_times") {
+      return [
+        { key: "day_of_week", label: "Day of Week" },
+        { key: "month_of_year", label: "Month of Year" },
+        { key: "time_of_day", label: "Time of Day" },
+        { key: "hold_duration", label: "Duration" }
+      ];
+    }
+    if (tabKey === "price_volume") {
+      return [
+        { key: "price_tiers", label: "Price" },
+        { key: "volume_tiers", label: "Volume Traded" },
+        { key: "fill_price_span", label: "Fill Price Span" }
+      ];
+    }
+    if (tabKey === "win_loss") {
+      return [
+        { key: "daily_log", label: "Daily P&L Log" }
+      ];
+    }
+    return [
+      { key: "ticker", label: "All Symbols" },
+      { key: "side", label: "Side (Long / Short)" },
+      { key: "asset_type", label: "Asset Type" }
+    ];
+  }
+
+  function getActiveTodBreakdown(bds) {
+    if (state.todTimeframe === "30m") return { rows: bds.time_of_day_30m || [], title: "30-MIN INTERVAL", fmt: formatHourAxisLabel };
+    if (state.todTimeframe === "15m") return { rows: bds.time_of_day_15m || [], title: "15-MIN INTERVAL", fmt: function(l) { return l; } };
+    if (state.todTimeframe === "custom") return { rows: bds.time_of_day_custom || [], title: "SESSION WINDOW", fmt: function(l) { return l; } };
+    return { rows: bds.time_of_day_1h || [], title: "HOUR OF DAY", fmt: formatHourAxisLabel };
+  }
+
+  function renderBreakdownTable() {
+    if (!state.statsCache) return;
+    const bds = state.statsCache.breakdowns || {};
+    const eq = state.statsCache.equity_curve || {};
+    const specs = getReportTableSpecs(state.reportTab);
+    if (!specs.some(function(s) { return s.key === state.tableDatasetKey; })) {
+      state.tableDatasetKey = specs[0].key;
+    }
+
+    const pillsEl = document.getElementById("breakdownTablePills");
+    if (pillsEl) {
+      pillsEl.innerHTML = specs.map(function(sp) {
+        return '<button type="button" class="subtab' + (sp.key === state.tableDatasetKey ? ' active' : '') + '" data-tkey="' + esc(sp.key) + '">' + esc(sp.label) + '</button>';
+      }).join("");
+      pillsEl.querySelectorAll(".subtab").forEach(function(btn) {
+        btn.addEventListener("click", function() {
+          state.tableDatasetKey = btn.getAttribute("data-tkey");
+          renderBreakdownTable();
+        });
+      });
+    }
+
+    const headEl = document.getElementById("breakdownTableHead");
+    const tbody = document.getElementById("breakdownTableBody");
+    const titleEl = document.getElementById("breakdownTableTitle");
+    if (!headEl || !tbody) return;
+
+    if (state.tableDatasetKey === "daily_log") {
+      if (titleEl) titleEl.textContent = "Daily Closed-Trade P&L Log";
+      headEl.innerHTML = '<tr><th>Date (ET)</th><th class="r">Trades</th><th class="r">Wins</th><th class="r">Losses</th><th class="r">Day P&amp;L</th><th class="r">Cumulative P&amp;L</th><th class="r">Drawdown</th></tr>';
+      const days = (eq.daily || []).slice().reverse();
+      if (!days.length) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px;">No closed trades in this filter range.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = days.map(function(d) {
+        return '<tr>'
+          + '<td class="num" style="font-weight:600;color:var(--text-primary);">' + esc(d.date) + '</td>'
+          + '<td class="r num">' + esc(fmtInt(d.trades)) + '</td>'
+          + '<td class="r num pos">' + esc(fmtInt(d.wins)) + '</td>'
+          + '<td class="r num neg">' + esc(fmtInt(d.losses)) + '</td>'
+          + '<td class="r num ' + pnlClass(d.pnl) + '" style="font-weight:700;">' + esc(fmtMoney(d.pnl, true)) + '</td>'
+          + '<td class="r num ' + pnlClass(d.cum_pnl) + '">' + esc(fmtMoney(d.cum_pnl, true)) + '</td>'
+          + '<td class="r num ' + (Number(d.drawdown || 0) < 0 ? 'neg' : 'flat') + '">' + esc(fmtMoney(d.drawdown, false)) + '</td>'
+          + '</tr>';
+      }).join("");
+      return;
+    }
+
+    const activeSpec = specs.find(function(s) { return s.key === state.tableDatasetKey; }) || specs[0];
+    if (titleEl) titleEl.textContent = "Breakdown Table — " + activeSpec.label;
+    headEl.innerHTML = '<tr><th>Bucket / Category</th><th class="r">Trades</th><th class="r">Wins</th><th class="r">Losses</th><th class="r">Win Rate</th><th class="r">Profit Factor</th><th class="r">Avg Trade</th><th class="r">Volume</th><th class="r">Total P&amp;L</th></tr>';
+
+    let rows = [];
+    if (state.tableDatasetKey === "time_of_day") {
+      rows = getActiveTodBreakdown(bds).rows;
+    } else {
+      rows = bds[state.tableDatasetKey] || [];
+    }
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:18px;">No matching closed trades for this breakdown.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(function(r) {
+      const pfS = r.profit_factor_infinite ? "∞" : (r.profit_factor !== null && r.profit_factor !== undefined ? Number(r.profit_factor).toFixed(2) : "—");
+      return '<tr>'
+        + '<td style="font-weight:600;color:var(--text-primary);">' + esc(r.label) + '</td>'
+        + '<td class="r num">' + esc(fmtInt(r.trades)) + '</td>'
+        + '<td class="r num pos">' + esc(fmtInt(r.wins)) + '</td>'
+        + '<td class="r num neg">' + esc(fmtInt(r.losses)) + '</td>'
+        + '<td class="r num">' + (r.trades > 0 ? esc(Number(r.win_rate || 0).toFixed(1)) + '%' : '—') + '</td>'
+        + '<td class="r num">' + esc(pfS) + '</td>'
+        + '<td class="r num ' + pnlClass(r.avg_pnl) + '">' + (r.trades > 0 ? esc(fmtMoney(r.avg_pnl, true)) : '—') + '</td>'
+        + '<td class="r num">' + esc(fmtShares(r.volume)) + '</td>'
+        + '<td class="r num ' + pnlClass(r.pnl) + '" style="font-weight:700;">' + (r.trades > 0 ? esc(fmtMoney(r.pnl, true)) : '$0.00') + '</td>'
+        + '</tr>';
+    }).join("");
+  }
+
+  function renderActiveReportTab() {
+    if (!state.statsCache) return;
+    const m = state.statsCache.metrics || {};
+    const bds = state.statsCache.breakdowns || {};
+    const eq = state.statsCache.equity_curve || {};
+    const host = document.getElementById("reportChartsHost");
+    if (!host) return;
+
+    document.querySelectorAll("#reportTabBar .report-tab").forEach(function(btn) {
+      const isAct = btn.getAttribute("data-rtab") === state.reportTab;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    });
+
+    const optNote = Number(m.non_equity_trades || 0) > 0
+      ? " · Includes options (premium & contracts)"
+      : "";
+
+    if (state.reportTab === "days_times") {
+      const tod = getActiveTodBreakdown(bds);
+      host.innerHTML =
+        '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Day of Week</span><span class="report-chart-cap">Exit date (ET)</span></div><div class="chart-wrap" id="rcDowDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Day of Week</span><span class="report-chart-cap">Exit date (ET)</span></div><div class="chart-wrap" id="rcDowPerf"></div></div>'
+        + '</div>'
+        + '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Month of Year</span><span class="report-chart-cap">Exit date (ET)</span></div><div class="chart-wrap" id="rcMonthDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Month of Year</span><span class="report-chart-cap">Exit date (ET)</span></div><div class="chart-wrap" id="rcMonthPerf"></div></div>'
+        + '</div>'
+        + '<div class="timeframe-bar">'
+        + '<span class="ctrl-label">Timeframe:</span>'
+        + '<select id="todTimeframeSel" aria-label="Time of Day interval">'
+        + '<option value="1h"' + (state.todTimeframe === "1h" ? ' selected' : '') + '>1 hour</option>'
+        + '<option value="30m"' + (state.todTimeframe === "30m" ? ' selected' : '') + '>30 min</option>'
+        + '<option value="15m"' + (state.todTimeframe === "15m" ? ' selected' : '') + '>15 min</option>'
+        + '<option value="custom"' + (state.todTimeframe === "custom" ? ' selected' : '') + '>Session Buckets</option>'
+        + '</select>'
+        + '<span class="report-chart-cap">Entry time (ET)</span>'
+        + '</div>'
+        + '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title" data-tod-dist-title>Trade Distribution by ' + esc(tod.title) + '</span><span class="report-chart-cap">Entry time (ET)</span></div><div class="chart-wrap" id="rcTodDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title" data-tod-perf-title>Performance by ' + esc(tod.title) + '</span><span class="report-chart-cap">Entry time (ET)</span></div><div class="chart-wrap" id="rcTodPerf"></div></div>'
+        + '</div>'
+        + '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Intraday Duration</span><span class="report-chart-cap">Entry to final exit</span></div><div class="chart-wrap" id="rcHoldDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Intraday Duration</span><span class="report-chart-cap">Entry to final exit</span></div><div class="chart-wrap" id="rcHoldPerf"></div></div>'
+        + '</div>';
+
+      function renderTodPairOnly() {
+        const curTod = getActiveTodBreakdown(bds);
+        const distTitleEl = host.querySelector("[data-tod-dist-title]");
+        const perfTitleEl = host.querySelector("[data-tod-perf-title]");
+        if (distTitleEl) distTitleEl.textContent = "Trade Distribution by " + curTod.title;
+        if (perfTitleEl) perfTitleEl.textContent = "Performance by " + curTod.title;
+        const padL = state.todTimeframe === "custom" ? 136 : (state.todTimeframe === "15m" ? 90 : 58);
+        renderHorizontalBarChart(host.querySelector("#rcTodDist"), curTod.rows, { mode: "count", padL: padL, labelFormatter: curTod.fmt, rowHeight: 21, barHeight: 12, maxLabelChars: 22 });
+        renderHorizontalBarChart(host.querySelector("#rcTodPerf"), curTod.rows, { mode: "pnl", padL: padL, labelFormatter: curTod.fmt, rowHeight: 21, barHeight: 12, maxLabelChars: 22 });
+      }
+
+      const tfSel = host.querySelector("#todTimeframeSel");
+      if (tfSel) {
+        tfSel.addEventListener("change", function(ev) {
+          state.todTimeframe = ev.target.value || "1h";
+          renderTodPairOnly();
+          renderBreakdownTable();
+        });
+      }
+
+      const dowRows = bds.day_of_week || [];
+      renderHorizontalBarChart(host.querySelector("#rcDowDist"), dowRows, { mode: "count", padL: 58, labelFormatter: shortDowLabel });
+      renderHorizontalBarChart(host.querySelector("#rcDowPerf"), dowRows, { mode: "pnl", padL: 58, labelFormatter: shortDowLabel });
+
+      const monRows = bds.month_of_year || [];
+      renderHorizontalBarChart(host.querySelector("#rcMonthDist"), monRows, { mode: "count", padL: 52, rowHeight: 20, barHeight: 11 });
+      renderHorizontalBarChart(host.querySelector("#rcMonthPerf"), monRows, { mode: "pnl", padL: 52, rowHeight: 20, barHeight: 11 });
+
+      renderTodPairOnly();
+
+      const holdRows = bds.hold_duration || [];
+      renderHorizontalBarChart(host.querySelector("#rcHoldDist"), holdRows, { mode: "count", padL: 116, rowHeight: 22, barHeight: 12 });
+      renderHorizontalBarChart(host.querySelector("#rcHoldPerf"), holdRows, { mode: "pnl", padL: 116, rowHeight: 22, barHeight: 12 });
+    } else if (state.reportTab === "price_volume") {
+      host.innerHTML =
+        '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Price</span><span class="report-chart-cap">Avg entry price' + esc(optNote) + '</span></div><div class="chart-wrap" id="rcPriceDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Price</span><span class="report-chart-cap">Avg entry price' + esc(optNote) + '</span></div><div class="chart-wrap" id="rcPricePerf"></div></div>'
+        + '</div>'
+        + '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Distribution by Volume Traded</span><span class="report-chart-cap">Buy + sell shares/contracts</span></div><div class="chart-wrap" id="rcVolDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Volume Traded</span><span class="report-chart-cap">Buy + sell shares/contracts</span></div><div class="chart-wrap" id="rcVolPerf"></div></div>'
+        + '</div>'
+        + '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Fill Price Span</span><span class="report-chart-cap" title="Computed strictly from local execution fills (max fill minus min fill); does not use external market tick High-Low bars">Max fill − min fill</span></div><div class="chart-wrap" id="rcSpanDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Fill Price Span</span><span class="report-chart-cap" title="Computed strictly from local execution fills (max fill minus min fill); does not use external market tick High-Low bars">Max fill − min fill</span></div><div class="chart-wrap" id="rcSpanPerf"></div></div>'
+        + '</div>';
+
+      const priceRows = bds.price_tiers || [];
+      renderHorizontalBarChart(host.querySelector("#rcPriceDist"), priceRows, { mode: "count", padL: 108, rowHeight: 22, barHeight: 12 });
+      renderHorizontalBarChart(host.querySelector("#rcPricePerf"), priceRows, { mode: "pnl", padL: 108, rowHeight: 22, barHeight: 12 });
+
+      const volRows = bds.volume_tiers || [];
+      renderHorizontalBarChart(host.querySelector("#rcVolDist"), volRows, { mode: "count", padL: 108, rowHeight: 22, barHeight: 12 });
+      renderHorizontalBarChart(host.querySelector("#rcVolPerf"), volRows, { mode: "pnl", padL: 108, rowHeight: 22, barHeight: 12 });
+
+      const spanRows = bds.fill_price_span || [];
+      renderHorizontalBarChart(host.querySelector("#rcSpanDist"), spanRows, { mode: "count", padL: 108, rowHeight: 24, barHeight: 13 });
+      renderHorizontalBarChart(host.querySelector("#rcSpanPerf"), spanRows, { mode: "pnl", padL: 108, rowHeight: 24, barHeight: 13 });
+    } else if (state.reportTab === "win_loss") {
+      const effMode = resolveEffectiveEquityMode();
+      const ddPts = effMode === "trade" ? (eq.by_trade || []) : (eq.daily || []);
+      const ddModeCap = effMode === "trade" ? "By Trade (in range)" : "By Date (in range)";
+
+      host.innerHTML =
+        '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Win/Loss Ratio</span><span class="report-chart-cap">' + esc(fmtInt(m.total_trades)) + ' closed trades</span></div><div class="chart-wrap" id="rcWlDonut"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Win/Loss P&amp;L Comparison</span><span class="report-chart-cap">PF: ' + esc(m.profit_factor_infinite ? "∞" : (m.profit_factor !== null && m.profit_factor !== undefined ? Number(m.profit_factor).toFixed(2) : "—")) + '</span></div><div class="chart-wrap" id="rcWlPnl"></div></div>'
+        + '</div>'
+        + '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Expectation</span><span class="report-chart-cap">Expected P&amp;L per closed trade</span></div><div class="chart-wrap" id="rcExpect"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Underwater Drawdown</span><span class="report-chart-cap">' + esc(ddModeCap) + '</span></div><div class="chart-wrap" id="rcDrawdown"></div></div>'
+        + '</div>';
+
+      renderDonutChart(host.querySelector("#rcWlDonut"), m);
+
+      const wlCompRows = Number(m.total_trades || 0) > 0 ? [
+        { label: "Gain", trades: m.winning_trades, wins: m.winning_trades, losses: 0, scratches: 0, pnl: Number(m.total_winning_pnl || 0), avg_pnl: Number(m.avg_winning_trade || 0) },
+        { label: "Loss", trades: m.losing_trades, wins: 0, losses: m.losing_trades, scratches: 0, pnl: Number(m.total_losing_pnl || 0), avg_pnl: Number(m.avg_losing_trade || 0) }
+      ] : [];
+      renderHorizontalBarChart(host.querySelector("#rcWlPnl"), wlCompRows, {
+        mode: "pnl",
+        padL: 58,
+        minHeight: 228,
+        rowHeight: 80,
+        barHeight: 46,
+        requireNonEmpty: false,
+        barColorFn: function(r) { return r.label === "Gain" ? "#22c55e" : "#ef4444"; },
+        tooltipHtmlFn: function(r) {
+          return '<div style="font-weight:700;color:var(--text-primary);margin-bottom:3px;">Total ' + esc(r.label) + 's</div>'
+            + '<div class="num" style="font-size:11.5px;">Trades: <strong>' + esc(fmtInt(r.trades)) + '</strong></div>'
+            + '<div class="num" style="font-size:11.5px;">Total P&amp;L: <strong class="' + pnlClass(r.pnl) + '">' + esc(fmtMoney(r.pnl, true)) + '</strong></div>'
+            + '<div class="num" style="font-size:11.5px;">Avg Trade: ' + esc(fmtMoney(r.avg_pnl, true)) + '</div>';
+        }
+      });
+
+      const expRows = Number(m.total_trades || 0) > 0 ? [
+        { label: "Expectation", trades: m.total_trades, wins: m.winning_trades, losses: m.losing_trades, scratches: m.scratch_trades, pnl: Number(m.avg_trade_pnl || 0), avg_pnl: Number(m.avg_trade_pnl || 0) }
+      ] : [];
+      renderHorizontalBarChart(host.querySelector("#rcExpect"), expRows, {
+        mode: "pnl",
+        padL: 84,
+        minHeight: 228,
+        rowHeight: 110,
+        barHeight: 74,
+        requireNonEmpty: false,
+        barColorFn: function(_, v) { return v >= 0 ? "#22c55e" : "#ef4444"; },
+        tooltipHtmlFn: function(r) {
+          const payoffStr = m.payoff_ratio !== null && m.payoff_ratio !== undefined ? Number(m.payoff_ratio).toFixed(2) + "x" : "—";
+          return '<div style="font-weight:700;color:var(--text-primary);margin-bottom:3px;">Trade Expectation</div>'
+            + '<div class="num" style="font-size:11.5px;">Expected / Trade: <strong class="' + pnlClass(r.pnl) + '">' + esc(fmtMoney(r.pnl, true)) + '</strong></div>'
+            + '<div class="num" style="font-size:11.5px;">Win Rate: ' + esc(Number(m.winning_pct || 0).toFixed(1)) + '% &nbsp;|&nbsp; Payoff: ' + esc(payoffStr) + '</div>'
+            + '<div class="num" style="font-size:11.5px;">Based on ' + esc(fmtInt(r.trades)) + ' closed trades</div>';
+        }
+      });
+
+      renderEquityCurveChart(host.querySelector("#rcDrawdown"), ddPts, {
+        mode: "drawdown",
+        granularity: effMode,
+        width: 480,
+        height: 228,
+        padL: 64
+      });
+    } else {
+      const symRows = buildTopSymbolsChartRows(bds.ticker || [], 15);
+      host.innerHTML =
+        '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Symbol</span><span class="report-chart-cap">Top 15 by trade count</span></div><div class="chart-wrap" id="rcSymDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Symbol</span><span class="report-chart-cap">Same row order</span></div><div class="chart-wrap" id="rcSymPerf"></div></div>'
+        + '</div>'
+        + '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Side</span><span class="report-chart-cap">Long vs. Short</span></div><div class="chart-wrap" id="rcSideDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Side</span><span class="report-chart-cap">Long vs. Short</span></div><div class="chart-wrap" id="rcSidePerf"></div></div>'
+        + '</div>'
+        + '<div class="report-grid-2">'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Asset Type</span><span class="report-chart-cap">Equity vs. Option</span></div><div class="chart-wrap" id="rcAssetDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Asset Type</span><span class="report-chart-cap">Equity vs. Option</span></div><div class="chart-wrap" id="rcAssetPerf"></div></div>'
+        + '</div>';
+
+      renderHorizontalBarChart(host.querySelector("#rcSymDist"), symRows, { mode: "count", padL: 118, rowHeight: 22, barHeight: 12, maxLabelChars: 16 });
+      renderHorizontalBarChart(host.querySelector("#rcSymPerf"), symRows, { mode: "pnl", padL: 118, rowHeight: 22, barHeight: 12, maxLabelChars: 16 });
+
+      const sideRows = bds.side || [];
+      renderHorizontalBarChart(host.querySelector("#rcSideDist"), sideRows, { mode: "count", padL: 72, rowHeight: 36, barHeight: 18 });
+      renderHorizontalBarChart(host.querySelector("#rcSidePerf"), sideRows, { mode: "pnl", padL: 72, rowHeight: 36, barHeight: 18 });
+
+      const assetRows = bds.asset_type || [];
+      renderHorizontalBarChart(host.querySelector("#rcAssetDist"), assetRows, { mode: "count", padL: 72, rowHeight: 36, barHeight: 18 });
+      renderHorizontalBarChart(host.querySelector("#rcAssetPerf"), assetRows, { mode: "pnl", padL: 72, rowHeight: 36, barHeight: 18 });
+    }
+
+    renderBreakdownTable();
+  }
+
   async function loadDetailedStats(actionSeq) {
     const seq = (actionSeq !== undefined && actionSeq !== null) ? actionSeq : state.navActionSeq;
     const q = buildFilterQuery();
@@ -11857,8 +13076,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (seq !== state.navActionSeq) return false;
     state.statsCache = data;
 
+    const scopeEl = document.getElementById("statsScopeBadge");
+    if (scopeEl) scopeEl.textContent = formatActiveScopeLabel();
+
     const m = data.metrics;
     const pfVal = m.profit_factor_infinite ? "∞" : (m.profit_factor !== null ? m.profit_factor.toFixed(2) : "—");
+    const payoffVal = m.payoff_ratio !== null && m.payoff_ratio !== undefined ? m.payoff_ratio.toFixed(2) + "x" : "—";
     let feeSubStr = "Comm " + fmtMoney(m.total_commissions, false) + " + Reg " + fmtMoney(m.total_fees, false);
     if (m.unavailable_fee_trades > 0) {
       feeSubStr += " · " + m.unavailable_fee_trades + " Webull N/A";
@@ -11868,16 +13091,18 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       { k: "Avg Daily Gain / Loss", v: fmtMoney(m.avg_daily_pnl, true), cls: pnlClass(m.avg_daily_pnl), sub: m.trading_days + " days (" + m.winning_days + "W / " + m.losing_days + "L)" },
       { k: "Avg Daily Volume", v: fmtShares(m.avg_daily_volume), cls: "", sub: "Shares / contracts per day" },
       { k: "Avg Per-Share Gain / Loss", v: "$" + Number(m.avg_per_share_pnl || 0).toFixed(4), cls: pnlClass(m.avg_per_share_pnl), sub: "Per round-trip share/contract" },
-      { k: "Avg Trade Gain / Loss", v: fmtMoney(m.avg_trade_pnl, true), cls: pnlClass(m.avg_trade_pnl), sub: fmtInt(m.total_trades) + " closed trades" },
+      { k: "Avg Trade / Expectation", v: fmtMoney(m.avg_trade_pnl, true), cls: pnlClass(m.avg_trade_pnl), sub: fmtInt(m.total_trades) + " closed trades" },
       { k: "Avg Winning Trade", v: fmtMoney(m.avg_winning_trade, true), cls: "pos", sub: fmtInt(m.winning_trades) + " winners" },
       { k: "Avg Losing Trade", v: fmtMoney(m.avg_losing_trade, false), cls: "neg", sub: fmtInt(m.losing_trades) + " losers" },
       { k: "Largest Gain", v: fmtMoney(m.largest_gain, true), cls: "pos", sub: "Best closed round-trip" },
       { k: "Largest Loss", v: fmtMoney(m.largest_loss, false), cls: "neg", sub: "Worst closed round-trip" },
       { k: "Total Trades", v: fmtInt(m.total_trades), cls: "", sub: "Closed flat-to-flat" },
-      { k: "Winning Trades", v: fmtInt(m.winning_trades) + " (" + m.winning_pct.toFixed(1) + "%)", cls: "pos", sub: "Win rate" },
+      { k: "Winning Trades", v: fmtInt(m.winning_trades) + " (" + m.winning_pct.toFixed(1) + "%)", cls: "pos", sub: m.scratch_trades > 0 ? (m.winning_pct_ex_scratch.toFixed(1) + "% ex-scratch") : "Win rate" },
       { k: "Losing Trades", v: fmtInt(m.losing_trades) + " (" + m.losing_pct.toFixed(1) + "%)", cls: "neg", sub: "Loss rate" },
       { k: "Scratch Trades", v: fmtInt(m.scratch_trades) + " (" + m.scratch_pct.toFixed(1) + "%)", cls: "", sub: "Within tolerance" },
       { k: "Profit Factor", v: pfVal, cls: "", sub: "Gross wins / gross losses" },
+      { k: "Payoff Ratio (R:R)", v: payoffVal, cls: "", sub: "Avg win / |avg loss|" },
+      { k: "Max Drawdown (in range)", v: fmtMoney(m.max_drawdown, false), cls: Number(m.max_drawdown || 0) < 0 ? "neg" : "flat", sub: "Daily DD: " + fmtMoney(m.max_drawdown_daily, false) },
       { k: "Hold Time (Win / Loss / Scratch)", v: fmtHold(m.avg_hold_win_seconds) + " / " + fmtHold(m.avg_hold_loss_seconds), cls: "", sub: "Scratch: " + fmtHold(m.avg_hold_scratch_seconds) },
       { k: "Max Consecutive Wins / Losses", v: m.max_consecutive_wins + "W / " + m.max_consecutive_losses + "L", cls: "", sub: "Chronological streaks" },
       { k: "Trade P&L Std Dev", v: m.trade_pnl_std_dev !== null ? fmtMoney(m.trade_pnl_std_dev, false) : "—", cls: "", sub: "Sample σ (N-1)" },
@@ -11895,73 +13120,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
            + '<div class="sub num">' + esc(it.sub) + '</div></div>';
     }).join("");
 
-    renderActiveBreakdown();
+    renderHeroEquityCurve();
+    renderActiveReportTab();
     if (state.aiReview.enabled) {
       await loadAiReviewsForScope("range");
     }
     return true;
-  }
-
-  function renderActiveBreakdown() {
-    if (!state.statsCache) return;
-    const bds = state.statsCache.breakdowns || {};
-    document.getElementById("todGranularityWrap").style.display = (state.breakdownTab === "time_of_day") ? "inline-flex" : "none";
-    document.getElementById("pvModeWrap").style.display = (state.breakdownTab === "price_volume") ? "inline-flex" : "none";
-
-    let rows = [];
-    if (state.breakdownTab === "time_of_day") {
-      rows = state.todMode === "15m" ? (bds.time_of_day_15m || []) : (bds.time_of_day_custom || []);
-    } else if (state.breakdownTab === "day_of_week") {
-      rows = bds.day_of_week || [];
-    } else if (state.breakdownTab === "ticker") {
-      rows = bds.ticker || [];
-    } else if (state.breakdownTab === "hold_duration") {
-      rows = bds.hold_duration || [];
-    } else if (state.breakdownTab === "price_volume") {
-      rows = state.pvMode === "volume" ? (bds.volume_tiers || []) : (bds.price_tiers || []);
-    }
-
-    const chartRows = state.breakdownTab === "ticker" ? rows.slice(0, 20) : rows;
-    const chartHost = document.getElementById("breakdownChartHost");
-    if (!chartRows.length || chartRows.every(function(r) { return r.trades === 0; })) {
-      chartHost.innerHTML = '<div style="padding:22px;text-align:center;color:var(--text-muted);">No matching closed trades for this breakdown.</div>';
-    } else {
-      const maxAbs = Math.max.apply(null, chartRows.map(function(r) { return Math.abs(Number(r.pnl || 0)); })) || 1;
-      const rowH = 27;
-      const W = 940, padL = 185, padR = 105, padT = 10, padB = 10;
-      const H = padT + padB + chartRows.length * rowH;
-      const midX = padL + (W - padL - padR) / 2;
-      const halfW = (W - padL - padR) / 2;
-
-      let barsSvg = '<line x1="' + midX + '" y1="' + padT + '" x2="' + midX + '" y2="' + (H - padB) + '" stroke="#314763" stroke-width="1"/>';
-      chartRows.forEach(function(r, idx) {
-        const y = padT + idx * rowH;
-        const val = Number(r.pnl || 0);
-        const bw = (Math.abs(val) / maxAbs) * (halfW - 8);
-        const bx = val >= 0 ? midX : (midX - bw);
-        const col = val > 0 ? "#34d399" : (val < 0 ? "#f87171" : "#475569");
-        barsSvg += '<text x="' + (padL - 10) + '" y="' + (y + 17) + '" fill="#cbd5e1" font-size="12" text-anchor="end">' + esc(r.label) + '</text>'
-                 + '<rect x="' + bx.toFixed(1) + '" y="' + (y + 5) + '" width="' + Math.max(1.5, bw).toFixed(1) + '" height="15" rx="3" fill="' + col + '"/>'
-                 + '<text x="' + (W - 10) + '" y="' + (y + 17) + '" fill="' + col + '" font-size="12" font-family="Consolas, monospace" text-anchor="end">' + esc(fmtMoney(val, true)) + '</text>';
-      });
-      chartHost.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;">' + barsSvg + '</svg>';
-    }
-
-    const tbody = document.getElementById("breakdownTableBody");
-    tbody.innerHTML = rows.map(function(r) {
-      const pfS = r.profit_factor_infinite ? "∞" : (r.profit_factor !== null ? r.profit_factor.toFixed(2) : "—");
-      return '<tr>'
-           + '<td style="font-weight:600;color:var(--text-primary);">' + esc(r.label) + '</td>'
-           + '<td class="r num">' + esc(fmtInt(r.trades)) + '</td>'
-           + '<td class="r num pos">' + esc(fmtInt(r.wins)) + '</td>'
-           + '<td class="r num neg">' + esc(fmtInt(r.losses)) + '</td>'
-           + '<td class="r num">' + (r.trades > 0 ? esc(r.win_rate.toFixed(1)) + '%' : '—') + '</td>'
-           + '<td class="r num">' + esc(pfS) + '</td>'
-           + '<td class="r num ' + pnlClass(r.avg_pnl) + '">' + (r.trades > 0 ? esc(fmtMoney(r.avg_pnl, true)) : '—') + '</td>'
-           + '<td class="r num">' + esc(fmtShares(r.volume)) + '</td>'
-           + '<td class="r num ' + pnlClass(r.pnl) + '" style="font-weight:700;">' + (r.trades > 0 ? esc(fmtMoney(r.pnl, true)) : '$0.00') + '</td>'
-           + '</tr>';
-    }).join("");
   }
 
   /* ---------------- BACKGROUND JOB POLLING & BOOTSTRAP ---------------- */
@@ -12468,38 +13632,26 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (_) {}
   });
 
-  // Breakdown sub-tabs
-  document.querySelectorAll("#breakdownTabs .subtab").forEach(function(btn) {
+  // Tradervue Report Tabs & Hero Cumulative P&L Mode Toggle
+  document.querySelectorAll("#reportTabBar .report-tab").forEach(function(btn) {
     btn.addEventListener("click", function() {
-      document.querySelectorAll("#breakdownTabs .subtab").forEach(function(b) { b.classList.remove("active"); });
-      btn.classList.add("active");
-      state.breakdownTab = btn.getAttribute("data-bd");
-      renderActiveBreakdown();
+      state.reportTab = btn.getAttribute("data-rtab") || "days_times";
+      const specs = getReportTableSpecs(state.reportTab);
+      state.tableDatasetKey = specs[0].key;
+      renderActiveReportTab();
     });
   });
-  document.getElementById("todCustomBtn").addEventListener("click", function() {
-    state.todMode = "custom";
-    document.getElementById("todCustomBtn").classList.add("active");
-    document.getElementById("tod15mBtn").classList.remove("active");
-    renderActiveBreakdown();
+  document.getElementById("eqModeDateBtn").addEventListener("click", function() {
+    state.equityMode = "date";
+    state.equityModeUserSet = true;
+    renderHeroEquityCurve();
+    if (state.reportTab === "win_loss") renderActiveReportTab();
   });
-  document.getElementById("tod15mBtn").addEventListener("click", function() {
-    state.todMode = "15m";
-    document.getElementById("tod15mBtn").classList.add("active");
-    document.getElementById("todCustomBtn").classList.remove("active");
-    renderActiveBreakdown();
-  });
-  document.getElementById("pvPriceBtn").addEventListener("click", function() {
-    state.pvMode = "price";
-    document.getElementById("pvPriceBtn").classList.add("active");
-    document.getElementById("pvVolBtn").classList.remove("active");
-    renderActiveBreakdown();
-  });
-  document.getElementById("pvVolBtn").addEventListener("click", function() {
-    state.pvMode = "volume";
-    document.getElementById("pvVolBtn").classList.add("active");
-    document.getElementById("pvPriceBtn").classList.remove("active");
-    renderActiveBreakdown();
+  document.getElementById("eqModeTradeBtn").addEventListener("click", function() {
+    state.equityMode = "trade";
+    state.equityModeUserSet = true;
+    renderHeroEquityCurve();
+    if (state.reportTab === "win_loss") renderActiveReportTab();
   });
 
   document.getElementById("statusCloseBtn").addEventListener("click", hideStatus);
