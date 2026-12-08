@@ -27,7 +27,9 @@ from __future__ import annotations
 import atexit
 import base64
 import datetime as dt
+import gzip
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -62,8 +64,10 @@ from broker_sync import (
     SchwabSyncAdapter,
     WebullSyncAdapter,
     _assert_never_enforcer_path,
+    _decode_http_body_bounded,
     _extract_webull_error_info,
     _format_webull_auth_error,
+    _parse_webull_token_details,
     _parse_webull_token_text,
     _read_file_bytes_short_readonly,
     _read_webull_token_readonly,
@@ -8347,12 +8351,15 @@ class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
         self.assertNotIn("us.SECRETKEY123", msg_sec)
         self.assertNotIn(tok_b64, msg_sec)
 
-        # 4. Hard write/delete guard protects ~/conf/token.txt and WEBULL_OPENAPI_TOKEN_DIR/token.txt
+        # 4. Hard write/delete guard protects ~/conf/token.txt, ~/.pnl_enforcer/conf/token.txt, and WEBULL_OPENAPI_TOKEN_DIR/token.txt
         tok_file = self.tmp_path / "conf" / "token.txt"
         tok_file.parent.mkdir(parents=True, exist_ok=True)
         tok_file.write_text(tok_hex + "\n", encoding="utf-8")
         with self.assertRaises(PermissionError):
             _assert_never_enforcer_path(str(tok_file))
+        pnl_tok_file = self.tmp_path / ".pnl_enforcer" / "conf" / "token.txt"
+        with self.assertRaises(PermissionError):
+            _assert_never_enforcer_path(str(pnl_tok_file))
 
         env_dir = self.tmp_path / "custom_wb_tok"
         env_dir.mkdir(parents=True, exist_ok=True)
@@ -8371,8 +8378,7 @@ class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
         for bad_dir in ("relative_dir", r"\\evil-smb-host\share\wb", "//evil-smb-host/share/wb"):
             os.environ["WEBULL_OPENAPI_TOKEN_DIR"] = bad_dir
             cands = _resolve_webull_token_candidates()
-            self.assertEqual(len(cands), 1)
-            self.assertEqual(cands[0][1], "~/conf/token.txt")
+            self.assertEqual([c[1] for c in cands], ["~/.pnl_enforcer/conf/token.txt", "~/conf/token.txt"])
         os.environ.pop("WEBULL_OPENAPI_TOKEN_DIR", None)
 
         # Short read-only reader retries once on transient PermissionError during os.open()
@@ -8752,6 +8758,276 @@ class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
         self.assertEqual(res_p["new_fills"], 1)
         self.assertEqual(calls_partial, [("WB_A1", tok_val), ("WB_A2", tok_val), ("WB_A2", None)])  # WB_A3 skipped!
         self.assertTrue(any("INVALID_TOKEN" in w for w in (res_p.get("warnings") or [])))
+
+    def test_http_client_loopback_lowercase_wire_headers_gzip_redirect_and_caps(self) -> None:
+        tok_val = "cafebabe0123456789abcdef01234567"
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        self._write_cfg(cfg_file, "us.testkey123", "testsecret123", [])
+
+        # 1. Real 127.0.0.1 raw TCP socket server proving EXACT verbatim lowercase wire headers + gzip + 302 + HTML
+        responses: list[bytes] = [
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n"
+                + gzip.compress(b'{"data": [{"account_id": "WB_WIRE_1", "account_type": "MARGIN"}]}')
+            ),
+            (
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n"
+                + gzip.compress(b'{"error_code": "INVALID_TOKEN", "message": "Header x-access-token is missing or invalid."}')
+            ),
+            (
+                b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>captive portal</html>"
+            ),
+        ]
+        captured_wire: list[bytes] = []
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5.0)
+        port = srv.getsockname()[1]
+
+        def serve_all() -> None:
+            try:
+                for raw_resp in responses:
+                    c_sock, _ = srv.accept()
+                    try:
+                        c_sock.settimeout(3.0)
+                        req_buf = b""
+                        while b"\r\n\r\n" not in req_buf:
+                            chunk = c_sock.recv(4096)
+                            if not chunk:
+                                break
+                            req_buf += chunk
+                        captured_wire.append(req_buf)
+                        c_sock.sendall(raw_resp)
+                    finally:
+                        c_sock.close()
+            finally:
+                srv.close()
+
+        th = threading.Thread(target=serve_all, daemon=True)
+        th.start()
+
+        wb = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+            http_conn_factory=lambda host, p, timeout, ctx: http.client.HTTPConnection("127.0.0.1", port, timeout=5.0),
+        )
+        # Call 1: gzipped 200 OK + exact lowercase wire headers!
+        st1, p1 = wb._http_get_signed("/trading/accounts/list", {}, "us.testkey123", "testsecret123", api_version="v3", access_token=tok_val)
+        self.assertEqual(st1, 200)
+        self.assertEqual(p1["data"][0]["account_id"], "WB_WIRE_1")
+
+        # Call 2: gzipped 401 INVALID_TOKEN decodes cleanly (does NOT collapse to None/signature error!)
+        st2, p2 = wb._http_get_signed("/trading/accounts/list", {}, "us.testkey123", "testsecret123", api_version="v3", access_token=tok_val)
+        self.assertEqual(st2, 401)
+        self.assertIsInstance(p2, dict)
+        self.assertEqual(p2.get("error_code"), "INVALID_TOKEN")
+
+        # Call 3: 302 redirect returns 302 directly without following Location
+        st3, _ = wb._http_get_signed("/trading/accounts/list", {}, "us.testkey123", "testsecret123", api_version="v3", access_token=tok_val)
+        self.assertEqual(st3, 302)
+
+        # Call 4: 200 OK captive-portal HTML maps to clean ValueError
+        with self.assertRaises(ValueError) as cm_html:
+            wb._http_get_signed("/trading/accounts/list", {}, "us.testkey123", "testsecret123", api_version="v3", access_token=tok_val)
+        self.assertIn("non-JSON response (HTTP 200)", str(cm_html.exception))
+
+        th.join(timeout=5.0)
+        wire0 = captured_wire[0]
+        self.assertIn(f"\r\nx-access-token: {tok_val}\r\n".encode("ascii"), wire0)
+        self.assertNotIn(b"X-access-token", wire0)
+        self.assertIn(b"\r\nx-app-key: us.testkey123\r\n", wire0)
+        self.assertIn(b"\r\nx-signature: ", wire0)
+        self.assertIn(b"\r\nx-version: v3\r\n", wire0)
+        self.assertEqual(wire0.lower().count(b"\r\nhost: "), 1)
+        self.assertIn(b"\r\nHost: api.webull.com\r\n", wire0)
+
+        # 2. Gzip bomb cap blocks decompressed overflow cleanly
+        bomb_gz = gzip.compress(b"A" * 2048)
+        with self.assertRaises(ValueError):
+            _decode_http_body_bounded(bomb_gz, "gzip", 512, raise_on_overflow=True)
+        capped_err = _decode_http_body_bounded(bomb_gz, "gzip", 512, raise_on_overflow=False)
+        self.assertLessEqual(len(capped_err), 512)
+
+        # 3a. 302 redirect on token-less Call 2 MUST NOT latch stale_ignored or emit stale-cache warning
+        tok_file = self.tmp_path / "conf" / "token.txt"
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(tok_val + "\n1765432100\nNORMAL\n", encoding="utf-8")
+        cfg_1acct = self.tmp_path / "enforcer_1acct.json"
+        self._write_cfg(cfg_1acct, "us.testkey123", "testsecret123", [{"id": "WB_A1", "label": "Webull A1"}])
+        seen_302_toks = []
+
+        def fake_302_retry(uri, params, headers):
+            t_sent = headers.get("x-access-token")
+            seen_302_toks.append(t_sent)
+            if t_sent:
+                return 401, {"error_code": "INVALID_TOKEN", "message": "invalid"}
+            return 302, None
+
+        ad_302_sync = WebullSyncAdapter(
+            config_path=str(cfg_1acct),
+            http_get_fn=fake_302_retry,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_302 = ad_302_sync.sync_recent(self.db, lookback_days=7)
+        self.assertEqual(seen_302_toks, [tok_val, None])
+        self.assertNotIn("Ignored stale Webull SDK token cache.", res_302.get("warnings") or [])
+
+        # 3b. 302/503 on discovery endpoints returns real HTTP status (NOT 404 No active accounts)
+        ad_302_disc = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=lambda uri, params, headers: (302, None),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        ok_302, _, msg_302, code_302 = ad_302_disc.discover_accounts("us.testkey123", "testsecret123")
+        self.assertFalse(ok_302)
+        self.assertEqual(code_302, 302)
+        self.assertIn("HTTP 302", msg_302)
+
+        # 4. conn.close() is guaranteed on TimeoutError() and error string is never blank
+        closed_flag = {"closed": False}
+
+        class _BoomConn:
+            def request(self, *a, **kw):
+                pass
+            def getresponse(self):
+                raise TimeoutError()
+            def close(self):
+                closed_flag["closed"] = True
+
+        ad_boom = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+            http_conn_factory=lambda *a: _BoomConn(),
+        )
+        ok_b, _, msg_b, code_b = ad_boom.discover_accounts("us.testkey123", "testsecret123")
+        self.assertFalse(ok_b)
+        self.assertEqual(code_b, 0)
+        self.assertTrue(closed_flag["closed"])
+        self.assertIn("TimeoutError", msg_b)
+
+    def test_dual_path_token_ranking_shadowing_pending_promotion_and_alt_fallback(self) -> None:
+        # 1. Positional line-0 check: leading blank line MUST NOT promote line 2
+        self.assertEqual(_parse_webull_token_details("\n176543210012345678\nNORMAL\n"), ("", ""))
+        tok_a = "aaaa1111bbbb2222cccc3333dddd4444"
+        tok_b = "9999eeee8888ffff7777aaaa6666bbbb"
+        self.assertEqual(_parse_webull_token_details(f"{tok_a}\n1765432100\nPENDING\n"), (tok_a, "PENDING"))
+        self.assertEqual(_parse_webull_token_details(f"{tok_a}\n1765432100\nNORMAL\n"), (tok_a, "NORMAL"))
+
+        # 2. Missing display label defaults to ~/conf/token.txt until ~/.pnl_enforcer/conf exists
+        cands_empty = _resolve_webull_token_candidates()
+        r_miss_default = _read_webull_token_readonly(cands_empty)
+        self.assertEqual(r_miss_default["state"], "missing")
+        self.assertEqual(r_miss_default["display"], "~/conf/token.txt")
+
+        pnl_conf = self.tmp_path / ".pnl_enforcer" / "conf"
+        pnl_conf.mkdir(parents=True, exist_ok=True)
+        r_miss_pnl = _read_webull_token_readonly(cands_empty)
+        self.assertEqual(r_miss_pnl["state"], "missing")
+        self.assertEqual(r_miss_pnl["display"], "~/.pnl_enforcer/conf/token.txt")
+
+        # 3. Corrupt/empty ~/.pnl_enforcer/conf/token.txt MUST NOT shadow valid ~/conf/token.txt!
+        pnl_tok = pnl_conf / "token.txt"
+        home_tok = self.tmp_path / "conf" / "token.txt"
+        home_tok.parent.mkdir(parents=True, exist_ok=True)
+        pnl_tok.write_text("", encoding="utf-8")
+        home_tok.write_text(f"{tok_a}\n1765432100\nNORMAL\n", encoding="utf-8")
+        r_no_shadow = _read_webull_token_readonly(_resolve_webull_token_candidates())
+        self.assertEqual(r_no_shadow["state"], "ok")
+        self.assertEqual(r_no_shadow["token"], tok_a)
+        self.assertEqual(r_no_shadow["display"], "~/conf/token.txt")
+
+        # 4. NORMAL in ~/conf/token.txt beats PENDING in ~/.pnl_enforcer/conf/token.txt;
+        #    between two NORMAL files, newest mtime_ns wins!
+        pnl_tok.write_text(f"{tok_b}\n1765432100\nPENDING\n", encoding="utf-8")
+        r_norm_beats_pend = _read_webull_token_readonly(_resolve_webull_token_candidates())
+        self.assertEqual(r_norm_beats_pend["token"], tok_a)
+        self.assertEqual(r_norm_beats_pend["sdk_status"], "NORMAL")
+
+        pnl_tok.write_text(f"{tok_b}\n1765432100\nNORMAL\n", encoding="utf-8")
+        os.utime(home_tok, (1_700_000_000, 1_700_000_000))
+        os.utime(pnl_tok, (1_700_000_500, 1_700_000_500))
+        r_newest = _read_webull_token_readonly(_resolve_webull_token_candidates())
+        self.assertEqual(r_newest["token"], tok_b)
+        self.assertEqual(r_newest["display"], "~/.pnl_enforcer/conf/token.txt")
+        self.assertEqual(len(r_newest["alt_entries"]), 1)
+        self.assertEqual(r_newest["alt_entries"][0]["token"], tok_a)
+
+        # 5. Alternate candidate fallback: ~/.pnl_enforcer token rejected (TOKEN_EXPIRED) -> tries ~/conf token -> succeeds!
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        self._write_cfg(cfg_file, "us.testkey123", "testsecret123", [{"id": "WB_A1", "label": "Webull A1"}])
+        seen_alt = []
+
+        def fake_alt_win(uri, params, headers):
+            t_sent = headers.get("x-access-token")
+            seen_alt.append(t_sent)
+            if t_sent == tok_b:
+                return 401, {"error_code": "TOKEN_EXPIRED", "message": "token expired"}
+            if t_sent == tok_a:
+                return 200, {"data": []}
+            return 401, {"error_code": "INVALID_TOKEN", "message": "missing"}
+
+        ad_alt = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_alt_win,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_alt = ad_alt.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_alt["ok"])
+        self.assertEqual(seen_alt, [tok_b, tok_a])
+
+        # 6. Same-token PENDING -> NORMAL promotion triggers retry cleanly!
+        pnl_tok.unlink()
+        home_tok.write_text(f"{tok_a}\n1765432100\nPENDING\n", encoding="utf-8")
+        seen_promo = []
+
+        def fake_promo(uri, params, headers):
+            t_sent = headers.get("x-access-token")
+            seen_promo.append(t_sent)
+            if len(seen_promo) == 1:
+                home_tok.write_text(f"{tok_a}\n1765432100\nNORMAL\n", encoding="utf-8")
+                return 401, {"error_code": "INVALID_TOKEN", "message": "pending"}
+            return 200, {"data": []}
+
+        ad_promo = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_promo,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+        )
+        res_promo = ad_promo.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_promo["ok"])
+        self.assertEqual(seen_promo, [tok_a, tok_a])
+
+        # 7. PENDING & EXPIRED 401 diagnostics surface exact status + code (including TOKEN_EXPIRED)
+        pend_msg = _format_webull_auth_error(
+            401,
+            {"error_code": "TOKEN_EXPIRED", "message": "pending"},
+            standalone_mode=False,
+            token_info={"state": "ok", "sdk_status": "PENDING", "display": "~/conf/token.txt"},
+        )
+        self.assertIn("PENDING", pend_msg)
+        self.assertIn("Webull app", pend_msg)
+        self.assertIn("TOKEN_EXPIRED", pend_msg)
+
+        exp_msg = _format_webull_auth_error(
+            401,
+            {"error_code": "TOKEN_EXPIRED", "message": "expired"},
+            standalone_mode=True,
+            token_info={"state": "ok", "sdk_status": "EXPIRED", "display": "~/conf/token.txt"},
+        )
+        self.assertIn("EXPIRED", exp_msg)
+        self.assertIn("Import CSV / Folder", exp_msg)
 
 
 class TestDedicatedDataDirMigrationAndDualEnforcerLink(SandboxedJournalTestCase):
