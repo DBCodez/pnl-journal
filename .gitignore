@@ -1,0 +1,62 @@
+# Secrets, Tokens, Configs & Environment (NEVER COMMIT)
+.env
+.env.*
+*token*
+*secret*
+*.pem
+*.key
+conf/
+enforcer_config.json
+pnl_journal_config.json
+*_config.json
+
+# SQLite Databases, Backups & WAL Sidecars
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite3
+
+# Local Brokerage CSV Statements & Exports (except public synthetic demo dataset)
+*.csv
+!/sample_trades.csv
+csv_exports/
+sample_csvs/
+
+# Private Dev / Architect Council Workflow & Scratch State
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+ask_claude.py
+.agent/
+.gemini/
+.claude/
+.claude*
+scratch/
+.test_tmp/
+
+# Python Cache, Logs, Diagnostics, Updater Backups & Temp Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+*.jsonl
+*bug_buffer*
+*.tmp
+*.tmp.*
+*.bak
+*.orig
+*.prev
+*.update_tmp.*
+.update_staging*/
+.update_state.json
+.last_update_rollback.json
+release_dist/
+
+# Editor & OS Metadata
+.vscode/
+.idea/
+*.code-workspace
+Thumbs.db
+Desktop.ini
+.DS_Store

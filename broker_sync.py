@@ -1,0 +1,3349 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""
+PnL Journal — Broker Sync, Standalone OAuth/HMAC Config & Read-Only Enforcer Link (`broker_sync.py`).
+
+Implements:
+  1. Standalone Configuration (`~/pnl_journal_config.json`) & Dual-Mode Credential Resolver
+     (CSV-Only Mode, Standalone Schwab/Webull Mode, or strictly Read-Only PnL Enforcer Link
+     with hard realpath/samefile write & delete guards protecting `~/enforcer_config.json`
+     and `~/schwab_token.json`).
+  2. `SchwabSyncAdapter` — Schwab Trader API sync supporting both strictly read-only shared
+     tokens (`owns_token=False`) and standalone OAuth 2.0 authorization-code exchange +
+     thread-safe 7-day auto-refresh (`owns_token=True` on `~/pnl_journal_schwab_token.json`),
+     ET-midnight window anchoring, canceled `$0` order-leg rejection, in-batch `/transactions`
+     vs `/orders` dedup, and bidirectional day-granularity reconciliation.
+  3. `WebullSyncAdapter` — pure-stdlib Webull OpenAPI v2/v3 GET-only HMAC-SHA256 client
+     allowlisted strictly to `https://api.webull.com` (zero third-party SDK imports),
+     standalone account discovery, live PnL Enforcer mutex pacing (`>= 1.0s` while Enforcer
+     is open), terminal-only fill extraction (Equities + Options), date-windowed pagination
+     to exhaustion, and safe single-account `WEBULL_DEFAULT -> WEBULL_<8hex>` unification.
+
+Python 3 Standard Library ONLY.
+"""
+
+from __future__ import annotations
+
+import abc
+import base64
+import collections
+import ctypes
+from ctypes import wintypes
+import datetime as dt
+from decimal import Decimal
+import hashlib
+import hmac
+import json
+import os
+import pathlib
+import re
+import secrets
+import ssl
+import threading
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+from journal_db import (
+    DEC_HUNDRED,
+    DEC_ONE,
+    DEC_ZERO,
+    FEE_QUANT,
+    JournalDB,
+    PRICE_QUANT,
+    QTY_QUANT,
+    _prices_match_ulp,
+    allocate_pro_rata,
+    canonicalize_account,
+    canonicalize_webull_account,
+    classify_webull_symbol_fail_closed,
+    dec_str,
+    et_naive_to_utc,
+    format_canonical_option_symbol,
+    normalize_webull_side_fail_closed,
+    now_et_date_str,
+    parse_iso_to_utc_et_and_us,
+    parse_schwab_occ_option_symbol,
+    parse_webull_csv_timestamp,
+    to_decimal,
+    utc_naive_to_et,
+)
+
+USER_HOME = os.path.expanduser("~")
+DEFAULT_JOURNAL_CONFIG_PATH = os.path.join(USER_HOME, "pnl_journal_config.json")
+DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH = os.path.join(USER_HOME, "pnl_journal_schwab_token.json")
+DEFAULT_SCHWAB_TOKEN_PATH = os.path.join(USER_HOME, "schwab_token.json")
+DEFAULT_ENFORCER_CONFIG_PATH = os.path.join(USER_HOME, "enforcer_config.json")
+DEFAULT_SCHWAB_CALLBACK_URL = "https://127.0.0.1:8182"
+ENFORCER_MUTEX_NAME = "Local\\PnLEnforcerBeta_SingleInstance_Mutex"
+SCHWAB_API_HOST = "api.schwabapi.com"
+SCHWAB_API_BASE = f"https://{SCHWAB_API_HOST}/trader/v1"
+SCHWAB_OAUTH_AUTHORIZE_URL = f"https://{SCHWAB_API_HOST}/v1/oauth/authorize"
+SCHWAB_OAUTH_TOKEN_URL = f"https://{SCHWAB_API_HOST}/v1/oauth/token"
+SCHWAB_REFRESH_TTL_SEC = 7 * 86400
+WEBULL_API_HOST = "api.webull.com"
+WEBULL_API_BASE = f"https://{WEBULL_API_HOST}"
+
+_CONFIG_LOCK = threading.RLock()
+_TOKEN_LOCKS_GUARD = threading.Lock()
+_TOKEN_LOCKS: Dict[str, threading.Lock] = {}
+_TOKEN_BACKOFF_UNTIL: Dict[str, float] = {}
+
+_WEBULL_TERMINAL_STATUSES = {
+    "FILLED",
+    "CANCELLED",
+    "CANCELED",
+    "EXPIRED",
+    "FAILED",
+    "REJECTED",
+}
+
+# Prefer epoch-ms strings (`filled_time`, `place_time`) ahead of ISO `_at` strings ("first parseable wins")
+_WEBULL_FILL_TIME_KEYS = (
+    "filled_time",
+    "filled_time_at",
+    "filled_at",
+    "last_fill_time",
+    "update_time",
+)
+_WEBULL_PLACE_TIME_KEYS = (
+    "place_time",
+    "place_time_at",
+    "placed_time",
+    "create_time",
+    "created_at",
+)
+
+
+# ==============================================================================
+# Non-Invasive Live PnL Enforcer Process Detection (Windows Named Mutex)
+# ==============================================================================
+
+def is_pnl_enforcer_running() -> bool:
+    """Probes whether PnL Enforcer currently holds `Local\\PnLEnforcerBeta_SingleInstance_Mutex`
+    using `OpenMutexW` (NEVER `CreateMutexW`, so we never create or block the mutex)."""
+    if os.name != "nt":
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_mutex = kernel32.OpenMutexW
+        open_mutex.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        open_mutex.restype = wintypes.HANDLE
+
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+
+        SYNCHRONIZE = 0x00100000
+        ctypes.set_last_error(0)
+        handle = open_mutex(SYNCHRONIZE, False, ENFORCER_MUTEX_NAME)
+        err = ctypes.get_last_error()
+        if handle:
+            close_handle(handle)
+            return True
+        if err == 5:  # ERROR_ACCESS_DENIED => mutex exists
+            return True
+        return False
+    except Exception:
+        return False
+
+
+# ==============================================================================
+# One-Shot Non-Locking JSON Reader, Secret Redactor & Hardened HTTPS Helpers
+# ==============================================================================
+
+def _read_json_one_shot(path: str, retries: int = 3, delay_sec: float = 0.05) -> Dict[str, Any]:
+    """Reads a JSON file in one `read_bytes()` shot so no Windows file handle is kept open,
+    retrying briefly on `JSONDecodeError`/`PermissionError` in case PnL Enforcer is mid-write."""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"File not found: {p.name}")
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, retries)):
+        try:
+            raw = p.read_bytes()
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"Expected JSON object in {p.name}")
+            return data
+        except (json.JSONDecodeError, PermissionError, OSError) as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+    raise RuntimeError(f"Could not read {p.name} cleanly: {type(last_err).__name__}")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses all HTTP redirects so auth/signature headers are never forwarded."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Redirects refused for security", headers, fp)
+
+
+def _redact_sensitive(text: str, extra_secrets: Iterable[str] = ()) -> str:
+    s = str(text or "")
+    for sec in extra_secrets:
+        sec_s = str(sec or "").strip()
+        if len(sec_s) >= 5:
+            s = s.replace(sec_s, "[REDACTED]")
+            s = s.replace(urllib.parse.quote(sec_s, safe=""), "[REDACTED]")
+    s = re.sub(r"Bearer\s+[A-Za-z0-9._\-~+/]+=*", "Bearer [REDACTED]", s, flags=re.IGNORECASE)
+    s = re.sub(r"Basic\s+[A-Za-z0-9._\-~+/]+=*", "Basic [REDACTED]", s, flags=re.IGNORECASE)
+    s = re.sub(r"/accounts/[A-Za-z0-9]{8,128}", "/accounts/[ACCT_HASH]", s)
+    s = re.sub(r"(account_id=)[^&\s\"']+", r"\1[ACCT_ID]", s, flags=re.IGNORECASE)
+    s = re.sub(
+        r"""(["']?(?:code|refresh_token|access_token|id_token|client_secret|client_id)["']?\s*[:=]\s*["']?)[^\s,;\"'&}]+""",
+        r"\1[REDACTED]",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"""(["']?(?:x-app-key|x-signature|app_secret|app_key)["']?\s*[:=]\s*["']?)[^\s,;\"'&}]+""",
+        r"\1[REDACTED]",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"\b[A-Fa-f0-9]{32,128}\b", "[HASH_REDACTED]", s)
+    return s
+
+
+def mask_key_tail(raw_key: Any) -> str:
+    """Returns a fixed-format last-4 hint (`...ABCD` or `****`) without leaking secret length."""
+    s = str(raw_key or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "****"
+    return f"...{s[-4:]}"
+
+
+def _canonical_lock_key(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _get_token_lock(token_path: str) -> threading.Lock:
+    key = _canonical_lock_key(token_path)
+    with _TOKEN_LOCKS_GUARD:
+        lk = _TOKEN_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _TOKEN_LOCKS[key] = lk
+        return lk
+
+
+def _paths_point_to_same_target(path_a: str, path_b: str) -> bool:
+    if not path_a or not path_b:
+        return False
+    abs_a = os.path.abspath(path_a)
+    abs_b = os.path.abspath(path_b)
+    if os.path.normcase(abs_a) == os.path.normcase(abs_b):
+        return True
+    real_a = os.path.realpath(abs_a)
+    real_b = os.path.realpath(abs_b)
+    if os.path.normcase(real_a) == os.path.normcase(real_b):
+        return True
+    if os.path.exists(abs_a) and os.path.exists(abs_b):
+        try:
+            if os.path.samefile(abs_a, abs_b):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _assert_never_enforcer_path(target_path: str, extra_forbidden: Iterable[str] = ()) -> None:
+    """Hard safety invariant: PnL Journal MUST NEVER write to, overwrite, or delete
+    PnL Enforcer's `~/enforcer_config.json` or `~/schwab_token.json` (including via symlinks/junctions)."""
+    if not target_path:
+        raise ValueError("Target path cannot be empty")
+    dyn_home = os.path.expanduser("~")
+    forbidden_candidates = [
+        DEFAULT_ENFORCER_CONFIG_PATH,
+        DEFAULT_SCHWAB_TOKEN_PATH,
+        os.path.join(dyn_home, "enforcer_config.json"),
+        os.path.join(dyn_home, "schwab_token.json"),
+        *list(extra_forbidden or ()),
+    ]
+    for fb in forbidden_candidates:
+        if fb and _paths_point_to_same_target(target_path, fb):
+            raise PermissionError(
+                f"SAFETY VIOLATION: Refusing to write or delete protected PnL Enforcer file ({os.path.basename(fb)})."
+            )
+
+
+def _sweep_orphan_tmp_files(target_path: str, max_age_sec: float = 300.0) -> None:
+    """Best-effort cleanup of stale `<basename>.tmp.*` atomic-write artifacts."""
+    abs_target = os.path.abspath(target_path)
+    parent = os.path.dirname(abs_target)
+    prefix = os.path.basename(abs_target) + ".tmp."
+    if not parent or not os.path.isdir(parent):
+        return
+    now_ts = time.time()
+    try:
+        for name in os.listdir(parent):
+            if not name.startswith(prefix):
+                continue
+            cand = os.path.join(parent, name)
+            try:
+                st = os.stat(cand)
+                if (now_ts - st.st_mtime) >= max_age_sec:
+                    _assert_never_enforcer_path(cand)
+                    os.remove(cand)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def _write_json_atomic(
+    target_path: str,
+    payload: Dict[str, Any],
+    extra_forbidden: Iterable[str] = (),
+    retries: int = 5,
+    delay_sec: float = 0.05,
+) -> None:
+    """Atomically writes a UTF-8 JSON object with restrictive `0o600` creation mode,
+    `os.fsync`, and Windows sharing-violation retry on `os.replace`."""
+    _assert_never_enforcer_path(target_path, extra_forbidden)
+    abs_target = os.path.abspath(target_path)
+    parent = os.path.dirname(abs_target)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    _sweep_orphan_tmp_files(abs_target)
+
+    raw_bytes = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    nonce = secrets.token_hex(6)
+    tmp_path = f"{abs_target}.tmp.{os.getpid()}.{threading.get_ident()}.{nonce}"
+    _assert_never_enforcer_path(tmp_path, extra_forbidden)
+
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            written = 0
+            while written < len(raw_bytes):
+                written += os.write(fd, raw_bytes[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        last_err: Optional[Exception] = None
+        for attempt in range(max(1, retries)):
+            try:
+                os.replace(tmp_path, abs_target)
+                return
+            except (PermissionError, OSError) as exc:
+                last_err = exc
+                if attempt + 1 < retries:
+                    time.sleep(delay_sec)
+        raise RuntimeError(f"Could not atomically replace {os.path.basename(abs_target)}: {type(last_err).__name__}")
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _remove_file_guarded(
+    target_path: str,
+    extra_forbidden: Iterable[str] = (),
+    retries: int = 5,
+    delay_sec: float = 0.05,
+) -> bool:
+    """Removes a Journal-owned file after verifying it never resolves to a PnL Enforcer path."""
+    _assert_never_enforcer_path(target_path, extra_forbidden)
+    abs_target = os.path.abspath(target_path)
+    if not os.path.lexists(abs_target):
+        return False
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.remove(abs_target)
+            return True
+        except FileNotFoundError:
+            return False
+        except (PermissionError, OSError) as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+    raise RuntimeError(f"Could not remove {os.path.basename(abs_target)}: {type(last_err).__name__}")
+
+
+def read_journal_config_strict(journal_config_path: Optional[str] = None) -> Dict[str, Any]:
+    """Reads `pnl_journal_config.json` strictly: returns `{}` if absent, or raises `RuntimeError`
+    if present on disk with corrupted JSON so user keys or future sections are never wiped."""
+    cfg_path = os.path.abspath(journal_config_path or DEFAULT_JOURNAL_CONFIG_PATH)
+    if not os.path.isfile(cfg_path):
+        return {}
+    return _read_json_one_shot(cfg_path)
+
+
+def update_journal_config(
+    journal_config_path: str,
+    mutator_fn: Callable[[Dict[str, Any]], None],
+    extra_forbidden: Iterable[str] = (),
+) -> Dict[str, Any]:
+    """Thread-safe read-modify-write update on `pnl_journal_config.json` that preserves all
+    unrelated top-level keys (such as future `ai_review` sections on a `beta` branch)."""
+    cfg_path = os.path.abspath(journal_config_path)
+    _assert_never_enforcer_path(cfg_path, extra_forbidden)
+    with _CONFIG_LOCK:
+        doc = read_journal_config_strict(cfg_path)
+        if "schema_version" not in doc:
+            doc["schema_version"] = 1
+        brokers = doc.get("brokers")
+        if not isinstance(brokers, dict):
+            brokers = {}
+            doc["brokers"] = brokers
+        mutator_fn(doc)
+        _write_json_atomic(cfg_path, doc, extra_forbidden=extra_forbidden)
+        return doc
+
+
+def resolve_broker_mode(
+    journal_config_path: Optional[str] = None,
+    journal_token_path: Optional[str] = None,
+    enforcer_config_path: Optional[str] = None,
+    enforcer_token_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolves active credential source mode across Standalone (`pnl_journal_config.json`),
+    Read-Only PnL Enforcer Link (`enforcer_config.json`), and First-Launch CSV-Only Mode."""
+    j_cfg = os.path.abspath(journal_config_path or DEFAULT_JOURNAL_CONFIG_PATH)
+    j_tok = os.path.abspath(journal_token_path or DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH)
+    e_cfg = os.path.abspath(enforcer_config_path or DEFAULT_ENFORCER_CONFIG_PATH)
+    e_tok = os.path.abspath(enforcer_token_path or DEFAULT_SCHWAB_TOKEN_PATH)
+
+    enforcer_detected = os.path.isfile(e_cfg)
+    journal_cfg_exists = os.path.isfile(j_cfg)
+    journal_tok_exists = os.path.isfile(j_tok)
+    enforcer_tok_exists = os.path.isfile(e_tok)
+
+    j_doc: Dict[str, Any] = {}
+    journal_config_error: Optional[str] = None
+    if journal_cfg_exists:
+        try:
+            j_doc = _read_json_one_shot(j_cfg)
+        except Exception as exc:
+            journal_config_error = _redact_sensitive(str(exc))
+
+    j_brokers = j_doc.get("brokers") if isinstance(j_doc.get("brokers"), dict) else {}
+    j_wb = j_brokers.get("WEBULL") if isinstance(j_brokers.get("WEBULL"), dict) else {}
+    j_sc = j_brokers.get("SCHWAB") if isinstance(j_brokers.get("SCHWAB"), dict) else {}
+
+    j_wb_key = str(j_wb.get("app_key") or "").strip()
+    j_wb_sec = str(j_wb.get("app_secret") or "").strip()
+    j_sc_key = str(j_sc.get("app_key") or "").strip()
+    j_sc_sec = str(j_sc.get("app_secret") or "").strip()
+    j_sc_cb = str(j_sc.get("callback_url") or "").strip() or DEFAULT_SCHWAB_CALLBACK_URL
+
+    has_standalone_wb = bool(j_wb_key and j_wb_sec)
+    has_standalone_sc = bool((j_sc_key and j_sc_sec) or journal_tok_exists)
+
+    explicit_toggle = (
+        j_doc["use_enforcer_credentials"]
+        if isinstance(j_doc.get("use_enforcer_credentials"), bool)
+        else None
+    )
+    if not enforcer_detected:
+        use_enforcer = False
+    elif explicit_toggle is not None:
+        use_enforcer = explicit_toggle
+    elif has_standalone_wb or has_standalone_sc:
+        use_enforcer = False
+    else:
+        use_enforcer = True
+
+    e_doc: Dict[str, Any] = {}
+    if enforcer_detected:
+        try:
+            e_doc = _read_json_one_shot(e_cfg)
+        except Exception:
+            e_doc = {}
+    e_brokers = e_doc.get("brokers") if isinstance(e_doc.get("brokers"), dict) else {}
+    e_wb = e_brokers.get("WEBULL") if isinstance(e_brokers.get("WEBULL"), dict) else {}
+    e_sc = e_brokers.get("SCHWAB") if isinstance(e_brokers.get("SCHWAB"), dict) else {}
+    enforcer_schwab_app_key = str(e_sc.get("app_key") or "").strip()
+    has_enforcer_wb = bool(str(e_wb.get("app_key") or "").strip() and str(e_wb.get("app_secret") or "").strip())
+    has_enforcer_sc = bool(
+        enforcer_tok_exists
+        or enforcer_schwab_app_key
+        or str(e_sc.get("selected_account_id") or "").strip()
+        or bool(e_sc.get("cached_accounts"))
+    )
+
+    if use_enforcer:
+        broker_sync_configured = bool(has_enforcer_wb or has_enforcer_sc)
+        active_config_path = e_cfg
+        active_token_path = e_tok
+        owns_schwab_token = False
+        mode_label = "enforcer_readonly"
+    else:
+        broker_sync_configured = bool(has_standalone_wb or has_standalone_sc)
+        active_config_path = j_cfg
+        active_token_path = j_tok
+        owns_schwab_token = not (
+            _paths_point_to_same_target(j_tok, e_tok)
+            or _paths_point_to_same_target(j_tok, DEFAULT_SCHWAB_TOKEN_PATH)
+        )
+        mode_label = "standalone" if broker_sync_configured else "csv_only"
+
+    return {
+        "mode": mode_label,
+        "enforcer_detected": enforcer_detected,
+        "use_enforcer_credentials": use_enforcer,
+        "explicit_toggle": explicit_toggle,
+        "broker_sync_configured": broker_sync_configured,
+        "active_config_path": active_config_path,
+        "active_token_path": active_token_path,
+        "owns_schwab_token": owns_schwab_token,
+        "journal_config_path": j_cfg,
+        "journal_token_path": j_tok,
+        "enforcer_config_path": e_cfg,
+        "enforcer_token_path": e_tok,
+        "journal_config_error": journal_config_error,
+        "enforcer_schwab_app_key": enforcer_schwab_app_key,
+        "standalone_schwab": {
+            "has_app_key": bool(j_sc_key),
+            "app_key_masked": mask_key_tail(j_sc_key),
+            "has_app_secret": bool(j_sc_sec),
+            "callback_url": j_sc_cb,
+            "has_token_file": journal_tok_exists,
+        },
+        "standalone_webull": {
+            "has_app_key": bool(j_wb_key),
+            "app_key_masked": mask_key_tail(j_wb_key),
+            "has_app_secret": bool(j_wb_sec),
+        },
+    }
+
+
+# ==============================================================================
+# Pure-Stdlib Standalone Schwab OAuth 2.0 Helpers
+# ==============================================================================
+
+def validate_schwab_callback_url(raw_url: str) -> str:
+    """Validates a Schwab OAuth Redirect URI strictly as loopback HTTPS (`127.0.0.1` or `localhost`),
+    preserving trailing slashes byte-for-byte so `/authorize` and `/token` match Schwab's registration."""
+    u = str(raw_url or "").strip()
+    if not u:
+        raise ValueError("Callback URL is required (e.g. https://127.0.0.1:8182).")
+    if re.search(r"\s", u):
+        raise ValueError("Callback URL must not contain whitespace.")
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme != "https":
+        raise ValueError("Schwab requires an https:// Callback URL (e.g. https://127.0.0.1:8182).")
+    if parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError("Callback URL host must be 127.0.0.1 or localhost.")
+    if parsed.username or parsed.password:
+        raise ValueError("Callback URL must not include userinfo.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Callback URL must not include query parameters or '#' fragments.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Callback URL contains an invalid port number.") from exc
+    if port is not None and (port <= 0 or port > 65535):
+        raise ValueError("Callback URL port must be between 1 and 65535.")
+    return u
+
+
+def build_schwab_authorize_url(app_key: str, callback_url: str, state: str) -> str:
+    key_s = str(app_key or "").strip()
+    if not key_s or re.search(r"\s", key_s):
+        raise ValueError("Valid Schwab App Key is required.")
+    cb_s = validate_schwab_callback_url(callback_url)
+    st_s = str(state or "").strip()
+    if not st_s:
+        raise ValueError("OAuth state nonce is required.")
+    qs = urllib.parse.urlencode(
+        {
+            "response_type": "code",
+            "client_id": key_s,
+            "redirect_uri": cb_s,
+            "state": st_s,
+        }
+    )
+    return f"{SCHWAB_OAUTH_AUTHORIZE_URL}?{qs}"
+
+
+def parse_schwab_redirect_input(
+    raw_input: str,
+    expected_callback_url: str,
+    expected_state: Optional[str] = None,
+) -> str:
+    """Extracts and URL-decodes the Schwab OAuth `code` (`%40` -> `@`) from either:
+      1. The full browser redirect URL (`https://127.0.0.1:8182/?code=...&session=...&state=...`),
+         verifying origin/path against `expected_callback_url` and `state` via `compare_digest`.
+      2. A raw pasted authorization code value (fallback when user copies only the `code` value)."""
+    s = str(raw_input or "").strip()
+    if not s:
+        raise ValueError("Please paste the full redirect URL from your browser address bar.")
+
+    # Chrome/Edge on Windows hide `https://` when drag-selecting the visible omnibox text (`127.0.0.1:8182/?code=...`)
+    if re.match(r"^(?:127\.0\.0\.1|localhost)(?:[:/?]|$)", s, re.IGNORECASE):
+        s = "https://" + s
+
+    cb_valid = validate_schwab_callback_url(expected_callback_url)
+    exp_parsed = urllib.parse.urlparse(cb_valid)
+    exp_port = exp_parsed.port or 443
+    exp_path_norm = (exp_parsed.path or "").rstrip("/")
+
+    looks_like_url = s.lower().startswith(("https://", "http://"))
+    looks_like_qs = ("code=" in s) or ("error=" in s) or ("state=" in s)
+
+    if looks_like_url or looks_like_qs:
+        if looks_like_url:
+            got_parsed = urllib.parse.urlparse(s)
+            try:
+                got_port = got_parsed.port or (443 if got_parsed.scheme == "https" else 80)
+            except ValueError as exc:
+                raise ValueError("Pasted redirect URL has an invalid port.") from exc
+            got_path_norm = (got_parsed.path or "").rstrip("/")
+            if (
+                got_parsed.scheme != exp_parsed.scheme
+                or got_parsed.hostname != exp_parsed.hostname
+                or got_port != exp_port
+                or got_path_norm != exp_path_norm
+            ):
+                raise ValueError(
+                    f"Pasted URL does not match your configured Callback URL ({cb_valid})."
+                )
+            qs_raw = got_parsed.query
+        else:
+            qs_raw = s.lstrip("?")
+
+        params = urllib.parse.parse_qs(qs_raw, keep_blank_values=True)
+        if "error" in params:
+            err_c = (params.get("error") or ["access_denied"])[0].strip()
+            err_d = (params.get("error_description") or [""])[0].strip()
+            detail = f": {err_d}" if err_d else ""
+            raise ValueError(f"Schwab authorization declined or failed ({err_c}{detail}).")
+
+        got_state = (params.get("state") or [""])[0].strip()
+        if expected_state:
+            if not got_state:
+                raise ValueError(
+                    "Redirect URL is missing the OAuth state parameter. Click '1. Open Schwab Login' "
+                    "to start a fresh login, or paste only the raw code parameter value."
+                )
+            if not secrets.compare_digest(got_state.encode("utf-8"), expected_state.encode("utf-8")):
+                raise ValueError(
+                    "OAuth state mismatch (redirect URL is from an older login attempt). "
+                    "Click '1. Open Schwab Login' again and paste the new URL."
+                )
+        code_val = (params.get("code") or [""])[0].strip()
+    else:
+        code_val = urllib.parse.unquote(s).strip()
+
+    if not code_val or not code_val.isascii() or re.search(r"\s", code_val):
+        raise ValueError("No valid authorization code found in the pasted text.")
+    return code_val
+
+
+def default_schwab_oauth_post(
+    url: str,
+    headers: Dict[str, str],
+    form_params: Dict[str, str],
+) -> Tuple[int, Any]:
+    """Hardened stdlib HTTPS POST strictly allowlisted to `https://api.schwabapi.com/v1/oauth/token`."""
+    if url != SCHWAB_OAUTH_TOKEN_URL:
+        raise ValueError("Refusing non-Schwab OAuth token endpoint")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname != SCHWAB_API_HOST:
+        raise ValueError("Refusing non-Schwab OAuth host")
+
+    body_bytes = urllib.parse.urlencode(form_params).encode("utf-8")
+    ssl_ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+        _NoRedirectHandler(),
+    )
+    req = urllib.request.Request(url, data=body_bytes, method="POST", headers=headers)
+    try:
+        with opener.open(req, timeout=15.0) as resp:
+            status = int(getattr(resp, "status", 200))
+            raw = resp.read().decode("utf-8", errors="replace")
+            payload = json.loads(raw) if raw.strip() else {}
+            return status, payload
+    except urllib.error.HTTPError as he:
+        code = int(he.code)
+        err_payload: Any = None
+        try:
+            raw_err = he.read().decode("utf-8", errors="replace")
+            if raw_err.strip():
+                err_payload = json.loads(raw_err)
+        except Exception:
+            pass
+        finally:
+            try:
+                he.close()
+            except Exception:
+                pass
+        return code, err_payload
+
+
+def exchange_schwab_oauth_token(
+    *,
+    grant_type: str,
+    app_key: str,
+    app_secret: str,
+    code: Optional[str] = None,
+    callback_url: Optional[str] = None,
+    refresh_token: Optional[str] = None,
+    preserve_creation_ts: Optional[int] = None,
+    preserve_refresh_expires_at: Optional[int] = None,
+    oauth_post_fn: Optional[Callable[[str, Dict[str, str], Dict[str, str]], Tuple[int, Any]]] = None,
+) -> Dict[str, Any]:
+    """Exchanges an `authorization_code` or `refresh_token` against Schwab OAuth2 (`/v1/oauth/token`).
+    Never stores `id_token`, and preserves the original 7-day `refresh_expires_at` across token refreshes."""
+    key_s = str(app_key or "").strip()
+    sec_s = str(app_secret or "").strip()
+    if not key_s or not sec_s:
+        return {
+            "ok": False,
+            "status": "not_configured",
+            "http_status": 0,
+            "message": "Schwab App Key and App Secret are required.",
+        }
+
+    basic_raw = f"{key_s}:{sec_s}".encode("utf-8")
+    basic_b64 = base64.b64encode(basic_raw).decode("ascii")
+    headers = {
+        "Authorization": f"Basic {basic_b64}",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+        "User-Agent": "PnLJournal/2.1",
+    }
+
+    extra_secrets: List[str] = [key_s, sec_s, basic_b64]
+    if grant_type == "authorization_code":
+        code_s = str(code or "").strip()
+        cb_s = validate_schwab_callback_url(str(callback_url or ""))
+        if not code_s:
+            return {"ok": False, "status": "invalid_code", "http_status": 0, "message": "Authorization code is empty."}
+        extra_secrets.append(code_s)
+        form = {
+            "grant_type": "authorization_code",
+            "code": code_s,
+            "redirect_uri": cb_s,
+        }
+    elif grant_type == "refresh_token":
+        ref_s = str(refresh_token or "").strip()
+        if not ref_s:
+            return {
+                "ok": False,
+                "status": "reauth_required",
+                "http_status": 0,
+                "message": "Schwab refresh token is missing — open Settings > Schwab Sync to authenticate.",
+            }
+        extra_secrets.append(ref_s)
+        form = {
+            "grant_type": "refresh_token",
+            "refresh_token": ref_s,
+        }
+    else:
+        raise ValueError(f"Unsupported grant_type: {grant_type}")
+
+    post_fn = oauth_post_fn or default_schwab_oauth_post
+    try:
+        st_code, resp_obj = post_fn(SCHWAB_OAUTH_TOKEN_URL, headers, form)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "oauth_network_error",
+            "http_status": 0,
+            "transient": True,
+            "message": f"Schwab OAuth network error: {_redact_sensitive(str(exc), extra_secrets)}",
+        }
+
+    resp_dict = resp_obj if isinstance(resp_obj, dict) else {}
+    err_tag = str(resp_dict.get("error") or "").strip().lower()
+
+    if st_code != 200 or not resp_dict.get("access_token"):
+        if grant_type == "authorization_code":
+            if st_code in (400, 401):
+                if err_tag == "invalid_client" or st_code == 401:
+                    msg = (
+                        "Schwab rejected App Key / App Secret (HTTP 401 invalid_client). "
+                        "Verify your Schwab Developer App Key and App Secret."
+                    )
+                else:
+                    msg = (
+                        "Schwab authorization code expired or was rejected (codes expire in ~30 seconds, "
+                        "and Callback URL must match your Schwab app registration). Click '1. Open Schwab Login' "
+                        "and paste the redirect URL right away."
+                    )
+                return {"ok": False, "status": "invalid_grant", "http_status": st_code, "message": msg}
+            return {
+                "ok": False,
+                "status": f"http_{st_code}",
+                "http_status": st_code,
+                "transient": st_code >= 500,
+                "message": f"Schwab OAuth token exchange returned HTTP {st_code}.",
+            }
+        else:
+            if st_code in (400, 401, 403):
+                return {
+                    "ok": False,
+                    "status": "reauth_required",
+                    "http_status": st_code,
+                    "transient": False,
+                    "message": (
+                        "Schwab 7-day session expired or was revoked — "
+                        "open Settings > Schwab Sync to re-authenticate."
+                    ),
+                }
+            return {
+                "ok": False,
+                "status": "oauth_transient_error",
+                "http_status": st_code,
+                "transient": True,
+                "message": f"Schwab token refresh temporarily unavailable (HTTP {st_code}).",
+            }
+
+    now_ts = int(time.time())
+    access_tok = str(resp_dict["access_token"]).strip()
+    new_ref = str(resp_dict.get("refresh_token") or refresh_token or "").strip()
+    try:
+        expires_in = max(60, int(resp_dict.get("expires_in") or 1800))
+    except (TypeError, ValueError):
+        expires_in = 1800
+
+    if grant_type == "refresh_token" and preserve_refresh_expires_at and int(preserve_refresh_expires_at) > 0:
+        refresh_exp = int(preserve_refresh_expires_at)
+    else:
+        refresh_exp = now_ts + SCHWAB_REFRESH_TTL_SEC
+
+    created_ts = (
+        int(preserve_creation_ts)
+        if (grant_type == "refresh_token" and preserve_creation_ts and int(preserve_creation_ts) > 0)
+        else now_ts
+    )
+
+    # Deliberately omit `id_token` so no user identity JWT is persisted to disk
+    token_doc = {
+        "creation_timestamp": created_ts,
+        "refresh_expires_at": refresh_exp,
+        "token": {
+            "access_token": access_tok,
+            "refresh_token": new_ref,
+            "token_type": str(resp_dict.get("token_type") or "Bearer"),
+            "expires_in": expires_in,
+            "expires_at": now_ts + expires_in,
+        },
+    }
+    return {
+        "ok": True,
+        "status": "ok",
+        "http_status": 200,
+        "token_doc": token_doc,
+    }
+
+
+def _et_midnight_to_utc(date_et: dt.date) -> dt.datetime:
+    """Converts `00:00:00 America/New_York` on `date_et` to an aware UTC `datetime`."""
+    naive_utc = et_naive_to_utc(dt.datetime(date_et.year, date_et.month, date_et.day, 0, 0, 0))
+    return naive_utc.replace(tzinfo=dt.timezone.utc)
+
+
+def _mask_account_label(raw_label: str, raw_id: str, broker_prefix: str = "Webull") -> str:
+    """Produces a clean, masked UI account label without leaking raw account IDs."""
+    lbl = str(raw_label or "").strip()
+    rid = str(raw_id or "").strip()
+    if rid and len(rid) >= 5 and rid in lbl:
+        tail = rid[-4:]
+        lbl = lbl.replace(rid, f"...{tail}")
+    # Mask any sequence of 5+ digits in label
+    lbl = re.sub(r"\b\d{5,}\b", lambda m: f"...{m.group(0)[-4:]}", lbl)
+    if lbl:
+        return lbl
+    if len(rid) >= 4:
+        return f"{broker_prefix} (...{rid[-4:]})"
+    return f"{broker_prefix} Account"
+
+
+# ==============================================================================
+# Read-Only Config Account Discovery (Schwab + Webull)
+# ==============================================================================
+
+def resolve_webull_accounts_info(config_path: Optional[str] = None) -> Dict[str, Any]:
+    """Reads `brokers.WEBULL` strictly read-only from `enforcer_config.json` and returns
+    configured canonical Webull accounts (`WEBULL_<8hex>`), masked UI labels, and default
+    target account for Webull CSV imports."""
+    cfg_file = os.path.abspath(config_path or DEFAULT_ENFORCER_CONFIG_PATH)
+    accounts: List[Dict[str, str]] = []
+    seen_canon: set[str] = set()
+    selected_canon = ""
+    has_keys = False
+
+    if os.path.isfile(cfg_file):
+        try:
+            cfg_doc = _read_json_one_shot(cfg_file)
+            wb_cfg = ((cfg_doc.get("brokers") or {}).get("WEBULL") or {})
+            if isinstance(wb_cfg, dict):
+                app_k = str(wb_cfg.get("app_key") or "").strip()
+                app_s = str(wb_cfg.get("app_secret") or "").strip()
+                has_keys = bool(app_k and app_s)
+                sel_raw = str(wb_cfg.get("selected_account_id") or "").strip()
+                if sel_raw:
+                    selected_canon = canonicalize_webull_account(sel_raw)
+
+                for item in (wb_cfg.get("cached_accounts") or []):
+                    if isinstance(item, dict) and item.get("id"):
+                        rid = str(item["id"]).strip()
+                        if not rid:
+                            continue
+                        c_key = canonicalize_webull_account(rid)
+                        if c_key not in seen_canon:
+                            seen_canon.add(c_key)
+                            accounts.append(
+                                {
+                                    "account": c_key,
+                                    "label": _mask_account_label(str(item.get("label") or ""), rid, "Webull"),
+                                }
+                            )
+                if sel_raw and selected_canon and selected_canon not in seen_canon:
+                    seen_canon.add(selected_canon)
+                    accounts.append(
+                        {
+                            "account": selected_canon,
+                            "label": _mask_account_label("", sel_raw, "Webull"),
+                        }
+                    )
+        except Exception:
+            pass
+
+    if len(accounts) == 1:
+        default_acct = accounts[0]["account"]
+    elif len(accounts) > 1 and selected_canon:
+        default_acct = selected_canon
+    elif len(accounts) > 1:
+        default_acct = accounts[0]["account"]
+    else:
+        default_acct = "WEBULL_DEFAULT"
+
+    return {
+        "has_api_keys": has_keys,
+        "accounts": accounts,
+        "selected_account": selected_canon or (accounts[0]["account"] if len(accounts) == 1 else ""),
+        "default_csv_account": default_acct,
+    }
+
+
+def resolve_webull_csv_target_account(
+    config_path: Optional[str] = None,
+    explicit_account: Optional[str] = None,
+) -> str:
+    """Resolves the canonical `WEBULL_<8hex>` (or `WEBULL_DEFAULT`) bucket for Webull CSV imports.
+    When 1 Webull account is configured in `enforcer_config.json`, automatically returns its
+    `WEBULL_<8hex>` so historical CSVs and live `Sync Webull` share one unified bucket from day 1."""
+    exp = str(explicit_account or "").strip().upper()
+    if exp and re.match(r"^WEBULL_(?:DEFAULT|[0-9A-F]{8})$", exp):
+        return exp
+    info = resolve_webull_accounts_info(config_path)
+    return info["default_csv_account"]
+
+
+# ==============================================================================
+# Clean Adapter Interface (`BrokerSyncAdapter`)
+# ==============================================================================
+
+class BrokerSyncAdapter(abc.ABC):
+    broker_name: str = "GENERIC"
+
+    @abc.abstractmethod
+    def get_status(self) -> Dict[str, Any]:
+        """Returns current read-only readiness/token status without mutating any state."""
+
+    @abc.abstractmethod
+    def sync_recent(self, db: JournalDB, lookback_days: int = 7) -> Dict[str, Any]:
+        """Pulls recent executions read-only and ingests them into `db`."""
+
+
+# ==============================================================================
+# Schwab Trader API Sync Adapter (Read-Only Enforcer Link OR Standalone OAuth2)
+# ==============================================================================
+
+class SchwabSyncAdapter(BrokerSyncAdapter):
+    broker_name = "SCHWAB"
+
+    def __init__(
+        self,
+        token_path: Optional[str] = None,
+        config_path: Optional[str] = None,
+        http_get_fn: Optional[Callable[[str, str], Tuple[int, Any]]] = None,
+        enforcer_running_fn: Optional[Callable[[], bool]] = None,
+        *,
+        owns_token: bool = False,
+        oauth_post_fn: Optional[Callable[[str, Dict[str, str], Dict[str, str]], Tuple[int, Any]]] = None,
+        forbidden_write_paths: Iterable[str] = (),
+    ):
+        self.owns_token = bool(owns_token)
+        self._forbidden_paths = tuple(forbidden_write_paths or ())
+        default_tok = DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH if self.owns_token else DEFAULT_SCHWAB_TOKEN_PATH
+        default_cfg = DEFAULT_JOURNAL_CONFIG_PATH if self.owns_token else DEFAULT_ENFORCER_CONFIG_PATH
+        self.token_path = os.path.abspath(token_path or default_tok)
+        self.config_path = os.path.abspath(config_path or default_cfg)
+        if self.owns_token:
+            _assert_never_enforcer_path(self.token_path, self._forbidden_paths)
+        self._http_get_fn = http_get_fn
+        self._oauth_post_fn = oauth_post_fn
+        self._enforcer_running_fn = enforcer_running_fn or is_pnl_enforcer_running
+
+    def _is_enforcer_open(self) -> bool:
+        try:
+            return bool(self._enforcer_running_fn())
+        except Exception:
+            return False
+
+    def _read_schwab_config_fields(self) -> Dict[str, Any]:
+        app_key = ""
+        app_secret = ""
+        callback_url = DEFAULT_SCHWAB_CALLBACK_URL
+        selected_hash = ""
+        cached_label_map: Dict[str, str] = {}
+        cached_accounts_public: List[Dict[str, str]] = []
+
+        if os.path.isfile(self.config_path):
+            try:
+                cfg_doc = _read_json_one_shot(self.config_path)
+                sc_cfg = ((cfg_doc.get("brokers") or {}).get("SCHWAB") or {})
+                if isinstance(sc_cfg, dict):
+                    if self.owns_token:
+                        app_key = str(sc_cfg.get("app_key") or "").strip()
+                        app_secret = str(sc_cfg.get("app_secret") or "").strip()
+                        callback_url = str(sc_cfg.get("callback_url") or "").strip() or DEFAULT_SCHWAB_CALLBACK_URL
+                    selected_hash = str(sc_cfg.get("selected_account_id") or "").strip()
+                    for item in (sc_cfg.get("cached_accounts") or []):
+                        if isinstance(item, dict) and item.get("id"):
+                            hid = str(item["id"]).strip()
+                            lbl = str(item.get("label") or "").strip()
+                            acct_c = str(item.get("account") or "").strip()
+                            cached_label_map[hid] = lbl
+                            if not acct_c and lbl:
+                                acct_c = canonicalize_account(lbl, "SCHWAB")
+                            if acct_c:
+                                cached_accounts_public.append(
+                                    {"account": acct_c, "label": _mask_account_label(lbl, "", "Schwab")}
+                                )
+            except Exception:
+                pass
+
+        return {
+            "app_key": app_key,
+            "app_secret": app_secret,
+            "callback_url": callback_url,
+            "selected_hash": selected_hash,
+            "cached_label_map": cached_label_map,
+            "cached_accounts_public": cached_accounts_public,
+        }
+
+    def _load_readonly_credentials(self, allow_enforcer_wait: bool = True) -> Dict[str, Any]:
+        """Reads `access_token`, `expires_at`, and target Schwab `account_hash` strictly read-only.
+        NEVER reads `app_secret` in shared Enforcer mode and NEVER modifies `schwab_token.json`."""
+        enforcer_open = self._is_enforcer_open()
+        cfg_fields = self._read_schwab_config_fields()
+
+        if self.owns_token:
+            has_keys = bool(cfg_fields["app_key"] and cfg_fields["app_secret"])
+            if not os.path.isfile(self.token_path):
+                if has_keys:
+                    return {
+                        "ready": False,
+                        "status": "awaiting_oauth",
+                        "enforcer_running": enforcer_open,
+                        "accounts": cfg_fields["cached_accounts_public"],
+                        "message": "Schwab App Key saved — complete OAuth login in Settings > Schwab Sync.",
+                    }
+                return {
+                    "ready": False,
+                    "status": "not_configured",
+                    "enforcer_running": enforcer_open,
+                    "accounts": [],
+                    "message": "Schwab sync is not configured. Open Settings > Schwab Sync or use Import CSV / Folder.",
+                }
+            try:
+                tok_doc = _read_json_one_shot(self.token_path)
+            except Exception as exc:
+                return {
+                    "ready": False,
+                    "status": "token_unreadable",
+                    "enforcer_running": enforcer_open,
+                    "accounts": cfg_fields["cached_accounts_public"],
+                    "message": f"Could not read standalone Schwab token file ({_redact_sensitive(str(exc))}).",
+                }
+
+            tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
+            access_token = str(tok_inner.get("access_token") or "").strip()
+            refresh_token = str(tok_inner.get("refresh_token") or "").strip()
+            expires_at = int(tok_inner.get("expires_at") or 0)
+            refresh_expires_at = int(tok_doc.get("refresh_expires_at") or 0)
+            now_ts = int(time.time())
+
+            ref_rem: Optional[int] = (
+                max(0, refresh_expires_at - now_ts) if refresh_expires_at > 0 else None
+            )
+            relogin_hint = ""
+            if ref_rem is not None and 0 < ref_rem < 86400:
+                hrs_left = max(1, int(round(ref_rem / 3600.0)))
+                relogin_hint = f" (7-day login expires in ~{hrs_left}h)"
+            elif ref_rem is not None and 86400 <= ref_rem < 2 * 86400:
+                days_left = max(1, int(round(ref_rem / 86400.0)))
+                relogin_hint = f" (re-login needed in ~{days_left}d)"
+
+            can_refresh = bool(
+                has_keys
+                and refresh_token
+                and (refresh_expires_at == 0 or now_ts < (refresh_expires_at - 60))
+            )
+            access_valid = bool(access_token and (expires_at == 0 or now_ts < (expires_at - 30)))
+
+            if access_valid:
+                return {
+                    "ready": True,
+                    "status": "ready",
+                    "enforcer_running": enforcer_open,
+                    "access_token": access_token,
+                    "expires_at": expires_at,
+                    "seconds_remaining": max(0, expires_at - now_ts) if expires_at else None,
+                    "refresh_seconds_remaining": ref_rem,
+                    "selected_hash": cfg_fields["selected_hash"],
+                    "cached_label_map": cfg_fields["cached_label_map"],
+                    "accounts": cfg_fields["cached_accounts_public"],
+                    "message": f"Schwab connected (standalone auto-refresh active).{relogin_hint}",
+                }
+            if can_refresh:
+                return {
+                    "ready": True,
+                    "status": "ready_auto_refresh",
+                    "enforcer_running": enforcer_open,
+                    "access_token": access_token,
+                    "expires_at": expires_at,
+                    "seconds_remaining": 0,
+                    "refresh_seconds_remaining": ref_rem,
+                    "selected_hash": cfg_fields["selected_hash"],
+                    "cached_label_map": cfg_fields["cached_label_map"],
+                    "accounts": cfg_fields["cached_accounts_public"],
+                    "message": f"Schwab connected (will auto-refresh on sync).{relogin_hint}",
+                }
+            return {
+                "ready": False,
+                "status": "reauth_required",
+                "enforcer_running": enforcer_open,
+                "expires_at": expires_at,
+                "refresh_seconds_remaining": ref_rem,
+                "accounts": cfg_fields["cached_accounts_public"],
+                "message": "Schwab 7-day session expired — open Settings > Schwab Sync to re-authenticate.",
+            }
+
+        # Shared Read-Only PnL Enforcer Token Mode (`owns_token=False`)
+        if not os.path.isfile(self.token_path):
+            return {
+                "ready": False,
+                "status": "missing_token",
+                "enforcer_running": enforcer_open,
+                "message": "Schwab token file (~/schwab_token.json) not found. Authenticate in PnL Enforcer or import CSVs.",
+            }
+
+        try:
+            tok_doc = _read_json_one_shot(self.token_path)
+        except Exception as exc:
+            return {
+                "ready": False,
+                "status": "token_unreadable",
+                "enforcer_running": enforcer_open,
+                "message": f"Could not read ~/schwab_token.json ({_redact_sensitive(str(exc))}).",
+            }
+
+        tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
+        access_token = str(tok_inner.get("access_token") or "").strip()
+        expires_at = int(tok_inner.get("expires_at") or 0)
+        now_ts = int(time.time())
+
+        if allow_enforcer_wait and enforcer_open and expires_at > 0 and now_ts >= (expires_at - 10):
+            time.sleep(1.5)
+            try:
+                tok_doc = _read_json_one_shot(self.token_path)
+                tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
+                access_token = str(tok_inner.get("access_token") or "").strip()
+                expires_at = int(tok_inner.get("expires_at") or 0)
+                now_ts = int(time.time())
+            except Exception:
+                pass
+
+        if not access_token:
+            return {
+                "ready": False,
+                "status": "missing_access_token",
+                "enforcer_running": enforcer_open,
+                "message": "No active access_token found in ~/schwab_token.json. Re-authenticate in PnL Enforcer.",
+            }
+
+        if expires_at > 0 and now_ts >= (expires_at - 5):
+            if enforcer_open:
+                msg = (
+                    "Schwab access token is awaiting refresh in PnL Enforcer. "
+                    "Try Sync Schwab again in a few seconds once Enforcer's HUD refreshes."
+                )
+            else:
+                msg = (
+                    "Schwab sync skipped (shared 30-min PnL Enforcer token expired while Enforcer is closed). "
+                    "Open PnL Enforcer briefly, import a CSV, or toggle off 'Use PnL Enforcer Credentials' "
+                    "in Settings to connect a separate Schwab App for 24/7 sync."
+                )
+            return {
+                "ready": False,
+                "status": "token_expired",
+                "enforcer_running": enforcer_open,
+                "expires_at": expires_at,
+                "message": msg,
+            }
+
+        return {
+            "ready": True,
+            "status": "ready",
+            "enforcer_running": enforcer_open,
+            "access_token": access_token,
+            "expires_at": expires_at,
+            "seconds_remaining": max(0, expires_at - now_ts) if expires_at else None,
+            "selected_hash": cfg_fields["selected_hash"],
+            "cached_label_map": cfg_fields["cached_label_map"],
+            "accounts": cfg_fields["cached_accounts_public"],
+            "message": "Schwab token active (read-only).",
+        }
+
+    def _ensure_standalone_access_token(self, force_refresh: bool = False) -> Dict[str, Any]:
+        """Thread-safe standalone OAuth refresh for `~/pnl_journal_schwab_token.json` (`owns_token=True` ONLY).
+        Proactively refreshes at `expires_at - 300s`, re-reading the file inside `_get_token_lock`."""
+        if not self.owns_token:
+            return self._load_readonly_credentials(allow_enforcer_wait=True)
+        _assert_never_enforcer_path(self.token_path, self._forbidden_paths)
+        enforcer_open = self._is_enforcer_open()
+        cfg_fields = self._read_schwab_config_fields()
+        app_key = cfg_fields["app_key"]
+        app_secret = cfg_fields["app_secret"]
+
+        if not os.path.isfile(self.token_path):
+            st = "awaiting_oauth" if (app_key and app_secret) else "not_configured"
+            msg = (
+                "Schwab App Key saved — complete OAuth login in Settings > Schwab Sync."
+                if st == "awaiting_oauth"
+                else "Schwab sync is not configured. Open Settings > Schwab Sync or use Import CSV / Folder."
+            )
+            return {"ready": False, "status": st, "enforcer_running": enforcer_open, "message": msg}
+
+        lock_key = _canonical_lock_key(self.token_path)
+        tok_lock = _get_token_lock(self.token_path)
+        with tok_lock:
+            try:
+                tok_doc = _read_json_one_shot(self.token_path)
+            except Exception as exc:
+                return {
+                    "ready": False,
+                    "status": "token_unreadable",
+                    "enforcer_running": enforcer_open,
+                    "message": f"Could not read standalone Schwab token ({_redact_sensitive(str(exc))}).",
+                }
+
+            tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
+            access_token = str(tok_inner.get("access_token") or "").strip()
+            refresh_token = str(tok_inner.get("refresh_token") or "").strip()
+            expires_at = int(tok_inner.get("expires_at") or 0)
+            creation_ts = int(tok_doc.get("creation_timestamp") or 0)
+            refresh_expires_at = int(tok_doc.get("refresh_expires_at") or 0)
+            now_ts = int(time.time())
+
+            if not force_refresh and access_token and (expires_at == 0 or now_ts < (expires_at - 300)):
+                return {
+                    "ready": True,
+                    "status": "ready",
+                    "enforcer_running": enforcer_open,
+                    "access_token": access_token,
+                    "selected_hash": cfg_fields["selected_hash"],
+                    "cached_label_map": cfg_fields["cached_label_map"],
+                    "message": "Schwab connected.",
+                }
+
+            if not app_key or not app_secret or not refresh_token:
+                return {
+                    "ready": False,
+                    "status": "reauth_required",
+                    "enforcer_running": enforcer_open,
+                    "message": "Schwab credentials or refresh token missing — open Settings > Schwab Sync to authenticate.",
+                }
+
+            if refresh_expires_at > 0 and now_ts >= (refresh_expires_at - 10):
+                return {
+                    "ready": False,
+                    "status": "reauth_required",
+                    "enforcer_running": enforcer_open,
+                    "message": "Schwab 7-day session expired — open Settings > Schwab Sync to re-authenticate.",
+                }
+
+            backoff_until = _TOKEN_BACKOFF_UNTIL.get(lock_key, 0.0)
+            now_mono = time.monotonic()
+            if not force_refresh and now_mono < backoff_until:
+                if access_token and expires_at > (now_ts + 15):
+                    return {
+                        "ready": True,
+                        "status": "ready",
+                        "enforcer_running": enforcer_open,
+                        "access_token": access_token,
+                        "selected_hash": cfg_fields["selected_hash"],
+                        "cached_label_map": cfg_fields["cached_label_map"],
+                        "message": "Schwab connected.",
+                    }
+                return {
+                    "ready": False,
+                    "status": "oauth_transient_error",
+                    "enforcer_running": enforcer_open,
+                    "message": "Schwab token refresh paused briefly after a temporary network/server error — try again shortly.",
+                }
+
+            ex_res = exchange_schwab_oauth_token(
+                grant_type="refresh_token",
+                app_key=app_key,
+                app_secret=app_secret,
+                refresh_token=refresh_token,
+                preserve_creation_ts=creation_ts,
+                preserve_refresh_expires_at=refresh_expires_at,
+                oauth_post_fn=self._oauth_post_fn,
+            )
+            if not ex_res.get("ok"):
+                if ex_res.get("transient"):
+                    _TOKEN_BACKOFF_UNTIL[lock_key] = time.monotonic() + 25.0
+                    if not force_refresh and access_token and expires_at > (now_ts + 15):
+                        return {
+                            "ready": True,
+                            "status": "ready",
+                            "enforcer_running": enforcer_open,
+                            "access_token": access_token,
+                            "selected_hash": cfg_fields["selected_hash"],
+                            "cached_label_map": cfg_fields["cached_label_map"],
+                            "message": "Schwab connected.",
+                        }
+                return {
+                    "ready": False,
+                    "status": str(ex_res.get("status") or "reauth_required"),
+                    "enforcer_running": enforcer_open,
+                    "message": str(ex_res.get("message") or "Schwab token refresh failed."),
+                }
+
+            _TOKEN_BACKOFF_UNTIL.pop(lock_key, None)
+            new_doc = ex_res["token_doc"]
+            _write_json_atomic(self.token_path, new_doc, extra_forbidden=self._forbidden_paths)
+            new_access = str(new_doc["token"]["access_token"]).strip()
+            return {
+                "ready": True,
+                "status": "ready",
+                "enforcer_running": enforcer_open,
+                "access_token": new_access,
+                "selected_hash": cfg_fields["selected_hash"],
+                "cached_label_map": cfg_fields["cached_label_map"],
+                "message": "Schwab token refreshed cleanly.",
+            }
+
+    def get_status(self) -> Dict[str, Any]:
+        creds = self._load_readonly_credentials(allow_enforcer_wait=False)
+        out: Dict[str, Any] = {
+            "broker": self.broker_name,
+            "ready": creds["ready"],
+            "status": creds["status"],
+            "enforcer_running": creds["enforcer_running"],
+            "seconds_remaining": creds.get("seconds_remaining"),
+            "message": creds["message"],
+        }
+        if "refresh_seconds_remaining" in creds:
+            out["refresh_seconds_remaining"] = creds["refresh_seconds_remaining"]
+        if "accounts" in creds:
+            out["accounts"] = creds["accounts"]
+        return out
+
+    def discover_accounts(self, access_token: str) -> Tuple[bool, List[Dict[str, str]], str]:
+        """Fetches `/accounts/accountNumbers` and returns `(ok, cached_account_entries, message)`."""
+        tok_s = str(access_token or "").strip()
+        if not tok_s:
+            return False, [], "Missing Schwab access token."
+        try:
+            st_code, payload = self._http_get_json(f"{SCHWAB_API_BASE}/accounts/accountNumbers", tok_s)
+        except Exception as exc:
+            return False, [], f"Schwab account discovery network error: {_redact_sensitive(str(exc), [tok_s])}"
+        if st_code != 200 or not isinstance(payload, list):
+            return False, [], f"Schwab account discovery returned HTTP {st_code}."
+        discovered: List[Dict[str, str]] = []
+        seen_hashes: set[str] = set()
+        for entry in payload:
+            if isinstance(entry, dict) and entry.get("hashValue"):
+                hv = str(entry["hashValue"]).strip()
+                if not hv or hv in seen_hashes:
+                    continue
+                seen_hashes.add(hv)
+                acct_num = str(entry.get("accountNumber") or "").strip()
+                canon_key = canonicalize_account(acct_num or "DEFAULT", "SCHWAB")
+                lbl = _mask_account_label("", acct_num, "Schwab") if acct_num else "Schwab Account"
+                discovered.append({"id": hv, "account": canon_key, "label": lbl})
+        if not discovered:
+            return False, [], "No active Schwab brokerage accounts found on this login."
+        return True, discovered, f"Discovered {len(discovered)} Schwab account(s)."
+
+    def _http_get_json(self, url: str, access_token: str) -> Tuple[int, Any]:
+        if not url.startswith(SCHWAB_API_BASE + "/"):
+            raise ValueError("Refusing non-Schwab Trader API URL")
+        if self._http_get_fn is not None:
+            return self._http_get_fn(url, access_token)
+
+        ssl_ctx = ssl.create_default_context()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ssl_ctx),
+            _NoRedirectHandler(),
+        )
+
+        for attempt in range(2):
+            req = urllib.request.Request(
+                url,
+                method="GET",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json",
+                    "User-Agent": "PnLJournal/2.1",
+                },
+            )
+            try:
+                with opener.open(req, timeout=12.0) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    body = resp.read().decode("utf-8", errors="replace")
+                    payload = json.loads(body) if body.strip() else None
+                    return status, payload
+            except urllib.error.HTTPError as he:
+                code = int(he.code)
+                retry_hdr = he.headers.get("Retry-After") if he.headers else None
+                try:
+                    he.close()
+                except Exception:
+                    pass
+                if code == 429 and attempt == 0:
+                    wait_s = min(3.0, max(0.5, float(retry_hdr))) if (retry_hdr and retry_hdr.isdigit()) else 1.5
+                    time.sleep(wait_s)
+                    continue
+                return code, None
+        return 500, None
+
+    def sync_recent(self, db: JournalDB, lookback_days: int = 7) -> Dict[str, Any]:
+        creds = (
+            self._ensure_standalone_access_token(force_refresh=False)
+            if self.owns_token
+            else self._load_readonly_credentials(allow_enforcer_wait=True)
+        )
+        if not creds["ready"]:
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": creds["status"],
+                "enforcer_running": creds["enforcer_running"],
+                "message": creds["message"],
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
+
+        access_token: str = creds["access_token"]
+        selected_hash: str = creds["selected_hash"]
+        cached_label_map: Dict[str, str] = creds["cached_label_map"]
+        extra_secrets = [access_token, selected_hash]
+        did_retry_401 = False
+
+        try:
+            st_acc, acc_list = self._http_get_json(f"{SCHWAB_API_BASE}/accounts/accountNumbers", access_token)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": "network_error",
+                "enforcer_running": creds["enforcer_running"],
+                "message": f"Schwab network error: {_redact_sensitive(str(exc), extra_secrets)}",
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
+
+        if st_acc == 401 and self.owns_token and not did_retry_401:
+            did_retry_401 = True
+            ref_creds = self._ensure_standalone_access_token(force_refresh=True)
+            if ref_creds.get("ready") and ref_creds.get("access_token"):
+                access_token = str(ref_creds["access_token"])
+                extra_secrets.append(access_token)
+                try:
+                    st_acc, acc_list = self._http_get_json(f"{SCHWAB_API_BASE}/accounts/accountNumbers", access_token)
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "broker": self.broker_name,
+                        "status": "network_error",
+                        "enforcer_running": creds["enforcer_running"],
+                        "message": f"Schwab network error: {_redact_sensitive(str(exc), extra_secrets)}",
+                        "new_fills": 0,
+                        "skipped_fills": 0,
+                        "upgraded_fills": 0,
+                    }
+            else:
+                return {
+                    "ok": False,
+                    "broker": self.broker_name,
+                    "status": str(ref_creds.get("status") or "reauth_required"),
+                    "enforcer_running": creds["enforcer_running"],
+                    "message": str(ref_creds.get("message") or "Schwab session expired — re-authenticate in Settings."),
+                    "new_fills": 0,
+                    "skipped_fills": 0,
+                    "upgraded_fills": 0,
+                }
+
+        if st_acc in (401, 403):
+            unauth_msg = (
+                "Schwab rejected the access token (HTTP 401/403). Open Settings > Schwab Sync to re-authenticate."
+                if self.owns_token
+                else (
+                    "Schwab rejected the current access token (HTTP 401/403). "
+                    "Open PnL Enforcer to refresh/re-authenticate, or use Import CSV."
+                )
+            )
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": "reauth_required" if self.owns_token else "token_expired",
+                "enforcer_running": creds["enforcer_running"],
+                "message": unauth_msg,
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
+        if st_acc != 200 or not isinstance(acc_list, list) or not acc_list:
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": f"http_{st_acc}",
+                "enforcer_running": creds["enforcer_running"],
+                "message": f"Schwab accountNumbers lookup returned HTTP {st_acc}.",
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
+
+        hash_to_canon: Dict[str, str] = {}
+        for entry in acc_list:
+            if isinstance(entry, dict) and entry.get("hashValue"):
+                hv = str(entry["hashValue"]).strip()
+                extra_secrets.append(hv)
+                acct_num = str(entry.get("accountNumber") or "").strip()
+                if acct_num:
+                    extra_secrets.append(acct_num)
+                hash_to_canon[hv] = canonicalize_account(acct_num or cached_label_map.get(hv, "DEFAULT"), "SCHWAB")
+
+        target_hashes: List[str] = (
+            [selected_hash] if (selected_hash and selected_hash in hash_to_canon) else list(hash_to_canon.keys())
+        )
+
+        # Anchor lookback window strictly to ET midnight (`00:00:00 ET` -> UTC) so the oldest day is NEVER partial
+        now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        days_clamped = max(1, min(58, int(lookback_days or 7)))
+        today_et_d = dt.date.fromisoformat(now_et_date_str())
+        start_et_d = today_et_d - dt.timedelta(days=days_clamped - 1)
+        start_utc = _et_midnight_to_utc(start_et_d)
+        end_utc = now_utc + dt.timedelta(minutes=5)
+
+        start_iso = start_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        end_iso = end_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        all_execs: List[Dict[str, Any]] = []
+        all_quarantined: List[Dict[str, Any]] = []
+        warnings: List[str] = []
+
+        for acct_hash in target_hashes:
+            canon_acct = hash_to_canon.get(acct_hash, "SCHWAB_DEFAULT")
+            covered_order_ids: set[str] = set()
+            acct_tx_execs: List[Dict[str, Any]] = []
+
+            if self._http_get_fn is None:
+                time.sleep(0.2)
+            tx_q = urllib.parse.urlencode({"startDate": start_iso, "endDate": end_iso, "types": "TRADE"})
+            try:
+                st_tx, tx_payload = self._http_get_json(
+                    f"{SCHWAB_API_BASE}/accounts/{acct_hash}/transactions?{tx_q}",
+                    access_token,
+                )
+            except Exception as exc:
+                warnings.append(f"Schwab transactions network error: {_redact_sensitive(str(exc), extra_secrets)}")
+                st_tx, tx_payload = 0, None
+
+            if st_tx == 200 and isinstance(tx_payload, list):
+                tx_execs, tx_quar, covered_order_ids, tx_warns = _parse_schwab_transactions(tx_payload, canon_acct)
+                acct_tx_execs = tx_execs
+                all_execs.extend(tx_execs)
+                all_quarantined.extend(tx_quar)
+                warnings.extend(tx_warns)
+            elif st_tx not in (0, 200):
+                warnings.append(f"Schwab transactions endpoint returned HTTP {st_tx}")
+
+            if self._http_get_fn is None:
+                time.sleep(0.2)
+            ord_q = urllib.parse.urlencode(
+                {"fromEnteredTime": start_iso, "toEnteredTime": end_iso, "maxResults": 1000}
+            )
+            try:
+                st_ord, ord_payload = self._http_get_json(
+                    f"{SCHWAB_API_BASE}/accounts/{acct_hash}/orders?{ord_q}",
+                    access_token,
+                )
+            except Exception as exc:
+                warnings.append(f"Schwab orders network error: {_redact_sensitive(str(exc), extra_secrets)}")
+                st_ord, ord_payload = 0, None
+
+            if st_ord == 200 and isinstance(ord_payload, list):
+                ord_execs, ord_quar, ord_warns = _parse_schwab_orders(
+                    ord_payload,
+                    canon_acct,
+                    skip_order_ids=covered_order_ids,
+                )
+                ord_deduped = _dedup_orders_against_transactions(ord_execs, acct_tx_execs)
+                all_execs.extend(ord_deduped)
+                all_quarantined.extend(ord_quar)
+                warnings.extend(ord_warns)
+            elif st_ord not in (0, 200):
+                warnings.append(f"Schwab orders endpoint returned HTTP {st_ord}")
+
+        all_execs.sort(key=lambda e: e.get("_sort_key") or (0, 0, 0, 0))
+
+        # Bidirectional day-granularity reconciliation against existing `tos_csv` / DB rows
+        day_candidates: Dict[Tuple[str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+        for ex in all_execs:
+            day_candidates[(ex["account"], ex["trade_date_et"])].append(ex)
+
+        (
+            chosen_execs,
+            pre_skipped,
+            pre_upgraded,
+            superseded_days,
+            expected_supersede,
+            rec_warnings,
+        ) = db.reconcile_schwab_days(day_candidates=day_candidates, window_sec=15)
+        warnings.extend(rec_warnings)
+
+        summary = db.ingest_executions(
+            executions=chosen_execs,
+            quarantined=all_quarantined,
+            source_label="schwab_api",
+            target_ref=f"schwab_sync_{days_clamped}d",
+            files_scanned=0,
+            warnings=warnings,
+            defer_rebuild=True,
+            skip_import_log=True,
+        )
+
+        if expected_supersede:
+            post_warns: List[str] = []
+            db._verify_superseded_day_totals(expected_supersede, post_warns)
+            if post_warns:
+                summary["warnings"].extend(post_warns)
+                summary["warnings_count"] += len(post_warns)
+
+        if day_candidates:
+            db._refresh_tos_day_snapshots(day_candidates.keys())
+
+        did_change = (
+            summary["new_fills"] > 0
+            or summary["upgraded_fills"] > 0
+            or summary.get("price_upgraded_fills", 0) > 0
+            or pre_upgraded > 0
+            or bool(superseded_days)
+        )
+        if did_change:
+            rb = db.rebuild_trades()
+            summary["trades_built"] = rb["closed_trades"]
+            summary["open_trades"] = rb["open_trades"]
+            summary["orphan_closes"] = rb["orphan_closes"]
+
+        summary["skipped_fills"] += pre_skipped
+        summary["upgraded_fills"] += pre_upgraded
+        summary["superseded_days"] = superseded_days
+        db.record_import_log(summary, target_ref=f"schwab_sync_{days_clamped}d")
+
+        sup_sfx = f" ({len(superseded_days)} partial day(s) upgraded)" if superseded_days else ""
+        warn_sfx = f" [{len(summary['warnings'])} warning(s)]" if summary["warnings"] else ""
+        return {
+            "ok": True,
+            "broker": self.broker_name,
+            "status": "synced",
+            "enforcer_running": creds["enforcer_running"],
+            "lookback_days": days_clamped,
+            "message": (
+                f"Schwab sync complete ({days_clamped}d window): "
+                f"{summary['new_fills']} new fills, {summary['upgraded_fills']} fee-upgraded, "
+                f"{summary['skipped_fills']} duplicates skipped{sup_sfx}.{warn_sfx}"
+            ),
+            **summary,
+        }
+
+
+def _dedup_orders_against_transactions(
+    ord_execs: Sequence[Dict[str, Any]],
+    tx_execs: Sequence[Dict[str, Any]],
+    window_sec: int = 15,
+) -> List[Dict[str, Any]]:
+    """Removes any provisional `schwab_orders` leg already represented in `schwab_tx`
+    even when `orderId` was omitted from `/transactions`, preventing in-batch double counting."""
+    if not ord_execs or not tx_execs:
+        return list(ord_execs)
+
+    tx_pool: List[Dict[str, Any]] = []
+    for i, tx in enumerate(tx_execs):
+        tx_pool.append(
+            {
+                "idx": i,
+                "symbol": tx["symbol"],
+                "asset_type": tx["asset_type"],
+                "side": tx["side"],
+                "qty_s": dec_str(tx["qty"], QTY_QUANT) or "0",
+                "price_s": dec_str(tx["price"], PRICE_QUANT) or "0",
+                "dt": dt.datetime.strptime(tx["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+    claimed_tx: set[int] = set()
+    kept: List[Dict[str, Any]] = []
+
+    for oe in ord_execs:
+        o_qty = dec_str(oe["qty"], QTY_QUANT) or "0"
+        o_prc = dec_str(oe["price"], PRICE_QUANT) or "0"
+        o_dt = dt.datetime.strptime(oe["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ")
+        matched_idx: Optional[int] = None
+        best_diff: Optional[float] = None
+        for tm in tx_pool:
+            if tm["idx"] in claimed_tx:
+                continue
+            if (
+                tm["symbol"] == oe["symbol"]
+                and tm["asset_type"] == oe["asset_type"]
+                and tm["side"] == oe["side"]
+                and tm["qty_s"] == o_qty
+                and (tm["price_s"] == o_prc or _prices_match_ulp(tm["price_s"], o_prc, min_scale=4))
+            ):
+                diff = abs((tm["dt"] - o_dt).total_seconds())
+                if diff <= window_sec and (best_diff is None or diff < best_diff):
+                    best_diff = diff
+                    matched_idx = tm["idx"]
+        if matched_idx is not None:
+            claimed_tx.add(matched_idx)
+        else:
+            kept.append(oe)
+    return kept
+
+
+def _extract_schwab_instrument(inst: Dict[str, Any]) -> Tuple[Optional[str], str, str, Decimal]:
+    """Returns (supported_asset_type_or_None, canonical_symbol, underlying, multiplier)."""
+    asset_raw = str(inst.get("assetType") or "").strip().upper()
+    sym_raw = str(inst.get("symbol") or "").strip().upper()
+    if asset_raw in ("EQUITY", "COLLECTIVE_INVESTMENT", "ETF"):
+        return "EQUITY", sym_raw, sym_raw, DEC_ONE
+    if asset_raw == "OPTION":
+        canon_sym, underlying = parse_schwab_occ_option_symbol(sym_raw)
+        underlying_field = str(inst.get("underlyingSymbol") or "").strip().lstrip("$").upper()
+        return "OPTION", canon_sym, (underlying_field or underlying), DEC_HUNDRED
+    return None, sym_raw, sym_raw, DEC_ONE
+
+
+def _normalize_schwab_pos_effect(raw_pe: Any) -> str:
+    u = str(raw_pe or "").strip().upper()
+    if "OPEN" in u:
+        return "TO OPEN"
+    if "CLOS" in u:
+        return "TO CLOSE"
+    return "AUTO"
+
+
+def _parse_schwab_transactions(
+    tx_list: Sequence[Dict[str, Any]], canon_acct: str
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], set[str], List[str]]:
+    execs: List[Dict[str, Any]] = []
+    quarantined: List[Dict[str, Any]] = []
+    covered_order_ids: set[str] = set()
+    warnings: List[str] = []
+
+    for tx in tx_list:
+        if not isinstance(tx, dict):
+            continue
+        if str(tx.get("type") or "").strip().upper() != "TRADE":
+            continue
+        act_id = str(tx.get("activityId") or tx.get("transactionId") or "").strip()
+        time_str = str(tx.get("time") or tx.get("tradeDate") or "").strip()
+        if not act_id or not time_str:
+            continue
+        try:
+            utc_iso, et_str, date_et, epoch_us = parse_iso_to_utc_et_and_us(time_str)
+        except Exception as exc:
+            warnings.append(f"Skipped transaction with invalid timestamp ({exc})")
+            continue
+
+        act_id_int = int(act_id) if act_id.isdigit() else 0
+        oid = str(tx.get("orderId") or "").strip()
+        items = tx.get("transferItems") or []
+        if not isinstance(items, list):
+            continue
+
+        comm_total = DEC_ZERO
+        reg_fees_total = DEC_ZERO
+        top_fees = tx.get("fees")
+        used_top_fees = False
+        if isinstance(top_fees, dict) and top_fees:
+            c_top = abs(to_decimal(top_fees.get("commission"), DEC_ZERO) or DEC_ZERO)
+            f_top = DEC_ZERO
+            for fk, fv in top_fees.items():
+                if fk != "commission":
+                    f_top += abs(to_decimal(fv, DEC_ZERO) or DEC_ZERO)
+            if c_top > DEC_ZERO or f_top > DEC_ZERO:
+                comm_total = c_top
+                reg_fees_total = f_top
+                used_top_fees = True
+
+        security_legs: List[Tuple[int, Dict[str, Any]]] = []
+        for idx_i, it in enumerate(items):
+            if not isinstance(it, dict):
+                continue
+            fee_type = str(it.get("feeType") or "").strip().upper()
+            inst = it.get("instrument") if isinstance(it.get("instrument"), dict) else {}
+            asset_raw = str(inst.get("assetType") or "").strip().upper()
+            if fee_type or asset_raw == "CURRENCY":
+                if not used_top_fees and fee_type:
+                    val_d = abs(
+                        to_decimal(it.get("cost") if it.get("cost") is not None else it.get("amount"), DEC_ZERO)
+                        or DEC_ZERO
+                    )
+                    if fee_type == "COMMISSION":
+                        comm_total += val_d
+                    else:
+                        reg_fees_total += val_d
+                continue
+            security_legs.append((idx_i, it))
+
+        if not security_legs:
+            continue
+
+        leg_qtys = [abs(to_decimal(it.get("amount"), DEC_ZERO) or DEC_ZERO) for _, it in security_legs]
+        comm_splits = allocate_pro_rata(comm_total, leg_qtys, FEE_QUANT)
+        fees_splits = allocate_pro_rata(reg_fees_total, leg_qtys, FEE_QUANT)
+
+        for pos_idx, ((orig_idx, it), l_qty) in enumerate(zip(security_legs, leg_qtys)):
+            if l_qty <= DEC_ZERO:
+                continue
+            raw_amt = to_decimal(it.get("amount"), DEC_ZERO) or DEC_ZERO
+            price_d = to_decimal(it.get("price"))
+            if price_d is None or price_d <= DEC_ZERO:
+                continue
+            side = "BUY" if raw_amt > DEC_ZERO else "SELL"
+            pos_eff = _normalize_schwab_pos_effect(it.get("positionEffect"))
+            inst = it.get("instrument") or {}
+            sup_type, canon_sym, underlying, mult = _extract_schwab_instrument(inst)
+            act_tail = act_id[-4:] if len(act_id) > 4 else act_id
+
+            if sup_type is None:
+                quarantined.append(
+                    {
+                        "account": canon_acct,
+                        "exec_time_et": et_str,
+                        "trade_date_et": date_et,
+                        "symbol": canon_sym or "UNKNOWN",
+                        "asset_type": str(inst.get("assetType") or "UNKNOWN").upper(),
+                        "side": side,
+                        "pos_effect": pos_eff,
+                        "qty": l_qty,
+                        "price": price_d,
+                        "reason": f"unsupported_asset_type:{inst.get('assetType')}",
+                        "source": "schwab_tx",
+                        "raw_ref": f"schwab_tx:...{act_tail}:{orig_idx}",
+                    }
+                )
+                continue
+
+            l_comm = comm_splits[pos_idx]
+            l_fees = fees_splits[pos_idx]
+
+            execs.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_utc": utc_iso,
+                    "exec_time_et": et_str,
+                    "trade_date_et": date_et,
+                    "_sort_key": (epoch_us, 0, act_id_int, orig_idx, 0, 0),
+                    "symbol": canon_sym,
+                    "underlying": underlying,
+                    "asset_type": sup_type,
+                    "multiplier": mult,
+                    "side": side,
+                    "pos_effect": pos_eff,
+                    "qty": l_qty,
+                    "price": price_d,
+                    "commission": l_comm,
+                    "fees": l_fees,
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": f"sc_tx1|{canon_acct}|{act_id}|{orig_idx}",
+                    "raw_ref": f"schwab_tx:...{act_tail}:{orig_idx}",
+                }
+            )
+            if oid:
+                covered_order_ids.add(oid)
+
+    return execs, quarantined, covered_order_ids, warnings
+
+
+def _walk_schwab_orders_recursive(orders: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Flattens top-level and nested `childOrderStrategies` orders (brackets / OCOs)."""
+    flat: List[Dict[str, Any]] = []
+    stack = list(orders)
+    while stack:
+        cur = stack.pop(0)
+        if not isinstance(cur, dict):
+            continue
+        flat.append(cur)
+        children = cur.get("childOrderStrategies")
+        if isinstance(children, list) and children:
+            stack.extend(children)
+    return flat
+
+
+def _parse_schwab_orders(
+    orders_payload: Sequence[Dict[str, Any]],
+    canon_acct: str,
+    skip_order_ids: Optional[set[str]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    execs: List[Dict[str, Any]] = []
+    quarantined: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    skip_ids = skip_order_ids or set()
+
+    for order in _walk_schwab_orders_recursive(orders_payload):
+        oid = str(order.get("orderId") or "").strip()
+        if not oid or oid in skip_ids:
+            continue
+
+        filled_q = to_decimal(order.get("filledQuantity"), DEC_ZERO) or DEC_ZERO
+        activities = order.get("orderActivityCollection") or []
+        if filled_q <= DEC_ZERO and not activities:
+            continue
+
+        leg_meta: Dict[int, Dict[str, Any]] = {}
+        for idx_l, oleg in enumerate(order.get("orderLegCollection") or [], start=1):
+            if isinstance(oleg, dict):
+                lid = int(oleg.get("legId") if oleg.get("legId") is not None else idx_l)
+                leg_meta[lid] = oleg
+
+        if not isinstance(activities, list):
+            continue
+
+        for act_idx, act in enumerate(activities):
+            if not isinstance(act, dict):
+                continue
+            act_type = str(act.get("activityType") or "").strip().upper()
+            if act_type and act_type != "EXECUTION":
+                continue
+            # Reject CANCELED / EXPIRED / REJECTED order activities (`executionType != "FILL"`),
+            # which Schwab populates with `quantity = remaining_unfilled` and `price = 0.0`!
+            exec_type = str(act.get("executionType") or "FILL").strip().upper()
+            if exec_type != "FILL":
+                continue
+
+            act_id = str(act.get("activityId") or f"a{act_idx}").strip()
+            ex_legs = act.get("executionLegs") or []
+            if not isinstance(ex_legs, list):
+                continue
+
+            for ex_idx, eleg in enumerate(ex_legs):
+                if not isinstance(eleg, dict):
+                    continue
+                lid = int(eleg.get("legId") if eleg.get("legId") is not None else 1)
+                meta = leg_meta.get(lid) or (next(iter(leg_meta.values())) if len(leg_meta) == 1 else None)
+                if not meta:
+                    continue
+
+                qty_d = to_decimal(eleg.get("quantity"))
+                price_d = to_decimal(eleg.get("price"))
+                time_s = str(eleg.get("time") or "").strip()
+                if qty_d is None or qty_d <= DEC_ZERO or price_d is None or price_d <= DEC_ZERO or not time_s:
+                    continue
+
+                try:
+                    utc_iso, et_str, date_et, epoch_us = parse_iso_to_utc_et_and_us(time_s)
+                except Exception as exc:
+                    warnings.append(f"Skipped order executionLeg with invalid time ({exc})")
+                    continue
+
+                oid_int = int(oid) if oid.isdigit() else 0
+                act_id_int = int(act_id) if act_id.isdigit() else act_idx
+
+                instr_raw = str(meta.get("instruction") or "").strip().upper()
+                if instr_raw.startswith("BUY"):
+                    side = "BUY"
+                elif instr_raw.startswith("SELL"):
+                    side = "SELL"
+                else:
+                    continue
+
+                if "TO_OPEN" in instr_raw or instr_raw == "SELL_SHORT":
+                    pos_eff = "TO OPEN"
+                elif "TO_CLOSE" in instr_raw or instr_raw == "BUY_TO_COVER":
+                    pos_eff = "TO CLOSE"
+                else:
+                    pos_eff = _normalize_schwab_pos_effect(meta.get("positionEffect"))
+
+                inst = meta.get("instrument") if isinstance(meta.get("instrument"), dict) else {}
+                sup_type, canon_sym, underlying, mult = _extract_schwab_instrument(inst)
+                oid_tail = oid[-4:] if len(oid) > 4 else oid
+
+                if sup_type is None:
+                    quarantined.append(
+                        {
+                            "account": canon_acct,
+                            "exec_time_et": et_str,
+                            "trade_date_et": date_et,
+                            "symbol": canon_sym or "UNKNOWN",
+                            "asset_type": str(inst.get("assetType") or "UNKNOWN").upper(),
+                            "side": side,
+                            "pos_effect": pos_eff,
+                            "qty": qty_d,
+                            "price": price_d,
+                            "reason": f"unsupported_asset_type:{inst.get('assetType')}",
+                            "source": "schwab_orders",
+                            "raw_ref": f"schwab_ord:...{oid_tail}:{act_idx}:{ex_idx}",
+                        }
+                    )
+                    continue
+
+                execs.append(
+                    {
+                        "account": canon_acct,
+                        "exec_time_utc": utc_iso,
+                        "exec_time_et": et_str,
+                        "trade_date_et": date_et,
+                        "_sort_key": (epoch_us, 1, oid_int, act_id_int, lid, ex_idx),
+                        "symbol": canon_sym,
+                        "underlying": underlying,
+                        "asset_type": sup_type,
+                        "multiplier": mult,
+                        "side": side,
+                        "pos_effect": pos_eff,
+                        "qty": qty_d,
+                        "price": price_d,
+                        "commission": None,
+                        "fees": None,
+                        "fees_status": "provisional",
+                        "source": "schwab_orders",
+                        "source_key": f"sc_ord1|{canon_acct}|{oid}|{act_id}|{lid}|{ex_idx}",
+                        "raw_ref": f"schwab_ord:...{oid_tail}:{act_idx}:{ex_idx}",
+                    }
+                )
+
+    return execs, quarantined, warnings
+
+
+# ==============================================================================
+# Pure-Stdlib Read-Only Webull OpenAPI v2/v3 Sync Adapter (Equities + Options)
+# ==============================================================================
+
+def build_webull_signed_headers(
+    uri_path: str,
+    query_params: Optional[Dict[str, Any]],
+    app_key: str,
+    app_secret: str,
+    api_version: Optional[str] = "v2",
+    timestamp_iso: Optional[str] = None,
+    nonce: Optional[str] = None,
+) -> Dict[str, str]:
+    """Computes byte-for-byte identical GET HMAC-SHA256 headers matching Webull OpenAPI SDK 3.0.4:
+      - Signs strictly the 6 lowercase signature headers (`host`, `x-app-key`,
+        `x-signature-algorithm`, `x-signature-nonce`, `x-signature-version`, `x-timestamp`)
+        merged with sorted `query_params`.
+      - URL-quotes `<uri_path>&<sorted_k=v>` with `safe=''` and signs with `HMAC-SHA256(app_secret + '&')`.
+      - Attaches `x-version` (`v2`/`v3`) as an unsigned HTTP request header."""
+    ts_val = timestamp_iso or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    nonce_val = nonce or str(uuid.uuid4())
+
+    sign_params: Dict[str, str] = {
+        "host": WEBULL_API_HOST,
+        "x-app-key": app_key,
+        "x-signature-algorithm": "HMAC-SHA256",
+        "x-signature-nonce": nonce_val,
+        "x-signature-version": "1.0",
+        "x-timestamp": ts_val,
+    }
+    if query_params:
+        for k, v in query_params.items():
+            if v is None:
+                continue
+            k_s = str(k)
+            v_s = str(v)
+            if k_s in sign_params:
+                sign_params[k_s] = f"{sign_params[k_s]}&{v_s}"
+            else:
+                sign_params[k_s] = v_s
+
+    sorted_kv = [f"{k}={v}" for k, v in sorted(sign_params.items(), key=lambda kv: kv[0])]
+    raw_sign_str = f"{uri_path}&" + "&".join(sorted_kv) if uri_path else "&".join(sorted_kv)
+    string_to_sign = urllib.parse.quote(raw_sign_str, safe="")
+    secret_bytes = (app_secret + "&").encode("utf-8")
+    digest = hmac.new(secret_bytes, string_to_sign.encode("utf-8"), hashlib.sha256).digest()
+    signature = base64.b64encode(digest).decode("ascii").strip()
+
+    headers: Dict[str, str] = {
+        "x-app-key": app_key,
+        "x-timestamp": ts_val,
+        "x-signature-version": "1.0",
+        "x-signature-algorithm": "HMAC-SHA256",
+        "x-signature-nonce": nonce_val,
+        "x-signature": signature,
+        "Accept": "application/json",
+        "User-Agent": "PnLJournal/2.1",
+    }
+    if api_version:
+        headers["x-version"] = api_version
+    return headers
+
+
+class WebullSyncAdapter(BrokerSyncAdapter):
+    broker_name = "WEBULL"
+    MAX_PAGES_PER_WINDOW = 25
+    WINDOW_DAYS = 30
+
+    def __init__(
+        self,
+        config_path: Optional[str] = None,
+        http_get_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Tuple[int, Any]]] = None,
+        enforcer_running_fn: Optional[Callable[[], bool]] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+        *,
+        standalone_mode: bool = False,
+    ):
+        self.standalone_mode = bool(standalone_mode)
+        default_cfg = DEFAULT_JOURNAL_CONFIG_PATH if self.standalone_mode else DEFAULT_ENFORCER_CONFIG_PATH
+        self.config_path = os.path.abspath(config_path or default_cfg)
+        self._http_get_fn = http_get_fn
+        self._enforcer_running_fn = enforcer_running_fn or is_pnl_enforcer_running
+        self._sleep_fn = sleep_fn or time.sleep
+
+    def _is_enforcer_open(self) -> bool:
+        try:
+            return bool(self._enforcer_running_fn())
+        except Exception:
+            return False
+
+    def _load_readonly_credentials(self) -> Dict[str, Any]:
+        """Reads `brokers.WEBULL` (`app_key`, `app_secret`, `selected_account_id`, `cached_accounts`)
+        strictly read-only from `self.config_path`. Never writes to any file."""
+        enforcer_open = self._is_enforcer_open()
+        if not os.path.isfile(self.config_path):
+            msg = (
+                "Webull sync is not configured. Open Settings > Webull Sync or use Import CSV / Folder."
+                if self.standalone_mode
+                else "Enforcer config (~/enforcer_config.json) not found. Configure Webull in PnL Enforcer or import Webull CSVs."
+            )
+            return {
+                "ready": False,
+                "status": "not_configured" if self.standalone_mode else "missing_config",
+                "enforcer_running": enforcer_open,
+                "message": msg,
+            }
+
+        try:
+            cfg_doc = _read_json_one_shot(self.config_path)
+        except Exception as exc:
+            cfg_lbl = "standalone config" if self.standalone_mode else "~/enforcer_config.json"
+            return {
+                "ready": False,
+                "status": "config_unreadable",
+                "enforcer_running": enforcer_open,
+                "message": f"Could not read {cfg_lbl} ({_redact_sensitive(str(exc))}).",
+            }
+
+        wb_cfg = ((cfg_doc.get("brokers") or {}).get("WEBULL") or {})
+        if not isinstance(wb_cfg, dict):
+            wb_cfg = {}
+
+        app_key = str(wb_cfg.get("app_key") or "").strip()
+        app_secret = str(wb_cfg.get("app_secret") or "").strip()
+        if not app_key or not app_secret:
+            msg = (
+                "Webull sync is not configured. Open Settings > Webull Sync or use Import CSV / Folder."
+                if self.standalone_mode
+                else "Webull OpenAPI keys are not configured in ~/enforcer_config.json. Import Webull CSVs or configure keys in PnL Enforcer."
+            )
+            return {
+                "ready": False,
+                "status": "not_configured",
+                "enforcer_running": enforcer_open,
+                "message": msg,
+            }
+
+        selected_id = str(wb_cfg.get("selected_account_id") or "").strip()
+        raw_accounts: List[Dict[str, str]] = []
+        seen_ids: set[str] = set()
+        for item in (wb_cfg.get("cached_accounts") or []):
+            if isinstance(item, dict) and item.get("id"):
+                rid = str(item["id"]).strip()
+                if rid and rid not in seen_ids:
+                    seen_ids.add(rid)
+                    raw_accounts.append(
+                        {
+                            "raw_id": rid,
+                            "account": canonicalize_webull_account(rid),
+                            "label": _mask_account_label(str(item.get("label") or ""), rid, "Webull"),
+                        }
+                    )
+        if selected_id and selected_id not in seen_ids:
+            seen_ids.add(selected_id)
+            raw_accounts.append(
+                {
+                    "raw_id": selected_id,
+                    "account": canonicalize_webull_account(selected_id),
+                    "label": _mask_account_label("", selected_id, "Webull"),
+                }
+            )
+
+        return {
+            "ready": True,
+            "status": "ready",
+            "enforcer_running": enforcer_open,
+            "app_key": app_key,
+            "app_secret": app_secret,
+            "selected_id": selected_id,
+            "accounts": raw_accounts,
+            "message": "Webull OpenAPI keys ready (read-only).",
+        }
+
+    def get_status(self) -> Dict[str, Any]:
+        creds = self._load_readonly_credentials()
+        public_accts = [
+            {"account": a["account"], "label": a["label"]}
+            for a in (creds.get("accounts") or [])
+        ]
+        return {
+            "broker": self.broker_name,
+            "ready": creds["ready"],
+            "status": creds["status"],
+            "enforcer_running": creds["enforcer_running"],
+            "accounts": public_accts,
+            "message": creds["message"],
+        }
+
+    def _http_get_signed(
+        self,
+        uri_path: str,
+        query_params: Dict[str, Any],
+        app_key: str,
+        app_secret: str,
+        api_version: str = "v2",
+    ) -> Tuple[int, Any]:
+        if not uri_path.startswith("/"):
+            raise ValueError("Webull URI path must start with '/'")
+        clean_params = {str(k): str(v) for k, v in (query_params or {}).items() if v is not None}
+        headers = build_webull_signed_headers(
+            uri_path=uri_path,
+            query_params=clean_params,
+            app_key=app_key,
+            app_secret=app_secret,
+            api_version=api_version,
+        )
+        qs = urllib.parse.urlencode(sorted(clean_params.items(), key=lambda kv: kv[0]))
+        full_url = f"{WEBULL_API_BASE}{uri_path}" + (f"?{qs}" if qs else "")
+        parsed = urllib.parse.urlparse(full_url)
+        if parsed.scheme != "https" or parsed.hostname != WEBULL_API_HOST:
+            raise ValueError("Refusing non-Webull OpenAPI host")
+
+        if self._http_get_fn is not None:
+            return self._http_get_fn(uri_path, clean_params, headers)
+
+        ssl_ctx = ssl.create_default_context()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ssl_ctx),
+            _NoRedirectHandler(),
+        )
+        req = urllib.request.Request(full_url, method="GET", headers=headers)
+        try:
+            with opener.open(req, timeout=14.0) as resp:
+                status = int(getattr(resp, "status", 200))
+                body = resp.read().decode("utf-8", errors="replace")
+                payload = json.loads(body) if body.strip() else None
+                return status, payload
+        except urllib.error.HTTPError as he:
+            code = int(he.code)
+            err_payload = None
+            try:
+                raw_err = he.read().decode("utf-8", errors="replace")
+                if raw_err.strip():
+                    err_payload = json.loads(raw_err)
+            except Exception:
+                pass
+            finally:
+                try:
+                    he.close()
+                except Exception:
+                    pass
+            return code, err_payload
+
+    def _discover_accounts_readonly(
+        self, app_key: str, app_secret: str, pace_sec: float, extra_secrets: List[str]
+    ) -> Tuple[List[Dict[str, str]], Optional[Tuple[int, str]]]:
+        """Discovers Webull account IDs read-only using pure-stdlib HMAC-SHA256."""
+        where_hint = "Settings > Webull Sync" if self.standalone_mode else "PnL Enforcer"
+        for uri, ver in (("/trading/accounts/list", "v3"), ("/app/subscriptions/list", "v2")):
+            if self._http_get_fn is None:
+                self._sleep_fn(pace_sec)
+            st, payload = self._http_get_signed(uri, {}, app_key, app_secret, api_version=ver)
+            if st == 429:
+                return [], (429, "Webull rate limit reached (HTTP 429); sync paused briefly.")
+            if st in (401, 403):
+                return [], (
+                    st,
+                    f"Webull rejected OpenAPI signature (HTTP {st}). Verify your App Key & App Secret in {where_hint} and check system clock sync.",
+                )
+            if st == 200 and payload:
+                items = payload if isinstance(payload, list) else (
+                    payload.get("data") or payload.get("accounts") or payload.get("subscriptions") or []
+                )
+                found: List[Dict[str, str]] = []
+                seen_rids: set[str] = set()
+                if isinstance(items, list):
+                    for it in items:
+                        if isinstance(it, dict):
+                            aid = str(it.get("account_id") or it.get("id") or "").strip()
+                            if aid and aid not in seen_rids:
+                                seen_rids.add(aid)
+                                extra_secrets.append(aid)
+                                atype = str(it.get("account_type") or it.get("type") or "").strip()
+                                found.append(
+                                    {
+                                        "raw_id": aid,
+                                        "account": canonicalize_webull_account(aid),
+                                        "label": _mask_account_label(
+                                            f"Webull {atype}".strip() if atype else "", aid, "Webull"
+                                        ),
+                                    }
+                                )
+                if found:
+                    return found, None
+        return [], (404, "No active Webull accounts discovered from OpenAPI.")
+
+    def discover_accounts(self, app_key: str, app_secret: str) -> Tuple[bool, List[Dict[str, str]], str, int]:
+        """Discovers Webull accounts for standalone Settings (`(ok, entries, message, http_status)`)."""
+        key_s = str(app_key or "").strip()
+        sec_s = str(app_secret or "").strip()
+        if not key_s or not sec_s:
+            return False, [], "Webull App Key and App Secret are required.", 400
+        enforcer_open = self._is_enforcer_open()
+        pace_sec = 1.65 if enforcer_open else 0.35
+        extra_secrets = [key_s, sec_s]
+        try:
+            found, err_tup = self._discover_accounts_readonly(key_s, sec_s, pace_sec, extra_secrets)
+        except Exception as exc:
+            return (
+                False,
+                [],
+                f"Webull network error: {_redact_sensitive(str(exc), extra_secrets)}",
+                0,
+            )
+        if err_tup is not None:
+            code, msg = err_tup
+            return False, [], msg, code
+        cached_entries = [
+            {"id": a["raw_id"], "account": a["account"], "label": a["label"]}
+            for a in found
+        ]
+        return True, cached_entries, f"Discovered {len(cached_entries)} Webull account(s).", 200
+
+    def sync_recent(self, db: JournalDB, lookback_days: int = 7) -> Dict[str, Any]:
+        creds = self._load_readonly_credentials()
+        if not creds["ready"]:
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": creds["status"],
+                "enforcer_running": creds["enforcer_running"],
+                "message": creds["message"],
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
+
+        app_key: str = creds["app_key"]
+        app_secret: str = creds["app_secret"]
+        selected_id: str = creds["selected_id"]
+        enforcer_open: bool = creds["enforcer_running"]
+        pace_sec = 1.65 if enforcer_open else 1.55
+        extra_secrets: List[str] = [app_key, app_secret]
+        if selected_id:
+            extra_secrets.append(selected_id)
+
+        configured_accounts: List[Dict[str, str]] = list(creds["accounts"])
+        for a in configured_accounts:
+            extra_secrets.append(a["raw_id"])
+
+        if not configured_accounts:
+            try:
+                discovered, disc_err = self._discover_accounts_readonly(
+                    app_key, app_secret, pace_sec, extra_secrets
+                )
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "broker": self.broker_name,
+                    "status": "network_error",
+                    "enforcer_running": enforcer_open,
+                    "message": f"Webull network error: {_redact_sensitive(str(exc), extra_secrets)}",
+                    "new_fills": 0,
+                    "skipped_fills": 0,
+                    "upgraded_fills": 0,
+                }
+            if disc_err is not None:
+                code, msg = disc_err
+                return {
+                    "ok": False,
+                    "broker": self.broker_name,
+                    "status": "rate_limited" if code == 429 else f"http_{code}",
+                    "enforcer_running": enforcer_open,
+                    "message": msg,
+                    "new_fills": 0,
+                    "skipped_fills": 0,
+                    "upgraded_fills": 0,
+                }
+            configured_accounts = discovered
+
+        # Sync ALL configured Webull accounts (e.g. Margin + Cash) so the Journal captures every
+        # account's fills; the UI Account dropdown handles viewing All vs. individual accounts.
+        target_accounts = list(configured_accounts)
+
+        # Automatic atomic unification if user previously imported Webull CSVs under `WEBULL_DEFAULT`
+        # before configuring their single Webull account (guarded so disjoint existing `WEBULL_<8hex>` buckets are never merged)
+        rekeyed_info: Optional[Dict[str, Any]] = None
+        pre_warnings: List[str] = []
+        if len(configured_accounts) == 1:
+            only_canon = configured_accounts[0]["account"]
+            existing_db_accts = set(db.list_accounts())
+            other_wb_hex = {
+                a for a in existing_db_accts
+                if a.startswith("WEBULL_") and a not in ("WEBULL_DEFAULT", only_canon)
+            }
+            if "WEBULL_DEFAULT" in existing_db_accts and only_canon not in existing_db_accts:
+                if not other_wb_hex:
+                    rekeyed_info = db.rekey_account("WEBULL_DEFAULT", only_canon)
+                else:
+                    pre_warnings.append(
+                        f"Skipped automatic WEBULL_DEFAULT rekey to {only_canon} because another Webull account bucket already exists in DB."
+                    )
+
+        days_clamped = max(1, min(58, int(lookback_days or 7)))
+        today_et_str = now_et_date_str()
+        today_et_d = dt.date.fromisoformat(today_et_str)
+        now_utc_d = dt.datetime.now(dt.timezone.utc).date()
+        end_query_d = max(today_et_d, now_utc_d)
+        start_et_d = today_et_d - dt.timedelta(days=days_clamped - 1)
+
+        # Build <= 14-day inclusive windows from start_et_d .. end_query_d
+        # (using `max(today_et_d, now_utc_d)` so 7:00 PM - 11:59 PM EST evening fills at 00:00Z+ next UTC date are never cut off)
+        windows: List[Tuple[str, str]] = []
+        w_cur = start_et_d
+        while w_cur <= end_query_d:
+            w_end = min(end_query_d, w_cur + dt.timedelta(days=self.WINDOW_DAYS - 1))
+            windows.append((w_cur.strftime("%Y-%m-%d"), w_end.strftime("%Y-%m-%d")))
+            w_cur = w_end + dt.timedelta(days=1)
+
+        all_execs: List[Dict[str, Any]] = []
+        all_quarantined: List[Dict[str, Any]] = []
+        all_pending_partials: List[Dict[str, Any]] = []
+        warnings: List[str] = list(pre_warnings)
+        partial_history = False
+        rate_limited = False
+        any_http_200 = False
+        succeeded_accounts = 0
+        auth_failed_accounts = 0
+        last_auth_code = 401
+
+        for acct_entry in target_accounts:
+            raw_aid = acct_entry["raw_id"]
+            canon_acct = acct_entry["account"]
+            acct_label = acct_entry.get("label") or canon_acct
+            raw_orders_by_key: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
+            anon_idx = 0
+            api_ver = "v2"
+            acct_failed_auth = False
+
+            for win_start, win_end in windows:
+                if rate_limited or acct_failed_auth:
+                    break
+                cursor: Optional[str] = None
+                seen_cursors: set[str] = set()
+                page_idx = 0
+
+                while page_idx < self.MAX_PAGES_PER_WINDOW:
+                    if self._http_get_fn is None or self._sleep_fn is not time.sleep:
+                        if page_idx > 0 or win_start != windows[0][0] or acct_entry != target_accounts[0]:
+                            self._sleep_fn(pace_sec)
+
+                    if api_ver == "v2":
+                        q_params: Dict[str, Any] = {
+                            "account_id": raw_aid,
+                            "page_size": 100,
+                            "start_date": win_start,
+                            "end_date": win_end,
+                        }
+                        if cursor:
+                            q_params["last_client_order_id"] = cursor
+                    else:
+                        q_params = {
+                            "account_id": raw_aid,
+                            "start_time": f"{win_start}T00:00:00Z",
+                            "end_time": f"{win_end}T23:59:59Z",
+                        }
+                        if cursor:
+                            q_params["pagination_key"] = cursor
+
+                    try:
+                        st_code, payload = self._http_get_signed(
+                            "/trading/orders/historical-orders/list",
+                            q_params,
+                            app_key,
+                            app_secret,
+                            api_version=api_ver,
+                        )
+                    except Exception as exc:
+                        warnings.append(
+                            f"Webull orders network error on {acct_label} ({win_start}..{win_end}): {_redact_sensitive(str(exc), extra_secrets)}"
+                        )
+                        partial_history = True
+                        break
+
+                    if st_code == 404 and api_ver == "v2" and page_idx == 0:
+                        # Automatic one-time fallback to Webull OpenAPI v3 historical orders contract
+                        api_ver = "v3"
+                        continue
+
+                    if st_code == 429:
+                        rate_limited = True
+                        partial_history = True
+                        rl_sfx = " to protect live PnL Enforcer" if enforcer_open else ""
+                        warnings.append(
+                            f"Webull rate limit reached (HTTP 429); stopped pagination immediately{rl_sfx}."
+                        )
+                        break
+
+                    if st_code in (401, 403):
+                        acct_failed_auth = True
+                        auth_failed_accounts += 1
+                        last_auth_code = st_code
+                        if len(target_accounts) > 1:
+                            partial_history = True
+                            warnings.append(
+                                f"Webull returned HTTP {st_code} on {acct_label}; skipped that account."
+                            )
+                        break
+
+                    if st_code != 200:
+                        warnings.append(
+                            f"Webull historical-orders returned HTTP {st_code} on {acct_label} for {win_start}..{win_end}"
+                        )
+                        partial_history = True
+                        break
+
+                    any_http_200 = True
+                    orders_page, next_cursor, has_more = _extract_webull_orders_page(
+                        payload, api_version=api_ver, page_size=100
+                    )
+                    for ord_obj in orders_page:
+                        if not isinstance(ord_obj, dict):
+                            continue
+                        oid_k = _extract_webull_container_key_or_cursor(ord_obj)
+                        if oid_k:
+                            raw_orders_by_key[oid_k] = ord_obj
+                        else:
+                            anon_idx += 1
+                            raw_orders_by_key[f"_anon_{anon_idx}"] = ord_obj
+
+                    page_idx += 1
+                    if not has_more or not next_cursor or next_cursor in seen_cursors:
+                        break
+                    seen_cursors.add(next_cursor)
+                    cursor = next_cursor
+                else:
+                    # Reached MAX_PAGES_PER_WINDOW while `has_more` remained True
+                    partial_history = True
+                    warnings.append(
+                        f"Webull window {win_start}..{win_end} on {acct_label} hit {self.MAX_PAGES_PER_WINDOW}-page safety cap; "
+                        "export a Webull CSV for high-frequency backfill beyond 2,500 orders per 2-week slice."
+                    )
+
+            if acct_failed_auth:
+                continue
+            succeeded_accounts += 1
+
+            parsed_execs, parsed_quar, parsed_partials, parse_warns, had_ord_err = _parse_webull_api_orders(
+                list(raw_orders_by_key.values()),
+                canon_acct=canon_acct,
+                min_trade_date_et=None,
+                today_et_str=today_et_str,
+            )
+            if had_ord_err:
+                partial_history = True
+            all_execs.extend(parsed_execs)
+            all_quarantined.extend(parsed_quar)
+            all_pending_partials.extend(parsed_partials)
+            warnings.extend([_redact_sensitive(w, extra_secrets) for w in parse_warns])
+
+        if succeeded_accounts == 0 and auth_failed_accounts > 0:
+            where_hint = "Settings > Webull Sync" if self.standalone_mode else "PnL Enforcer"
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": "auth_failed",
+                "enforcer_running": enforcer_open,
+                "message": (
+                    f"Webull rejected OpenAPI signature (HTTP {last_auth_code}). "
+                    f"Verify Webull App Key & App Secret in {where_hint} and check system clock sync."
+                ),
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
+
+        if not any_http_200:
+            fail_status = "rate_limited" if rate_limited else "network_error"
+            first_warn = warnings[0] if warnings else "Webull historical-orders sync failed (no HTTP 200 responses)."
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": fail_status,
+                "enforcer_running": enforcer_open,
+                "message": first_warn,
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+                "warnings": warnings,
+                "warnings_count": len(warnings),
+            }
+
+        all_execs.sort(key=lambda e: e.get("_sort_key") or (0, 0, ""))
+
+        # Warn if any incoming Webull API fill already exists under a DIFFERENT `WEBULL_*` account bucket
+        cross_acct_warns = db.check_cross_account_webull_twins(all_execs)
+        if cross_acct_warns:
+            warnings.extend(cross_acct_warns)
+
+        summary = db.ingest_executions(
+            executions=all_execs,
+            quarantined=all_quarantined,
+            source_label="webull_api",
+            target_ref=f"webull_sync_{days_clamped}d",
+            files_scanned=0,
+            warnings=warnings,
+        )
+        summary["partial_history"] = partial_history
+        summary["pending_partials"] = all_pending_partials[:25]
+        summary["pending_partials_count"] = len(all_pending_partials)
+        if rekeyed_info:
+            summary["rekeyed_account"] = rekeyed_info
+
+        partial_sfx = (
+            f" ({len(all_pending_partials)} working partial order(s) deferred until terminal)"
+            if all_pending_partials
+            else ""
+        )
+        trunc_sfx = " [partial history — see warnings]" if partial_history else ""
+        warn_sfx = f" [{len(summary['warnings'])} warning(s)]" if summary["warnings"] else ""
+        status_code = "partial_rate_limited" if rate_limited else ("partial_synced" if partial_history else "synced")
+        fee_upg_parts = [f"{summary['upgraded_fills']} fee-upgraded"]
+        if summary.get("price_upgraded_fills"):
+            fee_upg_parts.append(f"{summary['price_upgraded_fills']} price-upgraded")
+        return {
+            "ok": not (rate_limited and summary["new_fills"] == 0 and not all_execs),
+            "broker": self.broker_name,
+            "status": status_code,
+            "enforcer_running": enforcer_open,
+            "lookback_days": days_clamped,
+            "message": (
+                f"Webull sync complete ({days_clamped}d window): "
+                f"{summary['new_fills']} new fills, "
+                f"{', '.join(fee_upg_parts)}, "
+                f"{summary['skipped_fills']} duplicates skipped{partial_sfx}.{trunc_sfx}{warn_sfx}"
+            ),
+            **summary,
+        }
+
+
+def _extract_webull_container_key_or_cursor(ord_obj: Dict[str, Any], for_cursor: bool = False) -> str:
+    """Extracts an order's deduplication key or `last_client_order_id` cursor, falling back
+    to nested `orders[0]` / `orders[-1]` and `combo_order_id` for combo/OTO container envelopes."""
+    if for_cursor:
+        top_c = str(ord_obj.get("client_order_id") or ord_obj.get("order_id") or "").strip()
+        if top_c:
+            return top_c
+        sub = ord_obj.get("orders")
+        if isinstance(sub, list) and sub:
+            for cand in (sub[-1], sub[0]):
+                if isinstance(cand, dict):
+                    sub_c = str(cand.get("client_order_id") or cand.get("order_id") or "").strip()
+                    if sub_c:
+                        return sub_c
+        return str(ord_obj.get("combo_order_id") or "").strip()
+
+    top_k = str(
+        ord_obj.get("order_id")
+        or ord_obj.get("client_order_id")
+        or ord_obj.get("combo_order_id")
+        or ""
+    ).strip()
+    if top_k:
+        return top_k
+    sub = ord_obj.get("orders")
+    if isinstance(sub, list) and sub and isinstance(sub[0], dict):
+        return str(sub[0].get("order_id") or sub[0].get("client_order_id") or "").strip()
+    return ""
+
+
+def _extract_webull_orders_page(
+    payload: Any, api_version: str = "v2", page_size: int = 100
+) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
+    """Extracts `(orders_list, next_cursor, has_more)` across Webull v2/v3 response envelopes."""
+    if isinstance(payload, list):
+        orders = [x for x in payload if isinstance(x, dict)]
+        if len(orders) < page_size:
+            return orders, None, False
+        last_c = _extract_webull_container_key_or_cursor(orders[-1], for_cursor=True)
+        return orders, (last_c or None), bool(last_c)
+
+    if not isinstance(payload, dict):
+        return [], None, False
+
+    inner = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    raw_list = (
+        payload.get("orders")
+        if isinstance(payload.get("orders"), list)
+        else (
+            payload.get("data")
+            if isinstance(payload.get("data"), list)
+            else (
+                inner.get("orders")
+                if isinstance(inner.get("orders"), list)
+                else (
+                    inner.get("list")
+                    if isinstance(inner.get("list"), list)
+                    else inner.get("items")
+                )
+            )
+        )
+    )
+    orders = [x for x in (raw_list or []) if isinstance(x, dict)]
+    if not orders:
+        return [], None, False
+
+    has_next_flag = inner.get("has_next") if "has_next" in inner else payload.get("has_next")
+    if has_next_flag is False:
+        return orders, None, False
+
+    if api_version == "v3":
+        p_key = str(
+            inner.get("pagination_key")
+            or inner.get("next_pagination_key")
+            or payload.get("pagination_key")
+            or payload.get("next_pagination_key")
+            or ""
+        ).strip()
+        return orders, (p_key or None), bool(p_key)
+
+    explicit_cursor = str(
+        inner.get("last_client_order_id")
+        or payload.get("last_client_order_id")
+        or ""
+    ).strip()
+    if explicit_cursor:
+        has_more = True if has_next_flag is True else (len(orders) >= page_size)
+        return orders, explicit_cursor if has_more else None, has_more
+
+    if has_next_flag is None and len(orders) < page_size:
+        return orders, None, False
+
+    tail_cursor = _extract_webull_container_key_or_cursor(orders[-1], for_cursor=True)
+    return orders, (tail_cursor or None), bool(tail_cursor)
+
+
+def _parse_webull_api_timestamp(raw_ts: Any) -> Tuple[str, str, str, int]:
+    """Parses Webull OpenAPI timestamp (epoch ms, epoch s, ISO-8601, or 'MM/DD/YYYY HH:MM:SS TZ')
+    into `(utc_iso, et_str, trade_date_et, epoch_us)`."""
+    if raw_ts is None:
+        raise ValueError("Missing timestamp")
+    if isinstance(raw_ts, (int, float)):
+        val_f = float(raw_ts)
+        sec_f = (val_f / 1_000_000.0) if val_f > 1e14 else ((val_f / 1000.0) if val_f > 1e11 else val_f)
+        utc_dt = dt.datetime.fromtimestamp(sec_f, tz=dt.timezone.utc)
+        naive_utc = utc_dt.replace(tzinfo=None)
+        naive_et = utc_naive_to_et(naive_utc)
+        return (
+            naive_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            naive_et.strftime("%Y-%m-%d %H:%M:%S"),
+            naive_et.strftime("%Y-%m-%d"),
+            int(round(sec_f * 1_000_000)),
+        )
+
+    s = str(raw_ts).strip()
+    if not s:
+        raise ValueError("Empty timestamp")
+    if re.match(r"^\d{10,16}$", s):
+        val_i = int(s)
+        if len(s) >= 16:
+            sec_f = val_i / 1_000_000.0
+        elif len(s) >= 13:
+            sec_f = val_i / 1000.0
+        else:
+            sec_f = float(val_i)
+        utc_dt = dt.datetime.fromtimestamp(sec_f, tz=dt.timezone.utc)
+        naive_utc = utc_dt.replace(tzinfo=None)
+        naive_et = utc_naive_to_et(naive_utc)
+        return (
+            naive_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            naive_et.strftime("%Y-%m-%d %H:%M:%S"),
+            naive_et.strftime("%Y-%m-%d"),
+            int(round(sec_f * 1_000_000)),
+        )
+
+    if "/" in s and re.search(r"[A-Za-z]{2,4}$", s):
+        utc_iso, et_str, date_et = parse_webull_csv_timestamp(s)
+        dt_u = dt.datetime.strptime(utc_iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        return utc_iso, et_str, date_et, int(dt_u.timestamp() * 1_000_000)
+
+    return parse_iso_to_utc_et_and_us(s)
+
+
+def _classify_webull_api_instrument(
+    item: Dict[str, Any]
+) -> Tuple[Optional[str], str, str, Decimal, Optional[str]]:
+    """Classifies a Webull OpenAPI order or leg dict into `(asset_type, canon_sym, underlying, mult, quarantine_reason)`."""
+    sym_raw = str(
+        item.get("symbol")
+        or (item.get("ticker") or {}).get("symbol")
+        if isinstance(item.get("ticker"), dict)
+        else item.get("symbol") or item.get("ticker_symbol") or ""
+    ).strip().upper()
+    name_raw = str(
+        item.get("instrument_name")
+        or item.get("name")
+        or ((item.get("ticker") or {}).get("name") if isinstance(item.get("ticker"), dict) else "")
+        or ""
+    ).strip()
+    inst_type = str(
+        item.get("instrument_type")
+        or item.get("category")
+        or item.get("asset_type")
+        or ""
+    ).strip().upper()
+
+    # Check explicit option fields when symbol is underlying rather than OCC
+    opt_type = str(item.get("option_type") or item.get("right") or "").strip().upper()
+    opt_exp = str(item.get("option_expire_date") or item.get("expiration_date") or item.get("expire_date") or "").strip()
+    opt_strike = to_decimal(item.get("option_exercise_price") or item.get("strike_price") or item.get("strike"))
+    if (inst_type == "OPTION" or opt_type in ("CALL", "PUT", "C", "P")) and opt_exp and opt_strike and opt_strike > DEC_ZERO:
+        m_exp = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", opt_exp) or re.match(r"^(\d{2})(\d{2})(\d{2})$", opt_exp)
+        if m_exp and sym_raw:
+            yy = m_exp.group(1)[-2:]
+            yymmdd = f"{yy}{m_exp.group(2)}{m_exp.group(3)}"
+            und_root = sym_raw.split()[0][:6]
+            if re.match(r"^[A-Z]{1,6}$", und_root):
+                canon_opt, und = format_canonical_option_symbol(und_root, yymmdd, opt_type[0], opt_strike)
+                return "OPTION", canon_opt, und, DEC_HUNDRED, None
+
+    if inst_type and inst_type not in ("EQUITY", "STOCK", "ETF", "OPTION"):
+        return None, (sym_raw or "UNKNOWN"), (sym_raw or "UNKNOWN"), DEC_ONE, f"unsupported_asset_type:{inst_type}"
+
+    asset_t, canon_s, und_s, mult_d, q_reason = classify_webull_symbol_fail_closed(sym_raw, name_raw)
+    if asset_t == "EQUITY" and inst_type == "OPTION":
+        # Never allow an option lacking strike/expiry/OCC format to masquerade as 1x equity!
+        return None, canon_s, und_s, DEC_HUNDRED, "webull_option_missing_occ_details"
+    return asset_t, canon_s, und_s, mult_d, q_reason
+
+
+def _first_parseable_webull_timestamp(
+    obj: Dict[str, Any], keys: Sequence[str]
+) -> Optional[Tuple[str, str, str, int]]:
+    """Tries candidate timestamp fields in priority order ('first parseable wins'),
+    preferring epoch-ms strings (`filled_time`, `place_time`) ahead of ISO `_at` strings."""
+    for k in keys:
+        v = obj.get(k)
+        if v is None or (isinstance(v, str) and not v.strip()):
+            continue
+        try:
+            return _parse_webull_api_timestamp(v)
+        except Exception:
+            continue
+    return None
+
+
+def _parse_webull_fee_dict(
+    d_obj: Dict[str, Any],
+) -> Tuple[Optional[Decimal], bool, Optional[str]]:
+    """Parses a single Webull v2 `commission` or `fees[]` dict fail-closed.
+    Returns `(amount_or_None, must_stay_provisional, unknown_keys_csv_or_None)`."""
+    if not d_obj:
+        return DEC_ZERO, False, None
+
+    has_act = "actual_value" in d_obj and d_obj.get("actual_value") not in (None, "")
+    has_rec = "receivable_value" in d_obj and d_obj.get("receivable_value") not in (None, "")
+    if has_act or has_rec:
+        act_d = abs(to_decimal(d_obj.get("actual_value")) or DEC_ZERO) if has_act else None
+        rec_d = abs(to_decimal(d_obj.get("receivable_value")) or DEC_ZERO) if has_rec else None
+        if act_d is not None and act_d > DEC_ZERO:
+            differ = bool(rec_d is not None and rec_d > DEC_ZERO and act_d != rec_d)
+            return act_d, differ, None
+        if rec_d is not None and rec_d > DEC_ZERO:
+            # `actual_value` is 0/missing while `receivable_value > 0` -> use receivable but keep provisional
+            return rec_d, True, None
+        return DEC_ZERO, False, None
+
+    for k in ("value", "amount", "fee_amount"):
+        if k in d_obj and d_obj.get(k) not in (None, ""):
+            val_d = to_decimal(d_obj.get(k))
+            if val_d is not None:
+                return abs(val_d), False, None
+
+    unk_keys = ",".join(sorted(str(k) for k in d_obj.keys())[:8])
+    return None, True, unk_keys
+
+
+def _extract_webull_api_commission_and_fees(
+    item: Dict[str, Any],
+    trade_date_et: str,
+    today_et_str: str,
+    warnings_out: List[str],
+    seen_warn_keys: set[str],
+) -> Tuple[Optional[Decimal], Optional[Decimal], str]:
+    """Fail-closed extractor for Webull OpenAPI v2/v3 structured `commission` (`dict` or scalar)
+    and `fees` (`list` of fee dicts, `dict`, or scalar):
+      - `{}` / `[]` -> explicit `$0.00`.
+      - Non-empty dicts with unrecognized keys -> `(None, None, 'provisional')` + 1 key-only warning.
+      - Sums `COMMISSION`-typed entries in `fees[]` separately so they never leak into `fees_d` or double-count.
+      - Marks `'final'` ONLY when `trade_date_et < today_et_str` (historical settled days) and no receivable/actual mismatch exists."""
+    has_comm = "commission" in item and item.get("commission") is not None
+    if "fees" in item and item.get("fees") is not None:
+        raw_fees_field: Any = item.get("fees")
+        has_fees = True
+    elif "regulatory_fees" in item and item.get("regulatory_fees") is not None:
+        raw_fees_field = item.get("regulatory_fees")
+        has_fees = True
+    else:
+        raw_fees_field = None
+        has_fees = False
+
+    if not has_comm and not has_fees:
+        return None, None, "provisional"
+
+    force_prov = False
+    comm_from_field: Optional[Decimal] = None
+
+    if has_comm:
+        rc = item.get("commission")
+        if isinstance(rc, dict):
+            c_val, c_prov, unk_k = _parse_webull_fee_dict(rc)
+            if unk_k is not None or c_val is None:
+                sig = f"comm:{unk_k}"
+                if unk_k and sig not in seen_warn_keys:
+                    seen_warn_keys.add(sig)
+                    warnings_out.append(
+                        f"Unrecognized Webull commission dict keys [{unk_k}]; keeping fees provisional."
+                    )
+                return None, None, "provisional"
+            comm_from_field = c_val
+            if c_prov:
+                force_prov = True
+        elif isinstance(rc, (int, float, str, Decimal)) and not isinstance(rc, bool):
+            c_parsed = to_decimal(rc)
+            if c_parsed is None:
+                return None, None, "provisional"
+            comm_from_field = abs(c_parsed)
+        else:
+            return None, None, "provisional"
+
+    list_comm_d = DEC_ZERO
+    has_list_comm = False
+    reg_fees_d: Optional[Decimal] = None
+
+    if has_fees:
+        if isinstance(raw_fees_field, list):
+            reg_fees_d = DEC_ZERO
+            for fe in raw_fees_field:
+                if isinstance(fe, dict):
+                    f_val, f_prov, unk_fk = _parse_webull_fee_dict(fe)
+                    if unk_fk is not None or f_val is None:
+                        sig = f"fee:{unk_fk}"
+                        if unk_fk and sig not in seen_warn_keys:
+                            seen_warn_keys.add(sig)
+                            warnings_out.append(
+                                f"Unrecognized Webull fee dict keys [{unk_fk}]; keeping fees provisional."
+                            )
+                        return None, None, "provisional"
+                    if f_prov:
+                        force_prov = True
+                    ftype = str(fe.get("type") or fe.get("fee_type") or "").strip().upper()
+                    if "COMMISSION" in ftype:
+                        list_comm_d += f_val
+                        has_list_comm = True
+                    else:
+                        reg_fees_d += f_val
+                elif isinstance(fe, (int, float, str, Decimal)) and not isinstance(fe, bool):
+                    f_parsed = to_decimal(fe)
+                    if f_parsed is None:
+                        return None, None, "provisional"
+                    reg_fees_d += abs(f_parsed)
+                else:
+                    return None, None, "provisional"
+        elif isinstance(raw_fees_field, dict):
+            f_val, f_prov, unk_fk = _parse_webull_fee_dict(raw_fees_field)
+            if unk_fk is not None or f_val is None:
+                sig = f"fee:{unk_fk}"
+                if unk_fk and sig not in seen_warn_keys:
+                    seen_warn_keys.add(sig)
+                    warnings_out.append(
+                        f"Unrecognized Webull fee dict keys [{unk_fk}]; keeping fees provisional."
+                    )
+                return None, None, "provisional"
+            if f_prov:
+                force_prov = True
+            reg_fees_d = f_val
+        elif isinstance(raw_fees_field, (int, float, str, Decimal)) and not isinstance(raw_fees_field, bool):
+            f_parsed = to_decimal(raw_fees_field)
+            if f_parsed is None:
+                return None, None, "provisional"
+            reg_fees_d = abs(f_parsed)
+        else:
+            return None, None, "provisional"
+
+    if comm_from_field is not None and comm_from_field > DEC_ZERO:
+        final_comm = comm_from_field
+        if has_list_comm and list_comm_d > DEC_ZERO and list_comm_d != comm_from_field:
+            force_prov = True
+    elif has_list_comm:
+        final_comm = list_comm_d
+    else:
+        final_comm = comm_from_field if comm_from_field is not None else DEC_ZERO
+
+    final_fees = reg_fees_d if reg_fees_d is not None else DEC_ZERO
+    is_settled_past_day = bool(trade_date_et and today_et_str and trade_date_et < today_et_str)
+    f_status = "final" if (is_settled_past_day and not force_prov) else "provisional"
+    return final_comm, final_fees, f_status
+
+
+def _unwrap_webull_orders(orders: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Unwraps Webull combo/OTO/bracket container orders whose `orders` array holds the executable sub-orders."""
+    flat: List[Dict[str, Any]] = []
+    for ord_obj in orders:
+        if not isinstance(ord_obj, dict):
+            continue
+        sub_orders = ord_obj.get("orders")
+        try:
+            top_filled = to_decimal(
+                ord_obj.get("filled_qty")
+                or ord_obj.get("filled_quantity")
+                or ord_obj.get("total_filled_quantity"),
+                DEC_ZERO,
+            ) or DEC_ZERO
+        except ValueError:
+            top_filled = DEC_ZERO
+        has_top_symbol_and_price = bool(
+            str(ord_obj.get("symbol") or "").strip()
+            and any(
+                ord_obj.get(pk) not in (None, "")
+                for pk in ("filled_price", "avg_fill_price", "filled_avg_price", "avg_price")
+            )
+        )
+        if isinstance(sub_orders, list) and sub_orders and (top_filled <= DEC_ZERO or not has_top_symbol_and_price):
+            parent_status = ord_obj.get("status") or ord_obj.get("order_status")
+            for child in sub_orders:
+                if not isinstance(child, dict):
+                    continue
+                merged = dict(child)
+                if not (merged.get("status") or merged.get("order_status")) and parent_status:
+                    merged["status"] = parent_status
+                if not any(merged.get(k) not in (None, "") for k in _WEBULL_PLACE_TIME_KEYS):
+                    for k in _WEBULL_PLACE_TIME_KEYS:
+                        if ord_obj.get(k) not in (None, ""):
+                            merged[k] = ord_obj[k]
+                            break
+                if not any(merged.get(k) not in (None, "") for k in _WEBULL_FILL_TIME_KEYS):
+                    for k in _WEBULL_FILL_TIME_KEYS:
+                        if ord_obj.get(k) not in (None, ""):
+                            merged[k] = ord_obj[k]
+                            break
+                flat.append(merged)
+        else:
+            flat.append(ord_obj)
+    return flat
+
+
+def _parse_webull_api_orders(
+    orders: Sequence[Dict[str, Any]],
+    canon_acct: str,
+    min_trade_date_et: Optional[str] = None,
+    today_et_str: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[str], bool]:
+    execs: List[Dict[str, Any]] = []
+    quarantined: List[Dict[str, Any]] = []
+    pending_partials: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    seen_warn_keys: set[str] = set()
+    had_order_errors = False
+    eff_today_et = today_et_str or now_et_date_str()
+
+    for order in _unwrap_webull_orders(orders):
+        oid = str(order.get("order_id") or order.get("client_order_id") or "").strip()
+        if not oid:
+            continue
+        oid_tail = oid[-6:] if len(oid) > 6 else oid
+
+        try:
+            status_u = (
+                str(order.get("status") or order.get("order_status") or "")
+                .strip()
+                .upper()
+                .replace("_", " ")
+            )
+            sub_legs = order.get("legs") if isinstance(order.get("legs"), list) else (
+                order.get("items") if isinstance(order.get("items"), list) else None
+            )
+
+            top_filled_q = to_decimal(
+                order.get("filled_qty")
+                or order.get("filled_quantity")
+                or order.get("total_filled_quantity")
+            )
+            if (top_filled_q is None or top_filled_q <= DEC_ZERO) and sub_legs:
+                leg_qs = [
+                    to_decimal(lg.get("filled_qty") or lg.get("filled_quantity") or lg.get("qty"), DEC_ZERO) or DEC_ZERO
+                    for lg in sub_legs
+                    if isinstance(lg, dict)
+                ]
+                if any(q > DEC_ZERO for q in leg_qs):
+                    top_filled_q = max(leg_qs)
+
+            # Terminal-only ingestion rule: working partials are surfaced in `pending_partials`, never frozen early
+            if status_u not in _WEBULL_TERMINAL_STATUSES:
+                if top_filled_q is not None and top_filled_q > DEC_ZERO:
+                    sym_preview = str(order.get("symbol") or "MULTI").strip().upper()
+                    pending_partials.append(
+                        {
+                            "symbol": sym_preview,
+                            "status": status_u or "WORKING",
+                            "filled_qty": dec_str(top_filled_q, QTY_QUANT) or "0",
+                        }
+                    )
+                continue
+
+            if top_filled_q is None or top_filled_q <= DEC_ZERO:
+                continue
+
+            fill_ts_parsed = _first_parseable_webull_timestamp(order, _WEBULL_FILL_TIME_KEYS)
+            if fill_ts_parsed is None:
+                warnings.append(f"Skipped Webull order ...{oid_tail} with missing/invalid filled_time")
+                continue
+            utc_iso, et_str, date_et, epoch_us = fill_ts_parsed
+
+            if min_trade_date_et and date_et < min_trade_date_et:
+                continue
+
+            place_ts_parsed = _first_parseable_webull_timestamp(order, _WEBULL_PLACE_TIME_KEYS)
+            placed_utc = place_ts_parsed[0] if place_ts_parsed is not None else ""
+            placed_sfx = f"|placed={placed_utc}" if placed_utc else ""
+
+            # Multi-leg order handling (`len(sub_legs) > 1`)
+            if sub_legs and len(sub_legs) > 1:
+                valid_legs = [lg for lg in sub_legs if isinstance(lg, dict)]
+                leg_prices = [
+                    to_decimal(
+                        lg.get("filled_price")
+                        or lg.get("avg_fill_price")
+                        or lg.get("filled_avg_price")
+                        or lg.get("avg_price")
+                    )
+                    for lg in valid_legs
+                ]
+                if not valid_legs or any(lp is None or lp <= DEC_ZERO for lp in leg_prices):
+                    net_p = to_decimal(
+                        order.get("filled_price")
+                        or order.get("avg_fill_price")
+                        or order.get("filled_avg_price"),
+                        DEC_ZERO,
+                    ) or DEC_ZERO
+                    quarantined.append(
+                        {
+                            "account": canon_acct,
+                            "exec_time_et": et_str,
+                            "trade_date_et": date_et,
+                            "symbol": str(order.get("symbol") or "COMBO").strip().upper() or "COMBO",
+                            "asset_type": "OPTION",
+                            "side": str(order.get("side") or "COMBO").strip().upper() or "COMBO",
+                            "pos_effect": None,
+                            "qty": top_filled_q,
+                            "price": abs(net_p),
+                            "reason": "webull_multi_leg_no_leg_price",
+                            "source": "webull_api",
+                            "raw_ref": f"webull_api:...{oid_tail}",
+                        }
+                    )
+                    continue
+
+                emitted_legs: List[Dict[str, Any]] = []
+                any_leg_has_own_fees = False
+                for l_idx, (lg, lp_d) in enumerate(zip(valid_legs, leg_prices)):
+                    assert lp_d is not None
+                    l_id = str(lg.get("leg_id") or lg.get("id") or l_idx).strip()
+                    l_qty = to_decimal(
+                        lg.get("filled_qty") or lg.get("filled_quantity") or lg.get("qty") or top_filled_q,
+                        top_filled_q,
+                    ) or top_filled_q
+                    if l_qty <= DEC_ZERO:
+                        continue
+                    l_side = normalize_webull_side_fail_closed(lg.get("side") or lg.get("action"))
+                    asset_t, canon_sym, underlying, mult, q_reason = _classify_webull_api_instrument(lg)
+                    if l_side is None or asset_t is None:
+                        quarantined.append(
+                            {
+                                "account": canon_acct,
+                                "exec_time_et": et_str,
+                                "trade_date_et": date_et,
+                                "symbol": canon_sym or "UNKNOWN",
+                                "asset_type": asset_t or "UNKNOWN",
+                                "side": l_side or str(lg.get("side") or "UNKNOWN").upper(),
+                                "pos_effect": None,
+                                "qty": l_qty,
+                                "price": lp_d,
+                                "reason": q_reason or "webull_unrecognized_side",
+                                "source": "webull_api",
+                                "raw_ref": f"webull_api:...{oid_tail}:L{l_id}",
+                            }
+                        )
+                        continue
+
+                    pos_intent = str(lg.get("position_intent") or lg.get("position_effect") or "").strip().upper()
+                    pos_eff = "TO OPEN" if "OPEN" in pos_intent else ("TO CLOSE" if "CLOS" in pos_intent else None)
+                    lg_c, lg_f, lg_fs = _extract_webull_api_commission_and_fees(
+                        lg, date_et, eff_today_et, warnings, seen_warn_keys
+                    )
+                    if lg_c is not None or lg_f is not None:
+                        any_leg_has_own_fees = True
+
+                    emitted_legs.append(
+                        {
+                            "account": canon_acct,
+                            "exec_time_utc": utc_iso,
+                            "exec_time_et": et_str,
+                            "trade_date_et": date_et,
+                            "_sort_key": (epoch_us, l_idx, f"{oid}|{l_id}"),
+                            "symbol": canon_sym,
+                            "underlying": underlying,
+                            "asset_type": asset_t,
+                            "multiplier": mult,
+                            "side": l_side,
+                            "pos_effect": pos_eff,
+                            "qty": l_qty,
+                            "price": lp_d,
+                            "commission": lg_c,
+                            "fees": lg_f,
+                            "fees_status": lg_fs,
+                            "source": "webull_api",
+                            "source_key": f"wb_api1|{canon_acct}|{oid}|{l_id}",
+                            "raw_ref": f"webull_api:...{oid_tail}:L{l_id}{placed_sfx}",
+                        }
+                    )
+
+                if emitted_legs and not any_leg_has_own_fees:
+                    ord_c, ord_f, ord_fs = _extract_webull_api_commission_and_fees(
+                        order, date_et, eff_today_et, warnings, seen_warn_keys
+                    )
+                    if ord_c is not None or ord_f is not None:
+                        weights = [el["qty"] for el in emitted_legs]
+                        c_splits = allocate_pro_rata(ord_c or DEC_ZERO, weights, FEE_QUANT)
+                        f_splits = allocate_pro_rata(ord_f or DEC_ZERO, weights, FEE_QUANT)
+                        for el, cs, fs in zip(emitted_legs, c_splits, f_splits):
+                            el["commission"] = cs
+                            el["fees"] = fs
+                            el["fees_status"] = ord_fs
+
+                execs.extend(emitted_legs)
+                continue
+
+            # Single-order / 1-leg extraction
+            eff_item = dict(order)
+            if sub_legs and len(sub_legs) == 1 and isinstance(sub_legs[0], dict):
+                for k_l, v_l in sub_legs[0].items():
+                    if eff_item.get(k_l) in (None, "") and v_l not in (None, ""):
+                        eff_item[k_l] = v_l
+
+            price_d = to_decimal(
+                eff_item.get("filled_price")
+                or eff_item.get("avg_fill_price")
+                or eff_item.get("filled_avg_price")
+                or eff_item.get("avg_price")
+            )
+            if price_d is None or price_d <= DEC_ZERO:
+                continue
+
+            side = normalize_webull_side_fail_closed(eff_item.get("side") or eff_item.get("action"))
+            asset_t, canon_sym, underlying, mult, q_reason = _classify_webull_api_instrument(eff_item)
+            if side is None or asset_t is None:
+                quarantined.append(
+                    {
+                        "account": canon_acct,
+                        "exec_time_et": et_str,
+                        "trade_date_et": date_et,
+                        "symbol": canon_sym or "UNKNOWN",
+                        "asset_type": asset_t or "UNKNOWN",
+                        "side": side or str(eff_item.get("side") or "UNKNOWN").upper(),
+                        "pos_effect": None,
+                        "qty": top_filled_q,
+                        "price": price_d,
+                        "reason": q_reason or "webull_unrecognized_side",
+                        "source": "webull_api",
+                        "raw_ref": f"webull_api:...{oid_tail}",
+                    }
+                )
+                continue
+
+            pos_intent = str(eff_item.get("position_intent") or eff_item.get("position_effect") or "").strip().upper()
+            pos_eff = "TO OPEN" if "OPEN" in pos_intent else ("TO CLOSE" if "CLOS" in pos_intent else None)
+
+            comm_d, fees_d, fee_status_s = _extract_webull_api_commission_and_fees(
+                eff_item, date_et, eff_today_et, warnings, seen_warn_keys
+            )
+
+            execs.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_utc": utc_iso,
+                    "exec_time_et": et_str,
+                    "trade_date_et": date_et,
+                    "_sort_key": (epoch_us, 0, oid),
+                    "symbol": canon_sym,
+                    "underlying": underlying,
+                    "asset_type": asset_t,
+                    "multiplier": mult,
+                    "side": side,
+                    "pos_effect": pos_eff,
+                    "qty": top_filled_q,
+                    "price": price_d,
+                    "commission": comm_d,
+                    "fees": fees_d,
+                    "fees_status": fee_status_s,
+                    "source": "webull_api",
+                    "source_key": f"wb_api1|{canon_acct}|{oid}",
+                    "raw_ref": f"webull_api:...{oid_tail}{placed_sfx}",
+                }
+            )
+        except Exception as exc:
+            had_order_errors = True
+            warnings.append(f"Skipped malformed Webull order ...{oid_tail} ({type(exc).__name__}: {exc})")
+            continue
+
+    return execs, quarantined, pending_partials, warnings, had_order_errors

@@ -1,0 +1,11103 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""
+PnL Journal — Localhost-Only HTTP Server (`127.0.0.1`) & Embedded
+Dark-Mode Tradervue-Inspired Dashboard (`journal_server.py`).
+
+Zero external web requests, zero CDNs, Python 3 Standard Library ONLY.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import ctypes
+import datetime as dt
+import hashlib
+import html
+import http.client
+import http.server
+import io
+import ipaddress
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+import zipfile
+
+# ==============================================================================
+# Frozen Public Release & Self-Heal Rollback Preamble (Stdlib-Only Before App Imports)
+# ==============================================================================
+# FROZEN OTA CONTRACT (v2.1.0+):
+#   - Release tag: `vX.Y.Z` (stable 3-part semver; pre-releases with `-` are ignored by stable updater)
+#   - Release assets: `pnl-journal-vX.Y.Z.zip` and `SHA256SUMS.txt`
+#   - Self-check CLI: `python journal_server.py --self-check` -> exit 0 + `{"ok": true, "version": "X.Y.Z"}`
+#   - Takeover CLI:   `pythonw journal_server.py --detach --no-browser --port P --db DB --log-file LOG --complete-update-takeover`
+
+_MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+GITHUB_REPO_OWNER = "DBCodez"
+GITHUB_REPO_NAME = "pnl-journal"
+GITHUB_REPO_HTML_URL = f"https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}"
+GITHUB_ISSUES_NEW_URL = f"{GITHUB_REPO_HTML_URL}/issues"
+GITHUB_LATEST_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/latest"
+SUPPORT_BUYMEACOFFEE_URL = "https://buymeacoffee.com/dbcodez"
+DEFAULT_BUG_REPORT_URL = ""  # Empty in v2.1.0; optional local `"bug_report_url"` supported in ~/pnl_journal_config.json
+
+UPDATABLE_FILES: Tuple[str, ...] = (
+    "journal_db.py",
+    "broker_sync.py",
+    "journal_server.py",
+    "Launch_Journal.bat",
+    "test_journal.py",
+    "README.md",
+    "CHANGELOG.md",
+    "DISCLAIMER.md",
+    "LICENSE",
+    "sample_trades.csv",
+)
+REQUIRED_CORE_UPDATE_FILES: Tuple[str, ...] = (
+    "journal_db.py",
+    "broker_sync.py",
+    "journal_server.py",
+    "Launch_Journal.bat",
+)
+_UPDATE_STATE_FILENAME = ".update_state.json"
+_LAST_ROLLBACK_FILENAME = ".last_update_rollback.json"
+
+
+def _purge_app_pycache(app_dir: str) -> None:
+    cache_dir = os.path.join(app_dir, "__pycache__")
+    if not os.path.isdir(cache_dir):
+        return
+    prefixes = ("journal_db.", "broker_sync.", "journal_server.", "test_journal.")
+    try:
+        for entry in os.listdir(cache_dir):
+            if entry.startswith(prefixes) and entry.endswith((".pyc", ".pyo")):
+                try:
+                    os.remove(os.path.join(cache_dir, entry))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _replace_file_with_retry_stdlib(src_path: str, dst_path: str, retries: int = 5, delay_sec: float = 0.05) -> None:
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src_path, dst_path)
+            return
+        except OSError as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(delay_sec)
+    raise OSError(f"Could not replace {os.path.basename(dst_path)}: {last_err}")
+
+
+def _rollback_pending_update_state(app_dir: str, reason: str) -> bool:
+    """Restores `<file>.prev` backups recorded in `.update_state.json` and deletes newly created files.
+    Uses pure stdlib only so it is safe to run before importing sibling application modules."""
+    state_path = os.path.join(app_dir, _UPDATE_STATE_FILENAME)
+    if not os.path.isfile(state_path):
+        return False
+    try:
+        with open(state_path, "r", encoding="utf-8") as rf:
+            st_doc = json.load(rf)
+    except Exception:
+        st_doc = {}
+    if not isinstance(st_doc, dict):
+        st_doc = {}
+
+    allowed_set = set(UPDATABLE_FILES)
+    backed_up = [f for f in (st_doc.get("files_backed_up") or []) if isinstance(f, str) and f in allowed_set]
+    created = [f for f in (st_doc.get("created_files") or []) if isinstance(f, str) and f in allowed_set]
+
+    restored_any = False
+    for fname in backed_up:
+        prev_p = os.path.join(app_dir, f"{fname}.prev")
+        live_p = os.path.join(app_dir, fname)
+        if os.path.isfile(prev_p):
+            try:
+                _replace_file_with_retry_stdlib(prev_p, live_p)
+                restored_any = True
+            except OSError:
+                pass
+
+    for fname in created:
+        live_p = os.path.join(app_dir, fname)
+        if os.path.isfile(live_p):
+            try:
+                os.remove(live_p)
+                restored_any = True
+            except OSError:
+                pass
+
+    _purge_app_pycache(app_dir)
+    try:
+        os.remove(state_path)
+    except OSError:
+        pass
+
+    notice_doc = {
+        "rolled_back_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "from_version": str(st_doc.get("from_version") or ""),
+        "to_version": str(st_doc.get("to_version") or ""),
+        "reason": str(reason or "Update rollback triggered")[:240],
+    }
+    notice_tmp = os.path.join(app_dir, f"{_LAST_ROLLBACK_FILENAME}.tmp.{os.getpid()}")
+    notice_dst = os.path.join(app_dir, _LAST_ROLLBACK_FILENAME)
+    try:
+        with open(notice_tmp, "w", encoding="utf-8") as wf:
+            json.dump(notice_doc, wf, indent=2)
+            wf.flush()
+            os.fsync(wf.fileno())
+        _replace_file_with_retry_stdlib(notice_tmp, notice_dst)
+    except OSError:
+        try:
+            if os.path.exists(notice_tmp):
+                os.remove(notice_tmp)
+        except OSError:
+            pass
+    return restored_any
+
+
+def _recover_interrupted_update_if_needed(app_dir: str) -> bool:
+    """Checks `.update_state.json` on startup for interrupted swaps (`applying`) or stale
+    unconfirmed boots (`pending_boot` older than 60s) and restores `.prev` files automatically."""
+    state_path = os.path.join(app_dir, _UPDATE_STATE_FILENAME)
+    if not os.path.isfile(state_path):
+        return False
+    try:
+        with open(state_path, "r", encoding="utf-8") as rf:
+            st_doc = json.load(rf)
+    except Exception:
+        return _rollback_pending_update_state(app_dir, "Corrupted .update_state.json on startup")
+    if not isinstance(st_doc, dict):
+        return _rollback_pending_update_state(app_dir, "Invalid .update_state.json on startup")
+
+    status = str(st_doc.get("status") or "")
+    started_ts = float(st_doc.get("started_ts") or 0.0)
+    age_sec = time.time() - started_ts if started_ts > 0 else 9999.0
+    if status == "applying":
+        return _rollback_pending_update_state(app_dir, "Interrupted mid-file-swap before completion")
+    if status == "pending_boot" and age_sec > 60.0:
+        return _rollback_pending_update_state(app_dir, "Updated version did not confirm healthy startup within 60s")
+    return False
+
+
+def _confirm_pending_update_boot(app_dir: str, active_version: str) -> None:
+    state_path = os.path.join(app_dir, _UPDATE_STATE_FILENAME)
+    if not os.path.isfile(state_path):
+        return
+    try:
+        with open(state_path, "r", encoding="utf-8") as rf:
+            st_doc = json.load(rf)
+        if isinstance(st_doc, dict) and st_doc.get("status") == "pending_boot":
+            if str(st_doc.get("to_version") or "") == str(active_version):
+                os.remove(state_path)
+    except OSError:
+        pass
+    except Exception:
+        pass
+
+
+if _recover_interrupted_update_if_needed(_MODULE_DIR):
+    if __name__ == "__main__" and os.environ.get("PNL_JOURNAL_ROLLBACK_REEXEC") != "1":
+        _re_env = dict(os.environ)
+        _re_env["PNL_JOURNAL_ROLLBACK_REEXEC"] = "1"
+        sys.exit(subprocess.call([sys.executable] + sys.argv, env=_re_env))
+
+try:
+    from broker_sync import (
+        BrokerSyncAdapter,
+        DEFAULT_ENFORCER_CONFIG_PATH,
+        DEFAULT_JOURNAL_CONFIG_PATH,
+        DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH,
+        DEFAULT_SCHWAB_CALLBACK_URL,
+        DEFAULT_SCHWAB_TOKEN_PATH,
+        SchwabSyncAdapter,
+        WebullSyncAdapter,
+        _get_token_lock,
+        _mask_account_label,
+        _read_json_one_shot,
+        _redact_sensitive,
+        _remove_file_guarded,
+        _write_json_atomic,
+        build_schwab_authorize_url,
+        exchange_schwab_oauth_token,
+        mask_key_tail,
+        parse_schwab_redirect_input,
+        read_journal_config_strict,
+        resolve_broker_mode,
+        resolve_webull_accounts_info,
+        update_journal_config,
+        validate_schwab_callback_url,
+    )
+    from journal_db import (
+        DEFAULT_DB_PATH,
+        JournalDB,
+        SCHEMA_VERSION,
+        canonicalize_account,
+        now_et_date_str,
+        resolve_default_db_path,
+        sniff_csv_format,
+    )
+except Exception as _boot_import_exc:
+    if _rollback_pending_update_state(
+        _MODULE_DIR,
+        f"Post-update module import failed ({type(_boot_import_exc).__name__})",
+    ):
+        if __name__ == "__main__" and os.environ.get("PNL_JOURNAL_ROLLBACK_REEXEC") != "1":
+            _re_env = dict(os.environ)
+            _re_env["PNL_JOURNAL_ROLLBACK_REEXEC"] = "1"
+            sys.exit(subprocess.call([sys.executable] + sys.argv, env=_re_env))
+    raise
+
+APP_SIGNATURE = "pnl-journal"
+ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
+APP_VERSION = "2.1.0"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+DEFAULT_LOG_PATH = os.path.join(os.path.expanduser("~"), "pnl_journal.log")
+MAX_LOG_BYTES = 262_144
+KEEP_LOG_TAIL_BYTES = 131_072
+
+MAX_JSON_BODY_DEFAULT = 2_000_000
+MAX_JSON_BODY_CSV_UPLOAD = 25_000_000
+MAX_UPLOAD_FILES = 50
+MAX_SINGLE_CSV_BYTES = 15_000_000
+
+_LOG_LOCK = threading.Lock()
+
+
+class _NullTextIO(io.TextIOBase):
+    """Zero-FD in-memory null stream so windowless `pythonw.exe` runs never raise
+    `AttributeError` or invalid-handle `OSError` on `sys.stdout` / `sys.stderr`."""
+
+    encoding = "utf-8"
+    errors = "replace"
+
+    def write(self, s: str) -> int:
+        return len(s) if isinstance(s, str) else 0
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _ensure_safe_stdio() -> None:
+    if sys.stdout is None or getattr(sys.stdout, "closed", False):
+        sys.stdout = _NullTextIO()  # type: ignore[assignment]
+    if sys.stderr is None or getattr(sys.stderr, "closed", False):
+        sys.stderr = _NullTextIO()  # type: ignore[assignment]
+
+
+def _append_journal_log(message: str, log_path: Optional[str] = None) -> None:
+    """Thread-safe, secret-redacted, size-capped (`256 KB` -> `128 KB` tail) log writer.
+    Pass `log_path=""` to disable disk logging (used by programmatic/unit-test servers)."""
+    if log_path == "":
+        return
+    target = log_path if log_path is not None else DEFAULT_LOG_PATH
+    if not target:
+        return
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean = _redact_sensitive(str(message or "").rstrip())
+    entry = f"[{ts}] [pid={os.getpid()}] {clean}\n".encode("utf-8", errors="replace")
+    with _LOG_LOCK:
+        try:
+            parent = os.path.dirname(os.path.abspath(target))
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            existing_size = os.path.getsize(target) if os.path.isfile(target) else 0
+            if existing_size + len(entry) > MAX_LOG_BYTES and os.path.isfile(target):
+                with open(target, "rb") as rf:
+                    if existing_size > KEEP_LOG_TAIL_BYTES:
+                        rf.seek(existing_size - KEEP_LOG_TAIL_BYTES)
+                    tail = rf.read()
+                nl_idx = tail.find(b"\n")
+                if 0 <= nl_idx < len(tail) - 1:
+                    tail = tail[nl_idx + 1:]
+                header = b"... [pnl_journal.log rolled to recent 128 KB] ...\n"
+                with open(target, "wb") as wf:
+                    wf.write(header + tail + entry)
+            else:
+                with open(target, "ab") as af:
+                    af.write(entry)
+        except OSError:
+            pass
+
+
+def _compute_db_id(db_path: Optional[str]) -> str:
+    norm = os.path.normcase(os.path.abspath(db_path or resolve_default_db_path()))
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _format_display_path_privacy_safe(target_path: str) -> str:
+    """Formats a local file path for the Settings > General UI using `~/` or `./`
+    so screenshots and screen-shares never leak the host OS username."""
+    abs_p = os.path.abspath(target_path)
+    home_p = os.path.abspath(os.path.expanduser("~"))
+    try:
+        rel_home = os.path.relpath(abs_p, home_p)
+        if not rel_home.startswith("..") and not os.path.isabs(rel_home):
+            return "~/" + rel_home.replace("\\", "/")
+    except ValueError:
+        pass
+    cwd_p = os.path.abspath(os.getcwd())
+    try:
+        rel_cwd = os.path.relpath(abs_p, cwd_p)
+        if not rel_cwd.startswith("..") and not os.path.isabs(rel_cwd):
+            return "./" + rel_cwd.replace("\\", "/")
+    except ValueError:
+        pass
+    return f".../{os.path.basename(abs_p)}"
+
+
+def _parse_version_tuple(ver_str: Any) -> Tuple[int, ...]:
+    s = str(ver_str or "").strip()
+    if s[:1] in ("v", "V") and len(s) > 1 and s[1].isdigit():
+        s = s[1:]
+    parts: List[int] = []
+    for tok in s.split("."):
+        m = re.match(r"^([0-9]+)", tok.strip())
+        parts.append(int(m.group(1)) if m else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+_STRICT_STABLE_SEMVER_RE = re.compile(r"^v?(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$")
+_STRICT_ANY_SEMVER_TAG_RE = re.compile(
+    r"^v?(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})(?:-([0-9A-Za-z.-]{1,40}))?$"
+)
+
+
+def _parse_strict_semver(ver_str: Any) -> Optional[Tuple[int, int, int]]:
+    """Strict ASCII 3-part stable semver parser (`v2.1.1` -> `(2, 1, 1)`).
+    Rejects pre-release tags (`v2.2.0-beta.1` -> `None`), partial versions, and non-ASCII digits."""
+    if not isinstance(ver_str, str):
+        return None
+    s = ver_str.strip()
+    if not s or not s.isascii():
+        return None
+    m = _STRICT_STABLE_SEMVER_RE.fullmatch(s)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+# ==============================================================================
+# Single-Flight Background Job Runner (Non-Blocking CSV Import, Sync & Update Latch)
+# ==============================================================================
+
+class SingleFlightJobManager:
+    def __init__(self, on_error_log: Optional[Callable[[str], None]] = None) -> None:
+        self._lock = threading.Lock()
+        self._closing = False
+        self._updating = False
+        self._update_takeover_ready = False
+        self._on_error_log = on_error_log
+        self._state: Dict[str, Any] = {
+            "job_id": 0,
+            "running": False,
+            "kind": None,
+            "started_at": None,
+            "finished_at": None,
+            "ok": None,
+            "result": None,
+            "error": None,
+        }
+
+    def get_state(self) -> Dict[str, Any]:
+        with self._lock:
+            snap = dict(self._state)
+            snap["updating"] = self._updating
+            return snap
+
+    def is_closing(self) -> bool:
+        with self._lock:
+            return self._closing
+
+    def is_updating(self) -> bool:
+        with self._lock:
+            return self._updating
+
+    def begin_update(self) -> Tuple[bool, Dict[str, Any]]:
+        """Atomically latches exclusive OTA update mode so no new CSV import or broker sync
+        can start mid-update and block port-8765 takeover with a `409 job_running` response."""
+        with self._lock:
+            if self._closing or self._updating or self._state["running"]:
+                snap = dict(self._state)
+                snap["updating"] = self._updating
+                return False, snap
+            self._updating = True
+            self._update_takeover_ready = False
+            snap = dict(self._state)
+            snap["updating"] = True
+            return True, snap
+
+    def mark_update_takeover_ready(self) -> None:
+        with self._lock:
+            if self._updating:
+                self._update_takeover_ready = True
+
+    def finish_update(self) -> None:
+        with self._lock:
+            self._updating = False
+            self._update_takeover_ready = False
+
+    def begin_shutdown(self) -> Tuple[bool, Dict[str, Any]]:
+        """Atomically latches shutdown mode if no background job is active (or if an in-app
+        update has finished swapping files and explicitly marked `_update_takeover_ready`)."""
+        with self._lock:
+            if self._state["running"] or (self._updating and not self._update_takeover_ready):
+                snap = dict(self._state)
+                snap["updating"] = self._updating
+                return False, snap
+            self._closing = True
+            snap = dict(self._state)
+            snap["updating"] = self._updating
+            return True, snap
+
+    def start_job(self, kind: str, fn: Callable[[], Dict[str, Any]]) -> Tuple[bool, Dict[str, Any]]:
+        with self._lock:
+            if self._closing or self._updating or self._state["running"]:
+                snap = dict(self._state)
+                snap["updating"] = self._updating
+                return False, snap
+            job_id = int(self._state["job_id"]) + 1
+            self._state = {
+                "job_id": job_id,
+                "running": True,
+                "kind": kind,
+                "started_at": time.time(),
+                "finished_at": None,
+                "ok": None,
+                "result": None,
+                "error": None,
+            }
+            snap = dict(self._state)
+
+        def _worker() -> None:
+            try:
+                res = fn()
+                ok = bool(res.get("ok", True))
+                with self._lock:
+                    self._state.update(
+                        {
+                            "running": False,
+                            "finished_at": time.time(),
+                            "ok": ok,
+                            "result": res,
+                            "error": None if ok else _redact_sensitive(str(res.get("message") or "Operation reported an issue")),
+                        }
+                    )
+            except Exception as exc:
+                tb_txt = traceback.format_exc()
+                with self._lock:
+                    self._state.update(
+                        {
+                            "running": False,
+                            "finished_at": time.time(),
+                            "ok": False,
+                            "result": None,
+                            "error": _redact_sensitive(str(exc)),
+                        }
+                    )
+                if self._on_error_log is not None:
+                    self._on_error_log(f"Background job '{kind}' failed:\n{tb_txt}")
+
+        threading.Thread(target=_worker, name=f"JournalJob-{kind}-{job_id}", daemon=True).start()
+        return True, snap
+
+
+def _is_unc_path(path_str: str) -> bool:
+    s = str(path_str or "").strip()
+    return s.startswith("\\\\") or s.startswith("//") or s.lower().startswith("\\\\?\\unc\\")
+
+
+def _strip_matching_quotes(raw_str: str) -> str:
+    """Strips matching outer single/double quotes (such as Windows Explorer 'Copy as path')."""
+    s = str(raw_str or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    return s
+
+
+def _normalize_local_folder_input(raw_path: Any) -> str:
+    """Normalizes user-entered or pasted folder paths:
+    - Strips surrounding quotes from Windows 'Copy as path'
+    - Preserves UNC prefix semantics without touching network shares
+    - Expands leading `~` (`~/Downloads`, `~\\Downloads`) against `USERPROFILE`/`HOME`
+    - Rejects empty strings, NUL characters, and relative paths (so relative names never resolve against repo CWD)"""
+    s = _strip_matching_quotes(str(raw_path or ""))
+    if not s or "\x00" in s:
+        return ""
+    if _is_unc_path(s):
+        return s
+    if s == "~" or s.startswith("~/") or s.startswith("~\\"):
+        s = os.path.expanduser(s)
+    if not os.path.isabs(s):
+        return ""
+    return os.path.normpath(s)
+
+
+def _inspect_folder_csv_formats(
+    folder_path: str,
+    deadline_sec: float = 0.18,
+    max_files: int = 600,
+) -> Dict[str, Any]:
+    """Fast recursive header sniff over `.csv` files in `folder_path` bounded by both
+    a wall-clock deadline and file count cap (never reads more than 8 KB per file)."""
+    deadline = time.monotonic() + max(0.02, deadline_sec)
+    tos_count = 0
+    webull_count = 0
+    unknown_count = 0
+    total_csvs = 0
+    truncated = False
+
+    try:
+        for root_dir, dirnames, filenames in os.walk(folder_path):
+            dirnames.sort()
+            filenames.sort()
+            if time.monotonic() >= deadline:
+                truncated = True
+                break
+            for fn in filenames:
+                if not fn.lower().endswith(".csv"):
+                    continue
+                if time.monotonic() >= deadline or total_csvs >= max_files:
+                    truncated = True
+                    break
+                total_csvs += 1
+                full_p = os.path.join(root_dir, fn)
+                try:
+                    with open(full_p, "rb") as fh:
+                        head = fh.read(8192)
+                    fmt = sniff_csv_format(head)
+                    if fmt == "tos_csv":
+                        tos_count += 1
+                    elif fmt == "webull_csv":
+                        webull_count += 1
+                    else:
+                        unknown_count += 1
+                except OSError:
+                    unknown_count += 1
+            if truncated:
+                break
+    except OSError:
+        pass
+
+    return {
+        "tos_count": tos_count,
+        "webull_count": webull_count,
+        "unknown_count": unknown_count,
+        "total_csvs": total_csvs,
+        "truncated": truncated,
+    }
+
+
+def _folder_contains_any_webull_csv(folder_path: str) -> bool:
+    """Authoritative pre-import recursive 8 KB header check that short-circuits on the first Webull CSV."""
+    try:
+        for root_dir, dirnames, filenames in os.walk(folder_path):
+            dirnames.sort()
+            filenames.sort()
+            for fn in filenames:
+                if not fn.lower().endswith(".csv"):
+                    continue
+                full_p = os.path.join(root_dir, fn)
+                try:
+                    with open(full_p, "rb") as fh:
+                        head = fh.read(8192)
+                    if sniff_csv_format(head) == "webull_csv":
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_console_python_executable(exe: Optional[str] = None) -> str:
+    """When running under `pythonw.exe`, resolves sibling `python.exe` for captured-stdout
+    helper subprocesses (executed with `CREATE_NO_WINDOW` so zero console flashes occur)."""
+    cur = exe or sys.executable
+    if os.name == "nt" and os.path.basename(cur).lower() == "pythonw.exe":
+        cand = os.path.join(os.path.dirname(cur), "python.exe")
+        if os.path.isfile(cand):
+            return cand
+    return cur
+
+
+def _resolve_windowless_python_executable(exe: Optional[str] = None) -> str:
+    """Prefers sibling `pythonw.exe` on Windows when spawning detached background workers."""
+    cur = exe or sys.executable
+    if os.name == "nt" and os.path.basename(cur).lower() == "python.exe":
+        cand = os.path.join(os.path.dirname(cur), "pythonw.exe")
+        if os.path.isfile(cand):
+            return cand
+    return cur
+
+
+FOLDER_PICKER_TIMEOUT_SEC = 150
+
+
+class FolderPickerTimeout(Exception):
+    """Raised when the native folder picker helper times out waiting for user input."""
+
+
+class FolderPickerUnavailable(Exception):
+    """Raised when the native Tk folder dialog cannot be launched on this Python/OS setup."""
+
+
+_FOLDER_PICKER_CHILD_SCRIPT = r"""import os
+import sys
+import threading
+
+try:
+    _limit_sec = max(2.0, float(sys.argv[2])) if len(sys.argv) > 2 else 150.0
+except Exception:
+    _limit_sec = 150.0
+
+# Hard pre-Tk self-termination watchdog so an abandoned or orphaned picker never lingers forever
+_watchdog = threading.Timer(_limit_sec, os._exit, (3,))
+_watchdog.daemon = True
+_watchdog.start()
+
+_arg_dir = sys.argv[1] if len(sys.argv) > 1 else ""
+_is_unc = _arg_dir.startswith("\\\\") or _arg_dir.startswith("//") or _arg_dir.lower().startswith("\\\\?\\unc\\")
+init_d = _arg_dir if (_arg_dir and not _is_unc and os.path.isdir(_arg_dir)) else os.path.expanduser("~")
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog
+except Exception:
+    sys.exit(2)
+
+_stop_poller = threading.Event()
+
+
+def _compute_win32_active_monitor_anchor():
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.windll.user32
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
+
+    u32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+    u32.GetCursorPos.restype = wintypes.BOOL
+    u32.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
+    u32.MonitorFromPoint.restype = wintypes.HANDLE
+    u32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+    u32.GetMonitorInfoW.restype = wintypes.BOOL
+
+    pt = POINT()
+    if not u32.GetCursorPos(ctypes.byref(pt)):
+        return None
+    hmon = u32.MonitorFromPoint(pt, 2)  # MONITOR_DEFAULTTONEAREST
+    if not hmon:
+        return (int(pt.x), int(pt.y))
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        return (int(pt.x), int(pt.y))
+    mw = max(200, int(mi.rcWork.right - mi.rcWork.left))
+    mh = max(200, int(mi.rcWork.bottom - mi.rcWork.top))
+    # Anchor owner so a ~960x600 Common Item Dialog opens centered on the cursor's active monitor
+    gx = int(mi.rcWork.left) + max(24, (mw - 960) // 2)
+    gy = int(mi.rcWork.top) + max(24, (mh - 600) // 2)
+    return (gx, gy)
+
+
+def _start_win32_dialog_raiser():
+    import ctypes
+    import time
+    from ctypes import wintypes
+
+    def _poll():
+        try:
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcessId.argtypes = []
+            k32.GetCurrentProcessId.restype = wintypes.DWORD
+            own_pid = k32.GetCurrentProcessId()
+
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            u32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+            u32.EnumWindows.restype = wintypes.BOOL
+            u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            u32.IsWindowVisible.argtypes = [wintypes.HWND]
+            u32.IsWindowVisible.restype = wintypes.BOOL
+            u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            u32.GetClassNameW.restype = ctypes.c_int
+            u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            u32.SetForegroundWindow.restype = wintypes.BOOL
+
+            class FLASHWINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("hwnd", wintypes.HWND),
+                    ("dwFlags", wintypes.DWORD),
+                    ("uCount", wintypes.UINT),
+                    ("dwTimeout", wintypes.DWORD),
+                ]
+
+            u32.FlashWindowEx.argtypes = [ctypes.POINTER(FLASHWINFO)]
+            u32.FlashWindowEx.restype = wintypes.BOOL
+
+            matched = []
+
+            def _enum_cb(hwnd, _lparam):
+                lpdw = wintypes.DWORD(0)
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(lpdw))
+                if lpdw.value == own_pid and u32.IsWindowVisible(hwnd):
+                    buf = ctypes.create_unicode_buffer(64)
+                    if u32.GetClassNameW(hwnd, buf, 64) > 0 and buf.value == "#32770":
+                        matched.append(hwnd)
+                        return False
+                return True
+
+            cb_ref = WNDENUMPROC(_enum_cb)
+            for _ in range(50):
+                if _stop_poller.is_set():
+                    return
+                matched.clear()
+                u32.EnumWindows(cb_ref, 0)
+                if matched:
+                    dlg_hwnd = matched[0]
+                    try:
+                        u32.SetForegroundWindow(dlg_hwnd)
+                    except Exception:
+                        pass
+                    try:
+                        fi = FLASHWINFO(
+                            ctypes.sizeof(FLASHWINFO),
+                            dlg_hwnd,
+                            0x00000003 | 0x0000000C,  # FLASHW_ALL | FLASHW_TIMERNOFG
+                            2,
+                            0,
+                        )
+                        u32.FlashWindowEx(ctypes.byref(fi))
+                    except Exception:
+                        pass
+                    return
+                time.sleep(0.10)
+        except Exception:
+            return
+
+    t = threading.Thread(target=_poll, daemon=True)
+    t.start()
+
+
+root = tk.Tk()
+sel = ""
+try:
+    if sys.platform == "win32":
+        root.title("Select Trade CSV Folder")
+        try:
+            root.attributes("-alpha", 0.0)
+        except Exception:
+            pass
+        anchor = None
+        try:
+            anchor = _compute_win32_active_monitor_anchor()
+        except Exception:
+            anchor = None
+        if anchor is None:
+            try:
+                px, py = root.winfo_pointerxy()
+                if isinstance(px, int) and isinstance(py, int) and -32000 <= px <= 32000 and -32000 <= py <= 32000:
+                    anchor = (px, py)
+            except Exception:
+                anchor = None
+        gx, gy = anchor if anchor is not None else (120, 120)
+        # Note Tk geometry syntax: `1x1+-1200+120` places at virtual X=-1200 (left monitor), whereas `1x1-1200+120` means right-edge offset!
+        root.geometry(f"1x1+{gx}+{gy}")
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        root.deiconify()
+        root.lift()
+        try:
+            root.focus_force()
+        except Exception:
+            pass
+        root.update()
+        _start_win32_dialog_raiser()
+        sel = filedialog.askdirectory(
+            parent=root,
+            initialdir=init_d,
+            title="Select Trade CSV Folder (TOS / Webull)",
+        )
+    else:
+        root.withdraw()
+        sel = filedialog.askdirectory(
+            initialdir=init_d,
+            title="Select Trade CSV Folder (TOS / Webull)",
+        )
+finally:
+    _stop_poller.set()
+    _watchdog.cancel()
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+sys.stdout.write(sel or "")
+sys.stdout.flush()
+"""
+
+
+def _pick_folder_via_subprocess(
+    initial_dir: str = "",
+    timeout_sec: int = FOLDER_PICKER_TIMEOUT_SEC,
+    on_proc_spawn: Optional[Callable[[Any], None]] = None,
+    on_proc_done: Optional[Callable[[], None]] = None,
+) -> Optional[str]:
+    """Runs `tkinter.filedialog.askdirectory` inside an isolated helper subprocess so Tk runs safely
+    on a main thread, centers on the user's active cursor monitor on multi-monitor Windows setups,
+    and self-terminates cleanly without leaving orphaned dialogs or raising unhandled 500s."""
+    safe_init = "" if _is_unc_path(initial_dir) else initial_dir
+    child_timeout = max(5, int(timeout_sec))
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.Popen(
+            [
+                _resolve_console_python_executable(sys.executable),
+                "-c",
+                _FOLDER_PICKER_CHILD_SCRIPT,
+                safe_init,
+                str(child_timeout),
+            ],
+            **popen_kwargs,
+        )
+    except OSError:
+        raise FolderPickerUnavailable("Native folder picker unavailable on this Python installation.") from None
+
+    if on_proc_spawn is not None:
+        on_proc_spawn(proc)
+    try:
+        try:
+            out_text, _ = proc.communicate(timeout=child_timeout + 5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
+            raise FolderPickerTimeout("Folder selection window timed out.") from None
+    finally:
+        if on_proc_done is not None:
+            on_proc_done()
+
+    if proc.returncode == 3:
+        raise FolderPickerTimeout("Folder selection window timed out.") from None
+    if proc.returncode != 0:
+        raise FolderPickerUnavailable("Native folder picker unavailable on this Python installation.") from None
+    chosen = (out_text or "").strip()
+    return chosen or None
+
+
+# ==============================================================================
+# Dual-Layer Changelog, Verified GitHub Updater & Two-Tier Bug Diagnostics
+# ==============================================================================
+
+DEFAULT_DIAGNOSTICS_FILENAME = "pnl_journal_diagnostics.jsonl"
+DEFAULT_BUG_BUFFER_FILENAME = "pnl_journal_bug_buffer.json"
+
+MAX_RELEASE_JSON_BYTES = 1_000_000
+MAX_RELEASE_SUMS_BYTES = 65_536
+MAX_RELEASE_ZIP_BYTES = 5_000_000
+MAX_SINGLE_UPDATE_FILE_BYTES = 4_000_000
+MAX_TOTAL_UNCOMPRESSED_UPDATE_BYTES = 12_000_000
+AUTO_UPDATE_CHECK_CACHE_SEC = 21_600.0   # 6 hours
+AUTO_UPDATE_ERROR_BACKOFF_SEC = 900.0    # 15 minutes
+MANUAL_UPDATE_COOLDOWN_SEC = 5.0
+
+MAX_DIAG_JSONL_BYTES = 524_288           # 512 KB cap
+KEEP_DIAG_JSONL_TAIL_BYTES = 262_144     # 256 KB tail on roll
+MAX_SINGLE_DIAG_LINE_BYTES = 16_384
+MAX_BUG_BUFFER_SIGNATURES = 50
+DAILY_BUG_REPORT_INTERVAL_SEC = 86_400.0
+DAILY_BUG_REPORT_ERROR_BACKOFF_SEC = 3_600.0
+BUG_REPORT_SCHEMA_VERSION = 1
+
+_DIAG_JSONL_HEADER_OBJ: Dict[str, Any] = {
+    "_notice": "CONFIDENTIAL_LOCAL_ONLY_DO_NOT_TRANSMIT",
+    "schema": 1,
+    "purpose": "local_ai_bug_sweep_only",
+}
+_DIAG_JSONL_HEADER_LINE: bytes = (
+    json.dumps(_DIAG_JSONL_HEADER_OBJ, separators=(",", ":"), ensure_ascii=True) + "\n"
+).encode("utf-8")
+
+_CONTROL_AND_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+_MD_INLINE_LINK_RE = re.compile(r"\[([^\]]{1,160})\]\([^)]+\)")
+
+_ALLOWED_GITHUB_INITIAL_HOSTS = frozenset({"api.github.com", "github.com"})
+_ALLOWED_GITHUB_REDIRECT_HOSTS = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+
+ALLOWED_BUG_CATEGORIES = frozenset(
+    {
+        "http_5xx",
+        "job_crash",
+        "csv_parse_warning",
+        "fifo_quarantine",
+        "broker_sync_error",
+        "updater_error",
+        "sqlite_error",
+    }
+)
+ALLOWED_BUG_ROUTES = frozenset(
+    {
+        "internal",
+        "/",
+        "/api/ping",
+        "/api/bootstrap",
+        "/api/settings",
+        "/api/settings/preferences",
+        "/api/settings/mode",
+        "/api/settings/schwab/save",
+        "/api/settings/schwab/auth-url",
+        "/api/settings/schwab/exchange",
+        "/api/settings/schwab/disconnect",
+        "/api/settings/webull/save",
+        "/api/settings/webull/disconnect",
+        "/api/calendar",
+        "/api/day/:date",
+        "/api/day/:date/notes",
+        "/api/trades/:id/notes",
+        "/api/stats",
+        "/api/import-csv-files",
+        "/api/import-csv-folder",
+        "/api/import-tos",
+        "/api/inspect-csv-folder",
+        "/api/sniff-csv-heads",
+        "/api/pick-folder",
+        "/api/sync-brokers",
+        "/api/sync-schwab",
+        "/api/job-status",
+        "/api/schwab-status",
+        "/api/broker-status",
+        "/api/changelog",
+        "/api/update/check",
+        "/api/update/apply",
+        "/api/update/status",
+        "/api/bug-report/preview",
+        "/api/bug-report/send",
+        "/api/bug-report/clear",
+        "/api/shutdown",
+        "other",
+    }
+)
+_SAFE_BUG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:<>-]{1,64}$")
+_APP_MODULE_BASENAMES = frozenset({"journal_db.py", "broker_sync.py", "journal_server.py"})
+
+_EXPLICIT_NON_GLOBAL_NETS = (
+    ipaddress.ip_network("100.64.0.0/10"),    # RFC 6598 Carrier-Grade NAT
+    ipaddress.ip_network("198.18.0.0/15"),    # RFC 2544 Benchmarking
+    ipaddress.ip_network("169.254.0.0/16"),   # Link-local
+    ipaddress.ip_network("127.0.0.0/8"),      # Loopback
+    ipaddress.ip_network("10.0.0.0/8"),       # RFC 1918
+    ipaddress.ip_network("172.16.0.0/12"),    # RFC 1918
+    ipaddress.ip_network("192.168.0.0/16"),   # RFC 1918
+    ipaddress.ip_network("fc00::/7"),         # IPv6 Unique Local
+    ipaddress.ip_network("fe80::/10"),        # IPv6 Link-Local
+)
+
+
+def _strip_control_and_bidi(text: Any, allow_newlines: bool = False) -> str:
+    s = str(text or "")
+    if not allow_newlines:
+        s = s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return _CONTROL_AND_BIDI_RE.sub("", s)
+
+
+def parse_dual_layer_release_notes(md_text: str) -> Dict[str, Any]:
+    """Parses `### Friendly Summary` and `### Detailed Summary` markdown sections into
+    plain-text bullet arrays (max 15 bullets, 320 chars each, links flattened, bidi/control
+    characters stripped) so the browser renders strictly through `esc()` with zero XSS risk."""
+    clean_md = _strip_control_and_bidi(md_text or "", allow_newlines=True)
+    friendly: List[str] = []
+    detailed: List[str] = []
+    fallback: List[str] = []
+    current_bucket: Optional[str] = None
+    in_html_comment = False
+
+    for raw_line in clean_md.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        if "<!--" in s:
+            if "-->" not in s:
+                in_html_comment = True
+            continue
+        if in_html_comment:
+            if "-->" in s:
+                in_html_comment = False
+            continue
+
+        low = s.lower()
+        if low.startswith("### "):
+            heading = low[4:].strip()
+            if "friendly summary" in heading:
+                current_bucket = "friendly"
+            elif "detailed summary" in heading or "detailed technical summary" in heading:
+                current_bucket = "detailed"
+            else:
+                current_bucket = "detailed"
+            continue
+        if low.startswith("## "):
+            if friendly or detailed:
+                break
+            continue
+
+        item = _MD_INLINE_LINK_RE.sub(r"\1", s)
+        if item.startswith(("- ", "* ", "+ ")):
+            item = item[2:].strip()
+        elif re.match(r"^[0-9]{1,2}\.\s+", item):
+            item = re.sub(r"^[0-9]{1,2}\.\s+", "", item).strip()
+        item = re.sub(r"\*\*([^*]+)\*\*", r"\1", item)
+        item = _strip_control_and_bidi(item, allow_newlines=False).strip()
+        if not item:
+            continue
+        if len(item) > 320:
+            item = item[:317].rstrip() + "..."
+
+        if current_bucket == "friendly":
+            if len(friendly) < 15:
+                friendly.append(item)
+        elif current_bucket == "detailed":
+            if len(detailed) < 15:
+                detailed.append(item)
+        else:
+            if len(fallback) < 12:
+                fallback.append(item)
+
+    has_structured = bool(friendly or detailed)
+    if not friendly and fallback:
+        friendly = fallback[:6]
+    return {
+        "friendly_summary": friendly,
+        "detailed_summary": detailed,
+        "has_structured_sections": has_structured,
+    }
+
+
+def _extract_changelog_version_section(changelog_md: str, target_version: Optional[str] = None) -> Dict[str, Any]:
+    """Extracts a `## [X.Y.Z] - YYYY-MM-DD` section from `CHANGELOG.md` (matching `target_version`
+    if provided, else returning the topmost release entry)."""
+    header_re = re.compile(r"^##\s+\[?v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\]?(?:\s*-\s*(\S+))?", re.MULTILINE)
+    matches = list(header_re.finditer(changelog_md or ""))
+    if not matches:
+        parsed = parse_dual_layer_release_notes(changelog_md or "")
+        return {
+            "version": target_version or APP_VERSION,
+            "date": "",
+            "section_markdown": (changelog_md or "").strip(),
+            **parsed,
+        }
+
+    chosen_idx = 0
+    if target_version:
+        norm_t = target_version.lstrip("vV").strip()
+        base_t = norm_t.split("-", 1)[0]
+        for idx, m in enumerate(matches):
+            cand = m.group(1).strip()
+            if cand == norm_t or cand == base_t:
+                chosen_idx = idx
+                break
+
+    m_sel = matches[chosen_idx]
+    sec_start = m_sel.end()
+    sec_end = matches[chosen_idx + 1].start() if (chosen_idx + 1) < len(matches) else len(changelog_md)
+    section_body = (changelog_md[sec_start:sec_end] or "").strip()
+    parsed = parse_dual_layer_release_notes(section_body)
+    return {
+        "version": m_sel.group(1).strip(),
+        "date": (m_sel.group(2) or "").strip(),
+        "section_markdown": section_body,
+        **parsed,
+    }
+
+
+def parse_local_changelog_latest(app_dir: str, target_version: Optional[str] = None) -> Dict[str, Any]:
+    cl_path = os.path.join(app_dir, "CHANGELOG.md")
+    if not os.path.isfile(cl_path):
+        return {
+            "version": target_version or APP_VERSION,
+            "date": "",
+            "section_markdown": "",
+            "friendly_summary": [],
+            "detailed_summary": [],
+            "has_structured_sections": False,
+        }
+    try:
+        with open(cl_path, "r", encoding="utf-8", errors="replace") as rf:
+            raw = rf.read(262_144)
+    except OSError:
+        raw = ""
+    return _extract_changelog_version_section(raw, target_version=target_version)
+
+
+def build_verified_release_bundle(
+    app_dir: str,
+    out_dir: str,
+    release_tag: Optional[str] = None,
+    expected_app_version: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Packages the allowlisted runtime/doc files into deterministic `pnl-journal-v<TAG>.zip`,
+    `SHA256SUMS.txt` (zip + per-file SHA-256), and `RELEASE_NOTES.md` extracted from `CHANGELOG.md`."""
+    eff_ver = expected_app_version or APP_VERSION
+    raw_tag = str(release_tag or f"v{eff_ver}").strip()
+    if not raw_tag.isascii():
+        raise ValueError("Release tag must be ASCII.")
+    m_tag = _STRICT_ANY_SEMVER_TAG_RE.fullmatch(raw_tag)
+    if not m_tag:
+        raise ValueError(f"Invalid semver release tag '{raw_tag}' (expected vX.Y.Z or vX.Y.Z-prerelease).")
+    base_ver = f"{int(m_tag.group(1))}.{int(m_tag.group(2))}.{int(m_tag.group(3))}"
+    prerelease_suffix = m_tag.group(4) or ""
+    norm_tag = f"v{base_ver}-{prerelease_suffix}" if prerelease_suffix else f"v{base_ver}"
+
+    if base_ver != eff_ver:
+        raise ValueError(
+            f"Release tag base version '{base_ver}' does not match APP_VERSION '{eff_ver}' in journal_server.py."
+        )
+
+    os.makedirs(out_dir, exist_ok=True)
+    zip_name = f"pnl-journal-{norm_tag}.zip"
+    zip_path = os.path.join(out_dir, zip_name)
+    sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
+    notes_path = os.path.join(out_dir, "RELEASE_NOTES.md")
+
+    prepared_files: List[Tuple[str, bytes, str]] = []
+    for fname in UPDATABLE_FILES:
+        src_p = os.path.join(app_dir, fname)
+        if not os.path.isfile(src_p):
+            raise FileNotFoundError(f"Missing required public release file: {fname}")
+        with open(src_p, "rb") as rf:
+            raw_b = rf.read()
+        if fname == "LICENSE":
+            norm_b = raw_b
+        elif fname.lower().endswith(".bat"):
+            lf_b = raw_b.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            norm_b = lf_b.replace(b"\n", b"\r\n")
+        else:
+            norm_b = raw_b.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        file_sha = hashlib.sha256(norm_b).hexdigest()
+        prepared_files.append((fname, norm_b, file_sha))
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname, norm_b, _ in prepared_files:
+            zinfo = zipfile.ZipInfo(filename=fname, date_time=(2026, 1, 1, 0, 0, 0))
+            zinfo.compress_type = zipfile.ZIP_DEFLATED
+            zinfo.external_attr = 0o644 << 16
+            zf.writestr(zinfo, norm_b)
+    zip_bytes = zip_buf.getvalue()
+    zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+
+    sums_lines = [f"{zip_sha}  {zip_name}"] + [f"{f_sha}  {fname}" for fname, _, f_sha in prepared_files]
+    sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
+
+    cl_info = parse_local_changelog_latest(app_dir, target_version=base_ver)
+    notes_md = cl_info.get("section_markdown") or f"### Friendly Summary\n- PnL Journal {norm_tag} release.\n"
+    notes_bytes = (notes_md.strip() + "\n").encode("utf-8")
+
+    with open(zip_path, "wb") as wf:
+        wf.write(zip_bytes)
+    with open(sums_path, "wb") as wf:
+        wf.write(sums_bytes)
+    with open(notes_path, "wb") as wf:
+        wf.write(notes_bytes)
+
+    return {
+        "ok": True,
+        "tag": norm_tag,
+        "version": base_ver,
+        "is_prerelease": bool(prerelease_suffix),
+        "zip_name": zip_name,
+        "zip_path": zip_path,
+        "zip_sha256": zip_sha,
+        "sums_path": sums_path,
+        "notes_path": notes_path,
+        "files_count": len(prepared_files),
+    }
+
+
+def _validate_allowlisted_github_url(url: str, is_redirect: bool = False) -> urllib.parse.SplitResult:
+    if not isinstance(url, str) or not url.strip() or not url.isascii():
+        raise ValueError("Invalid GitHub release URL.")
+    sp = urllib.parse.urlsplit(url.strip())
+    if sp.scheme.lower() != "https":
+        raise ValueError("Updater requires strict https:// GitHub URLs.")
+    if sp.username is not None or sp.password is not None:
+        raise ValueError("Credentials in updater URLs are forbidden.")
+    if sp.port not in (None, 443):
+        raise ValueError("Non-standard HTTPS port forbidden in updater URL.")
+    host = (sp.hostname or "").strip().lower()
+    allowed_hosts = _ALLOWED_GITHUB_REDIRECT_HOSTS if is_redirect else _ALLOWED_GITHUB_INITIAL_HOSTS
+    if host not in allowed_hosts:
+        raise ValueError(f"Blocked non-allowlisted updater host: {host or '<empty>'}")
+    if not is_redirect:
+        api_prefix = f"/repos/{GITHUB_REPO_OWNER.lower()}/{GITHUB_REPO_NAME.lower()}/"
+        dl_prefix = f"/{GITHUB_REPO_OWNER.lower()}/{GITHUB_REPO_NAME.lower()}/releases/download/"
+        low_path = (sp.path or "").lower()
+        if host == "api.github.com" and not low_path.startswith(api_prefix):
+            raise ValueError("Blocked unexpected GitHub API repository path.")
+        if host == "github.com" and not low_path.startswith(dl_prefix):
+            raise ValueError("Blocked unexpected GitHub release download path.")
+    return sp
+
+
+class _GitHubAllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, max_redirects: int = 3) -> None:
+        super().__init__()
+        self._max_redirects = max_redirects
+        self._hops = 0
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        self._hops += 1
+        if self._hops > self._max_redirects:
+            raise urllib.error.HTTPError(req.full_url, code, "Too many redirects on GitHub updater fetch", headers, fp)
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_allowlisted_github_url(resolved, is_redirect=True)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is not None:
+            for sensitive_hdr in ("Authorization", "Cookie", "Proxy-Authorization"):
+                if new_req.has_header(sensitive_hdr):
+                    new_req.remove_header(sensitive_hdr)
+                if sensitive_hdr in getattr(new_req, "unredirected_hdrs", {}):
+                    del new_req.unredirected_hdrs[sensitive_hdr]
+        return new_req
+
+
+def default_github_https_fetch(url: str, max_bytes: int, timeout_sec: float = 12.0) -> Tuple[int, bytes]:
+    """Bare HTTPS-only GitHub release fetcher (zero file:/ftp:/http: handlers, <=3 allowlisted
+    HTTPS redirects, zero Authorization headers, wall-clock read deadline, and hard byte cap)."""
+    _validate_allowlisted_github_url(url, is_redirect=False)
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    opener.add_handler(_GitHubAllowlistRedirectHandler(max_redirects=3))
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+
+    accept_hdr = "application/vnd.github+json" if "api.github.com" in url.lower() else "application/octet-stream"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Accept": accept_hdr,
+            "User-Agent": f"PnL-Journal/{APP_VERSION}",
+        },
+    )
+    deadline = time.monotonic() + max(1.0, float(timeout_sec))
+    try:
+        with opener.open(req, timeout=min(10.0, max(1.0, float(timeout_sec)))) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("GitHub release download exceeded wall-clock timeout.")
+                piece = resp.read(32_768)
+                if not piece:
+                    break
+                total += len(piece)
+                if total > max_bytes:
+                    raise ValueError(f"GitHub release payload exceeded {max_bytes} byte safety cap.")
+                chunks.append(piece)
+            return status, b"".join(chunks)
+    except urllib.error.HTTPError as he:
+        try:
+            err_body = he.read(8192)
+        except Exception:
+            err_body = b""
+        finally:
+            try:
+                he.close()
+            except Exception:
+                pass
+        return int(he.code), err_body
+
+
+def _parse_sha256sums_manifest(sums_bytes: bytes) -> Dict[str, str]:
+    try:
+        txt = sums_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("SHA256SUMS.txt is not valid UTF-8.") from exc
+    line_re = re.compile(r"^([0-9a-fA-F]{64})\s+\*?([A-Za-z0-9_.-]{1,120})$")
+    out: Dict[str, str] = {}
+    for raw_line in txt.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        m = line_re.fullmatch(s)
+        if not m:
+            raise ValueError("Malformed checksum line in SHA256SUMS.txt.")
+        digest_hex = m.group(1).lower()
+        fname = m.group(2)
+        if fname in out:
+            raise ValueError(f"Duplicate filename '{fname}' in SHA256SUMS.txt.")
+        out[fname] = digest_hex
+    if not out:
+        raise ValueError("SHA256SUMS.txt is empty.")
+    return out
+
+
+def _normalize_optional_gh_sha256_digest(raw_digest: Any) -> Optional[str]:
+    if not isinstance(raw_digest, str) or not raw_digest.strip():
+        return None
+    s = raw_digest.strip().lower()
+    if s.startswith("sha256:"):
+        hex_part = s[len("sha256:"):]
+        if re.fullmatch(r"[0-9a-f]{64}", hex_part):
+            return hex_part
+    return None
+
+
+def _verify_and_extract_release_bundle(
+    target_version: str,
+    zip_bytes: bytes,
+    sums_bytes: bytes,
+    expected_zip_api_sha256: Optional[str] = None,
+    expected_sums_api_sha256: Optional[str] = None,
+) -> Dict[str, bytes]:
+    """Verifies `SHA256SUMS.txt` and `pnl-journal-v<VER>.zip` cryptographically, extracts
+    ONLY flat `UPDATABLE_FILES` via bounded stream reads (never `extractall()`), verifies
+    each file's SHA-256, checks `APP_VERSION`, and compiles all Python modules."""
+    if not _parse_strict_semver(target_version):
+        raise ValueError(f"Invalid target semver: {target_version}")
+
+    if expected_sums_api_sha256:
+        actual_sums_sha = hashlib.sha256(sums_bytes).hexdigest()
+        if not secrets.compare_digest(actual_sums_sha.encode("ascii"), expected_sums_api_sha256.encode("ascii")):
+            raise ValueError("SHA256SUMS.txt digest mismatch against GitHub Release API metadata.")
+
+    sums_map = _parse_sha256sums_manifest(sums_bytes)
+    zip_name = f"pnl-journal-v{target_version}.zip"
+    expected_zip_sha = sums_map.get(zip_name)
+    if not expected_zip_sha:
+        raise ValueError(f"SHA256SUMS.txt does not contain checksum for {zip_name}.")
+
+    actual_zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+    if not secrets.compare_digest(actual_zip_sha.encode("ascii"), expected_zip_sha.encode("ascii")):
+        raise ValueError(f"SHA-256 verification failed for {zip_name}.")
+    if expected_zip_api_sha256 and not secrets.compare_digest(
+        actual_zip_sha.encode("ascii"), expected_zip_api_sha256.encode("ascii")
+    ):
+        raise ValueError(f"{zip_name} SHA-256 mismatch against GitHub Release API metadata.")
+
+    allowed_set = set(UPDATABLE_FILES)
+    extracted: Dict[str, bytes] = {}
+    total_uncompressed = 0
+
+    try:
+        zf_ctx = zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Downloaded release archive is not a valid ZIP file.") from exc
+
+    with zf_ctx as zf:
+        info_by_name: Dict[str, zipfile.ZipInfo] = {}
+        seen_names: set[str] = set()
+        for info in zf.infolist():
+            name = info.filename
+            if name.endswith("/"):
+                continue
+            if info.flag_bits & 0x1:
+                raise ValueError("Encrypted ZIP entries are not permitted in release bundles.")
+            if name in seen_names:
+                raise ValueError(f"Duplicate ZIP entry '{name}' rejected.")
+            seen_names.add(name)
+            if "/" in name or "\\" in name:
+                if os.path.basename(name) in allowed_set:
+                    raise ValueError(f"Non-flat path '{name}' rejected in release ZIP.")
+                continue
+            if name in allowed_set:
+                mode_type = (info.external_attr >> 16) & 0o170000
+                if mode_type == 0o120000:
+                    raise ValueError(f"Symlink ZIP entry '{name}' rejected.")
+                info_by_name[name] = info
+
+        # Iterate strictly over constant UPDATABLE_FILES allowlist (never over untrusted zip names)
+        for fname in UPDATABLE_FILES:
+            info = info_by_name.get(fname)
+            if info is None:
+                if fname in REQUIRED_CORE_UPDATE_FILES:
+                    raise ValueError(f"Release bundle is missing required core file '{fname}'.")
+                continue
+            exp_file_sha = sums_map.get(fname)
+            if not exp_file_sha:
+                raise ValueError(f"SHA256SUMS.txt is missing checksum for '{fname}'.")
+            with zf.open(info, "r") as ef:
+                data = ef.read(MAX_SINGLE_UPDATE_FILE_BYTES + 1)
+            if len(data) > MAX_SINGLE_UPDATE_FILE_BYTES:
+                raise ValueError(f"Extracted file '{fname}' exceeds 4 MB per-file safety limit.")
+            total_uncompressed += len(data)
+            if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_UPDATE_BYTES:
+                raise ValueError("Extracted release files exceed 12 MB total uncompressed cap.")
+            actual_file_sha = hashlib.sha256(data).hexdigest()
+            if not secrets.compare_digest(actual_file_sha.encode("ascii"), exp_file_sha.encode("ascii")):
+                raise ValueError(f"SHA-256 checksum mismatch on extracted file '{fname}'.")
+            extracted[fname] = data
+
+    for req_core in REQUIRED_CORE_UPDATE_FILES:
+        if req_core not in extracted:
+            raise ValueError(f"Missing core runtime file '{req_core}'.")
+
+    # Verify extracted journal_server.py declares exact target APP_VERSION and all .py files compile cleanly
+    srv_src = extracted["journal_server.py"].decode("utf-8", errors="strict")
+    m_ver = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', srv_src, re.MULTILINE)
+    if not m_ver or m_ver.group(1).strip() != target_version:
+        found_v = m_ver.group(1).strip() if m_ver else "<missing>"
+        raise ValueError(
+            f"Release bundle APP_VERSION mismatch: expected '{target_version}', found '{found_v}'."
+        )
+
+    for fname, raw_b in extracted.items():
+        if fname.endswith(".py"):
+            compile(raw_b, fname, "exec")
+
+    return extracted
+
+
+def _run_staged_self_check(app_dir: str, extracted_files: Dict[str, bytes], target_version: str) -> None:
+    """Writes verified update files into an isolated staging directory with a sandboxed temp HOME
+    and runs `journal_server.py --self-check` before a single live file is modified."""
+    staging_dir = os.path.join(app_dir, f".update_staging_{os.getpid()}_{secrets.token_hex(5)}")
+    sandbox_home = os.path.join(staging_dir, "_selfcheck_home")
+    os.makedirs(sandbox_home, exist_ok=True)
+    try:
+        for fname, raw_b in extracted_files.items():
+            dst = os.path.join(staging_dir, fname)
+            with open(dst, "wb") as wf:
+                wf.write(raw_b)
+
+        env = dict(os.environ)
+        env["USERPROFILE"] = sandbox_home
+        env["HOME"] = sandbox_home
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        run_kwargs: Dict[str, Any] = {
+            "cwd": staging_dir,
+            "env": env,
+            "capture_output": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 15.0,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        py_exe = _resolve_console_python_executable(sys.executable)
+        proc = subprocess.run(
+            [py_exe, os.path.join(staging_dir, "journal_server.py"), "--self-check"],
+            **run_kwargs,
+        )
+        if proc.returncode != 0:
+            stderr_tail = _strip_control_and_bidi((proc.stderr or proc.stdout or "").strip())[-220:]
+            raise RuntimeError(
+                f"Staged self-check failed (exit {proc.returncode}): {stderr_tail or 'startup check error'}"
+            )
+        try:
+            doc = json.loads((proc.stdout or "").strip().splitlines()[-1])
+        except Exception as exc:
+            raise RuntimeError("Staged self-check returned invalid health JSON.") from exc
+        if not isinstance(doc, dict) or not doc.get("ok") or str(doc.get("version") or "") != target_version:
+            raise RuntimeError("Staged self-check version health verification failed.")
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _write_update_state_fsync(app_dir: str, state_doc: Dict[str, Any]) -> None:
+    state_dst = os.path.join(app_dir, _UPDATE_STATE_FILENAME)
+    state_tmp = f"{state_dst}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    raw = (json.dumps(state_doc, indent=2) + "\n").encode("utf-8")
+    with open(state_tmp, "wb") as wf:
+        wf.write(raw)
+        wf.flush()
+        os.fsync(wf.fileno())
+    _replace_file_with_retry_stdlib(state_tmp, state_dst)
+
+
+def _atomic_swap_release_files(
+    app_dir: str,
+    extracted_files: Dict[str, bytes],
+    from_version: str,
+    target_version: str,
+) -> Dict[str, Any]:
+    """Saves coherent `.prev` backups (skipping byte-identical files like unchanged `Launch_Journal.bat`),
+    tracks transactional `.update_state.json`, atomically swaps files, and auto-rolls back on any OSError."""
+    changed_files: List[Tuple[str, bytes, Optional[bytes]]] = []
+    skipped_identical: List[str] = []
+    for fname in UPDATABLE_FILES:
+        if fname not in extracted_files:
+            continue
+        new_b = extracted_files[fname]
+        live_p = os.path.join(app_dir, fname)
+        old_b: Optional[bytes] = None
+        if os.path.isfile(live_p):
+            with open(live_p, "rb") as rf:
+                old_b = rf.read()
+            if old_b == new_b:
+                skipped_identical.append(fname)
+                continue
+        changed_files.append((fname, new_b, old_b))
+
+    # Sweep stale .prev and .update_tmp files from any prior update cycle so .prev stays coherent
+    for fname in UPDATABLE_FILES:
+        stale_prev = os.path.join(app_dir, f"{fname}.prev")
+        if os.path.isfile(stale_prev):
+            try:
+                os.remove(stale_prev)
+            except OSError:
+                pass
+    stale_rollback_notice = os.path.join(app_dir, _LAST_ROLLBACK_FILENAME)
+    if os.path.isfile(stale_rollback_notice):
+        try:
+            os.remove(stale_rollback_notice)
+        except OSError:
+            pass
+
+    files_backed_up = [fname for fname, _, old_b in changed_files if old_b is not None]
+    created_files = [fname for fname, _, old_b in changed_files if old_b is None]
+    nonce = secrets.token_hex(5)
+    staged_tmps: Dict[str, str] = {}
+
+    try:
+        # Phase 1: Write new bytes to temp files and .prev backups to disk with fsync
+        for fname, new_b, old_b in changed_files:
+            tmp_p = os.path.join(app_dir, f"{fname}.update_tmp.{os.getpid()}.{nonce}")
+            with open(tmp_p, "wb") as wf:
+                wf.write(new_b)
+                wf.flush()
+                os.fsync(wf.fileno())
+            staged_tmps[fname] = tmp_p
+
+            if old_b is not None:
+                prev_p = os.path.join(app_dir, f"{fname}.prev")
+                with open(prev_p, "wb") as pf:
+                    pf.write(old_b)
+                    pf.flush()
+                    os.fsync(pf.fileno())
+
+        # Phase 2: Record fsynced `applying` transaction journal BEFORE touching live files
+        started_ts = time.time()
+        _write_update_state_fsync(
+            app_dir,
+            {
+                "status": "applying",
+                "from_version": from_version,
+                "to_version": target_version,
+                "files_backed_up": files_backed_up,
+                "created_files": created_files,
+                "started_ts": started_ts,
+            },
+        )
+
+        # Phase 3: Atomic os.replace across all changed files
+        for fname, _, _ in changed_files:
+            live_p = os.path.join(app_dir, fname)
+            _replace_file_with_retry_stdlib(staged_tmps[fname], live_p)
+
+        _purge_app_pycache(app_dir)
+
+        # Phase 4: Transition to `pending_boot` (cleared once the new server binds & activates)
+        _write_update_state_fsync(
+            app_dir,
+            {
+                "status": "pending_boot",
+                "from_version": from_version,
+                "to_version": target_version,
+                "files_backed_up": files_backed_up,
+                "created_files": created_files,
+                "started_ts": started_ts,
+            },
+        )
+        return {
+            "updated_files": [f for f, _, _ in changed_files],
+            "skipped_identical": skipped_identical,
+            "backed_up_files": files_backed_up,
+        }
+    except Exception as exc:
+        _rollback_pending_update_state(app_dir, f"File swap failed ({type(exc).__name__})")
+        raise
+    finally:
+        for tmp_p in staged_tmps.values():
+            if os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
+
+
+# ==============================================================================
+# Tier 1 (Confidential Local AI-Sweep JSONL) & Tier 2 (Sanitized Bug Reporter)
+# ==============================================================================
+
+_TIER1_RAW_ACCT_DIGITS_RE = re.compile(r"\b[0-9]{8,20}\b")
+_TIER1_HASHVAL_JSON_RE = re.compile(r'("hashValue"\s*:\s*")([^"]+)(")', re.IGNORECASE)
+
+
+def _redact_tier1_confidential(text: str) -> str:
+    """Redacts bearer/OAuth tokens, API secrets, Schwab account hashValues, and raw 8+ digit
+    account numbers before writing even to the local-only Tier-1 diagnostics file."""
+    s = _redact_sensitive(str(text or ""))
+    s = _TIER1_HASHVAL_JSON_RE.sub(r"\1[HASH_REDACTED]\3", s)
+    s = _TIER1_RAW_ACCT_DIGITS_RE.sub("[ACCT_DIGITS_REDACTED]", s)
+    return s
+
+
+class ConfidentialDiagnosticsLogger:
+    """Tier 1 — Strictly Confidential Local-Only JSONL Logger (`~/pnl_journal_diagnostics.jsonl`).
+    Captures structured diagnostics for local AI bug sweeps while never holding persistent open
+    file handles on Windows and preserving the valid Line-1 JSON `_notice` header across 512KB->256KB rolls.
+    HARD SECURITY FENCE: Outbound Tier-2 bug reporting NEVER accesses this class or its file path."""
+
+    def __init__(self, diagnostics_path: str = "") -> None:
+        self.diagnostics_path = str(diagnostics_path or "").strip()
+        self._lock = threading.Lock()
+        self._job_event_counts: Dict[str, int] = {}
+        self._job_suppressed_counts: Dict[str, int] = {}
+
+    def begin_job_scope(self) -> None:
+        with self._lock:
+            self._job_event_counts.clear()
+            self._job_suppressed_counts.clear()
+
+    def end_job_scope(self, job_kind: str) -> None:
+        if not self.diagnostics_path:
+            return
+        with self._lock:
+            suppressed = dict(self._job_suppressed_counts)
+            self._job_event_counts.clear()
+            self._job_suppressed_counts.clear()
+        if suppressed:
+            self.record(
+                level="INFO",
+                category="job_summary",
+                event="suppressed_duplicate_events",
+                detail={"job_kind": job_kind, "suppressed_by_key": suppressed},
+            )
+
+    def record(
+        self,
+        level: str,
+        category: str,
+        event: str,
+        detail: Optional[Dict[str, Any]] = None,
+        tb_text: Optional[str] = None,
+        dedup_job_key: Optional[str] = None,
+    ) -> None:
+        if not self.diagnostics_path:
+            return
+        try:
+            with self._lock:
+                if dedup_job_key:
+                    cnt = self._job_event_counts.get(dedup_job_key, 0) + 1
+                    self._job_event_counts[dedup_job_key] = cnt
+                    if cnt > 20:
+                        self._job_suppressed_counts[dedup_job_key] = (
+                            self._job_suppressed_counts.get(dedup_job_key, 0) + 1
+                        )
+                        return
+
+                clean_detail: Dict[str, Any] = {}
+                if isinstance(detail, dict):
+                    for k, v in list(detail.items())[:25]:
+                        ks = _strip_control_and_bidi(str(k))[:64]
+                        if isinstance(v, (int, float, bool)) or v is None:
+                            clean_detail[ks] = v
+                        else:
+                            clean_detail[ks] = _redact_tier1_confidential(str(v))[:1200]
+
+                rec: Dict[str, Any] = {
+                    "ts_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "pid": os.getpid(),
+                    "version": APP_VERSION,
+                    "level": str(level or "INFO").upper()[:12],
+                    "category": str(category or "general")[:48],
+                    "event": str(event or "diagnostic")[:80],
+                }
+                if clean_detail:
+                    rec["detail"] = clean_detail
+                if tb_text:
+                    rec["traceback"] = _redact_tier1_confidential(tb_text)[:6000]
+
+                line_str = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+                line_bytes = line_str.encode("utf-8", errors="replace")
+                if len(line_bytes) > MAX_SINGLE_DIAG_LINE_BYTES:
+                    trunc_rec = {
+                        "ts_utc": rec["ts_utc"],
+                        "pid": rec["pid"],
+                        "version": APP_VERSION,
+                        "level": rec["level"],
+                        "category": rec["category"],
+                        "event": rec["event"],
+                        "truncated": True,
+                        "preview": _redact_tier1_confidential(line_str[:4000]),
+                    }
+                    line_bytes = json.dumps(trunc_rec, ensure_ascii=False, separators=(",", ":")).encode(
+                        "utf-8", errors="replace"
+                    )
+                line_bytes += b"\n"
+                self._append_bytes_locked(line_bytes)
+        except Exception:
+            # Diagnostics must NEVER raise into user requests or background jobs
+            pass
+
+    def _append_bytes_locked(self, entry_bytes: bytes) -> None:
+        target = os.path.abspath(self.diagnostics_path)
+        parent = os.path.dirname(target)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+
+        exists = os.path.isfile(target)
+        existing_size = os.path.getsize(target) if exists else 0
+
+        if not exists or existing_size == 0:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, _DIAG_JSONL_HEADER_LINE + entry_bytes)
+            finally:
+                os.close(fd)
+            return
+
+        if existing_size + len(entry_bytes) > MAX_DIAG_JSONL_BYTES:
+            try:
+                with open(target, "rb") as rf:
+                    if existing_size > KEEP_DIAG_JSONL_TAIL_BYTES:
+                        rf.seek(existing_size - KEEP_DIAG_JSONL_TAIL_BYTES)
+                    tail = rf.read()
+                nl_idx = tail.find(b"\n")
+                if 0 <= nl_idx < len(tail) - 1:
+                    tail = tail[nl_idx + 1:]
+                # Strip duplicate header line if tail happened to start at byte 0
+                if tail.startswith(b'{"_notice":'):
+                    first_nl = tail.find(b"\n")
+                    tail = tail[first_nl + 1:] if first_nl >= 0 else b""
+                if tail and not tail.endswith(b"\n"):
+                    tail += b"\n"
+                roll_marker = (
+                    json.dumps(
+                        {
+                            "ts_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "version": APP_VERSION,
+                            "level": "INFO",
+                            "category": "diagnostics",
+                            "event": "log_rolled_to_256kb_tail",
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                tmp_roll = f"{target}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+                fd_tmp = os.open(tmp_roll, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd_tmp, _DIAG_JSONL_HEADER_LINE + roll_marker + tail + entry_bytes)
+                finally:
+                    os.close(fd_tmp)
+                try:
+                    os.replace(tmp_roll, target)
+                    return
+                finally:
+                    if os.path.exists(tmp_roll):
+                        try:
+                            os.remove(tmp_roll)
+                        except OSError:
+                            pass
+            except OSError:
+                # Non-fatal if roll encounters a transient Windows sharing lock; fall back to normal append
+                pass
+
+        needs_leading_nl = False
+        try:
+            with open(target, "rb") as cf:
+                cf.seek(max(0, existing_size - 1))
+                last_ch = cf.read(1)
+                if last_ch and last_ch != b"\n":
+                    needs_leading_nl = True
+        except OSError:
+            pass
+
+        with open(target, "ab") as af:
+            if needs_leading_nl:
+                af.write(b"\n")
+            af.write(entry_bytes)
+
+
+def _extract_safe_app_location(tb: Any) -> str:
+    """Walks a traceback and returns ONLY `basename:func:lineno` from the innermost frame inside
+    `journal_db.py`, `broker_sync.py`, or `journal_server.py` (else `'stdlib'`), never leaking paths."""
+    frames = traceback.extract_tb(tb) if tb is not None else []
+    for fr in reversed(frames):
+        base = os.path.basename(str(fr.filename or ""))
+        if base in _APP_MODULE_BASENAMES:
+            fn = re.sub(r"[^A-Za-z0-9_<>-]", "_", str(fr.name or "fn"))[:32]
+            loc = f"{base}:{fn}:{int(fr.lineno or 0)}"
+            if _SAFE_BUG_TOKEN_RE.fullmatch(loc):
+                return loc
+    return "stdlib"
+
+
+def _normalize_api_route_for_bug_signature(raw_path: str) -> str:
+    p = str(raw_path or "").split("?", 1)[0].strip()
+    if p in ALLOWED_BUG_ROUTES:
+        return p
+    if p.startswith("/api/day/") and p.endswith("/notes"):
+        return "/api/day/:date/notes"
+    if p.startswith("/api/day/"):
+        return "/api/day/:date"
+    if p.startswith("/api/trades/") and p.endswith("/notes"):
+        return "/api/trades/:id/notes"
+    return "other"
+
+
+def _classify_csv_or_quarantine_code(raw_msg: str, default_code: str = "csv_parse_issue") -> str:
+    """Maps internal parser/FIFO warning strings to closed constant ASCII enum codes,
+    NEVER copying dynamic substrings (tickers, prices, filenames) from `raw_msg`."""
+    low = str(raw_msg or "").lower()
+    if "orphan" in low and "close" in low:
+        return "orphan_to_close"
+    if "utf-16" in low or "utf16" in low:
+        return "excel_utf16_encoding"
+    if "stripped" in low or "seconds" in low:
+        return "excel_stripped_timestamps"
+    if "future" in low:
+        return "unsupported_instrument_future"
+    if "forex" in low:
+        return "unsupported_instrument_forex"
+    if "multi-leg" in low or "multileg" in low or "per-leg" in low:
+        return "multileg_missing_leg_price"
+    if "combo" in low or "unrecognized" in low:
+        return "unrecognized_option_or_combo_symbol"
+    if "avg price" in low or "price" in low:
+        return "invalid_fill_price"
+    if "qty" in low or "quantity" in low:
+        return "invalid_fill_quantity"
+    if "header" in low or "unknown" in low or "format" in low:
+        return "unrecognized_csv_header"
+    return default_code if _SAFE_BUG_TOKEN_RE.fullmatch(default_code) else "csv_parse_issue"
+
+
+def _bucket_coarse_count(n: int) -> str:
+    val = max(0, int(n or 0))
+    if val == 0:
+        return "0"
+    if val == 1:
+        return "1"
+    if val <= 5:
+        return "2-5"
+    if val <= 20:
+        return "6-20"
+    if val <= 100:
+        return "21-100"
+    if val <= 1000:
+        return "101-1000"
+    return "1000+"
+
+
+def _read_tier2_coarse_db_buckets(db: JournalDB) -> Dict[str, Any]:
+    """The ONLY permitted SQLite read helper for Tier-2 sanitized bug reports:
+    returns schema version and coarse count buckets (zero tickers, dates, notes, or P&L)."""
+    conn = db._connect()
+    try:
+        ver_row = conn.execute("PRAGMA user_version;").fetchone()
+        db_ver = int(ver_row[0] if ver_row else SCHEMA_VERSION)
+        ex_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM executions").fetchone() or {"c": 0})["c"] or 0)
+        q_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM quarantined_fills").fetchone() or {"c": 0})["c"] or 0)
+    finally:
+        conn.close()
+    return {
+        "db_schema_version": db_ver,
+        "executions_bucket": _bucket_coarse_count(ex_cnt),
+        "quarantined_bucket": _bucket_coarse_count(q_cnt),
+    }
+
+
+_NOTE_WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\\/\s\"'<>|]+(?:[\\/][^\s\"'<>|]*)?", re.IGNORECASE)
+_NOTE_POSIX_USER_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s\"'<>|]+(?:/[^\s\"'<>|]*)?")
+_NOTE_UNC_PATH_RE = re.compile(r"(?:\\\\|//)[A-Za-z0-9_.-]+[\\/][^\s\"'<>|]+")
+_NOTE_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_NOTE_QUERY_URL_RE = re.compile(r"https?://[^\s\"'<>]+\?[^\s\"'<>]+", re.IGNORECASE)
+_NOTE_DOLLAR_RE = re.compile(r"[+-]?\$[0-9][0-9,]*(?:\.[0-9]+)?")
+_NOTE_DECIMAL_PRICE_RE = re.compile(r"(?<![A-Za-z0-9.])[+-]?[0-9]{1,7}\.[0-9]{2,6}(?![0-9.])")
+_NOTE_LONG_DIGITS_RE = re.compile(r"\b[0-9]{7,}\b")
+
+
+def _sanitize_user_bug_note(
+    raw_note: Any,
+    known_home_dir: Optional[str] = None,
+    known_username: Optional[str] = None,
+    known_hostname: Optional[str] = None,
+) -> Tuple[str, int]:
+    """NFKC-normalizes and scrubs an optional manual user bug note:
+    - Exact case-insensitive substring redaction for full `USER_HOME` (`\\` and `/` variants)
+    - `\\b` word-boundary redaction for standalone OS username (`>=3` chars, preserving words like 'median'/'financial')
+    - `\\b` word-boundary redaction for local hostname (`>=3` chars)
+    - Token/secret redaction (`_redact_sensitive`), OS paths, emails, query URLs, dollar/decimal amounts, and 7+ digit IDs."""
+    if not isinstance(raw_note, str) or not raw_note.strip():
+        return "", 0
+    s = unicodedata.normalize("NFKC", raw_note)
+    s = _strip_control_and_bidi(s, allow_newlines=True).strip()[:500]
+    redactions = 0
+
+    def _sub_count(pattern: re.Pattern[str], repl: str, text: str) -> str:
+        nonlocal redactions
+        new_txt, n = pattern.subn(repl, text)
+        redactions += n
+        return new_txt
+
+    home_raw = os.path.abspath(known_home_dir or os.path.expanduser("~"))
+    for home_variant in {home_raw, home_raw.replace("\\", "/"), home_raw.replace("/", "\\")}:
+        hv = home_variant.strip()
+        if len(hv) >= 4:
+            s = _sub_count(re.compile(re.escape(hv), re.IGNORECASE), "~", s)
+
+    s = _sub_count(_NOTE_WIN_USER_PATH_RE, "~/[PATH_REDACTED]", s)
+    s = _sub_count(_NOTE_POSIX_USER_PATH_RE, "~/[PATH_REDACTED]", s)
+    s = _sub_count(_NOTE_UNC_PATH_RE, "[UNC_PATH_REDACTED]", s)
+
+    uname = str(known_username if known_username is not None else os.path.basename(home_raw)).strip()
+    if len(uname) >= 3:
+        s = _sub_count(re.compile(rf"\b{re.escape(uname)}\b", re.IGNORECASE), "[USER_REDACTED]", s)
+
+    hname = str(known_hostname if known_hostname is not None else socket.gethostname()).strip()
+    if len(hname) >= 3 and hname.lower() != "localhost":
+        s = _sub_count(re.compile(rf"\b{re.escape(hname)}\b", re.IGNORECASE), "[HOST_REDACTED]", s)
+
+    before_sec = s
+    s = _redact_sensitive(s)
+    if s != before_sec:
+        redactions += 1
+
+    s = _sub_count(_NOTE_QUERY_URL_RE, "[URL_REDACTED]", s)
+    s = _sub_count(_NOTE_EMAIL_RE, "[EMAIL_REDACTED]", s)
+    s = _sub_count(_NOTE_DOLLAR_RE, "$[AMOUNT_REDACTED]", s)
+    s = _sub_count(_NOTE_DECIMAL_PRICE_RE, "[NUM_REDACTED]", s)
+    s = _sub_count(_NOTE_LONG_DIGITS_RE, "[ID_REDACTED]", s)
+    return s.strip(), redactions
+
+
+def _is_public_global_ip(ip_str: str) -> bool:
+    """Returns True ONLY for publicly routable global IPv4/IPv6 addresses (unwrapping IPv4-mapped
+    IPv6 addresses and blocking loopback, RFC1918, link-local, multicast, reserved, and CGNAT)."""
+    raw = str(ip_str or "").strip()
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        return False
+    for net in _EXPLICIT_NON_GLOBAL_NETS:
+        if addr in net:
+            return False
+    return True
+
+
+def validate_bug_report_relay_url(raw_url: Any) -> Optional[Tuple[str, str, str]]:
+    """Validates a config-file HTTPS bug-report relay URL.
+    Returns `(normalized_url, host, path_and_query)` or `None` if empty; raises `ValueError` if unsafe."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return None
+    if not s.isascii():
+        raise ValueError("Bug report relay URL must be ASCII.")
+    sp = urllib.parse.urlsplit(s)
+    if sp.scheme.lower() != "https":
+        raise ValueError("Bug report relay URL must use https://.")
+    if sp.username is not None or sp.password is not None:
+        raise ValueError("Credentials in bug report relay URL are forbidden.")
+    if sp.port not in (None, 443):
+        raise ValueError("Bug report relay URL must use standard HTTPS port 443.")
+    host = (sp.hostname or "").strip().lower()
+    if not host or host == "localhost" or host.endswith((".local", ".internal", ".localhost", ".lan", ".home")):
+        raise ValueError("Local/internal hostnames are forbidden for bug report relay URL.")
+    # If host is a literal IP, verify global routability immediately as well
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not _is_public_global_ip(host):
+            raise ValueError("Private/loopback IP literals are forbidden for bug report relay URL.")
+
+    path_q = sp.path or "/"
+    if sp.query:
+        path_q = f"{path_q}?{sp.query}"
+    norm_url = f"https://{host}{path_q}"
+    return norm_url, host, path_q
+
+
+def default_bug_report_https_post(relay_url: str, payload_bytes: bytes, timeout_sec: float = 10.0) -> int:
+    """Direct `http.client.HTTPSConnection` sender with zero redirects, zero proxy handling,
+    and post-connect `getpeername()` global-IP verification BEFORE sending any request bytes
+    (eliminating DNS-rebinding SSRF). Never returns relay response bodies."""
+    if len(payload_bytes) > 65_536:
+        raise ValueError("Sanitized bug report exceeds 64 KB limit.")
+    parsed = validate_bug_report_relay_url(relay_url)
+    if parsed is None:
+        raise ValueError("No bug report relay URL is configured.")
+    _, host, path_q = parsed
+
+    conn = http.client.HTTPSConnection(
+        host,
+        port=443,
+        timeout=max(1.0, float(timeout_sec)),
+        context=ssl.create_default_context(),
+    )
+    try:
+        conn.connect()
+        sock = conn.sock
+        if sock is None:
+            raise RuntimeError("TLS socket unavailable after connect.")
+        peer = sock.getpeername()
+        peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        if not _is_public_global_ip(peer_ip):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise PermissionError(f"Blocked non-public peer IP on bug report relay: {peer_ip or '<unknown>'}")
+
+        conn.request(
+            "POST",
+            path_q,
+            body=payload_bytes,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Content-Length": str(len(payload_bytes)),
+                "User-Agent": f"PnL-Journal/{APP_VERSION}",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        status = int(resp.status)
+        # Drain up to 4 KB and discard — never reflect relay body to the browser
+        try:
+            resp.read(4096)
+        except Exception:
+            pass
+        return status
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+class SanitizedBugBuffer:
+    """Tier 2 — Strictly Allowlisted Deduplicated Error Signature Buffer (`~/pnl_journal_bug_buffer.json`).
+    HARD CODE FENCE: Never opens or reads Tier-1 diagnostics (`pnl_journal_diagnostics.jsonl`),
+    `pnl_journal.log`, or user trade/note records. Accepts primitive closed-enum tokens only."""
+
+    def __init__(
+        self,
+        buffer_path: str = "",
+        forbidden_paths: Tuple[str, ...] = (),
+    ) -> None:
+        self.buffer_path = str(buffer_path or "").strip()
+        self._forbidden_paths = forbidden_paths
+        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._sending = False
+        self._dirty = False
+        self._last_flush_mono = 0.0
+        self._entries: Dict[str, Dict[str, Any]] = {}
+        self._last_daily_report_ts: float = 0.0
+        self._last_daily_error_mono: float = 0.0
+        self._last_sent_report: Optional[Dict[str, Any]] = None
+        self._preview_slot: Optional[Dict[str, Any]] = None
+        self._load_from_disk_if_present()
+
+    def _load_from_disk_if_present(self) -> None:
+        if not self.buffer_path or not os.path.isfile(self.buffer_path):
+            return
+        try:
+            doc = _read_json_one_shot(self.buffer_path)
+        except Exception:
+            return
+        if not isinstance(doc, dict):
+            return
+        # Purge stale signatures from older APP_VERSION so old errors aren't misattributed after upgrade
+        if str(doc.get("app_version") or "") != APP_VERSION:
+            self._dirty = True
+            return
+
+        try:
+            self._last_daily_report_ts = max(0.0, float(doc.get("last_daily_report_ts") or 0.0))
+        except (TypeError, ValueError):
+            self._last_daily_report_ts = 0.0
+        if isinstance(doc.get("last_sent_report"), dict):
+            self._last_sent_report = doc["last_sent_report"]
+
+        raw_entries = doc.get("entries")
+        if not isinstance(raw_entries, list):
+            return
+        for item in raw_entries[:MAX_BUG_BUFFER_SIGNATURES]:
+            if not isinstance(item, dict):
+                continue
+            cat = str(item.get("category") or "")
+            code = str(item.get("code") or "")
+            loc = str(item.get("location") or "")
+            route = str(item.get("route") or "internal")
+            first_d = str(item.get("first_seen_date") or "")
+            last_d = str(item.get("last_seen_date") or "")
+            if cat not in ALLOWED_BUG_CATEGORIES or route not in ALLOWED_BUG_ROUTES:
+                continue
+            if not _SAFE_BUG_TOKEN_RE.fullmatch(code) or not _SAFE_BUG_TOKEN_RE.fullmatch(loc):
+                continue
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", first_d) or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}", last_d
+            ):
+                continue
+            sig_id = self._compute_sig_id(cat, code, loc, route)
+            try:
+                tot_c = max(1, int(item.get("total_count") or 1))
+                uns_c = max(0, int(item.get("unsent_count") or 0))
+            except (TypeError, ValueError):
+                continue
+            self._entries[sig_id] = {
+                "sig_id": sig_id,
+                "category": cat,
+                "code": code,
+                "location": loc,
+                "route": route,
+                "total_count": tot_c,
+                "unsent_count": uns_c,
+                "first_seen_date": first_d,
+                "last_seen_date": last_d,
+            }
+
+    @staticmethod
+    def _compute_sig_id(category: str, code: str, location: str, route: str) -> str:
+        raw = f"{APP_VERSION}|{category}|{code}|{location}|{route}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:12]
+
+    def record_bug_signature(
+        self,
+        category: str,
+        code: str,
+        location: str,
+        route: str = "internal",
+        flush_now: bool = False,
+    ) -> bool:
+        """Single primitive-only choke point for Tier-2 error signatures.
+        Drops any input outside closed sets / strict `[A-Za-z0-9_.:<>-]{1,64}` token syntax."""
+        if not isinstance(category, str) or not isinstance(code, str) or not isinstance(location, str):
+            return False
+        if category not in ALLOWED_BUG_CATEGORIES:
+            return False
+        norm_route = _normalize_api_route_for_bug_signature(route)
+        if norm_route not in ALLOWED_BUG_ROUTES:
+            norm_route = "other"
+        if not code.isascii() or not _SAFE_BUG_TOKEN_RE.fullmatch(code):
+            return False
+        if not location.isascii() or not _SAFE_BUG_TOKEN_RE.fullmatch(location):
+            return False
+
+        today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        sig_id = self._compute_sig_id(category, code, location, norm_route)
+        should_flush = False
+
+        with self._lock:
+            existing = self._entries.get(sig_id)
+            if existing is not None:
+                existing["total_count"] = int(existing["total_count"]) + 1
+                existing["unsent_count"] = int(existing["unsent_count"]) + 1
+                existing["last_seen_date"] = today_utc
+            else:
+                if len(self._entries) >= MAX_BUG_BUFFER_SIGNATURES:
+                    oldest_k = min(
+                        self._entries.keys(),
+                        key=lambda k: (self._entries[k]["last_seen_date"], self._entries[k]["total_count"]),
+                    )
+                    self._entries.pop(oldest_k, None)
+                self._entries[sig_id] = {
+                    "sig_id": sig_id,
+                    "category": category,
+                    "code": code,
+                    "location": location,
+                    "route": norm_route,
+                    "total_count": 1,
+                    "unsent_count": 1,
+                    "first_seen_date": today_utc,
+                    "last_seen_date": today_utc,
+                }
+            self._dirty = True
+            self._preview_slot = None  # Invalidate frozen preview if buffer changed!
+            now_m = time.monotonic()
+            if flush_now or (now_m - self._last_flush_mono) >= 2.0:
+                should_flush = True
+
+        if should_flush:
+            self.flush()
+        return True
+
+    def flush(self) -> None:
+        if not self.buffer_path:
+            return
+        with self._lock:
+            if not self._dirty:
+                return
+            payload = {
+                "schema_version": 1,
+                "app_version": APP_VERSION,
+                "last_daily_report_ts": self._last_daily_report_ts,
+                "last_sent_report": self._last_sent_report,
+                "entries": list(self._entries.values()),
+            }
+            self._dirty = False
+            self._last_flush_mono = time.monotonic()
+        try:
+            _write_json_atomic(self.buffer_path, payload, extra_forbidden=self._forbidden_paths)
+        except Exception:
+            pass
+
+    def clear_entries(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._preview_slot = None
+            self._dirty = True
+        self.flush()
+
+    def get_summary_counts(self) -> Dict[str, Any]:
+        with self._lock:
+            total_sigs = len(self._entries)
+            unsent_sigs = sum(1 for e in self._entries.values() if int(e.get("unsent_count") or 0) > 0)
+            last_daily_iso = (
+                dt.datetime.fromtimestamp(self._last_daily_report_ts, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+                if self._last_daily_report_ts > 0
+                else ""
+            )
+            return {
+                "buffered_signatures": total_sigs,
+                "unsent_signatures": unsent_sigs,
+                "last_daily_report_date": last_daily_iso,
+                "has_last_sent_report": self._last_sent_report is not None,
+                "last_sent_report": self._last_sent_report,
+            }
+
+    def build_and_freeze_preview(
+        self,
+        db: JournalDB,
+        broker_mode: str,
+        raw_user_note: str = "",
+        report_kind: str = "manual",
+        only_unsent: bool = False,
+    ) -> Dict[str, Any]:
+        """Builds the allowlisted sanitized report, freezes exact serialized UTF-8 bytes
+        under a SHA-256 `preview_hash` (for manual preview-equals-send guarantee), and returns snapshot."""
+        coarse_db = _read_tier2_coarse_db_buckets(db)
+        if report_kind == "daily_auto":
+            clean_note, redactions = "", 0
+        else:
+            clean_note, redactions = _sanitize_user_bug_note(raw_user_note)
+
+        today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        with self._lock:
+            snap_unsent: Dict[str, int] = {}
+            events_out: List[Dict[str, Any]] = []
+            for sig_id, entry in sorted(
+                self._entries.items(),
+                key=lambda kv: (kv[1]["last_seen_date"], kv[1]["total_count"]),
+                reverse=True,
+            ):
+                uns = int(entry.get("unsent_count") or 0)
+                if only_unsent and uns <= 0:
+                    continue
+                snap_unsent[sig_id] = uns
+                events_out.append(
+                    {
+                        "sig_id": entry["sig_id"],
+                        "category": entry["category"],
+                        "code": entry["code"],
+                        "location": entry["location"],
+                        "route": entry["route"],
+                        "count_bucket": _bucket_coarse_count(int(entry.get("total_count") or 1)),
+                        "first_seen_date": entry["first_seen_date"],
+                        "last_seen_date": entry["last_seen_date"],
+                    }
+                )
+
+            report_obj: Dict[str, Any] = {
+                "schema_version": BUG_REPORT_SCHEMA_VERSION,
+                "app": APP_SIGNATURE,
+                "app_version": APP_VERSION,
+                "generated_date_utc": today_utc,
+                "report_kind": "daily_auto" if report_kind == "daily_auto" else "manual",
+                "environment": {
+                    "os": platform.system(),
+                    "os_release": platform.release(),
+                    "arch": platform.machine(),
+                    "python": platform.python_version(),
+                    "broker_mode": str(broker_mode or "csv_only"),
+                },
+                "counts_bucketed": coarse_db,
+                "events": events_out,
+                "user_note": clean_note,
+            }
+            pretty_json = json.dumps(report_obj, indent=2, ensure_ascii=False)
+            payload_bytes = (pretty_json + "\n").encode("utf-8")
+            preview_hash = hashlib.sha256(payload_bytes).hexdigest()
+
+            if report_kind != "daily_auto":
+                self._preview_slot = {
+                    "preview_hash": preview_hash,
+                    "payload_bytes": payload_bytes,
+                    "report": report_obj,
+                    "pretty_json": pretty_json,
+                    "snap_unsent": snap_unsent,
+                    "created_mono": time.monotonic(),
+                }
+
+        return {
+            "preview_hash": preview_hash,
+            "payload_bytes": payload_bytes,
+            "pretty_json": pretty_json,
+            "report": report_obj,
+            "redaction_count": redactions,
+            "snap_unsent": snap_unsent,
+        }
+
+    def transmit_frozen_preview(
+        self,
+        preview_hash: str,
+        relay_url: str,
+        post_fn: Callable[[str, bytes], int],
+    ) -> Dict[str, Any]:
+        """Transmits ONLY the exact cached bytes matching `preview_hash` (returning 409 if stale)."""
+        if not isinstance(preview_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", preview_hash.strip().lower()):
+            return {"ok": False, "http_code": 400, "code": "invalid_preview_hash", "error": "Invalid preview_hash."}
+        want_hash = preview_hash.strip().lower()
+
+        with self._send_lock:
+            if self._sending:
+                return {
+                    "ok": False,
+                    "http_code": 409,
+                    "code": "send_in_progress",
+                    "error": "A bug report transmission is already in progress.",
+                }
+            self._sending = True
+
+        try:
+            with self._lock:
+                slot = self._preview_slot
+                if slot is None or not secrets.compare_digest(
+                    slot["preview_hash"].encode("ascii"), want_hash.encode("ascii")
+                ):
+                    return {
+                        "ok": False,
+                        "http_code": 409,
+                        "code": "preview_stale",
+                        "error": "Report buffer changed since preview — please review the refreshed JSON preview before sending.",
+                    }
+                payload_bytes = bytes(slot["payload_bytes"])
+                snap_unsent = dict(slot["snap_unsent"])
+                report_copy = dict(slot["report"])
+
+            status = int(post_fn(relay_url, payload_bytes))
+            if 200 <= status < 300:
+                with self._lock:
+                    for sig_id, sent_n in snap_unsent.items():
+                        ent = self._entries.get(sig_id)
+                        if ent is not None:
+                            ent["unsent_count"] = max(0, int(ent.get("unsent_count") or 0) - int(sent_n))
+                    self._last_sent_report = report_copy
+                    self._dirty = True
+                self.flush()
+                return {"ok": True, "http_code": 200, "relay_status": status}
+            return {
+                "ok": False,
+                "http_code": 502,
+                "code": "relay_http_error",
+                "error": f"Bug report relay returned HTTP {status}.",
+            }
+        finally:
+            with self._send_lock:
+                self._sending = False
+
+    def maybe_send_daily_auto_report(
+        self,
+        db: JournalDB,
+        broker_mode: str,
+        relay_url: str,
+        post_fn: Callable[[str, bytes], int],
+    ) -> Dict[str, Any]:
+        """Quiet-inbox 24h auto-sender: transmits ONLY when >=24h elapsed AND >=1 unsent signature exists."""
+        now_ts = time.time()
+        now_m = time.monotonic()
+        with self._lock:
+            has_unsent = any(int(e.get("unsent_count") or 0) > 0 for e in self._entries.values())
+            if not has_unsent:
+                return {"ok": True, "skipped": True, "reason": "no_unsent_events"}
+            if self._last_daily_report_ts > 0 and (now_ts - self._last_daily_report_ts) < DAILY_BUG_REPORT_INTERVAL_SEC:
+                return {"ok": True, "skipped": True, "reason": "daily_interval_not_elapsed"}
+            if self._last_daily_error_mono > 0 and (now_m - self._last_daily_error_mono) < DAILY_BUG_REPORT_ERROR_BACKOFF_SEC:
+                return {"ok": True, "skipped": True, "reason": "error_backoff"}
+
+        with self._send_lock:
+            if self._sending:
+                return {"ok": True, "skipped": True, "reason": "send_in_progress"}
+            self._sending = True
+
+        try:
+            built = self.build_and_freeze_preview(
+                db=db,
+                broker_mode=broker_mode,
+                raw_user_note="",
+                report_kind="daily_auto",
+                only_unsent=True,
+            )
+            if not built["report"]["events"]:
+                return {"ok": True, "skipped": True, "reason": "no_unsent_events"}
+            status = int(post_fn(relay_url, built["payload_bytes"]))
+            if 200 <= status < 300:
+                with self._lock:
+                    for sig_id, sent_n in built["snap_unsent"].items():
+                        ent = self._entries.get(sig_id)
+                        if ent is not None:
+                            ent["unsent_count"] = max(0, int(ent.get("unsent_count") or 0) - int(sent_n))
+                    self._last_daily_report_ts = time.time()
+                    self._last_daily_error_mono = 0.0
+                    self._last_sent_report = built["report"]
+                    self._dirty = True
+                self.flush()
+                return {"ok": True, "sent": True, "relay_status": status}
+            with self._lock:
+                self._last_daily_error_mono = time.monotonic()
+            return {"ok": False, "sent": False, "relay_status": status}
+        except Exception:
+            with self._lock:
+                self._last_daily_error_mono = time.monotonic()
+            return {"ok": False, "sent": False, "reason": "network_error"}
+        finally:
+            with self._send_lock:
+                self._sending = False
+
+
+# ==============================================================================
+# Exclusive-Bind Localhost Threading HTTP Server
+# ==============================================================================
+
+_BENIGN_CLIENT_DISCONNECT_WINERRORS = {10053, 10054}
+
+
+class ExclusiveThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """On Windows (`os.name == "nt"`), disables `SO_REUSEADDR` and enables `SO_EXCLUSIVEADDRUSE`
+    so two active processes can NEVER double-bind `127.0.0.1:8765` while allowing immediate `TIME_WAIT`
+    rebind. On POSIX (`os.name != "nt"`), enables `SO_REUSEADDR` (never `SO_REUSEPORT`), which strictly
+    blocks two active `LISTEN` sockets while allowing immediate port reclaim across `TCP_TIME_WAIT`."""
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+    log_path: str = ""
+
+    def server_bind(self) -> None:
+        excl_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if excl_opt is not None:
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, excl_opt, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(
+            exc,
+            (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout),
+        ):
+            return
+        if isinstance(exc, OSError) and getattr(exc, "winerror", None) in _BENIGN_CLIENT_DISCONNECT_WINERRORS:
+            return
+        tb_txt = traceback.format_exc()
+        if self.log_path:
+            _append_journal_log(f"Unhandled HTTP request exception:\n{tb_txt}", log_path=self.log_path)
+
+
+class JournalAppContext:
+    def __init__(
+        self,
+        db: JournalDB,
+        schwab_adapter: Optional[BrokerSyncAdapter] = None,
+        webull_adapter: Optional[BrokerSyncAdapter] = None,
+        config_path: Optional[str] = None,
+        token_path: Optional[str] = None,
+        csrf_token: Optional[str] = None,
+        folder_picker_fn: Optional[Callable[[str], Optional[str]]] = None,
+        sync_cooldown_sec: float = 12.0,
+        log_path: str = "",
+        *,
+        journal_config_path: Optional[str] = None,
+        journal_token_path: Optional[str] = None,
+        schwab_http_get_fn: Optional[Callable[[str, str], Tuple[int, Any]]] = None,
+        schwab_oauth_post_fn: Optional[Callable[[str, Dict[str, str], Dict[str, str]], Tuple[int, Any]]] = None,
+        webull_http_get_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Tuple[int, Any]]] = None,
+        enforcer_running_fn: Optional[Callable[[], bool]] = None,
+        browser_open_fn: Optional[Callable[[str], Any]] = None,
+        app_dir: Optional[str] = None,
+        diagnostics_path: str = "",
+        bug_buffer_path: str = "",
+        update_fetch_fn: Optional[Callable[[str, int, float], Tuple[int, bytes]]] = None,
+        update_spawn_fn: Optional[Callable[[int, str, str, str], Any]] = None,
+        bug_report_post_fn: Optional[Callable[[str, bytes], int]] = None,
+    ) -> None:
+        self.db = db
+        self.db_id = _compute_db_id(self.db.db_path)
+        self.log_path = log_path
+        self.app_dir = os.path.abspath(app_dir or _MODULE_DIR)
+        dyn_home = os.path.expanduser("~")
+        self.enforcer_config_path = os.path.abspath(
+            config_path or os.path.join(dyn_home, "enforcer_config.json")
+        )
+        self.enforcer_token_path = os.path.abspath(
+            token_path or os.path.join(dyn_home, "schwab_token.json")
+        )
+        self.journal_config_path = os.path.abspath(
+            journal_config_path or os.path.join(dyn_home, "pnl_journal_config.json")
+        )
+        self.journal_token_path = os.path.abspath(
+            journal_token_path or os.path.join(dyn_home, "pnl_journal_schwab_token.json")
+        )
+        # Keep legacy `.config_path` / `.token_path` attributes pointing to active paths
+        self.config_path = self.enforcer_config_path
+        self.token_path = self.enforcer_token_path
+
+        self._settings_lock = threading.RLock()
+        self._custom_schwab_adapter = schwab_adapter
+        self._custom_webull_adapter = webull_adapter
+        self._schwab_http_get_fn = schwab_http_get_fn
+        self._schwab_oauth_post_fn = schwab_oauth_post_fn
+        self._webull_http_get_fn = webull_http_get_fn
+        self._enforcer_running_fn = enforcer_running_fn
+        self.browser_open_fn = browser_open_fn or webbrowser.open
+        self._pending_oauth: Optional[Dict[str, Any]] = None
+
+        # Tier-1 (strictly local confidential JSONL) & Tier-2 (allowlisted sanitized signature buffer)
+        self.diagnostics = ConfidentialDiagnosticsLogger(diagnostics_path=diagnostics_path)
+        self.bug_buffer = SanitizedBugBuffer(
+            buffer_path=bug_buffer_path,
+            forbidden_paths=(self.enforcer_config_path, self.enforcer_token_path),
+        )
+        self._bug_report_post_fn = bug_report_post_fn or default_bug_report_https_post
+
+        # Opt-in GitHub Release Updater state & injectable hooks
+        self._update_fetch_fn = update_fetch_fn or default_github_https_fetch
+        self._update_spawn_fn = update_spawn_fn or _spawn_update_takeover_process
+        self._update_lock = threading.Lock()
+        self._cached_update_check: Optional[Dict[str, Any]] = None
+        self._last_update_check_mono: float = 0.0
+        self._last_update_error_mono: float = 0.0
+        self._last_update_error_msg: str = ""
+        self._upgraded_to_version: Optional[str] = None
+        self._update_progress: Dict[str, Any] = {
+            "running": False,
+            "stage": "idle",
+            "target_version": "",
+            "restarting": False,
+            "ok": None,
+            "message": "",
+            "error": None,
+        }
+
+        self.schwab_adapter: BrokerSyncAdapter = schwab_adapter  # type: ignore[assignment]
+        self.webull_adapter: BrokerSyncAdapter = webull_adapter  # type: ignore[assignment]
+        self.reload_adapters()
+
+        self.csrf_token = csrf_token or secrets.token_urlsafe(32)
+        self.jobs = SingleFlightJobManager(
+            on_error_log=(lambda msg: _append_journal_log(msg, log_path=self.log_path)) if self.log_path else None
+        )
+        self._folder_picker_lock = threading.Lock()
+        self._active_picker_proc_lock = threading.Lock()
+        self._active_picker_proc: Any = None
+        self.folder_picker_fn = folder_picker_fn or self._run_tracked_folder_picker
+        self.bound_port: int = DEFAULT_PORT
+        self.sync_cooldown_sec = max(0.0, float(sync_cooldown_sec))
+        self._cooldown_lock = threading.Lock()
+        self._last_sync_ts: Dict[str, float] = {}
+
+    def _set_active_picker_proc(self, proc: Any) -> None:
+        with self._active_picker_proc_lock:
+            self._active_picker_proc = proc
+
+    def _clear_active_picker_proc(self) -> None:
+        with self._active_picker_proc_lock:
+            self._active_picker_proc = None
+
+    def _run_tracked_folder_picker(self, initial_dir: str = "") -> Optional[str]:
+        return _pick_folder_via_subprocess(
+            initial_dir=initial_dir,
+            timeout_sec=FOLDER_PICKER_TIMEOUT_SEC,
+            on_proc_spawn=self._set_active_picker_proc,
+            on_proc_done=self._clear_active_picker_proc,
+        )
+
+    def cancel_active_folder_picker(self) -> None:
+        with self._active_picker_proc_lock:
+            proc = self._active_picker_proc
+            self._active_picker_proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+
+    @property
+    def forbidden_enforcer_paths(self) -> Tuple[str, str]:
+        return (self.enforcer_config_path, self.enforcer_token_path)
+
+    def get_broker_mode(self) -> Dict[str, Any]:
+        return resolve_broker_mode(
+            journal_config_path=self.journal_config_path,
+            journal_token_path=self.journal_token_path,
+            enforcer_config_path=self.enforcer_config_path,
+            enforcer_token_path=self.enforcer_token_path,
+        )
+
+    @property
+    def active_broker_config_path(self) -> str:
+        return str(self.get_broker_mode()["active_config_path"])
+
+    def has_active_pending_oauth(self) -> bool:
+        with self._settings_lock:
+            p = self._pending_oauth
+            if p is None:
+                return False
+            if time.monotonic() >= float(p.get("expires_mono") or 0.0):
+                self._pending_oauth = None
+                return False
+            return True
+
+    def reload_adapters(self) -> Dict[str, Any]:
+        with self._settings_lock:
+            mode_info = self.get_broker_mode()
+            self.config_path = str(mode_info["active_config_path"])
+            self.token_path = str(mode_info["active_token_path"])
+            if self._custom_schwab_adapter is not None:
+                self.schwab_adapter = self._custom_schwab_adapter
+            else:
+                self.schwab_adapter = SchwabSyncAdapter(
+                    token_path=self.token_path,
+                    config_path=self.config_path,
+                    http_get_fn=self._schwab_http_get_fn,
+                    enforcer_running_fn=self._enforcer_running_fn,
+                    owns_token=bool(mode_info["owns_schwab_token"]),
+                    oauth_post_fn=self._schwab_oauth_post_fn,
+                    forbidden_write_paths=self.forbidden_enforcer_paths,
+                )
+            if self._custom_webull_adapter is not None:
+                self.webull_adapter = self._custom_webull_adapter
+            else:
+                self.webull_adapter = WebullSyncAdapter(
+                    config_path=self.config_path,
+                    http_get_fn=self._webull_http_get_fn,
+                    enforcer_running_fn=self._enforcer_running_fn,
+                    standalone_mode=not bool(mode_info["use_enforcer_credentials"]),
+                )
+            return mode_info
+
+    def clear_sync_cooldown(self, broker: Optional[str] = None) -> None:
+        with self._cooldown_lock:
+            if broker:
+                self._last_sync_cooldown_pop(broker)
+            else:
+                self._last_sync_ts.clear()
+
+    def _last_sync_cooldown_pop(self, broker: str) -> None:
+        self._last_sync_ts.pop(broker.upper(), None)
+
+    def resolve_effective_webull_accounts_info(self) -> Dict[str, Any]:
+        """Resolves Webull account metadata from the active config, falling back to existing
+        `WEBULL_<8hex>` account buckets in SQLite when active config has 0 Webull accounts
+        so switching modes never splits subsequent Webull CSV imports into `WEBULL_DEFAULT`."""
+        wb_info = resolve_webull_accounts_info(self.active_broker_config_path)
+        if not wb_info["accounts"]:
+            db_wb_hex = sorted(
+                a for a in self.db.list_accounts()
+                if a.startswith("WEBULL_") and a != "WEBULL_DEFAULT"
+            )
+            if len(db_wb_hex) == 1:
+                only_k = db_wb_hex[0]
+                wb_info = {
+                    "has_api_keys": False,
+                    "accounts": [{"account": only_k, "label": f"Webull (#{only_k[len('WEBULL_'):][:4]})"}],
+                    "selected_account": only_k,
+                    "default_csv_account": only_k,
+                }
+            elif len(db_wb_hex) > 1:
+                wb_info = {
+                    "has_api_keys": False,
+                    "accounts": [
+                        {"account": k, "label": f"Webull (#{k[len('WEBULL_'):][:4]})"}
+                        for k in db_wb_hex
+                    ],
+                    "selected_account": "",
+                    "default_csv_account": db_wb_hex[0],
+                }
+        return wb_info
+
+    def filter_brokers_by_cooldown(
+        self, requested_brokers: Sequence[str], is_auto: bool = False
+    ) -> Tuple[List[str], List[str]]:
+        """Returns `(allowed_brokers, skipped_on_cooldown)` enforcing server-side minimum interval."""
+        min_gap = max(30.0, self.sync_cooldown_sec) if is_auto else self.sync_cooldown_sec
+        if min_gap <= 0.0:
+            return list(requested_brokers), []
+        now_t = time.monotonic()
+        allowed: List[str] = []
+        cooled: List[str] = []
+        with self._cooldown_lock:
+            for b in requested_brokers:
+                prev = self._last_sync_ts.get(b)
+                if prev is not None and (now_t - prev) < min_gap:
+                    cooled.append(b)
+                else:
+                    self._last_sync_ts[b] = now_t
+                    allowed.append(b)
+        return allowed, cooled
+
+    def build_accounts_catalog(self) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
+        """Builds friendly masked account selector items from DB + active config."""
+        active_cfg = self.active_broker_config_path
+        wb_info = self.resolve_effective_webull_accounts_info()
+        label_map: Dict[str, str] = {}
+        for wa in wb_info["accounts"]:
+            label_map[wa["account"]] = wa["label"]
+
+        # Read Schwab cached account labels read-only if active config exists
+        if os.path.isfile(active_cfg):
+            try:
+                cfg_doc = _read_json_one_shot(active_cfg)
+                sc_cfg = ((cfg_doc.get("brokers") or {}).get("SCHWAB") or {})
+                if isinstance(sc_cfg, dict):
+                    for item in (sc_cfg.get("cached_accounts") or []):
+                        if isinstance(item, dict) and (item.get("label") or item.get("account")):
+                            raw_lbl = str(item.get("label") or "")
+                            c_key = str(item.get("account") or "").strip() or canonicalize_account(raw_lbl, "SCHWAB")
+                            if c_key and c_key != "SCHWAB_DEFAULT":
+                                label_map[c_key] = _mask_account_label(raw_lbl, "", "Schwab")
+            except Exception:
+                pass
+
+        db_accounts = self.db.list_accounts()
+        all_keys = sorted(set(db_accounts) | {a["account"] for a in wb_info["accounts"]})
+
+        catalog: List[Dict[str, str]] = []
+        has_schwab = any(k.startswith("SCHWAB_") for k in all_keys)
+        has_webull = any(k.startswith("WEBULL_") for k in all_keys)
+        schwab_keys = [k for k in all_keys if k.startswith("SCHWAB_")]
+        webull_keys = [k for k in all_keys if k.startswith("WEBULL_")]
+
+        if has_schwab and len(schwab_keys) > 1:
+            catalog.append({"account": "SCHWAB", "label": "All Schwab Accounts"})
+        if has_webull and len(webull_keys) > 1:
+            catalog.append({"account": "WEBULL", "label": "All Webull Accounts"})
+
+        for k in all_keys:
+            if k in label_map:
+                lbl = label_map[k]
+            elif k == "SCHWAB_DEFAULT":
+                lbl = "Schwab"
+            elif k.startswith("SCHWAB_"):
+                sfx = k[len("SCHWAB_"):]
+                lbl = f"Schwab (...{sfx})"
+            elif k == "WEBULL_DEFAULT":
+                lbl = "Webull"
+            elif k.startswith("WEBULL_"):
+                sfx = k[len("WEBULL_"):][:4]
+                lbl = f"Webull (#{sfx})"
+            else:
+                lbl = k
+            catalog.append({"account": k, "label": lbl})
+
+        return catalog, wb_info
+
+    def read_user_preferences_and_relay(self) -> Dict[str, Any]:
+        """Reads user preferences and optional config-file-only `bug_report_url` without creating
+        `~/pnl_journal_config.json` on disk when absent."""
+        doc: Dict[str, Any] = {}
+        if os.path.isfile(self.journal_config_path):
+            try:
+                doc = _read_json_one_shot(self.journal_config_path)
+            except Exception:
+                doc = {}
+
+        auto_upd = doc.get("auto_check_updates") is True
+        dismissed_optin = doc.get("dismissed_update_optin_hint") is True
+        hide_support = doc.get("hide_support_prompt") is True
+        skipped_ver = str(doc.get("skipped_release_version") or "").strip()
+        if skipped_ver and not _parse_strict_semver(skipped_ver):
+            skipped_ver = ""
+
+        consent_ver = doc.get("bug_report_schema_consent")
+        auto_daily_raw = doc.get("auto_send_daily_bug_report") is True
+        auto_daily = bool(auto_daily_raw and consent_ver == BUG_REPORT_SCHEMA_VERSION)
+
+        raw_relay = str(doc.get("bug_report_url") or DEFAULT_BUG_REPORT_URL or "").strip()
+        relay_url = ""
+        relay_host = ""
+        relay_error = ""
+        if raw_relay:
+            try:
+                parsed_r = validate_bug_report_relay_url(raw_relay)
+                if parsed_r is not None:
+                    relay_url, relay_host, _ = parsed_r
+            except ValueError as ve:
+                relay_error = str(ve)
+
+        return {
+            "preferences": {
+                "auto_check_updates": auto_upd,
+                "skipped_release_version": skipped_ver,
+                "dismissed_update_optin_hint": dismissed_optin,
+                "hide_support_prompt": hide_support,
+                "auto_send_daily_bug_report": auto_daily,
+                "bug_report_schema_consent": int(consent_ver) if isinstance(consent_ver, int) else 0,
+            },
+            "relay_url": relay_url,
+            "relay_host": relay_host,
+            "relay_configured": bool(relay_url),
+            "relay_error": relay_error,
+        }
+
+    def is_git_checkout(self) -> bool:
+        return os.path.exists(os.path.join(self.app_dir, ".git"))
+
+    def read_last_rollback_notice(self) -> Optional[Dict[str, Any]]:
+        p = os.path.join(self.app_dir, _LAST_ROLLBACK_FILENAME)
+        if not os.path.isfile(p):
+            return None
+        try:
+            doc = _read_json_one_shot(p)
+            return doc if isinstance(doc, dict) else None
+        except Exception:
+            return None
+
+    def get_update_status_snapshot(self) -> Dict[str, Any]:
+        with self._update_lock:
+            prog = dict(self._update_progress)
+            cached = dict(self._cached_update_check) if isinstance(self._cached_update_check, dict) else None
+        return {
+            "progress": prog,
+            "cached_check": cached,
+            "git_checkout_detected": self.is_git_checkout(),
+            "last_rollback_notice": self.read_last_rollback_notice(),
+        }
+
+    def check_for_updates(self, is_auto: bool = False) -> Dict[str, Any]:
+        """Privacy-first GitHub Release checker: refuses `is_auto=True` with ZERO network calls
+        when `auto_check_updates` is false, caches auto-checks for 6 hours, and strictly enforces
+        3-part stable semver + allowlisted HTTPS hosts."""
+        pref_bundle = self.read_user_preferences_and_relay()
+        prefs = pref_bundle["preferences"]
+        if is_auto and not prefs["auto_check_updates"]:
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "auto_check_disabled",
+                "current_version": APP_VERSION,
+                "update_available": False,
+            }
+
+        now_m = time.monotonic()
+        with self._update_lock:
+            if is_auto:
+                if (
+                    self._cached_update_check is not None
+                    and self._last_update_check_mono > 0
+                    and (now_m - self._last_update_check_mono) < AUTO_UPDATE_CHECK_CACHE_SEC
+                ):
+                    snap = self._strip_internal_update_fields(self._cached_update_check)
+                    snap["cached"] = True
+                    snap["is_skipped_version"] = bool(
+                        prefs["skipped_release_version"]
+                        and snap.get("latest_version") == prefs["skipped_release_version"]
+                    )
+                    return snap
+                if (
+                    self._last_update_error_mono > 0
+                    and (now_m - self._last_update_error_mono) < AUTO_UPDATE_ERROR_BACKOFF_SEC
+                ):
+                    return {
+                        "ok": False,
+                        "skipped": True,
+                        "reason": "error_backoff",
+                        "error": self._last_update_error_msg or "Update check backed off after transient error.",
+                        "current_version": APP_VERSION,
+                        "update_available": False,
+                    }
+            else:
+                if (
+                    self._cached_update_check is not None
+                    and self._last_update_check_mono > 0
+                    and (now_m - self._last_update_check_mono) < MANUAL_UPDATE_COOLDOWN_SEC
+                ):
+                    snap = self._strip_internal_update_fields(self._cached_update_check)
+                    snap["cached"] = True
+                    snap["is_skipped_version"] = False
+                    return snap
+
+        try:
+            st_code, raw_bytes = self._update_fetch_fn(
+                GITHUB_LATEST_RELEASE_API_URL, MAX_RELEASE_JSON_BYTES, 10.0
+            )
+        except Exception as exc:
+            err_s = _redact_sensitive(f"GitHub update check failed: {type(exc).__name__}")
+            with self._update_lock:
+                self._last_update_error_mono = time.monotonic()
+                self._last_update_error_msg = err_s
+            self.diagnostics.record("WARN", "updater", "check_network_error", {"error": str(exc)})
+            self.bug_buffer.record_bug_signature(
+                "updater_error", type(exc).__name__, "journal_server.py:check_for_updates:0", "/api/update/check"
+            )
+            return {
+                "ok": False,
+                "error": "Could not reach GitHub Releases — check your internet connection or inspect GitHub directly.",
+                "current_version": APP_VERSION,
+                "update_available": False,
+                "repo_url": GITHUB_REPO_HTML_URL,
+            }
+
+        if st_code == 404:
+            res_none = {
+                "ok": True,
+                "current_version": APP_VERSION,
+                "latest_version": APP_VERSION,
+                "update_available": False,
+                "can_auto_install": False,
+                "install_disabled_reason": "",
+                "is_skipped_version": False,
+                "friendly_summary": [],
+                "detailed_summary": [],
+                "has_structured_sections": False,
+                "release_url": f"{GITHUB_REPO_HTML_URL}/releases",
+                "repo_url": GITHUB_REPO_HTML_URL,
+                "support_url": SUPPORT_BUYMEACOFFEE_URL,
+                "checked_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            with self._update_lock:
+                self._cached_update_check = dict(res_none)
+                self._last_update_check_mono = time.monotonic()
+                self._last_update_error_mono = 0.0
+            return res_none
+
+        if st_code != 200:
+            err_msg = (
+                "GitHub API rate limit reached — please wait a bit or inspect Releases on GitHub."
+                if st_code in (403, 429)
+                else f"GitHub Releases API returned HTTP {st_code}."
+            )
+            with self._update_lock:
+                self._last_update_error_mono = time.monotonic()
+                self._last_update_error_msg = err_msg
+            self.diagnostics.record("WARN", "updater", "check_http_status", {"http_status": st_code})
+            self.bug_buffer.record_bug_signature(
+                "updater_error", f"github_http_{int(st_code)}", "journal_server.py:check_for_updates:0", "/api/update/check"
+            )
+            return {
+                "ok": False,
+                "error": err_msg,
+                "current_version": APP_VERSION,
+                "update_available": False,
+                "repo_url": GITHUB_REPO_HTML_URL,
+            }
+
+        try:
+            rel_doc = json.loads(raw_bytes.decode("utf-8"))
+        except Exception:
+            with self._update_lock:
+                self._last_update_error_mono = time.monotonic()
+                self._last_update_error_msg = "Malformed JSON from GitHub Releases API."
+            return {
+                "ok": False,
+                "error": "Received malformed JSON from GitHub Releases API.",
+                "current_version": APP_VERSION,
+                "update_available": False,
+                "repo_url": GITHUB_REPO_HTML_URL,
+            }
+
+        if not isinstance(rel_doc, dict) or bool(rel_doc.get("draft")) or bool(rel_doc.get("prerelease")):
+            return {
+                "ok": True,
+                "current_version": APP_VERSION,
+                "latest_version": APP_VERSION,
+                "update_available": False,
+                "can_auto_install": False,
+                "install_disabled_reason": "",
+                "is_skipped_version": False,
+                "friendly_summary": [],
+                "detailed_summary": [],
+                "has_structured_sections": False,
+                "release_url": f"{GITHUB_REPO_HTML_URL}/releases",
+                "repo_url": GITHUB_REPO_HTML_URL,
+                "support_url": SUPPORT_BUYMEACOFFEE_URL,
+            }
+
+        raw_tag = str(rel_doc.get("tag_name") or "").strip()
+        remote_sem = _parse_strict_semver(raw_tag)
+        local_sem = _parse_strict_semver(APP_VERSION) or (2, 1, 0)
+        if remote_sem is None:
+            return {
+                "ok": True,
+                "current_version": APP_VERSION,
+                "latest_version": APP_VERSION,
+                "update_available": False,
+                "can_auto_install": False,
+                "install_disabled_reason": "",
+                "is_skipped_version": False,
+                "friendly_summary": [],
+                "detailed_summary": [],
+                "has_structured_sections": False,
+                "release_url": f"{GITHUB_REPO_HTML_URL}/releases",
+                "repo_url": GITHUB_REPO_HTML_URL,
+                "support_url": SUPPORT_BUYMEACOFFEE_URL,
+            }
+
+        latest_ver = f"{remote_sem[0]}.{remote_sem[1]}.{remote_sem[2]}"
+        norm_tag = f"v{latest_ver}"
+        update_avail = bool(remote_sem > local_sem)
+
+        expected_zip_name = f"pnl-journal-{norm_tag}.zip"
+        has_zip_asset = False
+        has_sums_asset = False
+        zip_api_sha: Optional[str] = None
+        sums_api_sha: Optional[str] = None
+        raw_assets = rel_doc.get("assets")
+        if isinstance(raw_assets, list):
+            for a_item in raw_assets:
+                if not isinstance(a_item, dict):
+                    continue
+                a_name = str(a_item.get("name") or "").strip()
+                if a_name == expected_zip_name:
+                    has_zip_asset = True
+                    zip_api_sha = _normalize_optional_gh_sha256_digest(a_item.get("digest"))
+                elif a_name == "SHA256SUMS.txt":
+                    has_sums_asset = True
+                    sums_api_sha = _normalize_optional_gh_sha256_digest(a_item.get("digest"))
+
+        git_checkout = self.is_git_checkout()
+        if git_checkout:
+            can_install = False
+            disabled_reason = "Git repository checkout detected — update via 'git pull' (or click Inspect on GitHub) to keep local git history clean."
+        elif not (has_zip_asset and has_sums_asset):
+            can_install = False
+            disabled_reason = "Verified SHA256SUMS.txt / release bundle is not attached to this release — click Inspect on GitHub to review manually."
+        else:
+            can_install = True
+            disabled_reason = ""
+
+        notes_parsed = parse_dual_layer_release_notes(str(rel_doc.get("body") or ""))
+        pub_date = _strip_control_and_bidi(str(rel_doc.get("published_at") or ""))[:10]
+
+        # Build ALL external URLs strictly from server constants + validated semver tag
+        release_html_url = f"{GITHUB_REPO_HTML_URL}/releases/tag/{norm_tag}"
+        zip_dl_url = f"{GITHUB_REPO_HTML_URL}/releases/download/{norm_tag}/{expected_zip_name}"
+        sums_dl_url = f"{GITHUB_REPO_HTML_URL}/releases/download/{norm_tag}/SHA256SUMS.txt"
+
+        result_doc: Dict[str, Any] = {
+            "ok": True,
+            "current_version": APP_VERSION,
+            "latest_version": latest_ver,
+            "tag_name": norm_tag,
+            "published_date": pub_date,
+            "update_available": update_avail,
+            "can_auto_install": bool(update_avail and can_install),
+            "install_disabled_reason": disabled_reason if update_avail else "",
+            "git_checkout_detected": git_checkout,
+            "has_verified_assets": bool(has_zip_asset and has_sums_asset),
+            "is_skipped_version": bool(
+                is_auto
+                and prefs["skipped_release_version"]
+                and latest_ver == prefs["skipped_release_version"]
+            ),
+            "friendly_summary": notes_parsed["friendly_summary"],
+            "detailed_summary": notes_parsed["detailed_summary"],
+            "has_structured_sections": notes_parsed["has_structured_sections"],
+            "release_url": release_html_url,
+            "repo_url": GITHUB_REPO_HTML_URL,
+            "support_url": SUPPORT_BUYMEACOFFEE_URL,
+            "checked_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "_zip_url": zip_dl_url,
+            "_sums_url": sums_dl_url,
+            "_zip_api_sha256": zip_api_sha,
+            "_sums_api_sha256": sums_api_sha,
+        }
+        with self._update_lock:
+            self._cached_update_check = dict(result_doc)
+            self._last_update_check_mono = time.monotonic()
+            self._last_update_error_mono = 0.0
+            self._last_update_error_msg = ""
+
+        return self._strip_internal_update_fields(result_doc)
+
+    @staticmethod
+    def _strip_internal_update_fields(doc: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: v for k, v in doc.items() if not k.startswith("_")}
+
+    def start_apply_update(self, requested_version: str) -> Tuple[int, Dict[str, Any]]:
+        """Atomically latches exclusive update mode and runs verified download -> SHA-256 check
+        -> staged `--self-check` -> `.prev` swap -> port-8765 takeover restart on a worker thread."""
+        req_v = str(requested_version or "").strip().lstrip("vV")
+        if not _parse_strict_semver(req_v):
+            return 400, {"ok": False, "error": "Invalid target version format."}
+        if self.is_git_checkout():
+            return 409, {
+                "ok": False,
+                "code": "git_checkout_detected",
+                "error": "Auto-install is disabled inside a .git working copy — use 'git pull' instead.",
+            }
+
+        with self._update_lock:
+            cached = dict(self._cached_update_check) if isinstance(self._cached_update_check, dict) else None
+
+        if (
+            cached is None
+            or not cached.get("update_available")
+            or str(cached.get("latest_version") or "") != req_v
+        ):
+            return 409, {
+                "ok": False,
+                "code": "update_check_required",
+                "error": "Run 'Check for Updates Now' first to verify the target release metadata.",
+            }
+        if not cached.get("can_auto_install") or not cached.get("has_verified_assets"):
+            return 409, {
+                "ok": False,
+                "code": "verified_assets_missing",
+                "error": str(cached.get("install_disabled_reason") or "Release cannot be auto-installed."),
+            }
+
+        latched, job_snap = self.jobs.begin_update()
+        if not latched:
+            msg = (
+                "Server is shutting down."
+                if self.jobs.is_closing()
+                else "Wait for the active import, sync, or update operation to finish first."
+            )
+            return 409, {"ok": False, "code": "job_running", "error": msg, "job": job_snap}
+
+        zip_url = str(cached["_zip_url"])
+        sums_url = str(cached["_sums_url"])
+        zip_api_sha = cached.get("_zip_api_sha256")
+        sums_api_sha = cached.get("_sums_api_sha256")
+
+        with self._update_lock:
+            self._update_progress = {
+                "running": True,
+                "stage": "downloading",
+                "target_version": req_v,
+                "restarting": False,
+                "ok": None,
+                "message": f"Downloading verified PnL Journal v{req_v} release bundle...",
+                "error": None,
+            }
+            prog_snap = dict(self._update_progress)
+
+        def _set_stage(stage: str, message: str, *, running: bool = True, restarting: bool = False, ok: Optional[bool] = None, error: Optional[str] = None) -> None:
+            with self._update_lock:
+                self._update_progress = {
+                    "running": running,
+                    "stage": stage,
+                    "target_version": req_v,
+                    "restarting": restarting,
+                    "ok": ok,
+                    "message": message,
+                    "error": error,
+                }
+
+        def _update_worker() -> None:
+            swapped = False
+            try:
+                st_sums, sums_bytes = self._update_fetch_fn(sums_url, MAX_RELEASE_SUMS_BYTES, 12.0)
+                if st_sums != 200:
+                    raise RuntimeError(f"Failed to download SHA256SUMS.txt (HTTP {st_sums}).")
+                st_zip, zip_bytes = self._update_fetch_fn(zip_url, MAX_RELEASE_ZIP_BYTES, 25.0)
+                if st_zip != 200:
+                    raise RuntimeError(f"Failed to download release archive (HTTP {st_zip}).")
+
+                _set_stage("verifying", f"Verifying SHA-256 checksums for v{req_v}...")
+                extracted = _verify_and_extract_release_bundle(
+                    target_version=req_v,
+                    zip_bytes=zip_bytes,
+                    sums_bytes=sums_bytes,
+                    expected_zip_api_sha256=zip_api_sha,
+                    expected_sums_api_sha256=sums_api_sha,
+                )
+
+                _set_stage("self_check", f"Running isolated sandbox boot check for v{req_v}...")
+                _run_staged_self_check(self.app_dir, extracted, target_version=req_v)
+
+                _set_stage("swapping", f"Saving .prev backups and installing v{req_v}...")
+                swap_info = _atomic_swap_release_files(
+                    app_dir=self.app_dir,
+                    extracted_files=extracted,
+                    from_version=APP_VERSION,
+                    target_version=req_v,
+                )
+                swapped = True
+                self.diagnostics.record(
+                    "INFO",
+                    "updater",
+                    "update_swapped_ready_for_takeover",
+                    {"from": APP_VERSION, "to": req_v, **swap_info},
+                )
+                self.bug_buffer.flush()
+
+                # Allow the incoming vX.Y.Z takeover process to call POST /api/shutdown cleanly
+                self._upgraded_to_version = req_v
+                self.jobs.mark_update_takeover_ready()
+                _set_stage(
+                    "restarting",
+                    f"Restarting PnL Journal into v{req_v} on 127.0.0.1:{self.bound_port}...",
+                    running=True,
+                    restarting=True,
+                    ok=True,
+                )
+
+                proc = self._update_spawn_fn(
+                    self.bound_port,
+                    self.db.db_path,
+                    self.log_path,
+                    self.app_dir,
+                )
+
+                # Old-server safety watchdog: if we are still alive (not shut down) after 20s or child died early,
+                # restore `.prev` automatically so the installation never stays half-pending!
+                def _takeover_watchdog() -> None:
+                    deadline = time.monotonic() + 20.0
+                    while time.monotonic() < deadline:
+                        if self.jobs.is_closing():
+                            return
+                        if proc is not None and hasattr(proc, "poll") and proc.poll() not in (None, 0):
+                            break
+                        time.sleep(0.2)
+                    if not self.jobs.is_closing():
+                        _rollback_pending_update_state(
+                            self.app_dir,
+                            f"Takeover process did not complete shutdown of v{APP_VERSION}",
+                        )
+                        self._upgraded_to_version = None
+                        self.jobs.finish_update()
+                        _set_stage(
+                            "error",
+                            "Restart handoff did not complete — automatically restored previous .prev files.",
+                            running=False,
+                            restarting=False,
+                            ok=False,
+                            error="Restart handoff failed; automatically rolled back to previous version.",
+                        )
+
+                threading.Thread(target=_takeover_watchdog, name="JournalUpdateWatchdog", daemon=True).start()
+            except Exception as exc:
+                if swapped:
+                    _rollback_pending_update_state(self.app_dir, f"Post-swap error ({type(exc).__name__})")
+                self._upgraded_to_version = None
+                self.jobs.finish_update()
+                clean_err = _redact_sensitive(str(exc))
+                self.diagnostics.record(
+                    "ERROR",
+                    "updater",
+                    "apply_update_failed",
+                    {"target_version": req_v, "error": clean_err},
+                    tb_text=traceback.format_exc(),
+                )
+                self.bug_buffer.record_bug_signature(
+                    "updater_error",
+                    type(exc).__name__,
+                    _extract_safe_app_location(exc.__traceback__),
+                    "/api/update/apply",
+                    flush_now=True,
+                )
+                _set_stage(
+                    "error",
+                    f"Update aborted safely (no user data affected): {clean_err}",
+                    running=False,
+                    restarting=False,
+                    ok=False,
+                    error=clean_err,
+                )
+
+        threading.Thread(target=_update_worker, name=f"JournalUpdater-{req_v}", daemon=True).start()
+        return 202, {"ok": True, "progress": prog_snap}
+
+    def maybe_trigger_daily_auto_bug_report_async(self) -> None:
+        """Fast non-blocking check: spawns a quiet-inbox daily report thread ONLY when
+        the user explicitly opted into schema v1, a relay URL is configured, >=1 unsent
+        signature exists, and no update/shutdown is active."""
+        if self.jobs.is_closing() or self.jobs.is_updating():
+            return
+        pref_bundle = self.read_user_preferences_and_relay()
+        if not pref_bundle["preferences"]["auto_send_daily_bug_report"] or not pref_bundle["relay_configured"]:
+            return
+        summary = self.bug_buffer.get_summary_counts()
+        if int(summary.get("unsent_signatures") or 0) <= 0:
+            return
+        relay_url = pref_bundle["relay_url"]
+        mode_s = str(self.get_broker_mode().get("mode") or "csv_only")
+
+        def _bg_daily_send() -> None:
+            self.bug_buffer.maybe_send_daily_auto_report(
+                db=self.db,
+                broker_mode=mode_s,
+                relay_url=relay_url,
+                post_fn=self._bug_report_post_fn,
+            )
+
+        threading.Thread(target=_bg_daily_send, name="JournalDailyBugReport", daemon=True).start()
+
+    def build_settings_snapshot(self) -> Dict[str, Any]:
+        """Builds a secret-redacted settings state snapshot for `GET /api/settings`."""
+        with self._settings_lock:
+            mode_info = self.reload_adapters()
+            sc_status = self.schwab_adapter.get_status()
+            wb_status = self.webull_adapter.get_status()
+
+        conn = self.db._connect()
+        try:
+            ex_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM executions").fetchone() or {"c": 0})["c"] or 0)
+            tr_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM trades WHERE status = 'CLOSED'").fetchone() or {"c": 0})["c"] or 0)
+        finally:
+            conn.close()
+
+        sc_meta = mode_info["standalone_schwab"]
+        wb_meta = mode_info["standalone_webull"]
+        sc_accounts = sc_status.get("accounts") if isinstance(sc_status.get("accounts"), list) else []
+        wb_accounts = wb_status.get("accounts") if isinstance(wb_status.get("accounts"), list) else []
+
+        pref_bundle = self.read_user_preferences_and_relay()
+        upd_snap = self.get_update_status_snapshot()
+        cached_chk = upd_snap["cached_check"]
+        bug_summary = self.bug_buffer.get_summary_counts()
+
+        return {
+            "app_version": APP_VERSION,
+            "bound_port": self.bound_port,
+            "mode": mode_info["mode"],
+            "enforcer_detected": mode_info["enforcer_detected"],
+            "use_enforcer_credentials": mode_info["use_enforcer_credentials"],
+            "broker_sync_configured": bool(
+                mode_info["broker_sync_configured"]
+                or sc_status.get("ready")
+                or wb_status.get("ready")
+            ),
+            "journal_config_error": mode_info["journal_config_error"],
+            "repo_url": GITHUB_REPO_HTML_URL,
+            "issues_url": GITHUB_ISSUES_NEW_URL,
+            "support_url": SUPPORT_BUYMEACOFFEE_URL,
+            "preferences": pref_bundle["preferences"],
+            "updater": {
+                "git_checkout_detected": upd_snap["git_checkout_detected"],
+                "last_rollback_notice": upd_snap["last_rollback_notice"],
+                "progress": upd_snap["progress"],
+                "cached_check": self._strip_internal_update_fields(cached_chk) if cached_chk else None,
+            },
+            "bug_reporting": {
+                "relay_configured": pref_bundle["relay_configured"],
+                "relay_host": pref_bundle["relay_host"],
+                "relay_error": pref_bundle["relay_error"],
+                "schema_version": BUG_REPORT_SCHEMA_VERSION,
+                **bug_summary,
+            },
+            "database": {
+                "display_path": _format_display_path_privacy_safe(self.db.db_path),
+                "executions_count": ex_cnt,
+                "closed_trades_count": tr_cnt,
+            },
+            "schwab": {
+                "status": sc_status,
+                "has_app_key": sc_meta["has_app_key"],
+                "app_key_masked": sc_meta["app_key_masked"],
+                "has_app_secret": sc_meta["has_app_secret"],
+                "callback_url": sc_meta["callback_url"],
+                "has_token_file": sc_meta["has_token_file"],
+                "oauth_pending": self.has_active_pending_oauth(),
+                "accounts": sc_accounts,
+            },
+            "webull": {
+                "status": wb_status,
+                "has_app_key": wb_meta["has_app_key"],
+                "app_key_masked": wb_meta["app_key_masked"],
+                "has_app_secret": wb_meta["has_app_secret"],
+                "accounts": wb_accounts,
+            },
+        }
+
+
+def make_request_handler(ctx: JournalAppContext):
+    class JournalRequestHandler(http.server.BaseHTTPRequestHandler):
+        server_version = "PnLJournal/2.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # Quiet low-noise localhost logging; suppress normal 200 poll chatter
+            pass
+
+        def _send_security_headers(self) -> None:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self'; font-src 'self'; object-src 'none'; "
+                "base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+
+        def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self._send_security_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_html(self, status: int, html_text: str) -> None:
+            raw = html_text.encode("utf-8")
+            self.send_response(status)
+            self._send_security_headers()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _drain_small_request_body_on_reject(self, max_drain: int = 65_536) -> None:
+            """Drains small (`<= 64 KB`) unread `POST` bodies before sending an early `403`/`404`
+            so Windows Winsock closes with a clean `FIN` (preserving the HTTP status/JSON for `fetch()`)
+            rather than a TCP `RST` (`WinError 10054`), while cutting off oversized bodies immediately."""
+            if getattr(self, "command", "GET") == "GET":
+                return
+            length_s = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(length_s)
+            except ValueError:
+                return
+            if 0 < length <= max_drain:
+                try:
+                    self.connection.settimeout(0.5)
+                    self.rfile.read(length)
+                except Exception:
+                    self.close_connection = True
+            elif length > max_drain:
+                self.close_connection = True
+
+        def _verify_host_and_origin(self) -> bool:
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            allowed_hosts = {f"127.0.0.1:{ctx.bound_port}", "127.0.0.1"}
+            if host_hdr not in allowed_hosts:
+                self._drain_small_request_body_on_reject()
+                self._send_json(403, {"ok": False, "error": "Forbidden Host header (strictly 127.0.0.1 only)"})
+                return False
+
+            origin_hdr = (self.headers.get("Origin") or "").strip().lower()
+            if origin_hdr and origin_hdr != f"http://127.0.0.1:{ctx.bound_port}":
+                self._drain_small_request_body_on_reject()
+                self._send_json(403, {"ok": False, "error": "Forbidden Origin header"})
+                return False
+            return True
+
+        def _verify_api_token(self) -> bool:
+            tok = (self.headers.get("X-Journal-Token") or "").strip()
+            if not tok or not secrets.compare_digest(tok.encode("utf-8"), ctx.csrf_token.encode("utf-8")):
+                self._drain_small_request_body_on_reject()
+                self._send_json(403, {"ok": False, "error": "Missing or invalid X-Journal-Token"})
+                return False
+            return True
+
+        def _read_json_body(self, max_bytes: int = MAX_JSON_BODY_DEFAULT, timeout_sec: float = 10.0) -> Optional[Dict[str, Any]]:
+            try:
+                self.connection.settimeout(timeout_sec)
+            except Exception:
+                pass
+            length_s = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(length_s)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                return None
+            if length < 0 or length > max_bytes:
+                self.close_connection = True
+                self._send_json(
+                    413,
+                    {"ok": False, "error": f"Request payload too large (limit {max_bytes // 1_000_000} MB)"},
+                )
+                return None
+            try:
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+            except socket.timeout:
+                self.close_connection = True
+                self._send_json(408, {"ok": False, "error": "Request body read timed out"})
+                return None
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Malformed JSON body"})
+                return None
+            if not isinstance(obj, dict):
+                self._send_json(400, {"ok": False, "error": "Expected JSON object body"})
+                return None
+            return obj
+
+        def do_GET(self) -> None:
+            if not self._verify_host_and_origin():
+                return
+
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            def _q(key: str, default: str = "") -> str:
+                vals = qs.get(key)
+                return vals[0].strip() if vals else default
+
+            if path in ("/", "/index.html"):
+                html_out = (
+                    DASHBOARD_HTML_TEMPLATE
+                    .replace("__CSRF_TOKEN_HTML__", html.escape(ctx.csrf_token, quote=True))
+                    .replace("__CSRF_TOKEN_JSON__", json.dumps(ctx.csrf_token))
+                    .replace("__APP_SIGNATURE_JSON__", json.dumps(APP_SIGNATURE))
+                    .replace("__APP_VERSION_JSON__", json.dumps(APP_VERSION))
+                    .replace("__DB_ID_JSON__", json.dumps(ctx.db_id))
+                )
+                self._send_html(200, html_out)
+                return
+
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self._send_security_headers()
+                self.end_headers()
+                return
+
+            if path == "/api/ping":
+                self._send_json(
+                    200,
+                    {"ok": True, "app": APP_SIGNATURE, "version": APP_VERSION, "db_id": ctx.db_id},
+                )
+                return
+
+            if not path.startswith("/api/"):
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+
+            if not self._verify_api_token():
+                return
+
+            try:
+                if path == "/api/bootstrap":
+                    self._handle_bootstrap(account=_q("account") or None)
+                elif path == "/api/settings":
+                    self._send_json(200, {"ok": True, "settings": ctx.build_settings_snapshot()})
+                elif path == "/api/changelog":
+                    cl_doc = parse_local_changelog_latest(ctx.app_dir)
+                    pref_b = ctx.read_user_preferences_and_relay()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "version": cl_doc["version"],
+                            "date": cl_doc["date"],
+                            "friendly_summary": cl_doc["friendly_summary"],
+                            "detailed_summary": cl_doc["detailed_summary"],
+                            "has_structured_sections": cl_doc["has_structured_sections"],
+                            "release_url": f"{GITHUB_REPO_HTML_URL}/releases/tag/v{cl_doc['version']}",
+                            "repo_url": GITHUB_REPO_HTML_URL,
+                            "support_url": SUPPORT_BUYMEACOFFEE_URL,
+                            "hide_support_prompt": pref_b["preferences"]["hide_support_prompt"],
+                        },
+                    )
+                elif path == "/api/update/status":
+                    snap_u = ctx.get_update_status_snapshot()
+                    cached_u = snap_u["cached_check"]
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "progress": snap_u["progress"],
+                            "cached_check": ctx._strip_internal_update_fields(cached_u) if cached_u else None,
+                            "git_checkout_detected": snap_u["git_checkout_detected"],
+                            "last_rollback_notice": snap_u["last_rollback_notice"],
+                        },
+                    )
+                elif path == "/api/job-status":
+                    self._send_json(200, {"ok": True, "job": ctx.jobs.get_state()})
+                elif path == "/api/schwab-status":
+                    self._send_json(200, {"ok": True, "schwab": ctx.schwab_adapter.get_status()})
+                elif path == "/api/broker-status":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "schwab": ctx.schwab_adapter.get_status(),
+                            "webull": ctx.webull_adapter.get_status(),
+                        },
+                    )
+                elif path == "/api/calendar":
+                    today_s = now_et_date_str()
+                    yr = int(_q("year", today_s[:4]))
+                    mo = int(_q("month", str(int(today_s[5:7]))))
+                    if mo < 1 or mo > 12 or yr < 2000 or yr > 2100:
+                        self._send_json(400, {"ok": False, "error": "Invalid year or month"})
+                        return
+                    data = ctx.db.get_calendar_month(
+                        year=yr,
+                        month=mo,
+                        symbol=_q("symbol") or None,
+                        date_from=_q("from") or None,
+                        date_to=_q("to") or None,
+                        pnl_mode=_q("pnl_mode", "net"),
+                        account=_q("account") or None,
+                    )
+                    self._send_json(200, {"ok": True, **data})
+                elif path.startswith("/api/day/"):
+                    date_s = path[len("/api/day/"):].strip("/")
+                    if len(date_s) != 10:
+                        self._send_json(400, {"ok": False, "error": "Invalid date format (expected YYYY-MM-DD)"})
+                        return
+                    dt.date.fromisoformat(date_s)
+                    scratch_t = float(_q("scratch_threshold", "0") or 0.0)
+                    data = ctx.db.get_day_detail(
+                        trade_date_et=date_s,
+                        symbol=_q("symbol") or None,
+                        pnl_mode=_q("pnl_mode", "net"),
+                        scratch_threshold=scratch_t,
+                        account=_q("account") or None,
+                    )
+                    self._send_json(200, {"ok": True, **data})
+                elif path == "/api/stats":
+                    scratch_t = float(_q("scratch_threshold", "0") or 0.0)
+                    data = ctx.db.get_detailed_stats(
+                        symbol=_q("symbol") or None,
+                        year=_q("year") or None,
+                        date_from=_q("from") or None,
+                        date_to=_q("to") or None,
+                        pnl_mode=_q("pnl_mode", "net"),
+                        scratch_threshold=scratch_t,
+                        account=_q("account") or None,
+                    )
+                    self._send_json(200, {"ok": True, **data})
+                else:
+                    self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
+            except ValueError as ve:
+                self._send_json(400, {"ok": False, "error": _redact_sensitive(str(ve))})
+            except Exception as exc:
+                ctx.diagnostics.record(
+                    "ERROR",
+                    "http_get",
+                    "unhandled_exception",
+                    {"route": _normalize_api_route_for_bug_signature(path), "exc_type": type(exc).__name__},
+                    tb_text=traceback.format_exc(),
+                )
+                ctx.bug_buffer.record_bug_signature(
+                    "http_5xx",
+                    type(exc).__name__,
+                    _extract_safe_app_location(exc.__traceback__),
+                    path,
+                    flush_now=True,
+                )
+                self._send_json(
+                    500,
+                    {"ok": False, "error": _redact_sensitive(f"Server error: {type(exc).__name__}: {exc}")},
+                )
+
+        def do_POST(self) -> None:
+            if not self._verify_host_and_origin():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if not path.startswith("/api/"):
+                self._drain_small_request_body_on_reject()
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            if not self._verify_api_token():
+                return
+
+            # Path-routed body caps + pre-body single-flight check on large CSV upload endpoint
+            if path == "/api/import-csv-files":
+                cur_job = ctx.jobs.get_state()
+                if ctx.jobs.is_closing() or ctx.jobs.is_updating() or cur_job["running"]:
+                    self._drain_small_request_body_on_reject()
+                    self.close_connection = True
+                    msg = (
+                        "Server is shutting down."
+                        if ctx.jobs.is_closing()
+                        else "Another import, sync, or update operation is already running."
+                    )
+                    self._send_json(409, {"ok": False, "error": msg, "job": cur_job})
+                    return
+                body = self._read_json_body(max_bytes=MAX_JSON_BODY_CSV_UPLOAD, timeout_sec=20.0)
+            else:
+                body = self._read_json_body(max_bytes=MAX_JSON_BODY_DEFAULT, timeout_sec=10.0)
+
+            if body is None:
+                return
+
+            try:
+                if path == "/api/shutdown":
+                    accepted, snap = ctx.jobs.begin_shutdown()
+                    if not accepted:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "job_running",
+                                "error": "Cannot shut down while a CSV import or broker sync job is actively running.",
+                                "job": snap,
+                            },
+                        )
+                        return
+                    ctx.cancel_active_folder_picker()
+                    ctx.bug_buffer.flush()
+                    self.close_connection = True
+                    self._send_json(200, {"ok": True, "shutting_down": True})
+                    try:
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                    if ctx.log_path:
+                        _append_journal_log(
+                            f"Graceful shutdown requested on 127.0.0.1:{ctx.bound_port} (v{APP_VERSION}).",
+                            log_path=ctx.log_path,
+                        )
+                    srv_ref = self.server
+
+                    def _deferred_stop() -> None:
+                        time.sleep(0.08)
+                        try:
+                            srv_ref.shutdown()
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_deferred_stop, name="JournalServerShutdown", daemon=True).start()
+                    return
+
+                elif path == "/api/pick-folder":
+                    raw_init = _strip_matching_quotes(str(body.get("initial_dir") or "").strip())
+                    init_dir = "" if _is_unc_path(raw_init) else _normalize_local_folder_input(raw_init)
+                    if not init_dir or not os.path.isdir(init_dir):
+                        dl_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+                        init_dir = dl_dir if os.path.isdir(dl_dir) else os.path.expanduser("~")
+                    if not ctx._folder_picker_lock.acquire(blocking=False):
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "folder_picker_busy",
+                                "error": "A folder selection window is already open — check your active monitor or taskbar.",
+                            },
+                        )
+                        return
+                    try:
+                        chosen = ctx.folder_picker_fn(init_dir)
+                    except FolderPickerTimeout:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "folder_path": None,
+                                "timed_out": True,
+                                "timeout_sec": FOLDER_PICKER_TIMEOUT_SEC,
+                            },
+                        )
+                        return
+                    except FolderPickerUnavailable:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "folder_path": None,
+                                "unavailable": True,
+                            },
+                        )
+                        return
+                    finally:
+                        ctx._folder_picker_lock.release()
+                    out_folder: Optional[str] = None
+                    if chosen:
+                        out_folder = chosen if _is_unc_path(chosen) else (_normalize_local_folder_input(chosen) or chosen)
+                    self._send_json(200, {"ok": True, "folder_path": out_folder})
+
+                elif path.startswith("/api/settings/"):
+                    self._handle_settings_post(path, body)
+
+                elif path == "/api/sniff-csv-heads":
+                    raw_heads = body.get("heads")
+                    if not isinstance(raw_heads, list) or len(raw_heads) > MAX_UPLOAD_FILES:
+                        self._send_json(400, {"ok": False, "error": "Invalid heads list"})
+                        return
+                    formats_out: List[Dict[str, str]] = []
+                    has_wb = False
+                    for item in raw_heads:
+                        if not isinstance(item, dict):
+                            continue
+                        safe_name = os.path.basename(str(item.get("name") or "").strip())
+                        b64_h = str(item.get("head_b64") or "").strip()
+                        try:
+                            head_bytes = base64.b64decode(b64_h, validate=True)[:16384] if b64_h else b""
+                        except (binascii.Error, ValueError):
+                            head_bytes = b""
+                        fmt = sniff_csv_format(head_bytes)
+                        if fmt == "webull_csv":
+                            has_wb = True
+                        formats_out.append({"name": safe_name, "format": fmt})
+                    self._send_json(200, {"ok": True, "formats": formats_out, "has_webull": has_wb})
+
+                elif path == "/api/inspect-csv-folder":
+                    raw_folder = _strip_matching_quotes(str(body.get("folder_path") or "").strip())
+                    if not raw_folder:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "exists": False,
+                                "normalized_path": "",
+                                "tos_count": 0,
+                                "webull_count": 0,
+                                "total_csvs": 0,
+                                "truncated": False,
+                            },
+                        )
+                        return
+                    if _is_unc_path(raw_folder):
+                        # Never open outbound SMB connections on input blur; mark truncated=True so multi-account UI stays safe
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "exists": True,
+                                "unc_skipped": True,
+                                "normalized_path": raw_folder,
+                                "tos_count": 0,
+                                "webull_count": 0,
+                                "total_csvs": 0,
+                                "truncated": True,
+                            },
+                        )
+                        return
+                    folder_path = _normalize_local_folder_input(raw_folder)
+                    if not folder_path or not os.path.isdir(folder_path):
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "exists": False,
+                                "normalized_path": "",
+                                "relative_rejected": bool(raw_folder and not folder_path),
+                                "tos_count": 0,
+                                "webull_count": 0,
+                                "total_csvs": 0,
+                                "truncated": False,
+                            },
+                        )
+                        return
+                    counts = _inspect_folder_csv_formats(folder_path)
+                    self._send_json(200, {"ok": True, "exists": True, "normalized_path": folder_path, **counts})
+
+                elif path in ("/api/import-csv-folder", "/api/import-tos"):
+                    raw_folder = _strip_matching_quotes(str(body.get("folder_path") or "").strip())
+                    folder_path = raw_folder if _is_unc_path(raw_folder) else _normalize_local_folder_input(raw_folder)
+                    force_rescan = bool(body.get("force_rescan", False))
+                    if raw_folder and not folder_path:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "Please enter a full absolute folder path (e.g. ~/Downloads or C:\\Trades).",
+                            },
+                        )
+                        return
+                    if not folder_path or not os.path.isdir(folder_path):
+                        shown_p = _format_display_path_privacy_safe(folder_path) if folder_path else "<empty>"
+                        self._send_json(400, {"ok": False, "error": f"Folder not found: {shown_p}"})
+                        return
+                    wb_acct, gate_err = self._resolve_or_gate_webull_csv_account(
+                        explicit_account=body.get("webull_account"),
+                        has_webull_fn=lambda: _folder_contains_any_webull_csv(folder_path),
+                    )
+                    if gate_err is not None:
+                        self._send_json(409, gate_err)
+                        return
+                    assert wb_acct is not None
+
+                    def _run_folder_import() -> Dict[str, Any]:
+                        ctx.diagnostics.begin_job_scope()
+                        try:
+                            self._maybe_rekey_single_webull_default(wb_acct)
+                            res = ctx.db.import_csv_folder(
+                                folder_path,
+                                force_rescan=force_rescan,
+                                webull_account=wb_acct,
+                            )
+                            self._record_import_result_diagnostics(res, "/api/import-csv-folder")
+                            return {"ok": True, **res}
+                        except Exception as j_exc:
+                            ctx.diagnostics.record(
+                                "ERROR",
+                                "csv_import",
+                                "folder_import_crash",
+                                {"exc_type": type(j_exc).__name__},
+                                tb_text=traceback.format_exc(),
+                            )
+                            ctx.bug_buffer.record_bug_signature(
+                                "job_crash",
+                                type(j_exc).__name__,
+                                _extract_safe_app_location(j_exc.__traceback__),
+                                "/api/import-csv-folder",
+                                flush_now=True,
+                            )
+                            raise
+                        finally:
+                            ctx.diagnostics.end_job_scope("import_csv_folder")
+                            ctx.bug_buffer.flush()
+                            ctx.maybe_trigger_daily_auto_bug_report_async()
+
+                    started, snap = ctx.jobs.start_job("import_csv_folder", _run_folder_import)
+                    if not started:
+                        msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
+                        self._send_json(409, {"ok": False, "error": msg, "job": snap})
+                        return
+                    self._send_json(202, {"ok": True, "job": snap})
+
+                elif path == "/api/import-csv-files":
+                    raw_files = body.get("files")
+                    force_rescan = bool(body.get("force_rescan", False))
+                    if not isinstance(raw_files, list) or not raw_files:
+                        self._send_json(400, {"ok": False, "error": "Please choose at least one .csv file to upload."})
+                        return
+                    if len(raw_files) > MAX_UPLOAD_FILES:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": f"Too many files in one upload (max {MAX_UPLOAD_FILES}; use Scan Folder for bulk archives)."},
+                        )
+                        return
+
+                    decoded_files: List[Tuple[str, bytes]] = []
+                    for idx_f, item in enumerate(raw_files, start=1):
+                        if not isinstance(item, dict):
+                            self._send_json(400, {"ok": False, "error": f"Invalid file entry #{idx_f}"})
+                            return
+                        safe_name = os.path.basename(str(item.get("name") or "").strip())
+                        if not safe_name or not safe_name.lower().endswith(".csv"):
+                            self._send_json(
+                                400,
+                                {"ok": False, "error": f"Only .csv files are supported ({safe_name or f'file #{idx_f}'})."},
+                            )
+                            return
+                        b64_s = item.get("content_b64")
+                        if not isinstance(b64_s, str) or not b64_s.strip():
+                            self._send_json(400, {"ok": False, "error": f"Empty file content in {safe_name}."})
+                            return
+                        try:
+                            raw_bytes = base64.b64decode(b64_s, validate=True)
+                        except (binascii.Error, ValueError):
+                            self._send_json(400, {"ok": False, "error": f"Invalid base64 encoding in {safe_name}."})
+                            return
+                        if len(raw_bytes) == 0:
+                            self._send_json(400, {"ok": False, "error": f"File {safe_name} is empty (0 bytes)."})
+                            return
+                        if len(raw_bytes) > MAX_SINGLE_CSV_BYTES:
+                            self._send_json(
+                                413,
+                                {"ok": False, "error": f"File {safe_name} exceeds 15 MB per-file limit."},
+                            )
+                            return
+                        decoded_files.append((safe_name, raw_bytes))
+
+                    wb_acct, gate_err = self._resolve_or_gate_webull_csv_account(
+                        explicit_account=body.get("webull_account"),
+                        has_webull_fn=lambda: any(sniff_csv_format(rb) == "webull_csv" for _, rb in decoded_files),
+                    )
+                    if gate_err is not None:
+                        self._send_json(409, gate_err)
+                        return
+                    assert wb_acct is not None
+                    ref_label = (
+                        f"upload:{decoded_files[0][0]}"
+                        if len(decoded_files) == 1
+                        else f"upload:{len(decoded_files)}_files"
+                    )
+
+                    def _run_files_import() -> Dict[str, Any]:
+                        ctx.diagnostics.begin_job_scope()
+                        try:
+                            self._maybe_rekey_single_webull_default(wb_acct)
+                            res = ctx.db.import_csv_files(
+                                files=decoded_files,
+                                force_rescan=force_rescan,
+                                target_ref=ref_label,
+                                webull_account=wb_acct,
+                            )
+                            self._record_import_result_diagnostics(res, "/api/import-csv-files")
+                            return {"ok": True, **res}
+                        except Exception as j_exc:
+                            ctx.diagnostics.record(
+                                "ERROR",
+                                "csv_import",
+                                "files_import_crash",
+                                {"exc_type": type(j_exc).__name__},
+                                tb_text=traceback.format_exc(),
+                            )
+                            ctx.bug_buffer.record_bug_signature(
+                                "job_crash",
+                                type(j_exc).__name__,
+                                _extract_safe_app_location(j_exc.__traceback__),
+                                "/api/import-csv-files",
+                                flush_now=True,
+                            )
+                            raise
+                        finally:
+                            ctx.diagnostics.end_job_scope("import_csv_files")
+                            ctx.bug_buffer.flush()
+                            ctx.maybe_trigger_daily_auto_bug_report_async()
+
+                    started, snap = ctx.jobs.start_job("import_csv_files", _run_files_import)
+                    if not started:
+                        msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
+                        self._send_json(409, {"ok": False, "error": msg, "job": snap})
+                        return
+                    self._send_json(202, {"ok": True, "job": snap})
+
+                elif path == "/api/sync-schwab":
+                    lookback = max(1, min(58, int(body.get("lookback_days") or 7)))
+                    cur_job = ctx.jobs.get_state()
+                    if ctx.jobs.is_closing() or cur_job["running"]:
+                        msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
+                        self._send_json(409, {"ok": False, "error": msg, "job": cur_job})
+                        return
+                    allowed, _ = ctx.filter_brokers_by_cooldown(["SCHWAB"], is_auto=False)
+                    if not allowed:
+                        self._send_json(
+                            429,
+                            {"ok": False, "error": "Schwab sync ran just a moment ago — please wait a few seconds."},
+                        )
+                        return
+                    started, snap = ctx.jobs.start_job(
+                        "sync_schwab",
+                        lambda: ctx.schwab_adapter.sync_recent(ctx.db, lookback_days=lookback),
+                    )
+                    if not started:
+                        msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
+                        self._send_json(409, {"ok": False, "error": msg, "job": snap})
+                        return
+                    self._send_json(202, {"ok": True, "job": snap})
+
+                elif path == "/api/sync-brokers":
+                    broker_req = str(body.get("broker") or "ALL").strip().upper()
+                    if broker_req not in ("ALL", "SCHWAB", "WEBULL"):
+                        self._send_json(400, {"ok": False, "error": f"Invalid broker target: {broker_req}"})
+                        return
+                    is_auto = bool(body.get("auto", False))
+                    lookback = 7 if is_auto else max(1, min(58, int(body.get("lookback_days") or 7)))
+                    cur_job = ctx.jobs.get_state()
+                    if ctx.jobs.is_closing() or cur_job["running"]:
+                        msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
+                        self._send_json(409, {"ok": False, "error": msg, "job": cur_job})
+                        return
+                    targets = ["SCHWAB", "WEBULL"] if broker_req == "ALL" else [broker_req]
+
+                    # Pause auto-sync while a Schwab OAuth login flow is actively awaiting redirect paste
+                    if is_auto and ctx.has_active_pending_oauth():
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "skipped": True,
+                                "message": "Auto-sync paused while Schwab OAuth authorization is in progress.",
+                            },
+                        )
+                        return
+
+                    # Never run unprompted auto-sync against Webull while live PnL Enforcer holds its mutex
+                    auto_skipped_notes: List[str] = []
+                    if is_auto and "WEBULL" in targets:
+                        wb_st = ctx.webull_adapter.get_status()
+                        if wb_st.get("enforcer_running"):
+                            targets = [t for t in targets if t != "WEBULL"]
+                            auto_skipped_notes.append("Webull auto-sync skipped while PnL Enforcer is live")
+                        elif not wb_st.get("ready"):
+                            targets = [t for t in targets if t != "WEBULL"]
+
+                    if is_auto and "SCHWAB" in targets:
+                        sc_st = ctx.schwab_adapter.get_status()
+                        if not sc_st.get("ready"):
+                            targets = [t for t in targets if t != "SCHWAB"]
+
+                    if not targets:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "skipped": True,
+                                "message": "; ".join(auto_skipped_notes) or "No ready brokers for auto-sync.",
+                            },
+                        )
+                        return
+
+                    allowed, cooled = ctx.filter_brokers_by_cooldown(targets, is_auto=is_auto)
+                    if not allowed:
+                        if is_auto:
+                            self._send_json(200, {"ok": True, "skipped": True, "message": "Auto-sync cooldown active."})
+                        else:
+                            self._send_json(
+                                429,
+                                {"ok": False, "error": "Broker sync ran just a moment ago — please wait a few seconds."},
+                            )
+                        return
+
+                    def _run_multi_sync() -> Dict[str, Any]:
+                        results: Dict[str, Dict[str, Any]] = {}
+                        msgs: List[str] = []
+                        total_new = 0
+                        total_up = 0
+                        total_skip = 0
+                        any_ok = False
+                        any_failed = False
+                        ctx.diagnostics.begin_job_scope()
+                        try:
+                            for b_name in allowed:
+                                adapter = ctx.schwab_adapter if b_name == "SCHWAB" else ctx.webull_adapter
+                                res = adapter.sync_recent(ctx.db, lookback_days=lookback)
+                                results[b_name] = res
+                                total_new += int(res.get("new_fills") or 0)
+                                total_up += int(res.get("upgraded_fills") or 0) + int(res.get("price_upgraded_fills") or 0)
+                                total_skip += int(res.get("skipped_fills") or 0)
+                                if res.get("ok"):
+                                    any_ok = True
+                                    msgs.append(str(res.get("message") or f"{b_name} synced."))
+                                else:
+                                    st_tag = str(res.get("status") or "sync_failed")
+                                    # When `ALL` is clicked and one broker isn't configured, keep tone non-alarming if the other succeeded
+                                    if len(allowed) > 1 and st_tag in ("not_configured", "missing_config", "missing_token"):
+                                        msgs.append(f"{b_name}: not configured (skipped).")
+                                    else:
+                                        any_failed = True
+                                        msgs.append(str(res.get("message") or f"{b_name} unavailable."))
+                                        if st_tag not in ("token_expired", "awaiting_oauth", "enforcer_live_cooldown"):
+                                            safe_st = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{b_name.lower()}_{st_tag}")[:64]
+                                            ctx.diagnostics.record(
+                                                "WARN",
+                                                "broker_sync",
+                                                "adapter_sync_issue",
+                                                {"broker": b_name, "status": st_tag, "message": str(res.get("message") or "")},
+                                            )
+                                            ctx.bug_buffer.record_bug_signature(
+                                                "broker_sync_error",
+                                                safe_st,
+                                                "broker_sync.py:sync_recent:0",
+                                                "/api/sync-brokers",
+                                            )
+                            if cooled:
+                                msgs.append(f"({', '.join(cooled)} skipped — synced moments ago)")
+                            if auto_skipped_notes:
+                                msgs.extend(auto_skipped_notes)
+                            return {
+                                "ok": any_ok,
+                                "partial": bool(any_ok and any_failed),
+                                "brokers": results,
+                                "new_fills": total_new,
+                                "upgraded_fills": total_up,
+                                "skipped_fills": total_skip,
+                                "message": "  |  ".join(msgs),
+                            }
+                        finally:
+                            ctx.diagnostics.end_job_scope("sync_brokers")
+                            ctx.bug_buffer.flush()
+                            ctx.maybe_trigger_daily_auto_bug_report_async()
+
+                    started, snap = ctx.jobs.start_job("sync_brokers", _run_multi_sync)
+                    if not started:
+                        msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
+                        self._send_json(409, {"ok": False, "error": msg, "job": snap})
+                        return
+                    self._send_json(202, {"ok": True, "job": snap})
+
+                elif path.startswith("/api/day/") and path.endswith("/notes"):
+                    date_s = path[len("/api/day/"):-len("/notes")].strip("/")
+                    dt.date.fromisoformat(date_s)
+                    notes_s = str(body.get("notes") or "")
+                    tags_raw = body.get("tags") or []
+                    if isinstance(tags_raw, str):
+                        tags_list = [t.strip() for t in tags_raw.split(",") if t.strip()]
+                    elif isinstance(tags_raw, list):
+                        tags_list = [str(t).strip() for t in tags_raw if str(t).strip()]
+                    else:
+                        tags_list = []
+                    mood_s = str(body.get("mood_discipline") or "")
+                    saved = ctx.db.save_daily_note(date_s, notes_s, tags_list, mood_s)
+                    self._send_json(200, {"ok": True, "daily_note": saved})
+
+                elif path.startswith("/api/trades/") and path.endswith("/notes"):
+                    tid = path[len("/api/trades/"):-len("/notes")].strip("/")
+                    if not tid:
+                        self._send_json(400, {"ok": False, "error": "Missing trade_id"})
+                        return
+                    notes_s = body.get("notes")
+                    tags_raw = body.get("tags")
+                    tags_list = None
+                    if isinstance(tags_raw, str):
+                        tags_list = [t.strip() for t in tags_raw.split(",") if t.strip()]
+                    elif isinstance(tags_raw, list):
+                        tags_list = [str(t).strip() for t in tags_raw if str(t).strip()]
+                    saved = ctx.db.save_trade_annotation(
+                        trade_id=tid,
+                        notes=str(notes_s) if notes_s is not None else None,
+                        tags=tags_list,
+                    )
+                    self._send_json(200, {"ok": True, "annotation": saved})
+
+                elif path == "/api/update/check":
+                    raw_auto = body.get("auto", False)
+                    if type(raw_auto) is not bool:
+                        self._send_json(400, {"ok": False, "error": "Expected boolean 'auto'."})
+                        return
+                    chk_res = ctx.check_for_updates(is_auto=raw_auto)
+                    http_st = 200 if chk_res.get("ok") else 502
+                    self._send_json(http_st, chk_res)
+
+                elif path == "/api/update/apply":
+                    extra_keys = set(body.keys()) - {"version"}
+                    if extra_keys:
+                        self._send_json(400, {"ok": False, "error": "Unexpected fields in /api/update/apply."})
+                        return
+                    req_ver = body.get("version")
+                    if not isinstance(req_ver, str) or not req_ver.strip():
+                        self._send_json(400, {"ok": False, "error": "Missing target 'version'."})
+                        return
+                    st_apply, apply_doc = ctx.start_apply_update(req_ver)
+                    self._send_json(st_apply, apply_doc)
+
+                elif path == "/api/bug-report/preview":
+                    raw_note = body.get("user_note", "")
+                    if not isinstance(raw_note, str):
+                        self._send_json(400, {"ok": False, "error": "Expected string 'user_note'."})
+                        return
+                    mode_s = str(ctx.get_broker_mode().get("mode") or "csv_only")
+                    pref_b = ctx.read_user_preferences_and_relay()
+                    built = ctx.bug_buffer.build_and_freeze_preview(
+                        db=ctx.db,
+                        broker_mode=mode_s,
+                        raw_user_note=raw_note,
+                        report_kind="manual",
+                        only_unsent=False,
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "preview_hash": built["preview_hash"],
+                            "pretty_json": built["pretty_json"],
+                            "report": built["report"],
+                            "redaction_count": built["redaction_count"],
+                            "relay_configured": pref_b["relay_configured"],
+                            "relay_host": pref_b["relay_host"],
+                            "issues_url": GITHUB_ISSUES_NEW_URL,
+                        },
+                    )
+
+                elif path == "/api/bug-report/send":
+                    if ctx.jobs.is_closing() or ctx.jobs.is_updating():
+                        self._send_json(409, {"ok": False, "error": "Cannot send bug report during update or shutdown."})
+                        return
+                    extra_b_keys = set(body.keys()) - {"preview_hash"}
+                    if extra_b_keys:
+                        self._send_json(400, {"ok": False, "error": "Only 'preview_hash' is accepted by /api/bug-report/send."})
+                        return
+                    pref_b = ctx.read_user_preferences_and_relay()
+                    if not pref_b["relay_configured"]:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "code": "relay_not_configured",
+                                "error": "No direct bug-report relay URL is configured — use 'Copy Sanitized JSON' and open a GitHub Issue.",
+                            },
+                        )
+                        return
+                    p_hash = str(body.get("preview_hash") or "").strip()
+                    tx_res = ctx.bug_buffer.transmit_frozen_preview(
+                        preview_hash=p_hash,
+                        relay_url=pref_b["relay_url"],
+                        post_fn=ctx._bug_report_post_fn,
+                    )
+                    http_code = int(tx_res.pop("http_code", 200 if tx_res.get("ok") else 502))
+                    self._send_json(http_code, tx_res)
+
+                elif path == "/api/bug-report/clear":
+                    ctx.bug_buffer.clear_entries()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "message": "Cleared buffered sanitized error signatures.",
+                            "bug_reporting": ctx.bug_buffer.get_summary_counts(),
+                        },
+                    )
+
+                else:
+                    self._send_json(404, {"ok": False, "error": f"Unknown POST endpoint: {path}"})
+            except ValueError as ve:
+                self._send_json(400, {"ok": False, "error": _redact_sensitive(str(ve))})
+            except Exception as exc:
+                ctx.diagnostics.record(
+                    "ERROR",
+                    "http_post",
+                    "unhandled_exception",
+                    {"route": _normalize_api_route_for_bug_signature(path), "exc_type": type(exc).__name__},
+                    tb_text=traceback.format_exc(),
+                )
+                ctx.bug_buffer.record_bug_signature(
+                    "http_5xx",
+                    type(exc).__name__,
+                    _extract_safe_app_location(exc.__traceback__),
+                    path,
+                    flush_now=True,
+                )
+                self._send_json(
+                    500,
+                    {"ok": False, "error": _redact_sensitive(f"Server error: {type(exc).__name__}: {exc}")},
+                )
+
+        def _record_import_result_diagnostics(self, res: Dict[str, Any], route: str) -> None:
+            warnings_list = res.get("warnings")
+            if isinstance(warnings_list, list):
+                for w_msg in warnings_list:
+                    ctx.diagnostics.record(
+                        "WARN",
+                        "csv_import",
+                        "csv_warning",
+                        {"route": route, "warning": str(w_msg)},
+                        dedup_job_key="csv_warning",
+                    )
+                    ctx.bug_buffer.record_bug_signature(
+                        "csv_parse_warning",
+                        _classify_csv_or_quarantine_code(str(w_msg), "csv_parse_warning"),
+                        "journal_db.py:import_csv:0",
+                        route,
+                    )
+            q_added = int(res.get("quarantined_added") or 0)
+            if q_added > 0:
+                ctx.diagnostics.record(
+                    "WARN",
+                    "fifo_quarantine",
+                    "quarantined_fills_added",
+                    {"route": route, "quarantined_added": q_added},
+                    dedup_job_key="fifo_quarantine",
+                )
+                ctx.bug_buffer.record_bug_signature(
+                    "fifo_quarantine",
+                    "quarantined_fill_recorded",
+                    "journal_db.py:ingest_executions:0",
+                    route,
+                )
+
+        def _handle_preferences_post(self, body: Dict[str, Any]) -> None:
+            """Lightweight UI/privacy preference updater: allowed during background import/sync jobs,
+            never takes `_settings_lock` or reloads broker adapters, and rejects unknown keys/coercions."""
+            allowed_keys = {
+                "auto_check_updates",
+                "skipped_release_version",
+                "dismissed_update_optin_hint",
+                "hide_support_prompt",
+                "auto_send_daily_bug_report",
+            }
+            if not body or not set(body.keys()).issubset(allowed_keys):
+                unknown = sorted(set(body.keys()) - allowed_keys)
+                self._send_json(400, {"ok": False, "error": f"Unsupported preference key(s): {', '.join(unknown) or 'empty'}"})
+                return
+
+            bool_keys = (
+                "auto_check_updates",
+                "dismissed_update_optin_hint",
+                "hide_support_prompt",
+                "auto_send_daily_bug_report",
+            )
+            for bk in bool_keys:
+                if bk in body and type(body[bk]) is not bool:
+                    self._send_json(400, {"ok": False, "error": f"Expected strict boolean for '{bk}'."})
+                    return
+
+            if "skipped_release_version" in body:
+                sv = body["skipped_release_version"]
+                if not isinstance(sv, str):
+                    self._send_json(400, {"ok": False, "error": "Expected string for 'skipped_release_version'."})
+                    return
+                sv_clean = sv.strip().lstrip("vV")
+                if sv_clean and not _parse_strict_semver(sv_clean):
+                    self._send_json(400, {"ok": False, "error": "Invalid semver in 'skipped_release_version'."})
+                    return
+
+            if body.get("auto_send_daily_bug_report") is True:
+                pref_now = ctx.read_user_preferences_and_relay()
+                if not pref_now["relay_configured"]:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": "Configure a valid HTTPS 'bug_report_url' in ~/pnl_journal_config.json before enabling automatic daily sending.",
+                        },
+                    )
+                    return
+
+            def _pref_mutator(doc: Dict[str, Any]) -> None:
+                for bk in bool_keys:
+                    if bk in body:
+                        doc[bk] = body[bk]
+                if "auto_check_updates" in body:
+                    doc["dismissed_update_optin_hint"] = True
+                if "auto_send_daily_bug_report" in body:
+                    doc["bug_report_schema_consent"] = BUG_REPORT_SCHEMA_VERSION if body["auto_send_daily_bug_report"] else 0
+                if "skipped_release_version" in body:
+                    doc["skipped_release_version"] = str(body["skipped_release_version"]).strip().lstrip("vV")
+
+            update_journal_config(
+                ctx.journal_config_path,
+                _pref_mutator,
+                extra_forbidden=ctx.forbidden_enforcer_paths,
+            )
+            pref_after = ctx.read_user_preferences_and_relay()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "preferences": pref_after["preferences"],
+                    "relay_configured": pref_after["relay_configured"],
+                    "relay_host": pref_after["relay_host"],
+                },
+            )
+
+        def _handle_settings_post(self, path: str, body: Dict[str, Any]) -> None:
+            if ctx.jobs.is_closing() or ctx.jobs.is_updating():
+                self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+                return
+
+            if path == "/api/settings/preferences":
+                self._handle_preferences_post(body)
+                return
+
+            # `/api/settings/schwab/exchange` is intentionally EXEMPT from `jobs.running` 409 lockout
+            # because Schwab authorization codes expire in ~30 seconds!
+            if path != "/api/settings/schwab/exchange":
+                cur_job = ctx.jobs.get_state()
+                if cur_job["running"]:
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "code": "job_running",
+                            "error": "Please wait for the active sync or CSV import job to finish before changing settings.",
+                            "job": cur_job,
+                        },
+                    )
+                    return
+
+            if path == "/api/settings/mode":
+                raw_toggle = body.get("use_enforcer_credentials")
+                if not isinstance(raw_toggle, bool):
+                    self._send_json(400, {"ok": False, "error": "Expected boolean use_enforcer_credentials."})
+                    return
+                with ctx._settings_lock:
+                    mode_info = ctx.get_broker_mode()
+                    if raw_toggle and not mode_info["enforcer_detected"]:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "PnL Enforcer configuration (~/enforcer_config.json) was not detected on this system.",
+                            },
+                        )
+                        return
+                    update_journal_config(
+                        ctx.journal_config_path,
+                        lambda doc: doc.__setitem__("use_enforcer_credentials", raw_toggle),
+                        extra_forbidden=ctx.forbidden_enforcer_paths,
+                    )
+                    ctx._pending_oauth = None
+                    ctx.reload_adapters()
+                    ctx.clear_sync_cooldown()
+                    snap = ctx.build_settings_snapshot()
+                msg = (
+                    "Linked read-only to PnL Enforcer credentials."
+                    if raw_toggle
+                    else "Switched to standalone PnL Journal configuration."
+                )
+                self._send_json(200, {"ok": True, "message": msg, "settings": snap})
+                return
+
+            if path in ("/api/settings/schwab/save", "/api/settings/schwab/auth-url"):
+                with ctx._settings_lock:
+                    mode_info = ctx.get_broker_mode()
+                    if mode_info["use_enforcer_credentials"]:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "error": "Turn off 'Use PnL Enforcer Credentials (Read-Only)' before editing standalone Schwab keys.",
+                            },
+                        )
+                        return
+
+                    existing_doc = read_journal_config_strict(ctx.journal_config_path)
+                    ex_sc = ((existing_doc.get("brokers") or {}).get("SCHWAB") or {})
+                    saved_key = str(ex_sc.get("app_key") or "").strip() if isinstance(ex_sc, dict) else ""
+                    saved_sec = str(ex_sc.get("app_secret") or "").strip() if isinstance(ex_sc, dict) else ""
+                    saved_cb = (
+                        str(ex_sc.get("callback_url") or "").strip()
+                        if isinstance(ex_sc, dict)
+                        else ""
+                    ) or DEFAULT_SCHWAB_CALLBACK_URL
+
+                    in_key = str(body.get("app_key") or "").strip()
+                    in_sec = str(body.get("app_secret") or "").strip()
+                    in_cb = str(body.get("callback_url") or "").strip()
+
+                    eff_key = in_key or saved_key
+                    eff_sec = in_sec or saved_sec
+                    eff_cb = validate_schwab_callback_url(in_cb or saved_cb)
+
+                    if not eff_key or not eff_key.isascii() or re.search(r"\s", eff_key):
+                        self._send_json(400, {"ok": False, "error": "Valid ASCII Schwab App Key is required."})
+                        return
+                    if not eff_sec or not eff_sec.isascii() or re.search(r"\s", eff_sec):
+                        self._send_json(400, {"ok": False, "error": "Valid ASCII Schwab App Secret is required."})
+                        return
+
+                    # Guard against reusing PnL Enforcer's live Schwab App Key in standalone OAuth (which could revoke Enforcer's refresh token)
+                    enf_sc_key = str(mode_info.get("enforcer_schwab_app_key") or "").strip()
+                    if mode_info["enforcer_detected"] and enf_sc_key and secrets.compare_digest(
+                        eff_key.encode("utf-8"), enf_sc_key.encode("utf-8")
+                    ):
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "enforcer_app_key_collision",
+                                "error": (
+                                    "This Schwab App Key is already managed by PnL Enforcer. "
+                                    "Enable 'Use PnL Enforcer Credentials (Read-Only)' above to share its session safely "
+                                    "without revoking Enforcer's live token, or enter a separate Schwab Developer App Key."
+                                ),
+                            },
+                        )
+                        return
+
+                    key_changed = bool(saved_key and saved_key != eff_key)
+                    if key_changed:
+                        _remove_file_guarded(ctx.journal_token_path, extra_forbidden=ctx.forbidden_enforcer_paths)
+
+                    def _save_sc_mutator(doc: Dict[str, Any]) -> None:
+                        doc["use_enforcer_credentials"] = False
+                        brokers = doc.setdefault("brokers", {})
+                        sc_d = brokers.get("SCHWAB")
+                        if not isinstance(sc_d, dict) or key_changed:
+                            sc_d = {}
+                        sc_d["app_key"] = eff_key
+                        sc_d["app_secret"] = eff_sec
+                        sc_d["callback_url"] = eff_cb
+                        brokers["SCHWAB"] = sc_d
+
+                    update_journal_config(
+                        ctx.journal_config_path,
+                        _save_sc_mutator,
+                        extra_forbidden=ctx.forbidden_enforcer_paths,
+                    )
+
+                    if path == "/api/settings/schwab/save":
+                        ctx.reload_adapters()
+                        snap = ctx.build_settings_snapshot()
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "message": "Saved standalone Schwab App Key & Callback URL. Click '1. Open Schwab Login' to authorize.",
+                                "settings": snap,
+                            },
+                        )
+                        return
+
+                    state_nonce = secrets.token_urlsafe(24)
+                    auth_url = build_schwab_authorize_url(eff_key, eff_cb, state_nonce)
+                    ctx._pending_oauth = {
+                        "state": state_nonce,
+                        "app_key": eff_key,
+                        "app_secret": eff_sec,
+                        "callback_url": eff_cb,
+                        "expires_mono": time.monotonic() + 900.0,
+                    }
+                    ctx.reload_adapters()
+                    snap = ctx.build_settings_snapshot()
+
+                opened_browser = False
+                if bool(body.get("open_browser", True)):
+                    try:
+                        opened_browser = bool(ctx.browser_open_fn(auth_url))
+                    except Exception:
+                        opened_browser = False
+
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "auth_url": auth_url,
+                        "opened_browser": opened_browser,
+                        "message": (
+                            "Schwab login opened in your browser. After approving, copy the redirected "
+                            "127.0.0.1 address-bar URL within 30 seconds and paste it in Step 2."
+                        ),
+                        "settings": snap,
+                    },
+                )
+                return
+
+            if path == "/api/settings/schwab/exchange":
+                raw_redirect = str(body.get("redirect_url") or body.get("code") or "").strip()
+                with ctx._settings_lock:
+                    mode_info = ctx.get_broker_mode()
+                    if mode_info["use_enforcer_credentials"]:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "error": "Disable 'Use PnL Enforcer Credentials (Read-Only)' before completing standalone Schwab OAuth.",
+                            },
+                        )
+                        return
+
+                    pending = ctx._pending_oauth if ctx.has_active_pending_oauth() else None
+                    if pending is not None:
+                        eff_key = str(pending["app_key"])
+                        eff_sec = str(pending["app_secret"])
+                        eff_cb = str(pending["callback_url"])
+                        expected_state: Optional[str] = str(pending["state"])
+                    else:
+                        existing_doc = read_journal_config_strict(ctx.journal_config_path)
+                        ex_sc = ((existing_doc.get("brokers") or {}).get("SCHWAB") or {})
+                        eff_key = str(ex_sc.get("app_key") or "").strip() if isinstance(ex_sc, dict) else ""
+                        eff_sec = str(ex_sc.get("app_secret") or "").strip() if isinstance(ex_sc, dict) else ""
+                        eff_cb = (
+                            str(ex_sc.get("callback_url") or "").strip()
+                            if isinstance(ex_sc, dict)
+                            else ""
+                        ) or DEFAULT_SCHWAB_CALLBACK_URL
+                        expected_state = None
+                        if (
+                            ("state=" in raw_redirect)
+                            or raw_redirect.lower().startswith(("https://", "http://"))
+                            or bool(re.match(r"^(?:127\.0\.0\.1|localhost)(?:[:/?]|$)", raw_redirect, re.IGNORECASE))
+                        ):
+                            self._send_json(
+                                400,
+                                {
+                                    "ok": False,
+                                    "error": (
+                                        "No active Schwab login session found (or session timed out). "
+                                        "Click '1. Open Schwab Login' first, then paste the fresh redirect URL."
+                                    ),
+                                },
+                            )
+                            return
+
+                    if not eff_key or not eff_sec:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "Save your Schwab App Key and App Secret first."},
+                        )
+                        return
+
+                    code_val = parse_schwab_redirect_input(raw_redirect, eff_cb, expected_state=expected_state)
+
+                ex_res = exchange_schwab_oauth_token(
+                    grant_type="authorization_code",
+                    app_key=eff_key,
+                    app_secret=eff_sec,
+                    code=code_val,
+                    callback_url=eff_cb,
+                    oauth_post_fn=ctx._schwab_oauth_post_fn,
+                )
+                if not ex_res.get("ok"):
+                    if not ex_res.get("transient"):
+                        with ctx._settings_lock:
+                            ctx._pending_oauth = None
+                    st_http = 502 if ex_res.get("transient") else 400
+                    self._send_json(
+                        st_http,
+                        {"ok": False, "error": str(ex_res.get("message") or "Schwab token exchange failed.")},
+                    )
+                    return
+
+                tok_doc = ex_res["token_doc"]
+                access_tok = str(tok_doc["token"]["access_token"]).strip()
+                with _get_token_lock(ctx.journal_token_path):
+                    _write_json_atomic(
+                        ctx.journal_token_path,
+                        tok_doc,
+                        extra_forbidden=ctx.forbidden_enforcer_paths,
+                    )
+
+                disc_adapter = SchwabSyncAdapter(
+                    token_path=ctx.journal_token_path,
+                    config_path=ctx.journal_config_path,
+                    http_get_fn=ctx._schwab_http_get_fn,
+                    enforcer_running_fn=ctx._enforcer_running_fn,
+                    owns_token=True,
+                    oauth_post_fn=ctx._schwab_oauth_post_fn,
+                    forbidden_write_paths=ctx.forbidden_enforcer_paths,
+                )
+                disc_ok, disc_accounts, disc_msg = disc_adapter.discover_accounts(access_tok)
+
+                with ctx._settings_lock:
+                    ctx._pending_oauth = None
+
+                    def _cache_sc_accounts(doc: Dict[str, Any]) -> None:
+                        doc["use_enforcer_credentials"] = False
+                        brokers = doc.setdefault("brokers", {})
+                        sc_d = brokers.get("SCHWAB")
+                        if not isinstance(sc_d, dict):
+                            sc_d = {}
+                        sc_d["app_key"] = eff_key
+                        sc_d["app_secret"] = eff_sec
+                        sc_d["callback_url"] = eff_cb
+                        if disc_ok and disc_accounts:
+                            sc_d["cached_accounts"] = disc_accounts
+                            if len(disc_accounts) == 1:
+                                sc_d["selected_account_id"] = disc_accounts[0]["id"]
+                        brokers["SCHWAB"] = sc_d
+
+                    update_journal_config(
+                        ctx.journal_config_path,
+                        _cache_sc_accounts,
+                        extra_forbidden=ctx.forbidden_enforcer_paths,
+                    )
+                    ctx.reload_adapters()
+                    ctx.clear_sync_cooldown("SCHWAB")
+                    snap = ctx.build_settings_snapshot()
+
+                acct_note = f" ({disc_msg})" if disc_ok else (f" (Token saved; {disc_msg})" if disc_msg else "")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "message": f"Schwab OAuth connected with 7-day auto-refresh!{acct_note}",
+                        "settings": snap,
+                    },
+                )
+                return
+
+            if path == "/api/settings/schwab/disconnect":
+                clear_keys = bool(body.get("clear_keys", True))
+                with ctx._settings_lock:
+                    mode_info = ctx.get_broker_mode()
+                    if mode_info["use_enforcer_credentials"]:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "error": "Cannot modify credentials while linked read-only to PnL Enforcer.",
+                            },
+                        )
+                        return
+                    ctx._pending_oauth = None
+                    with _get_token_lock(ctx.journal_token_path):
+                        _remove_file_guarded(ctx.journal_token_path, extra_forbidden=ctx.forbidden_enforcer_paths)
+                    if clear_keys and os.path.isfile(ctx.journal_config_path):
+                        def _clear_sc(doc: Dict[str, Any]) -> None:
+                            brokers = doc.get("brokers")
+                            if isinstance(brokers, dict):
+                                brokers.pop("SCHWAB", None)
+
+                        update_journal_config(
+                            ctx.journal_config_path,
+                            _clear_sc,
+                            extra_forbidden=ctx.forbidden_enforcer_paths,
+                        )
+                    ctx.reload_adapters()
+                    snap = ctx.build_settings_snapshot()
+                self._send_json(
+                    200,
+                    {"ok": True, "message": "Disconnected standalone Schwab credentials.", "settings": snap},
+                )
+                return
+
+            if path == "/api/settings/webull/save":
+                with ctx._settings_lock:
+                    mode_info = ctx.get_broker_mode()
+                    if mode_info["use_enforcer_credentials"]:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "error": "Turn off 'Use PnL Enforcer Credentials (Read-Only)' before editing standalone Webull keys.",
+                            },
+                        )
+                        return
+                    existing_doc = read_journal_config_strict(ctx.journal_config_path)
+                    ex_wb = ((existing_doc.get("brokers") or {}).get("WEBULL") or {})
+                    saved_key = str(ex_wb.get("app_key") or "").strip() if isinstance(ex_wb, dict) else ""
+                    saved_sec = str(ex_wb.get("app_secret") or "").strip() if isinstance(ex_wb, dict) else ""
+                    prev_sel = str(ex_wb.get("selected_account_id") or "").strip() if isinstance(ex_wb, dict) else ""
+
+                in_key = str(body.get("app_key") or "").strip()
+                in_sec = str(body.get("app_secret") or "").strip()
+                eff_key = in_key or saved_key
+                eff_sec = in_sec or saved_sec
+                if not eff_key or not eff_key.isascii() or re.search(r"\s", eff_key):
+                    self._send_json(400, {"ok": False, "error": "Valid ASCII Webull App Key is required."})
+                    return
+                if not eff_sec or not eff_sec.isascii() or re.search(r"\s", eff_sec):
+                    self._send_json(400, {"ok": False, "error": "Valid ASCII Webull App Secret is required."})
+                    return
+
+                probe_wb = WebullSyncAdapter(
+                    config_path=ctx.journal_config_path,
+                    http_get_fn=ctx._webull_http_get_fn,
+                    enforcer_running_fn=ctx._enforcer_running_fn,
+                    standalone_mode=True,
+                )
+                disc_ok, cached_entries, disc_msg, disc_http = probe_wb.discover_accounts(eff_key, eff_sec)
+                if not disc_ok:
+                    st_out = 429 if disc_http == 429 else (502 if disc_http == 0 or disc_http >= 500 else 400)
+                    self._send_json(st_out, {"ok": False, "error": disc_msg})
+                    return
+
+                valid_ids = {e["id"] for e in cached_entries}
+                sel_id = (
+                    cached_entries[0]["id"]
+                    if len(cached_entries) == 1
+                    else (prev_sel if prev_sel in valid_ids else "")
+                )
+
+                with ctx._settings_lock:
+                    def _save_wb_mutator(doc: Dict[str, Any]) -> None:
+                        doc["use_enforcer_credentials"] = False
+                        brokers = doc.setdefault("brokers", {})
+                        brokers["WEBULL"] = {
+                            "app_key": eff_key,
+                            "app_secret": eff_sec,
+                            "selected_account_id": sel_id,
+                            "cached_accounts": cached_entries,
+                        }
+
+                    update_journal_config(
+                        ctx.journal_config_path,
+                        _save_wb_mutator,
+                        extra_forbidden=ctx.forbidden_enforcer_paths,
+                    )
+                    ctx.reload_adapters()
+                    ctx.clear_sync_cooldown("WEBULL")
+                    if len(cached_entries) == 1:
+                        self._maybe_rekey_single_webull_default(cached_entries[0]["account"])
+                    snap = ctx.build_settings_snapshot()
+
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "message": f"Webull OpenAPI connected! {disc_msg}",
+                        "settings": snap,
+                    },
+                )
+                return
+
+            if path == "/api/settings/webull/disconnect":
+                with ctx._settings_lock:
+                    mode_info = ctx.get_broker_mode()
+                    if mode_info["use_enforcer_credentials"]:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "error": "Cannot modify credentials while linked read-only to PnL Enforcer.",
+                            },
+                        )
+                        return
+                    if os.path.isfile(ctx.journal_config_path):
+                        def _clear_wb(doc: Dict[str, Any]) -> None:
+                            brokers = doc.get("brokers")
+                            if isinstance(brokers, dict):
+                                brokers.pop("WEBULL", None)
+
+                        update_journal_config(
+                            ctx.journal_config_path,
+                            _clear_wb,
+                            extra_forbidden=ctx.forbidden_enforcer_paths,
+                        )
+                    ctx.reload_adapters()
+                    snap = ctx.build_settings_snapshot()
+                self._send_json(
+                    200,
+                    {"ok": True, "message": "Disconnected standalone Webull credentials.", "settings": snap},
+                )
+                return
+
+            self._send_json(404, {"ok": False, "error": f"Unknown settings endpoint: {path}"})
+
+        def _resolve_or_gate_webull_csv_account(
+            self,
+            explicit_account: Any,
+            has_webull_fn: Callable[[], bool],
+        ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+            """Enforces the server-side `409 webull_account_required` safety gate when `>1` Webull
+            account exists (in active config or SQLite DB), a Webull CSV is present, and the user
+            has not explicitly chosen which Webull account (Margin vs. Cash) to import into."""
+            wb_info = ctx.resolve_effective_webull_accounts_info()
+            exp_s = str(explicit_account or "").strip().upper()
+            if len(wb_info["accounts"]) > 1:
+                valid_multi = {a["account"] for a in wb_info["accounts"]}
+                if exp_s in valid_multi:
+                    return exp_s, None
+                if has_webull_fn():
+                    return None, {
+                        "ok": False,
+                        "code": "webull_account_required",
+                        "error": "Webull CSV detected — please select which Webull account to import into.",
+                    }
+                return wb_info["default_csv_account"], None
+            if exp_s and re.match(r"^WEBULL_(?:DEFAULT|[0-9A-F]{8})$", exp_s):
+                return exp_s, None
+            return wb_info["default_csv_account"], None
+
+        def _maybe_rekey_single_webull_default(self, resolved_wb_acct: str) -> None:
+            if not resolved_wb_acct or resolved_wb_acct == "WEBULL_DEFAULT":
+                return
+            wb_info = ctx.resolve_effective_webull_accounts_info()
+            if len(wb_info["accounts"]) == 1 and wb_info["accounts"][0]["account"] == resolved_wb_acct:
+                existing = set(ctx.db.list_accounts())
+                other_wb_hex = {
+                    a for a in existing
+                    if a.startswith("WEBULL_") and a not in ("WEBULL_DEFAULT", resolved_wb_acct)
+                }
+                if "WEBULL_DEFAULT" in existing and resolved_wb_acct not in existing and not other_wb_hex:
+                    ctx.db.rekey_account("WEBULL_DEFAULT", resolved_wb_acct)
+
+        def _handle_bootstrap(self, account: Optional[str] = None) -> None:
+            mode_info = ctx.reload_adapters()
+            active_dates = ctx.db.list_active_dates(account=account)
+            latest_d = active_dates[-1] if active_dates else None
+
+            conn = ctx.db._connect()
+            try:
+                yr_rows = conn.execute(
+                    "SELECT DISTINCT substr(close_date_et, 1, 4) AS y FROM lot_matches ORDER BY y ASC"
+                ).fetchall()
+                total_cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM lot_matches").fetchone()
+                last_imp = conn.execute(
+                    "SELECT timestamp_utc, source, files_scanned, new_fills, upgraded_fills, skipped_fills, trades_built "
+                    "FROM import_log ORDER BY import_id DESC LIMIT 1"
+                ).fetchone()
+                q_cnt_row = conn.execute("SELECT COUNT(*) AS c FROM quarantined_fills").fetchone()
+            finally:
+                conn.close()
+
+            accounts_catalog, wb_info = ctx.build_accounts_catalog()
+            today_et = now_et_date_str()
+            cur_yr = int(today_et[:4])
+            avail_years = sorted(
+                set([str(y) for y in range(2021, cur_yr + 1)] + [r["y"] for r in yr_rows if r["y"]])
+            )
+            sc_st = ctx.schwab_adapter.get_status()
+            wb_st = ctx.webull_adapter.get_status()
+            broker_sync_configured = bool(
+                mode_info["broker_sync_configured"]
+                or sc_st.get("ready")
+                or wb_st.get("ready")
+            )
+            pref_b = ctx.read_user_preferences_and_relay()
+            ctx.maybe_trigger_daily_auto_bug_report_async()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "today_et": today_et,
+                    "latest_trade_date": latest_d,
+                    "has_trades": bool(total_cnt_row and int(total_cnt_row["cnt"] or 0) > 0),
+                    "available_years": avail_years,
+                    "active_dates": active_dates,
+                    "accounts": accounts_catalog,
+                    "webull_config": {
+                        "accounts": wb_info["accounts"],
+                        "default_csv_account": wb_info["default_csv_account"],
+                    },
+                    "quarantined_count": int(q_cnt_row["c"] if q_cnt_row else 0),
+                    "default_tos_folder": "",
+                    "broker_mode": mode_info["mode"],
+                    "enforcer_detected": mode_info["enforcer_detected"],
+                    "use_enforcer_credentials": mode_info["use_enforcer_credentials"],
+                    "broker_sync_configured": broker_sync_configured,
+                    "auto_check_updates": pref_b["preferences"]["auto_check_updates"],
+                    "hide_support_prompt": pref_b["preferences"]["hide_support_prompt"],
+                    "last_rollback_notice": ctx.read_last_rollback_notice(),
+                    "schwab": sc_st,
+                    "webull": wb_st,
+                    "last_import": dict(last_imp) if last_imp else None,
+                },
+            )
+
+    return JournalRequestHandler
+
+
+# ==============================================================================
+# Embedded Dark-Mode Web Dashboard (Zero External Requests / Zero CDNs)
+# ==============================================================================
+
+DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="journal-csrf" content="__CSRF_TOKEN_HTML__">
+<title>PnL Journal</title>
+<style>
+  :root {
+    --bg-base: #0b111b;
+    --bg-surface: #111a27;
+    --bg-elevated: #162233;
+    --bg-control: #1a2636;
+    --bg-hover: #1f2e42;
+    --border-subtle: #1f2f45;
+    --border-focus: #38bdf8;
+    --text-primary: #e2e8f0;
+    --text-secondary: #cbd5e1;
+    --text-muted: #7c8fa6;
+    --accent-sky: #7dd3fc;
+    --accent-pill-fg: #bae6fd;
+    --accent-pill-bg: #1a2636;
+    --green-fg: #34d399;
+    --green-bg: rgba(16, 185, 129, 0.11);
+    --green-border: rgba(52, 211, 153, 0.28);
+    --red-fg: #f87171;
+    --red-bg: rgba(239, 68, 68, 0.11);
+    --red-border: rgba(248, 113, 113, 0.28);
+    --amber-fg: #fbbf24;
+    --amber-bg: rgba(251, 191, 36, 0.11);
+    --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+    --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg-base);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  .num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .pos { color: var(--green-fg); }
+  .neg { color: var(--red-fg); }
+  .flat { color: var(--text-muted); }
+
+  /* Sticky Top Header & Global Filter Bar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(11, 17, 27, 0.96);
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 9px 20px;
+  }
+  .topbar-inner {
+    max-width: 1480px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .topbar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .brand-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: 0.2px;
+    color: var(--accent-sky);
+  }
+  .brand-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--accent-sky);
+    box-shadow: 0 0 8px rgba(125, 211, 252, 0.55);
+    transition: background 0.16s, box-shadow 0.16s;
+  }
+  .brand-dot.offline {
+    background: #64748b;
+    box-shadow: none;
+  }
+  .nav-tabs {
+    display: flex;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 3px;
+    gap: 3px;
+  }
+  .nav-tab {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-weight: 600;
+    font-size: 13px;
+    padding: 5px 13px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s;
+  }
+  .nav-tab:hover { color: var(--text-primary); }
+  .nav-tab.active {
+    background: var(--bg-control);
+    color: var(--accent-pill-fg);
+  }
+
+  .action-controls, .filter-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+  }
+  .ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 4px 8px;
+  }
+  .ctrl-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+  }
+  input[type="text"], input[type="number"], input[type="date"], select, textarea {
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 12.5px;
+    outline: none;
+  }
+  select { cursor: pointer; }
+  select option {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+  input[type="date"]::-webkit-calendar-picker-indicator {
+    filter: invert(0.75);
+    cursor: pointer;
+  }
+  .sym-input { width: 74px; text-transform: uppercase; font-weight: 600; }
+  .clear-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 0 3px;
+    font-size: 14px;
+  }
+  .clear-btn:hover { color: var(--text-primary); }
+
+  .toggle-pill {
+    display: inline-flex;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 2px;
+  }
+  .toggle-pill button {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 4px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .toggle-pill button:hover { color: var(--text-primary); }
+  .toggle-pill button.active {
+    background: var(--bg-control);
+    color: var(--accent-pill-fg);
+  }
+
+  /* Date Preset Strip & Clear All Filters Button */
+  .preset-strip {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .preset-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .preset-btn:hover { color: var(--text-primary); }
+  .preset-btn.active {
+    background: var(--bg-control);
+    color: var(--accent-sky);
+  }
+
+  .clear-all-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: all 0.14s;
+  }
+  .clear-all-btn.active {
+    background: rgba(56, 189, 248, 0.13);
+    border-color: rgba(125, 211, 252, 0.55);
+    color: var(--accent-sky);
+  }
+  .clear-all-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-control);
+    color: var(--accent-pill-fg);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 5px 11px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.14s, border-color 0.14s;
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: #2e4768;
+  }
+  .btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .btn-subtle {
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .wknd-pill {
+    border: 1px solid rgba(251, 191, 36, 0.42);
+    background: rgba(251, 191, 36, 0.11);
+    color: var(--amber-fg);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: none;
+    align-items: center;
+    gap: 5px;
+  }
+  .wknd-pill.visible { display: inline-flex; }
+  .wknd-pill:hover { background: rgba(251, 191, 36, 0.19); }
+
+  /* Status Banner */
+  .status-bar {
+    max-width: 1480px;
+    margin: 10px auto 0;
+    padding: 0 20px;
+    display: none;
+  }
+  .status-bar.visible { display: block; }
+  .status-box {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-left: 3px solid var(--accent-sky);
+    border-radius: 8px;
+    padding: 9px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    color: var(--text-secondary);
+    font-size: 13px;
+  }
+  .status-box.warn { border-left-color: var(--amber-fg); }
+  .status-box.err { border-left-color: var(--red-fg); }
+  .status-box.ok { border-left-color: var(--green-fg); }
+
+  /* Main Container */
+  .container {
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 16px 20px 44px;
+  }
+  .view { display: none; }
+  .view.active { display: block; }
+
+  /* Calendar Header & Grid */
+  .cal-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .cal-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .cal-title {
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--text-primary);
+    min-width: 180px;
+    text-align: center;
+  }
+  .cal-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 8px 16px;
+  }
+  .cal-stat-lbl {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    margin-right: 6px;
+  }
+  .cal-stat-val {
+    font-size: 16px;
+    font-weight: 700;
+  }
+
+  .cal-grid {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr)) 135px;
+    gap: 8px;
+  }
+  .cal-grid.workweek {
+    grid-template-columns: repeat(5, minmax(0, 1fr)) 135px;
+  }
+  .cal-dow {
+    text-align: center;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--text-muted);
+    padding: 6px 0;
+  }
+  .cal-tile {
+    min-height: 104px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    transition: transform 0.1s, border-color 0.14s, background 0.14s;
+    position: relative;
+  }
+  .cal-tile.clickable { cursor: pointer; }
+  .cal-tile.clickable:hover {
+    border-color: #35527a;
+    transform: translateY(-1px);
+  }
+  .cal-tile.out-month {
+    opacity: 0.28;
+    pointer-events: none;
+  }
+  .cal-tile.win {
+    background: linear-gradient(180deg, var(--green-bg), rgba(17, 26, 39, 0.92));
+    border-color: var(--green-border);
+  }
+  .cal-tile.loss {
+    background: linear-gradient(180deg, var(--red-bg), rgba(17, 26, 39, 0.92));
+    border-color: var(--red-border);
+  }
+  .cal-tile-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .cal-day-num {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-muted);
+  }
+  .cal-note-badge {
+    font-size: 12px;
+    color: var(--accent-sky);
+    background: rgba(125, 211, 252, 0.13);
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-weight: 600;
+  }
+  .cal-pnl {
+    font-size: 16.5px;
+    font-weight: 700;
+    margin: 8px 0 3px;
+  }
+  .cal-meta {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .cal-week-total {
+    min-height: 104px;
+    background: #0e1622;
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .cal-week-lbl {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--accent-sky);
+    letter-spacing: 0.4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* Cards & Section Headers */
+  .card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+  .sec-title {
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--accent-sky);
+    margin: 0 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* Day Drill-Down */
+  .drill-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .stat-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .stat-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 11px 14px;
+  }
+  .stat-card .k {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+  }
+  .stat-card .v {
+    font-size: 18px;
+    font-weight: 700;
+  }
+  .stat-card .sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .drill-split {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 1050px) {
+    .drill-split { grid-template-columns: 1fr; }
+    .cal-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+    .cal-grid.workweek { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .cal-week-total { display: none; }
+  }
+
+  /* SVG Chart Container */
+  .chart-wrap {
+    width: 100%;
+    position: relative;
+  }
+  .chart-tooltip {
+    position: absolute;
+    pointer-events: none;
+    background: rgba(15, 23, 36, 0.96);
+    border: 1px solid #35527a;
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-size: 12px;
+    color: var(--text-primary);
+    display: none;
+    z-index: 10;
+    white-space: nowrap;
+  }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th {
+    text-align: left;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.45px;
+    color: var(--text-muted);
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  th.r, td.r { text-align: right; }
+  td {
+    padding: 9px 10px;
+    border-bottom: 1px solid rgba(31, 47, 69, 0.6);
+    color: var(--text-secondary);
+  }
+  tr.trade-row { cursor: pointer; }
+  tr.trade-row:hover td { background: rgba(31, 46, 66, 0.45); }
+  tr.fills-row { display: none; background: #0d1520; }
+  tr.fills-row.open { display: table-row; }
+  .fills-box {
+    padding: 10px 14px 12px 28px;
+  }
+  .side-pill {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 5px;
+  }
+  .side-long { color: var(--green-fg); background: var(--green-bg); }
+  .side-short { color: #fca5a5; background: var(--red-bg); }
+
+  /* Notes Form */
+  .note-field {
+    width: 100%;
+    background: #0d1520;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 9px 11px;
+    color: var(--text-primary);
+    margin-bottom: 10px;
+    resize: vertical;
+  }
+  .note-field:focus { border-color: var(--border-focus); }
+
+  /* Detailed Stats Metrics Grid */
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+  .subtabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 14px;
+  }
+  .subtab {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-base);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+  }
+  .subtab.active {
+    background: var(--bg-control);
+    color: var(--accent-pill-fg);
+    border-color: #2f4a6d;
+  }
+
+  /* Unified CSV Import Modal (Single/Multi-File Drag & Drop + Folder Scan) */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 9, 15, 0.78);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--bg-elevated);
+    border: 1px solid #2d4463;
+    border-radius: 11px;
+    width: 560px;
+    max-width: 93vw;
+    padding: 20px 22px;
+  }
+  .modal h3 {
+    margin: 0 0 6px;
+    color: var(--accent-sky);
+    font-size: 16px;
+  }
+  .dropzone {
+    border: 1.5px dashed #35527a;
+    background: #0d1520;
+    border-radius: 9px;
+    padding: 18px 14px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.14s, background 0.14s;
+    margin-bottom: 12px;
+  }
+  .dropzone:hover, .dropzone.dragover {
+    border-color: var(--accent-sky);
+    background: rgba(56, 189, 248, 0.07);
+  }
+  .file-chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+    justify-content: center;
+  }
+  .file-chip {
+    font-size: 11.5px;
+    background: var(--bg-control);
+    color: var(--accent-pill-fg);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    padding: 2px 8px;
+  }
+
+  /* Tabbed Settings Modal (Structured for Schwab, Webull, General + future AI Review tab) */
+  .modal-settings {
+    width: 630px;
+    max-width: 94vw;
+    max-height: 90vh;
+    overflow-y: auto;
+  }
+  .settings-pane { display: none; }
+  .settings-pane.active { display: block; }
+  .settings-status-card {
+    background: #0d1520;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .settings-badge {
+    display: inline-flex;
+    align-items: center;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.45px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-control);
+    color: var(--text-secondary);
+  }
+  .settings-badge.ok {
+    color: var(--green-fg);
+    background: var(--green-bg);
+    border-color: var(--green-border);
+  }
+  .settings-badge.warn {
+    color: var(--amber-fg);
+    background: var(--amber-bg);
+    border-color: rgba(251, 191, 36, 0.36);
+  }
+  .enforcer-link-card {
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(125, 211, 252, 0.34);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 13px;
+  }
+  .settings-kv-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 0;
+    border-bottom: 1px solid rgba(31, 47, 69, 0.6);
+    font-size: 12.5px;
+  }
+  .settings-kv-row:last-child { border-bottom: none; }
+  .settings-acct-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .btn-danger-subtle {
+    background: rgba(239, 68, 68, 0.1);
+    border-color: rgba(248, 113, 113, 0.35);
+    color: var(--red-fg);
+  }
+  .btn-danger-subtle:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.18);
+    border-color: rgba(248, 113, 113, 0.55);
+  }
+  .alert-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber-fg);
+    display: none;
+  }
+  .alert-dot.visible { display: inline-block; }
+
+  .update-pill {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(125, 211, 252, 0.45);
+    color: var(--accent-sky);
+    font-size: 12px;
+    font-weight: 700;
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .update-pill.visible { display: inline-flex; }
+  .update-pill:hover {
+    background: rgba(56, 189, 248, 0.24);
+    border-color: rgba(125, 211, 252, 0.75);
+  }
+  .support-card {
+    background: rgba(15, 25, 38, 0.92);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-top: 10px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .support-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--amber-fg);
+    font-weight: 700;
+    text-decoration: none;
+  }
+  .support-link:hover { text-decoration: underline; }
+  .changelog-list {
+    margin: 6px 0 12px;
+    padding-left: 18px;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+  .changelog-list li { margin-bottom: 5px; }
+  .json-preview-pre {
+    background: #080e17;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: #cbd5e1;
+    max-height: 250px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 6px 0 10px;
+  }
+
+  /* Full-Screen Offline / Server Stopped Overlay */
+  .offline-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(6, 10, 17, 0.86);
+    backdrop-filter: blur(3px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+    padding: 20px;
+  }
+  .offline-backdrop.open { display: flex; }
+  .offline-card {
+    background: var(--bg-elevated);
+    border: 1px solid #2d4463;
+    border-radius: 12px;
+    width: 520px;
+    max-width: 94vw;
+    padding: 22px 24px;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+  }
+  .offline-card.warn {
+    border-color: rgba(251, 191, 36, 0.48);
+  }
+  .offline-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    color: var(--text-secondary);
+    margin-bottom: 10px;
+  }
+  .offline-badge.warn {
+    background: var(--amber-bg);
+    border-color: rgba(251, 191, 36, 0.42);
+    color: var(--amber-fg);
+  }
+</style>
+</head>
+<body>
+
+<div id="appShell">
+<header class="topbar">
+  <div class="topbar-inner">
+    <!-- ROW 1: Brand, Main Views, Net/Gross, Import CSV, Broker Sync & Settings -->
+    <div class="topbar-row">
+      <div class="brand-tabs">
+        <div class="brand"><span class="brand-dot" id="brandStatusDot"></span>PnL Journal</div>
+        <div class="nav-tabs">
+          <button class="nav-tab active" id="tabCalendarBtn" type="button">Calendar</button>
+          <button class="nav-tab" id="tabStatsBtn" type="button">Detailed Stats &amp; Breakdowns</button>
+        </div>
+        <div class="toggle-pill" title="Switch Gross vs. Net P&amp;L across all views">
+          <button type="button" id="modeNetBtn" class="active">Net P&amp;L</button>
+          <button type="button" id="modeGrossBtn">Gross P&amp;L</button>
+        </div>
+      </div>
+
+      <div class="action-controls">
+        <button class="btn" id="openImportModalBtn" type="button">Import CSV / Folder</button>
+
+        <div class="ctrl-group" id="syncControlsGroup" style="display:none;" title="Pull recent executions from configured brokers">
+          <span class="ctrl-label">Sync</span>
+          <select id="syncBrokerSel" aria-label="Broker to sync">
+            <option value="ALL">All Brokers</option>
+            <option value="SCHWAB">Schwab</option>
+            <option value="WEBULL">Webull</option>
+          </select>
+          <select id="syncLookbackSel" aria-label="Sync lookback days" class="num">
+            <option value="7">7d</option>
+            <option value="30">30d</option>
+            <option value="58">58d</option>
+          </select>
+          <button class="btn" id="syncBrokersBtn" type="button" style="padding:3px 10px;">Sync Now</button>
+        </div>
+
+        <label class="ctrl-group" id="autoSyncLabelWrap" style="display:none;cursor:pointer;padding:5px 8px;" title="Optional: run a 7-day broker sync automatically when opening the dashboard">
+          <input type="checkbox" id="autoSyncOnOpenChk" style="margin:0;cursor:pointer;">
+          <span class="ctrl-label">Auto-Sync</span>
+        </label>
+
+        <button class="update-pill" id="updateAvailPill" type="button" title="A verified PnL Journal update is available — click to review release notes">
+          <span>Update</span>
+          <span class="num" id="updateAvailPillVer"></span>
+        </button>
+
+        <button class="btn btn-subtle" id="openSettingsModalBtn" type="button" title="Configure optional Schwab or Webull broker sync &amp; local preferences">
+          <span>Settings</span>
+          <span class="alert-dot" id="settingsAlertDot"></span>
+        </button>
+      </div>
+    </div>
+
+    <!-- ROW 2: Account, Ticker, Year, Date Range, Quick ET Presets & Highlighted Clear Filters -->
+    <div class="topbar-row">
+      <div class="filter-controls">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Account</span>
+          <select id="fAccount">
+            <option value="ALL">All Accounts</option>
+          </select>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Ticker</span>
+          <input type="text" id="fSymbol" class="sym-input" placeholder="ALL" maxlength="24">
+          <button class="clear-btn" id="clearSymbolBtn" title="Clear ticker" type="button">&times;</button>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Year</span>
+          <select id="fYear">
+            <option value="ALL">All Years</option>
+          </select>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">From</span>
+          <input type="date" id="fFrom">
+          <span class="ctrl-label">To</span>
+          <input type="date" id="fTo">
+          <button class="clear-btn" id="clearDatesBtn" title="Clear date range" type="button">&times;</button>
+        </div>
+
+        <div class="preset-strip" id="datePresetStrip" title="Quick Eastern Time (ET) date range filters">
+          <button type="button" class="preset-btn" data-preset="today">Today</button>
+          <button type="button" class="preset-btn" data-preset="week">This Week</button>
+          <button type="button" class="preset-btn" data-preset="month">This Month</button>
+          <button type="button" class="preset-btn" data-preset="last_month">Last Month</button>
+          <button type="button" class="preset-btn" data-preset="ytd">YTD</button>
+        </div>
+
+        <button type="button" class="clear-all-btn" id="clearAllFiltersBtn" title="Reset Account, Ticker, Year, and Date Range filters">
+          &times; Clear Filters
+        </button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="status-bar" id="statusBar">
+  <div class="status-box" id="statusBox">
+    <span id="statusText"></span>
+    <button class="clear-btn" id="statusCloseBtn" type="button">&times;</button>
+  </div>
+</div>
+
+<main class="container">
+  <!-- VIEW 1: CALENDAR -->
+  <section class="view active" id="viewCalendar">
+    <!-- Zero-Trade First-Launch Local CSV Onboarding Card (hidden automatically once trades exist) -->
+    <div id="emptyCsvOnboardingCard" style="display:none;background:rgba(17,26,39,0.95);border:1px solid rgba(125,211,252,0.36);border-radius:10px;padding:13px 16px;margin-bottom:14px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+            <span class="settings-badge ok">Local CSV Mode Ready</span>
+            <span style="font-weight:700;color:var(--text-primary);font-size:13.5px;">Import Thinkorswim or Webull CSVs (Zero API Keys Required)</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-muted);">
+            Drop exported <code>.csv</code> files directly (or try the included <code>sample_trades.csv</code>), or choose a local CSV folder to scan automatically.
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button class="btn" id="emptyDropCsvBtn" type="button">Drop / Upload CSV File(s)...</button>
+          <button class="btn btn-subtle" id="emptyPickFolderBtn" type="button">Scan Local CSV Folder...</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="cal-header">
+      <div class="cal-nav">
+        <button class="btn btn-subtle" id="calPrevBtn" type="button">&lsaquo; Prev</button>
+        <div class="cal-title" id="calMonthTitle">—</div>
+        <button class="btn btn-subtle" id="calNextBtn" type="button">Next &rsaquo;</button>
+        <button class="btn btn-subtle" id="calTodayBtn" type="button">Latest / Today</button>
+
+        <div class="toggle-pill" title="Toggle Mon-Fri workweek vs. full 7-day calendar">
+          <button type="button" id="calModeWorkweekBtn" class="active">Mon&ndash;Fri</button>
+          <button type="button" id="calModeFullBtn">7-Day</button>
+        </div>
+
+        <button type="button" class="wknd-pill" id="calWeekendNoticeBtn"></button>
+      </div>
+      <div class="cal-summary">
+        <div><span class="cal-stat-lbl">Monthly P&amp;L</span><span class="cal-stat-val num" id="calMonthlyPnl">$0.00</span></div>
+        <div><span class="cal-stat-lbl">Days</span><span class="num" id="calDaysSummary">0 (0W / 0L)</span></div>
+        <div><span class="cal-stat-lbl">Trades</span><span class="num" id="calMonthlyTrades">0</span></div>
+      </div>
+    </div>
+
+    <div class="cal-grid workweek" id="calGrid"></div>
+  </section>
+
+  <!-- VIEW 2: DAY DRILL-DOWN -->
+  <section class="view" id="viewDay">
+    <div class="drill-topbar">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <button class="btn btn-subtle" id="backToCalBtn" type="button">&larr; Back to Calendar</button>
+        <h2 style="margin:0;font-size:19px;" id="dayTitle">—</h2>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-subtle" id="prevActiveDayBtn" type="button">&lsaquo; Prev Session</button>
+        <button class="btn btn-subtle" id="nextActiveDayBtn" type="button">Next Session &rsaquo;</button>
+      </div>
+    </div>
+
+    <div class="stat-strip" id="dayStatStrip"></div>
+
+    <div class="card">
+      <div class="sec-title">
+        <span>Intraday Cumulative Realized P&amp;L (ET)</span>
+        <span class="num" style="font-size:12px;color:var(--text-muted);" id="dayCurveCaption"></span>
+      </div>
+      <div class="chart-wrap" id="dayChartWrap">
+        <div class="chart-tooltip" id="dayChartTip"></div>
+        <div id="daySvgHost"></div>
+      </div>
+    </div>
+
+    <div class="drill-split">
+      <div class="card">
+        <div class="sec-title"><span>Tickers Traded</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th class="r">Trades</th>
+                <th class="r">Win Rate</th>
+                <th class="r">Volume</th>
+                <th class="r">Fees</th>
+                <th class="r">P&amp;L</th>
+              </tr>
+            </thead>
+            <tbody id="dayTickersBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">
+          <span>Daily Journal &amp; Session Notes</span>
+          <span id="dayNoteSaveStatus" style="font-size:11.5px;color:var(--text-muted);text-transform:none;"></span>
+        </div>
+        <label class="ctrl-label" style="display:block;margin-bottom:4px;">Session Notes</label>
+        <textarea id="dayNotesInput" class="note-field" rows="4" placeholder="Execution review, setups traded, what went well or needs tightening..."></textarea>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div>
+            <label class="ctrl-label" style="display:block;margin-bottom:4px;">Session Tags (comma-separated)</label>
+            <input type="text" id="dayTagsInput" class="note-field" style="margin-bottom:0;" placeholder="A+ Setup, Clean Stops">
+          </div>
+          <div>
+            <label class="ctrl-label" style="display:block;margin-bottom:4px;">Mood / Discipline</label>
+            <input type="text" id="dayMoodInput" class="note-field" style="margin-bottom:0;" placeholder="Calm, Followed Plan">
+          </div>
+        </div>
+        <div style="margin-top:10px;display:flex;justify-content:flex-end;">
+          <button class="btn" id="saveDayNoteBtn" type="button">Save Notes</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="sec-title">
+        <span>Round-Trip Trades (Click Any Trade to Expand Raw Fills &amp; Trade Notes)</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:28px;"></th>
+              <th>Symbol</th>
+              <th>Side</th>
+              <th>Entry (ET)</th>
+              <th>Exit (ET)</th>
+              <th class="r">Hold</th>
+              <th class="r">Shares</th>
+              <th class="r">Avg Entry</th>
+              <th class="r">Avg Exit</th>
+              <th class="r">Fees</th>
+              <th class="r">P&amp;L</th>
+            </tr>
+          </thead>
+          <tbody id="dayTradesBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 3: DETAILED STATS & BREAKDOWNS -->
+  <section class="view" id="viewStats">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
+      <h2 style="margin:0;font-size:19px;">Detailed Performance Statistics</h2>
+      <div class="ctrl-group">
+        <span class="ctrl-label">Scratch Tolerance ($)</span>
+        <input type="number" id="fScratch" value="0.00" min="0" step="0.05" style="width:68px;" class="num">
+      </div>
+    </div>
+
+    <div class="metrics-grid" id="statsMetricsGrid"></div>
+
+    <div class="card">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
+        <div class="subtabs" id="breakdownTabs" style="margin-bottom:0;">
+          <button class="subtab active" data-bd="time_of_day" type="button">Time of Day</button>
+          <button class="subtab" data-bd="day_of_week" type="button">Day of Week</button>
+          <button class="subtab" data-bd="ticker" type="button">Ticker</button>
+          <button class="subtab" data-bd="hold_duration" type="button">Hold Duration</button>
+          <button class="subtab" data-bd="price_volume" type="button">Price / Volume Tiers</button>
+        </div>
+
+        <div class="toggle-pill" id="todGranularityWrap">
+          <button type="button" id="todCustomBtn" class="active">Session Buckets</button>
+          <button type="button" id="tod15mBtn">15-Min Buckets</button>
+        </div>
+
+        <div class="toggle-pill" id="pvModeWrap" style="display:none;">
+          <button type="button" id="pvPriceBtn" class="active">Entry Price Tiers</button>
+          <button type="button" id="pvVolBtn">Share Volume Tiers</button>
+        </div>
+      </div>
+
+      <div id="breakdownChartHost" style="margin-bottom:16px;"></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Bucket / Category</th>
+              <th class="r">Trades</th>
+              <th class="r">Wins</th>
+              <th class="r">Losses</th>
+              <th class="r">Win Rate</th>
+              <th class="r">Profit Factor</th>
+              <th class="r">Avg Trade</th>
+              <th class="r">Volume</th>
+              <th class="r">Total P&amp;L</th>
+            </tr>
+          </thead>
+          <tbody id="breakdownTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+</div>
+
+<!-- Unified Import CSV Files / Scan Folder Modal (Auto-detects TOS & Webull) -->
+<div class="modal-backdrop" id="importModal" role="dialog" aria-modal="true" aria-label="Import Trade CSVs">
+  <div class="modal">
+    <h3>Import Trade CSVs (Thinkorswim &amp; Webull)</h3>
+    <p style="color:var(--text-muted);font-size:12.5px;margin:0 0 12px;">
+      Auto-detects Thinkorswim Account Statements and Webull Order Records (Equities + Options), skips duplicates, upgrades settled fees, and rebuilds FIFO round-trips.
+    </p>
+
+    <div class="toggle-pill" style="margin-bottom:12px;">
+      <button type="button" id="impModeFilesBtn" class="active">Upload File(s)</button>
+      <button type="button" id="impModeFolderBtn">Scan Folder</button>
+    </div>
+
+    <!-- Pane A: Single or Multi-File Drag & Drop / File Picker -->
+    <div id="impFilesPane">
+      <input type="file" id="csvFileInput" accept=".csv,text/csv" multiple style="display:none;">
+      <div class="dropzone" id="csvDropzone">
+        <div style="font-weight:600;color:var(--text-primary);margin-bottom:4px;">
+          Drop 1 or more <code>.csv</code> files here, or <span style="color:var(--accent-sky);text-decoration:underline;">Choose File(s)...</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-muted);">
+          Supports single-day TOS statements or overlapping Webull order exports (up to 50 files)
+        </div>
+        <div class="file-chip-list" id="selectedFilesList"></div>
+      </div>
+    </div>
+
+    <!-- Pane B: Recursive Folder Scan -->
+    <div id="impFolderPane" style="display:none;">
+      <div style="display:flex;gap:8px;margin-bottom:6px;">
+        <input type="text" id="csvFolderInput" class="note-field" style="margin-bottom:0;flex:1;" placeholder="Select a folder containing Thinkorswim or Webull CSVs...">
+        <button class="btn btn-subtle" id="browseFolderBtn" type="button">Browse...</button>
+      </div>
+      <div id="folderInspectSummary" style="font-size:11.5px;color:var(--text-muted);min-height:16px;margin-bottom:8px;"></div>
+    </div>
+
+    <!-- Context-aware Webull target account selector (shown ONLY when >1 Webull account exists AND Webull CSVs are detected) -->
+    <div id="wbAccountSelectWrap" style="display:none;margin-bottom:12px;">
+      <label class="ctrl-label" style="display:block;margin-bottom:4px;color:var(--accent-sky);">Target Webull Account (Required for Webull CSVs)</label>
+      <select id="impWebullAccountSel" class="note-field" style="margin-bottom:0;border-color:rgba(125,211,252,0.45);"></select>
+    </div>
+
+    <div id="impModalHint" style="display:none;font-size:12px;color:var(--amber-fg);margin-bottom:10px;"></div>
+
+    <label style="display:flex;align-items:center;gap:7px;color:var(--text-secondary);font-size:12.5px;margin-bottom:16px;cursor:pointer;">
+      <input type="checkbox" id="impForceRescan"> Force full re-parse of previously imported files
+    </label>
+
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button class="btn btn-subtle" id="cancelImportModalBtn" type="button">Cancel</button>
+      <button class="btn" id="startImportBtn" type="button">Import Now</button>
+    </div>
+  </div>
+</div>
+
+<!-- Tabbed Settings Modal (General & Local CSV | Schwab Sync | Webull Sync; future-ready for AI Review tab) -->
+<div class="modal-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-label="PnL Journal Settings">
+  <div class="modal modal-settings">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+      <h3 style="margin:0;">Settings</h3>
+      <button class="clear-btn" id="closeSettingsTopBtn" type="button" title="Close Settings">&times;</button>
+    </div>
+    <p style="color:var(--text-muted);font-size:12.5px;margin:0 0 12px;">
+      PnL Journal runs 100% locally off Thinkorswim &amp; Webull CSV exports with zero API setup. Pick a local CSV folder below, or optionally connect Schwab / Webull API sync (stored locally in <code>~/pnl_journal_config.json</code>).
+    </p>
+
+    <!-- Conditional Enforcer Read-Only Link Card (rendered ONLY when ~/enforcer_config.json is auto-detected) -->
+    <div class="enforcer-link-card" id="enforcerLinkCard" style="display:none;">
+      <label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer;">
+        <input type="checkbox" id="useEnforcerCredsChk" style="margin-top:3px;cursor:pointer;">
+        <div>
+          <div style="font-weight:700;color:var(--accent-sky);font-size:13px;">Use PnL Enforcer Credentials (Read-Only)</div>
+          <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+            Auto-detected local <code>~/enforcer_config.json</code>. Reuses its Schwab &amp; Webull session strictly read-only with zero writes or token rotations.
+          </div>
+        </div>
+      </label>
+    </div>
+
+    <div class="subtabs" id="settingsTabs" role="tablist" style="margin-bottom:12px;">
+      <button type="button" class="subtab active" role="tab" aria-selected="true" data-stab="general" id="stabGeneralBtn">General &amp; Local CSV</button>
+      <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="schwab" id="stabSchwabBtn">Schwab Sync (Optional)</button>
+      <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="webull" id="stabWebullBtn">Webull Sync (Optional)</button>
+    </div>
+
+    <!-- SETTINGS PANE 1: SCHWAB STANDALONE OAUTH 2.0 -->
+    <div class="settings-pane" id="spaneSchwab" data-spane="schwab">
+      <div class="settings-status-card" id="scSettingsStatusBox">
+        <span class="settings-badge" id="scSettingsStatusBadge">Not Configured</span>
+        <span id="scSettingsStatusText" style="font-size:12px;color:var(--text-secondary);flex:1;"></span>
+      </div>
+
+      <div id="scEnforcerLinkedNote" style="display:none;font-size:12px;color:var(--text-muted);background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 12px;margin-bottom:12px;">
+        Currently linked read-only to PnL Enforcer. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure a standalone Schwab Developer App in <code>~/pnl_journal_schwab_token.json</code>.
+      </div>
+
+      <div id="scStandaloneFormWrap">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px;">
+          <div>
+            <label class="ctrl-label" style="display:block;margin-bottom:4px;">Schwab App Key</label>
+            <input type="text" id="scAppKeyInput" class="note-field num" style="margin-bottom:0;" autocomplete="off" spellcheck="false" placeholder="Enter Schwab App Key">
+          </div>
+          <div>
+            <label class="ctrl-label" style="display:block;margin-bottom:4px;">Schwab App Secret</label>
+            <input type="password" id="scAppSecretInput" class="note-field num" style="margin-bottom:0;" autocomplete="new-password" placeholder="Enter Schwab App Secret">
+          </div>
+        </div>
+
+        <div style="margin-bottom:10px;">
+          <label class="ctrl-label" style="display:block;margin-bottom:4px;">Callback URL (Must Match Your Schwab App Registration)</label>
+          <input type="text" id="scCallbackUrlInput" class="note-field num" style="margin-bottom:0;" autocomplete="off" spellcheck="false" placeholder="Loopback HTTPS callback URI">
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+          <button class="btn" id="scOpenAuthBtn" type="button">1. Open Schwab Login</button>
+          <button class="btn btn-subtle" id="scSaveKeysBtn" type="button">Save Keys Only</button>
+        </div>
+
+        <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 12px;margin-bottom:10px;">
+          <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:7px;">
+            After approving in Schwab, your browser redirects to a blank <code>127.0.0.1</code> address (<em>refused to connect</em> is expected). Copy that full address-bar URL within ~30 seconds and paste it here:
+          </div>
+          <div style="display:flex;gap:8px;">
+            <input type="password" id="scRedirectInput" class="note-field num" style="margin-bottom:0;flex:1;" autocomplete="new-password" placeholder="Paste full 127.0.0.1 redirect URL (or code)...">
+            <button class="btn" id="scExchangeCodeBtn" type="button">2. Complete Auth</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="scAccountsWrap" style="display:none;margin-bottom:10px;">
+        <div class="ctrl-label">Discovered Schwab Accounts</div>
+        <div class="settings-acct-chips" id="scAccountsList"></div>
+      </div>
+
+      <div id="scDisconnectWrap" style="display:none;margin-bottom:6px;">
+        <button class="btn btn-danger-subtle" id="scDisconnectBtn" type="button">Disconnect Standalone Schwab</button>
+      </div>
+    </div>
+
+    <!-- SETTINGS PANE 2: WEBULL STANDALONE HMAC-SHA256 -->
+    <div class="settings-pane" id="spaneWebull" data-spane="webull">
+      <div class="settings-status-card" id="wbSettingsStatusBox">
+        <span class="settings-badge" id="wbSettingsStatusBadge">Not Configured</span>
+        <span id="wbSettingsStatusText" style="font-size:12px;color:var(--text-secondary);flex:1;"></span>
+      </div>
+
+      <div id="wbEnforcerLinkedNote" style="display:none;font-size:12px;color:var(--text-muted);background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 12px;margin-bottom:12px;">
+        Currently linked read-only to PnL Enforcer. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure standalone Webull OpenAPI keys in <code>~/pnl_journal_config.json</code>.
+      </div>
+
+      <div id="wbStandaloneFormWrap">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
+          <div>
+            <label class="ctrl-label" style="display:block;margin-bottom:4px;">Webull App Key</label>
+            <input type="text" id="wbAppKeyInput" class="note-field num" style="margin-bottom:0;" autocomplete="off" spellcheck="false" placeholder="Enter Webull App Key">
+          </div>
+          <div>
+            <label class="ctrl-label" style="display:block;margin-bottom:4px;">Webull App Secret</label>
+            <input type="password" id="wbAppSecretInput" class="note-field num" style="margin-bottom:0;" autocomplete="new-password" placeholder="Enter Webull App Secret">
+          </div>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+          <button class="btn" id="wbSaveDiscoverBtn" type="button">Save &amp; Discover Accounts</button>
+        </div>
+      </div>
+
+      <div id="wbAccountsWrap" style="display:none;margin-bottom:10px;">
+        <div class="ctrl-label">Discovered Webull Accounts</div>
+        <div class="settings-acct-chips" id="wbAccountsList"></div>
+      </div>
+
+      <div id="wbDisconnectWrap" style="display:none;margin-bottom:6px;">
+        <button class="btn btn-danger-subtle" id="wbDisconnectBtn" type="button">Disconnect Standalone Webull</button>
+      </div>
+    </div>
+
+    <!-- SETTINGS PANE 3: GENERAL, LOCAL CSV FOLDER, OPT-IN UPDATES, SAFE DIAGNOSTICS & SUPPORT -->
+    <div class="settings-pane active" id="spaneGeneral" data-spane="general">
+      <div id="genRollbackNoticeBox" style="display:none;font-size:12px;color:var(--amber-fg);background:var(--amber-bg);border:1px solid rgba(251,191,36,0.38);border-radius:8px;padding:9px 11px;margin-bottom:10px;"></div>
+
+      <!-- Primary Local CSV Folder & Importer Card (Zero API Keys Required) -->
+      <div style="background:rgba(56,189,248,0.06);border:1px solid rgba(125,211,252,0.32);border-radius:8px;padding:11px 14px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+          <span style="font-size:13px;font-weight:700;color:var(--text-primary);">Local CSV Files &amp; Folder (No API Keys Needed)</span>
+          <span class="settings-badge ok">Works Offline</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45;margin-bottom:9px;">
+          Import Thinkorswim Account Statements and Webull Order Records anytime. Your last-picked CSV folder is remembered locally in this browser (opens <code>~/Downloads</code> when unset; full path is editable inside the Importer).
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:#0d1520;border:1px solid var(--border-subtle);border-radius:7px;padding:8px 10px;">
+          <div style="min-width:0;flex:1;">
+            <div class="ctrl-label" style="font-size:10.5px;margin-bottom:2px;">CSV Folder (Remembered)</div>
+            <div class="num" id="genRememberedFolderText" style="font-size:12px;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Not set (opens ~/Downloads)</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-subtle" id="settingsPickCsvFolderBtn" type="button" style="padding:4px 10px;font-size:12px;">Choose Folder...</button>
+            <button class="btn btn-subtle" id="settingsToggleManualFolderBtn" type="button" aria-expanded="false" aria-controls="settingsManualFolderWrap" style="padding:4px 9px;font-size:11.5px;">Type / Paste Path</button>
+            <button class="btn" id="settingsOpenImporterBtn" type="button" style="padding:4px 10px;font-size:12px;">Import / Scan CSV...</button>
+            <button class="btn btn-subtle" id="clearRememberedFolderBtn" type="button" style="padding:4px 8px;font-size:11.5px;">Clear</button>
+          </div>
+        </div>
+        <div id="settingsManualFolderWrap" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <input type="text" id="settingsManualFolderInput" class="note-field num" style="margin-bottom:0;flex:1;min-width:190px;padding:5px 9px;font-size:12px;" autocomplete="off" spellcheck="false" aria-label="Local CSV folder path" placeholder="Paste folder path (e.g. ~/Downloads or C:\Trades\CSVs)">
+            <button class="btn" id="settingsSaveManualFolderBtn" type="button" style="padding:5px 10px;font-size:12px;">Save Folder</button>
+            <button class="btn btn-subtle" id="settingsCancelManualFolderBtn" type="button" style="padding:5px 9px;font-size:11.5px;">Cancel</button>
+          </div>
+        </div>
+      </div>
+
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:8px 14px;margin-bottom:10px;">
+        <div class="settings-kv-row">
+          <span class="ctrl-label">Application</span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="num" id="genAppVersionText" style="color:var(--text-primary);font-weight:600;">PnL Journal</span>
+            <button class="btn btn-subtle" id="openWhatsNewBtn" type="button" style="padding:2px 8px;font-size:11px;">What&#39;s New</button>
+          </div>
+        </div>
+        <div class="settings-kv-row">
+          <span class="ctrl-label">Active Sync Mode</span>
+          <span id="genSyncModeText" style="color:var(--accent-sky);font-weight:600;">CSV-Only Mode</span>
+        </div>
+        <div class="settings-kv-row">
+          <span class="ctrl-label">Active SQLite Database</span>
+          <span class="num" id="genDbPathText" style="color:var(--text-primary);">~/pnl_journal.db</span>
+        </div>
+        <div class="settings-kv-row">
+          <span class="ctrl-label">Stored Records</span>
+          <span class="num" id="genDbCountsText" style="color:var(--text-secondary);">0 executions &middot; 0 closed trades</span>
+        </div>
+      </div>
+
+      <!-- Opt-In Auto-Updater Card (Strictly OFF by default) -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;color:var(--text-primary);font-weight:600;">
+            <input type="checkbox" id="autoCheckUpdatesChk" style="margin:0;cursor:pointer;">
+            <span>Automatically check GitHub Releases for updates</span>
+          </label>
+          <button class="btn btn-subtle" id="checkUpdatesNowBtn" type="button" style="padding:4px 10px;font-size:12px;">Check for Updates Now</button>
+        </div>
+        <div id="genUpdateStatusText" style="font-size:11.5px;color:var(--text-muted);margin-top:6px;">
+          Off by default &mdash; zero background calls unless enabled or checked manually.
+        </div>
+        <div id="genUpdateOptInHint" style="display:none;margin-top:8px;padding:8px 10px;border-radius:7px;background:rgba(56,189,248,0.08);border:1px solid rgba(125,211,252,0.28);font-size:11.5px;color:var(--text-secondary);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <span>Privacy-first default: automatic update checks start <strong>OFF</strong>. Enable the toggle above anytime if you want a quiet topbar badge when a new verified release ships.</span>
+            <button class="btn btn-subtle" id="dismissUpdateOptInHintBtn" type="button" style="padding:2px 8px;font-size:11px;white-space:nowrap;">Got it</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Two-Tier Diagnostics & Safe/Sanitized Bug Reporting Card -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:12.5px;font-weight:600;color:var(--text-primary);">Safe / Sanitized Bug Reporting</div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+              Detailed logs stay strictly local (<code>~/pnl_journal_diagnostics.jsonl</code>). Outbound reports contain allowlisted error codes only &mdash; never trades, tickers, P&amp;L, notes, or raw logs.
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="num" id="genBugSigCountText" style="font-size:11.5px;color:var(--text-muted);">0 buffered</span>
+            <button class="btn btn-subtle" id="openBugReportModalBtn" type="button" style="padding:4px 10px;font-size:12px;">Preview / Report Issue</button>
+          </div>
+        </div>
+        <div id="genAutoDailyBugWrap" style="display:none;margin-top:9px;padding-top:9px;border-top:1px solid rgba(31,47,69,0.6);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12px;color:var(--text-secondary);flex:1;">
+              <input type="checkbox" id="autoDailyBugChk" style="margin-top:2px;cursor:pointer;">
+              <span>Auto-send daily sanitized error summary (only on days with errors) to <code id="genRelayHostText">relay</code> <span style="color:var(--text-muted);">(relay sees request IP)</span></span>
+            </label>
+            <button class="btn btn-subtle" id="viewLastSentBugBtn" type="button" style="display:none;padding:3px 8px;font-size:11px;">View Last Sent</button>
+          </div>
+        </div>
+      </div>
+
+      <div style="font-size:11.5px;color:var(--text-muted);line-height:1.5;">
+        All trades, notes, and optional credentials stay 100% local on your machine (SQLite WAL on <code>127.0.0.1</code> with zero external CDNs or telemetry).
+      </div>
+
+      <!-- Quiet, Permanently Dismissible Support Card (Zero Remote Images / Zero Tracking) -->
+      <div class="support-card" id="genSupportCard" style="display:none;">
+        <div style="margin-bottom:7px;">
+          PnL Journal is 100% free &amp; offline. If it saved you a $49/mo journal subscription, feel free to toss a coffee in the jar.
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <a class="support-link" id="genSupportLink" target="_blank" rel="noopener noreferrer">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><line x1="6" y1="2" x2="6" y2="4"/><line x1="10" y1="2" x2="10" y2="4"/><line x1="14" y1="2" x2="14" y2="4"/></svg>
+            <span>Buy Me a Coffee</span>
+          </a>
+          <button class="btn btn-subtle" id="hideSupportForeverGenBtn" type="button" style="padding:3px 9px;font-size:11px;color:var(--text-muted);">
+            Keep my $5 for commissions &mdash; hide forever
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div id="settingsModalMsg" role="status" aria-live="polite" style="display:none;font-size:12px;border-radius:7px;padding:8px 10px;margin:10px 0;"></div>
+
+    <div style="display:flex;justify-content:flex-end;margin-top:14px;">
+      <button class="btn btn-subtle" id="closeSettingsModalBtn" type="button">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- Verified Update & Dual-Layer What's New Modal -->
+<div class="modal-backdrop" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+  <div class="modal modal-settings">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="settings-badge ok" id="updateModalBadge">Update Available</span>
+        <h3 id="updateModalTitle" style="margin:0;">PnL Journal Update</h3>
+      </div>
+      <button class="clear-btn" id="closeUpdateModalTopBtn" type="button" title="Close">&times;</button>
+    </div>
+
+    <div style="margin-top:10px;">
+      <div class="ctrl-label" style="color:var(--accent-sky);margin-bottom:4px;">Friendly Summary</div>
+      <ul class="changelog-list" id="updateFriendlyList"></ul>
+    </div>
+
+    <details id="updateDetailedWrap" style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:8px 12px;margin-bottom:12px;">
+      <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--text-secondary);user-select:none;">Detailed Technical Summary</summary>
+      <ul class="changelog-list" id="updateDetailedList" style="margin-top:8px;margin-bottom:2px;"></ul>
+    </details>
+
+    <div id="updateFallbackNote" style="display:none;font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+      Full structured release notes are available on the GitHub Release page below.
+    </div>
+
+    <div id="updateDisabledReasonBox" style="display:none;font-size:12px;color:var(--amber-fg);background:var(--amber-bg);border:1px solid rgba(251,191,36,0.36);border-radius:7px;padding:8px 10px;margin-bottom:10px;"></div>
+
+    <div id="updateProgressBox" style="display:none;font-size:12px;border-radius:7px;padding:9px 11px;margin-bottom:10px;background:rgba(56,189,248,0.1);border:1px solid rgba(125,211,252,0.35);color:var(--accent-sky);">
+      <span id="updateProgressText"></span>
+    </div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:12px;">
+      <a class="btn btn-subtle" id="inspectReleaseGithubLink" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Inspect on GitHub</a>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-subtle" id="skipUpdateVersionBtn" type="button">Skip This Version</button>
+        <button class="btn" id="acceptUpdateBtn" type="button">Accept &amp; Update</button>
+        <button class="btn btn-subtle" id="closeUpdateModalBtn" type="button">Close</button>
+      </div>
+    </div>
+
+    <div id="updateSupportFooter" style="display:none;margin-top:14px;padding-top:10px;border-top:1px solid var(--border-subtle);font-size:11.5px;color:var(--text-muted);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span>Enjoying the free updates? <a class="support-link" id="updateSupportLink" target="_blank" rel="noopener noreferrer">Buy Me a Coffee</a></span>
+        <button class="clear-btn" id="hideSupportForeverModalBtn" type="button" style="font-size:11px;padding:2px 6px;">Keep my $5 for commissions &mdash; hide forever</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Preview-Locked Sanitized Bug Report Modal -->
+<div class="modal-backdrop" id="bugReportModal" role="dialog" aria-modal="true" aria-labelledby="bugModalTitle">
+  <div class="modal modal-settings">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;">
+      <h3 id="bugModalTitle" style="margin:0;">Sanitized Bug Report Preview</h3>
+      <button class="clear-btn" id="closeBugModalTopBtn" type="button" title="Close">&times;</button>
+    </div>
+    <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;line-height:1.5;">
+      Contains allowlisted error type codes and module line numbers only &mdash; <strong>zero</strong> tickers, P&amp;L, notes, account IDs, or confidential <code>~/pnl_journal_diagnostics.jsonl</code> logs.
+    </p>
+
+    <div id="bugNoteWrap" style="margin-bottom:8px;">
+      <label class="ctrl-label" style="display:block;margin-bottom:4px;">Optional Context Note (Sent as shown in preview below &mdash; do not include tickers, P&amp;L amounts, or account details)</label>
+      <textarea id="bugUserNoteInput" class="note-field" rows="2" maxlength="500" style="margin-bottom:0;resize:vertical;" placeholder="Optional: briefly describe what button or CSV format triggered the issue..."></textarea>
+    </div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <span class="ctrl-label">Exact Outbound JSON Payload (Preview-Locked)</span>
+      <span class="num" id="bugRedactionBadge" style="font-size:11px;color:var(--accent-sky);">0 items auto-redacted</span>
+    </div>
+    <pre class="json-preview-pre num" id="bugJsonPreviewPre">{}</pre>
+
+    <div id="bugModalMsg" style="display:none;font-size:12px;border-radius:7px;padding:8px 10px;margin-bottom:10px;"></div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <button class="btn btn-danger-subtle" id="clearBugBufferBtn" type="button" style="padding:5px 10px;font-size:12px;">Clear Buffer</button>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button class="btn" id="copyBugJsonBtn" type="button">Copy Sanitized JSON</button>
+        <a class="btn btn-subtle" id="openGithubIssuesLink" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open GitHub Issues (Public)</a>
+        <button class="btn" id="sendBugReportNowBtn" type="button" style="display:none;">Send Report Now</button>
+        <button class="btn btn-subtle" id="closeBugModalBtn" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Full-Screen Offline Overlay (Silent Background Auto-Reconnect) -->
+<div class="offline-backdrop" id="offlineOverlay" role="dialog" aria-modal="true" aria-labelledby="offlineTitle" tabindex="-1" style="outline:none;">
+  <div class="offline-card warn" id="offlineCard">
+    <div class="offline-badge warn" id="offlineBadge">Server Offline</div>
+    <h3 id="offlineTitle" style="margin:0 0 8px;color:var(--text-primary);font-size:18px;">Local Journal Server Is Offline</h3>
+    <p id="offlineBodyPrimary" style="color:var(--text-secondary);font-size:13px;margin:0;line-height:1.55;">
+      Local server is offline &mdash; double-click <code>Launch_Journal.bat</code> to start it, and this tab will wake up automatically once running.
+    </p>
+    <div id="offlineDraftNotice" style="display:none;font-size:12px;color:var(--accent-sky);background:rgba(56,189,248,0.1);border:1px solid rgba(125,211,252,0.35);border-radius:7px;padding:7px 10px;margin-top:12px;">
+      Your unsaved session note draft is preserved in this tab and will restore automatically once the server starts.
+    </div>
+    <div id="offlineMismatchActions" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid var(--border-subtle);justify-content:flex-end;">
+      <button class="btn" id="openMismatchedDbBtn" type="button">Open Active Session</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  "use strict";
+
+  const CSRF_TOKEN = __CSRF_TOKEN_JSON__;
+  const APP_SIGNATURE = __APP_SIGNATURE_JSON__;
+  const APP_VERSION = __APP_VERSION_JSON__;
+  const SERVER_DB_ID = __DB_ID_JSON__;
+
+  function safeStorageGet(k, fallback) {
+    try {
+      const v = window.localStorage.getItem(k);
+      return v !== null ? v : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+  function safeStorageSet(k, v) {
+    try { window.localStorage.setItem(k, v); } catch (_) {}
+  }
+  function safeStorageRemove(k) {
+    try { window.localStorage.removeItem(k); } catch (_) {}
+  }
+
+  // One-shot seamless preference & draft migration from legacy `ej_*` keys to `pj_*`
+  (function migrateLegacyStorageOnce() {
+    [["ej_cal_week_mode", "pj_cal_week_mode"], ["ej_auto_sync_open", "pj_auto_sync_open"]].forEach(function(pair) {
+      try {
+        if (window.localStorage.getItem(pair[1]) === null) {
+          const oldVal = window.localStorage.getItem(pair[0]);
+          if (oldVal !== null) window.localStorage.setItem(pair[1], oldVal);
+        }
+      } catch (_) {}
+    });
+    [["ej_unsaved_day_note_draft", "pj_unsaved_day_note_draft"], ["ej_csrf_reload_ts", "pj_csrf_reload_ts"]].forEach(function(pair) {
+      try {
+        if (window.sessionStorage.getItem(pair[1]) === null) {
+          const oldVal = window.sessionStorage.getItem(pair[0]);
+          if (oldVal !== null) window.sessionStorage.setItem(pair[1], oldVal);
+        }
+      } catch (_) {}
+    });
+  })();
+
+  const DRAFT_STORAGE_KEY = "pj_unsaved_day_note_draft";
+  const LAST_FOLDER_STORAGE_KEY = "pj_last_import_folder";
+  const CSRF_RELOAD_TS_KEY = "pj_csrf_reload_ts";
+  const importModal = document.getElementById("importModal");
+  const settingsModal = document.getElementById("settingsModal");
+  const updateModal = document.getElementById("updateModal");
+  const bugReportModal = document.getElementById("bugReportModal");
+  const offlineOverlay = document.getElementById("offlineOverlay");
+  const csvFileInput = document.getElementById("csvFileInput");
+  const csvDropzone = document.getElementById("csvDropzone");
+  let symTimer = null;
+  let folderInTimer = null;
+  let bugNotePreviewTimer = null;
+
+  const state = {
+    activeView: "calendar", // 'calendar' | 'day' | 'stats'
+    calYear: new Date().getFullYear(),
+    calMonth: new Date().getMonth() + 1,
+    calWeekMode: safeStorageGet("pj_cal_week_mode", "workweek") === "full" ? "full" : "workweek",
+    selectedDate: null,
+    activeDates: [],
+    latestTradeDate: null,
+    todayEt: null,
+    pnlMode: "net",
+    accountFilter: "ALL",
+    symbol: "",
+    yearFilter: "ALL",
+    dateFrom: "",
+    dateTo: "",
+    activePreset: null,
+    scratchThreshold: 0.0,
+    breakdownTab: "time_of_day",
+    todMode: "custom", // 'custom' | '15m'
+    pvMode: "price",   // 'price' | 'volume'
+    statsCache: null,
+    defaultTosFolder: "",
+    brokerSyncConfigured: false,
+    enforcerDetected: false,
+    useEnforcerCredentials: false,
+    brokerAlertTab: "",
+    hasTrades: false,
+    activeSettingsTab: "general",
+    settingsSnap: null,
+    importReturnFocusEl: null,
+    importMode: "files", // 'files' | 'folder'
+    selectedFiles: [],
+    selectedFileFormats: {},
+    selectedFilesHasWebull: false,
+    folderWebullCount: 0,
+    folderInspectTruncated: false,
+    forceShowWbSelector: false,
+    sniffSeq: 0,
+    folderInspectSeq: 0,
+    folderPickSeq: 0,
+    settingsPickInFlightMsg: false,
+    webullAccounts: [],
+    defaultWebullAccount: "WEBULL_DEFAULT",
+    loadedNoteDate: null,
+    dayNoteDirty: false,
+    noteEditSeq: 0,
+    noteSavePromise: null,
+    navActionSeq: 0,
+    serverStopped: false,
+    updatingToVersion: "",
+    latestUpdateInfo: null,
+    activePreviewHash: "",
+    activePreviewJson: "",
+    hideSupportPrompt: false,
+    offlineSinceMs: 0,
+    offlinePollTimer: null,
+    offlineProbePromise: null,
+    offlineDbMismatch: false
+  };
+
+  function syncAppInertState() {
+    const shell = document.getElementById("appShell");
+    if (!shell) return;
+    const modalOrOfflineOpen = Boolean(
+      state.serverStopped ||
+      (importModal && importModal.classList.contains("open")) ||
+      (settingsModal && settingsModal.classList.contains("open")) ||
+      (updateModal && updateModal.classList.contains("open")) ||
+      (bugReportModal && bugReportModal.classList.contains("open"))
+    );
+    if (modalOrOfflineOpen) {
+      if (document.activeElement && shell.contains(document.activeElement)) {
+        try { document.activeElement.blur(); } catch (_) {}
+      }
+      shell.setAttribute("inert", "");
+      shell.setAttribute("aria-hidden", "true");
+    } else {
+      shell.removeAttribute("inert");
+      shell.removeAttribute("aria-hidden");
+    }
+  }
+
+  function esc(val) {
+    const s = String(val === null || val === undefined ? "" : val);
+    return s
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtMoney(val, showPlus) {
+    if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+    const n = Number(val);
+    const absStr = Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    if (n < 0) return "-$" + absStr;
+    if (n > 0 && showPlus) return "+$" + absStr;
+    return "$" + absStr;
+  }
+
+  function fmtInt(val) {
+    if (val === null || val === undefined) return "—";
+    return Math.round(Number(val)).toLocaleString("en-US");
+  }
+
+  function fmtShares(val) {
+    if (val === null || val === undefined) return "—";
+    const n = Number(val);
+    return Number.isInteger(n) ? n.toLocaleString("en-US") : n.toLocaleString("en-US", { maximumFractionDigits: 4 });
+  }
+
+  function fmtPrice(val) {
+    if (val === null || val === undefined) return "—";
+    const n = Number(val);
+    const dp = n < 1 && n > 0 ? 4 : 2;
+    return "$" + n.toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: 6 });
+  }
+
+  function fmtFeesCell(feeNum, feeStatus) {
+    const n = Number(feeNum || 0);
+    if (feeStatus === "unavailable" && n === 0) {
+      return '<span class="flat" title="Webull order CSV omits regulatory fees (run Sync Webull to upgrade recent fills)">N/A</span>';
+    }
+    const s = esc(fmtMoney(n, false));
+    if (feeStatus === "unavailable" && n > 0) {
+      return s + ' <span class="flat" style="font-size:11px;" title="Includes settled fees on API legs; CSV-only legs omit fees">+N/A</span>';
+    }
+    if (feeStatus === "provisional") {
+      return s + ' <span style="color:var(--amber-fg);" title="Provisional unsettled fees">*</span>';
+    }
+    return s;
+  }
+
+  function fmtHold(sec) {
+    if (sec === null || sec === undefined) return "—";
+    const s = Math.max(0, Math.round(Number(sec)));
+    if (s < 60) return s + "s";
+    const m = Math.floor(s / 60);
+    const remS = s % 60;
+    if (m < 60) return m + "m " + remS + "s";
+    const h = Math.floor(m / 60);
+    const remM = m % 60;
+    return h + "h " + remM + "m";
+  }
+
+  function fmtDayTime(etStr, sessionDate) {
+    if (!etStr) return "OPEN";
+    if (sessionDate && etStr.slice(0, 10) !== sessionDate) {
+      return etStr.slice(5);
+    }
+    return etStr.slice(11);
+  }
+
+  function pnlClass(val) {
+    const n = Number(val || 0);
+    if (n > 0.0001) return "pos";
+    if (n < -0.0001) return "neg";
+    return "flat";
+  }
+
+  /* Pure integer/UTC date arithmetic anchored strictly to `state.todayEt` (never browser local TZ!) */
+  function parseIsoDateParts(isoStr) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoStr || ""));
+    if (!m) return null;
+    return { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) };
+  }
+
+  function formatUtcDateIso(utcMs) {
+    const d = new Date(utcMs);
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(d.getUTCDate()).padStart(2, "0");
+    return y + "-" + m + "-" + day;
+  }
+
+  function computeEtPresetRange(presetKey) {
+    const anchor = state.todayEt || new Date().toISOString().slice(0, 10);
+    const p = parseIsoDateParts(anchor);
+    if (!p) return null;
+    const todayMs = Date.UTC(p.y, p.m - 1, p.d);
+    const dayMs = 86400000;
+
+    if (presetKey === "today") {
+      return { from: anchor, to: anchor };
+    }
+    if (presetKey === "week") {
+      // Sun..Sat ET matching Calendar week row
+      const dow = new Date(todayMs).getUTCDay(); // 0=Sun .. 6=Sat
+      const sunMs = todayMs - dow * dayMs;
+      const satMs = sunMs + 6 * dayMs;
+      return { from: formatUtcDateIso(sunMs), to: formatUtcDateIso(satMs) };
+    }
+    if (presetKey === "month") {
+      const startIso = p.y + "-" + String(p.m).padStart(2, "0") + "-01";
+      const endMs = Date.UTC(p.y, p.m, 0);
+      return { from: startIso, to: formatUtcDateIso(endMs) };
+    }
+    if (presetKey === "last_month") {
+      const prevY = p.m === 1 ? p.y - 1 : p.y;
+      const prevM = p.m === 1 ? 12 : p.m - 1;
+      const startIso = prevY + "-" + String(prevM).padStart(2, "0") + "-01";
+      const endMs = Date.UTC(prevY, prevM, 0);
+      return { from: startIso, to: formatUtcDateIso(endMs) };
+    }
+    if (presetKey === "ytd") {
+      return { from: p.y + "-01-01", to: anchor };
+    }
+    return null;
+  }
+
+  function hasAnyActiveFilter() {
+    return Boolean(
+      (state.accountFilter && state.accountFilter !== "ALL") ||
+      state.symbol ||
+      (state.yearFilter && state.yearFilter !== "ALL") ||
+      state.dateFrom ||
+      state.dateTo
+    );
+  }
+
+  function syncFilterBarHighlights() {
+    const clearAll = document.getElementById("clearAllFiltersBtn");
+    clearAll.classList.toggle("active", hasAnyActiveFilter());
+    document.querySelectorAll("#datePresetStrip .preset-btn").forEach(function(btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-preset") === state.activePreset);
+    });
+  }
+
+  function stashDirtyDayNoteDraft() {
+    if (!state.loadedNoteDate || !state.dayNoteDirty) return false;
+    try {
+      const draft = {
+        db_id: SERVER_DB_ID,
+        date: state.loadedNoteDate,
+        notes: document.getElementById("dayNotesInput").value,
+        tags: document.getElementById("dayTagsInput").value,
+        mood_discipline: document.getElementById("dayMoodInput").value,
+        ts: Date.now()
+      };
+      window.sessionStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function clearStashedDayNoteDraft(matchDate) {
+    try {
+      if (!matchDate) {
+        window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+        return;
+      }
+      const raw = window.sessionStorage.getItem(DRAFT_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.date === matchDate) {
+        window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+      }
+    } catch (_) {}
+  }
+
+  async function probeServerPing(timeoutMs) {
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const tmr = ctrl ? setTimeout(function() { try { ctrl.abort(); } catch (_) {} }, timeoutMs || 1500) : null;
+    try {
+      const resp = await fetch("/api/ping", {
+        method: "GET",
+        headers: { "Accept": "application/json" },
+        cache: "no-store",
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      if (data && data.ok && (data.app === APP_SIGNATURE || data.app === "enforcer-journal")) {
+        return data;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      if (tmr) clearTimeout(tmr);
+    }
+  }
+
+  function currentOfflinePollIntervalMs() {
+    if (state.offlineDbMismatch) return 10000;
+    const elapsedMs = Date.now() - (state.offlineSinceMs || Date.now());
+    return elapsedMs < 120000 ? 2500 : 10000;
+  }
+
+  function scheduleNextOfflinePoll() {
+    if (state.offlinePollTimer) {
+      clearTimeout(state.offlinePollTimer);
+      state.offlinePollTimer = null;
+    }
+    if (!state.serverStopped || document.hidden) {
+      return;
+    }
+    const waitMs = currentOfflinePollIntervalMs();
+    state.offlinePollTimer = setTimeout(function() {
+      state.offlinePollTimer = null;
+      checkOfflineReconnect();
+    }, waitMs);
+  }
+
+  async function checkOfflineReconnect() {
+    if (!state.serverStopped) return;
+    if (state.offlinePollTimer) {
+      clearTimeout(state.offlinePollTimer);
+      state.offlinePollTimer = null;
+    }
+    if (!state.offlineProbePromise) {
+      state.offlineProbePromise = probeServerPing(1500).finally(function() {
+        state.offlineProbePromise = null;
+      });
+    }
+    const ping = await state.offlineProbePromise;
+    if (!state.serverStopped) return;
+
+    if (ping) {
+      if (ping.db_id && SERVER_DB_ID && ping.db_id !== SERVER_DB_ID) {
+        if (!state.offlineDbMismatch) {
+          state.offlineDbMismatch = true;
+          const badge = document.getElementById("offlineBadge");
+          const titleEl = document.getElementById("offlineTitle");
+          const body1 = document.getElementById("offlineBodyPrimary");
+          const draftNotice = document.getElementById("offlineDraftNotice");
+          const mismatchWrap = document.getElementById("offlineMismatchActions");
+          const mismatchBtn = document.getElementById("openMismatchedDbBtn");
+          if (badge) badge.textContent = "Different Database Active";
+          if (titleEl) titleEl.textContent = "Different Journal Database Detected";
+          if (body1) {
+            body1.textContent = "A different PnL Journal database is now running on this port. Click 'Open Active Session' below if you want to switch this tab to it.";
+          }
+          if (draftNotice) draftNotice.style.display = "none";
+          if (mismatchWrap) mismatchWrap.style.display = "flex";
+          if (mismatchBtn) {
+            try { mismatchBtn.focus(); } catch (_) {}
+          }
+        }
+        scheduleNextOfflinePoll();
+        return;
+      }
+
+      stashDirtyDayNoteDraft();
+      try { window.sessionStorage.removeItem(CSRF_RELOAD_TS_KEY); } catch (_) {}
+      window.location.reload();
+      return;
+    }
+    if (state.offlineDbMismatch) {
+      // Mismatched server stopped — restore calm normal offline overlay & resume fast reconnect polling
+      state.offlineDbMismatch = false;
+      const badge = document.getElementById("offlineBadge");
+      const titleEl = document.getElementById("offlineTitle");
+      const body1 = document.getElementById("offlineBodyPrimary");
+      const draftNotice = document.getElementById("offlineDraftNotice");
+      const mismatchWrap = document.getElementById("offlineMismatchActions");
+      if (badge) badge.textContent = "Server Offline";
+      if (titleEl) titleEl.textContent = "Local Journal Server Is Offline";
+      if (body1) {
+        body1.innerHTML = "Local server is offline &mdash; double-click <code>Launch_Journal.bat</code> to start it, and this tab will wake up automatically once running.";
+      }
+      if (draftNotice) {
+        draftNotice.style.display = (state.loadedNoteDate && state.dayNoteDirty) ? "block" : "none";
+      }
+      if (mismatchWrap) mismatchWrap.style.display = "none";
+      if (offlineOverlay) {
+        try { offlineOverlay.focus(); } catch (_) {}
+      }
+    }
+    scheduleNextOfflinePoll();
+  }
+
+  function enterOfflineState() {
+    if (state.serverStopped || state.updatingToVersion) return;
+    const hadDraft = stashDirtyDayNoteDraft();
+    state.serverStopped = true;
+    state.offlineSinceMs = Date.now();
+    state.offlineDbMismatch = false;
+    document.title = "(Offline) PnL Journal";
+
+    clearTimeout(symTimer);
+    clearTimeout(folderInTimer);
+    if (state.offlinePollTimer) {
+      clearTimeout(state.offlinePollTimer);
+      state.offlinePollTimer = null;
+    }
+    if (importModal) importModal.classList.remove("open");
+    if (settingsModal) settingsModal.classList.remove("open");
+    hideStatus();
+
+    const dot = document.getElementById("brandStatusDot");
+    if (dot) dot.classList.add("offline");
+
+    const badge = document.getElementById("offlineBadge");
+    const titleEl = document.getElementById("offlineTitle");
+    const body1 = document.getElementById("offlineBodyPrimary");
+    const draftNotice = document.getElementById("offlineDraftNotice");
+    const mismatchWrap = document.getElementById("offlineMismatchActions");
+
+    if (badge) badge.textContent = "Server Offline";
+    if (titleEl) titleEl.textContent = "Local Journal Server Is Offline";
+    if (body1) {
+      body1.innerHTML = "Local server is offline &mdash; double-click <code>Launch_Journal.bat</code> to start it, and this tab will wake up automatically once running.";
+    }
+    if (draftNotice) {
+      draftNotice.style.display = hadDraft ? "block" : "none";
+    }
+    if (mismatchWrap) {
+      mismatchWrap.style.display = "none";
+    }
+
+    if (offlineOverlay) {
+      offlineOverlay.classList.add("open");
+      try { offlineOverlay.focus(); } catch (_) {}
+    }
+    syncAppInertState();
+    scheduleNextOfflinePoll();
+  }
+
+  async function apiCall(path, method, bodyObj) {
+    if (state.serverStopped) {
+      const offErr = new Error("Local PnL Journal server is offline. Double-click Launch_Journal.bat to start it.");
+      offErr.isOffline = true;
+      throw offErr;
+    }
+    const opts = {
+      method: method || "GET",
+      headers: {
+        "X-Journal-Token": CSRF_TOKEN,
+        "Accept": "application/json"
+      }
+    };
+    if (bodyObj !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(bodyObj);
+    }
+    let resp;
+    try {
+      resp = await fetch(path, opts);
+    } catch (netErr) {
+      const ping = await probeServerPing(1200);
+      if (!ping) {
+        enterOfflineState();
+        const offErr = new Error("Local PnL Journal server is offline.");
+        offErr.isOffline = true;
+        throw offErr;
+      }
+      throw new Error("Local request failed: " + ((netErr && netErr.message) || "Network error"));
+    }
+
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (_) {
+      data = null;
+    }
+
+    if (resp.status === 403 && String((data && data.error) || "").indexOf("X-Journal-Token") >= 0) {
+      // Background server restarted/upgraded with a fresh CSRF token — preserve draft & auto-reload stale tab once
+      try {
+        const lastReloadTs = Number(window.sessionStorage.getItem(CSRF_RELOAD_TS_KEY) || "0");
+        const nowMs = Date.now();
+        if (nowMs - lastReloadTs > 10000) {
+          stashDirtyDayNoteDraft();
+          window.sessionStorage.setItem(CSRF_RELOAD_TS_KEY, String(nowMs));
+          window.location.reload();
+          return new Promise(function() {});
+        }
+      } catch (_) {}
+    }
+    if (!resp.ok || !data || data.ok === false) {
+      const err = new Error((data && (data.error || data.message)) || ("HTTP " + resp.status));
+      err.status = resp.status;
+      err.code = (data && data.code) || null;
+      throw err;
+    }
+    return data;
+  }
+
+  function showStatus(msg, tone) {
+    const bar = document.getElementById("statusBar");
+    const box = document.getElementById("statusBox");
+    const txt = document.getElementById("statusText");
+    box.className = "status-box " + (tone || "");
+    txt.textContent = msg;
+    bar.classList.add("visible");
+  }
+
+  function hideStatus() {
+    document.getElementById("statusBar").classList.remove("visible");
+  }
+
+  function switchView(viewName) {
+    state.activeView = viewName;
+    document.getElementById("viewCalendar").classList.toggle("active", viewName === "calendar");
+    document.getElementById("viewDay").classList.toggle("active", viewName === "day");
+    document.getElementById("viewStats").classList.toggle("active", viewName === "stats");
+    document.getElementById("tabCalendarBtn").classList.toggle("active", viewName === "calendar" || viewName === "day");
+    document.getElementById("tabStatsBtn").classList.toggle("active", viewName === "stats");
+  }
+
+  function buildFilterQuery(extra) {
+    const p = new URLSearchParams();
+    p.set("pnl_mode", state.pnlMode);
+    if (state.accountFilter && state.accountFilter !== "ALL") p.set("account", state.accountFilter);
+    if (state.symbol) p.set("symbol", state.symbol);
+    if (state.yearFilter && state.yearFilter !== "ALL") p.set("year", state.yearFilter);
+    if (state.dateFrom) p.set("from", state.dateFrom);
+    if (state.dateTo) p.set("to", state.dateTo);
+    p.set("scratch_threshold", String(state.scratchThreshold || 0));
+    if (extra) {
+      Object.keys(extra).forEach(function(k) {
+        if (extra[k] !== null && extra[k] !== undefined && extra[k] !== "") {
+          p.set(k, String(extra[k]));
+        }
+      });
+    }
+    return p.toString();
+  }
+
+  function captureNavFilterSnapshot() {
+    return {
+      activeView: state.activeView,
+      calYear: state.calYear,
+      calMonth: state.calMonth,
+      calWeekMode: state.calWeekMode,
+      selectedDate: state.selectedDate,
+      pnlMode: state.pnlMode,
+      accountFilter: state.accountFilter,
+      symbol: state.symbol,
+      yearFilter: state.yearFilter,
+      dateFrom: state.dateFrom,
+      dateTo: state.dateTo,
+      activePreset: state.activePreset,
+      scratchThreshold: state.scratchThreshold
+    };
+  }
+
+  function restoreNavFilterSnapshot(snap) {
+    if (!snap) return;
+    state.calYear = snap.calYear;
+    state.calMonth = snap.calMonth;
+    state.calWeekMode = snap.calWeekMode;
+    safeStorageSet("pj_cal_week_mode", snap.calWeekMode);
+    state.selectedDate = snap.selectedDate;
+    state.pnlMode = snap.pnlMode;
+    state.accountFilter = snap.accountFilter;
+    state.symbol = snap.symbol;
+    state.yearFilter = snap.yearFilter;
+    state.dateFrom = snap.dateFrom;
+    state.dateTo = snap.dateTo;
+    state.activePreset = snap.activePreset;
+    state.scratchThreshold = snap.scratchThreshold;
+
+    const fAcct = document.getElementById("fAccount");
+    if (fAcct) fAcct.value = snap.accountFilter;
+    const fSym = document.getElementById("fSymbol");
+    if (fSym) fSym.value = snap.symbol;
+    const fYr = document.getElementById("fYear");
+    if (fYr) fYr.value = snap.yearFilter;
+    const fFr = document.getElementById("fFrom");
+    if (fFr) fFr.value = snap.dateFrom;
+    const fTo = document.getElementById("fTo");
+    if (fTo) fTo.value = snap.dateTo;
+    const fSc = document.getElementById("fScratch");
+    if (fSc) fSc.value = Number(snap.scratchThreshold || 0).toFixed(2);
+    document.getElementById("modeNetBtn").classList.toggle("active", snap.pnlMode === "net");
+    document.getElementById("modeGrossBtn").classList.toggle("active", snap.pnlMode === "gross");
+    applyWeekModeButtons();
+    syncFilterBarHighlights();
+    switchView(snap.activeView);
+  }
+
+  async function runUiAction(fn) {
+    if (state.serverStopped) return;
+    const snap = captureNavFilterSnapshot();
+    const mySeq = ++state.navActionSeq;
+    try {
+      await fn(mySeq);
+    } catch (e) {
+      if (mySeq === state.navActionSeq && (!e || !e.isOffline)) {
+        restoreNavFilterSnapshot(snap);
+      }
+      if (!e || (!e.isOffline && !e.alreadyShown)) {
+        showStatus((e && e.message) || "Request failed.", "err");
+      }
+    }
+  }
+
+  async function refreshCurrentView(actionSeq) {
+    syncFilterBarHighlights();
+    if (state.activeView === "calendar") {
+      await loadCalendar(actionSeq);
+    } else if (state.activeView === "day" && state.selectedDate) {
+      await loadDayDetail(state.selectedDate, actionSeq);
+    } else if (state.activeView === "stats") {
+      await loadDetailedStats(actionSeq);
+    }
+  }
+
+  /* ---------------- CALENDAR VIEW ---------------- */
+  function applyWeekModeButtons() {
+    const isWw = state.calWeekMode === "workweek";
+    document.getElementById("calModeWorkweekBtn").classList.toggle("active", isWw);
+    document.getElementById("calModeFullBtn").classList.toggle("active", !isWw);
+    document.getElementById("calGrid").classList.toggle("workweek", isWw);
+  }
+
+  async function loadCalendar(actionSeq) {
+    const seq = (actionSeq !== undefined && actionSeq !== null) ? actionSeq : state.navActionSeq;
+    const q = buildFilterQuery({ year: state.calYear, month: state.calMonth });
+    const data = await apiCall("/api/calendar?" + q, "GET");
+    if (seq !== state.navActionSeq) return false;
+    applyWeekModeButtons();
+
+    document.getElementById("calMonthTitle").textContent = data.month_name;
+    const mPnlEl = document.getElementById("calMonthlyPnl");
+    mPnlEl.textContent = fmtMoney(data.monthly_pnl, true);
+    mPnlEl.className = "cal-stat-val num " + pnlClass(data.monthly_pnl);
+
+    document.getElementById("calDaysSummary").textContent =
+      data.trading_days + " (" + data.winning_days + "W / " + data.losing_days + "L)";
+    document.getElementById("calMonthlyTrades").textContent = fmtInt(data.monthly_trades);
+
+    const isWorkweek = state.calWeekMode === "workweek";
+    const wkndBtn = document.getElementById("calWeekendNoticeBtn");
+    const wkndCnt = Number(data.weekend_trades || 0);
+    if (isWorkweek && wkndCnt > 0) {
+      wkndBtn.textContent = "Weekend trades (" + wkndCnt + ") — Show 7-Day";
+      wkndBtn.classList.add("visible");
+    } else {
+      wkndBtn.classList.remove("visible");
+    }
+
+    const dows = isWorkweek
+      ? ["Mon", "Tue", "Wed", "Thu", "Fri", "Total"]
+      : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Total"];
+    let html = dows.map(function(d) { return '<div class="cal-dow">' + esc(d) + '</div>'; }).join("");
+
+    data.weeks.forEach(function(wk) {
+      if (isWorkweek && !wk.has_in_month_weekdays && Number(wk.weekend_trade_count || 0) === 0) {
+        return; // Skip empty weekend-only edge week in Mon-Fri mode
+      }
+      wk.days.forEach(function(d) {
+        if (isWorkweek && d.is_weekend) {
+          return; // Omit Sun/Sat DOM tiles so 6-column CSS grid aligns cleanly
+        }
+        const hasTrades = d.in_month && d.trade_count > 0;
+        const cls = ["cal-tile"];
+        if (!d.in_month) cls.push("out-month");
+        else cls.push("clickable");
+        if (hasTrades) {
+          if (d.pnl > 0) cls.push("win");
+          else if (d.pnl < 0) cls.push("loss");
+        }
+        const noteHtml = d.has_note ? '<span class="cal-note-badge" title="Has session note">&#9998;</span>' : '';
+        const pnlHtml = hasTrades
+          ? '<div class="cal-pnl num ' + pnlClass(d.pnl) + '">' + esc(fmtMoney(d.pnl, true)) + '</div>'
+          : '<div class="cal-pnl num flat">' + (d.in_month ? "—" : "") + '</div>';
+        const provMark = d.has_provisional_fees ? ' <span style="color:var(--amber-fg);" title="Provisional unsettled fees">*</span>' : '';
+        const metaHtml = hasTrades
+          ? '<div class="cal-meta"><span>' + esc(d.trade_count) + (d.trade_count === 1 ? ' trade' : ' trades') + provMark + '</span></div>'
+          : '<div class="cal-meta"><span></span></div>';
+
+        html += '<div class="' + cls.join(" ") + '" data-date="' + esc(d.date) + '">'
+              +   '<div class="cal-tile-top"><span class="cal-day-num">' + esc(d.day) + '</span>' + noteHtml + '</div>'
+              +   pnlHtml + metaHtml
+              + '</div>';
+      });
+
+      const wkCls = pnlClass(wk.total_pnl);
+      const wkndTag = (isWorkweek && Number(wk.weekend_trade_count || 0) > 0)
+        ? '<span style="color:var(--amber-fg);font-size:10px;text-transform:none;" title="Includes ' + esc(wk.weekend_trade_count) + ' weekend trade(s) (' + esc(fmtMoney(wk.weekend_pnl, true)) + ')">+wknd</span>'
+        : '';
+      html += '<div class="cal-week-total">'
+            +   '<div class="cal-week-lbl"><span>' + esc(wk.label) + '</span>' + wkndTag + '</div>'
+            +   '<div class="cal-pnl num ' + wkCls + '" style="font-size:15px;">'
+            +     (wk.trade_count > 0 ? esc(fmtMoney(wk.total_pnl, true)) : "—")
+            +   '</div>'
+            +   '<div class="cal-meta"><span>' + (wk.trade_count > 0 ? esc(wk.trade_count) + ' trades' : '0 trades') + '</span></div>'
+            + '</div>';
+    });
+
+    const grid = document.getElementById("calGrid");
+    grid.innerHTML = html;
+    grid.querySelectorAll(".cal-tile.clickable").forEach(function(tile) {
+      tile.addEventListener("click", function() {
+        const dtStr = tile.getAttribute("data-date");
+        if (dtStr) {
+          runUiAction(async function(seq) {
+            await openDayView(dtStr, seq);
+          });
+        }
+      });
+    });
+    return true;
+  }
+
+  /* ---------------- DAY DRILL-DOWN VIEW ---------------- */
+  function makeNoteFlushAbortError() {
+    const err = new Error("Could not save unsaved session notes.");
+    err.alreadyShown = true;
+    return err;
+  }
+
+  async function openDayView(dateStr, actionSeq) {
+    // Fetch & render BEFORE switching view so failed/offline clicks never dump onto a blank Day skeleton
+    const loaded = await loadDayDetail(dateStr, actionSeq);
+    if (!loaded) return false;
+    switchView("day");
+    return true;
+  }
+
+  async function loadDayDetail(dateStr, actionSeq) {
+    const seq = (actionSeq !== undefined && actionSeq !== null) ? actionSeq : state.navActionSeq;
+    const flushed = await flushDayNote();
+    if (!flushed) {
+      throw makeNoteFlushAbortError();
+    }
+    if (seq !== state.navActionSeq) return false;
+    const q = buildFilterQuery();
+    const data = await apiCall("/api/day/" + encodeURIComponent(dateStr) + "?" + q, "GET");
+    if (seq !== state.navActionSeq) return false;
+    state.selectedDate = data.date;
+
+    document.getElementById("dayTitle").textContent = "Session Review — " + data.date + " (" + (state.pnlMode === "gross" ? "Gross" : "Net") + ")";
+
+    const idx = state.activeDates.indexOf(dateStr);
+    document.getElementById("prevActiveDayBtn").disabled = (idx <= 0);
+    document.getElementById("nextActiveDayBtn").disabled = (idx < 0 || idx >= state.activeDates.length - 1);
+
+    const s = data.summary;
+    const pfStr = s.profit_factor_infinite ? "∞" : (s.profit_factor !== null ? s.profit_factor.toFixed(2) : "—");
+    const allUnavail = (data.trades || []).length > 0 && (data.trades || []).every(function(t) { return t.fees_status === "unavailable"; });
+    const feeSub = allUnavail ? "Fees N/A (Webull)" : ("Fees " + fmtMoney(s.commissions_and_fees, false));
+    const cards = [
+      { k: "Day P&L", v: fmtMoney(s.day_pnl, true), cls: pnlClass(s.day_pnl), sub: "Gross " + fmtMoney(s.gross_pnl, true) + " | " + feeSub },
+      { k: "Win Rate", v: s.total_trades > 0 ? s.win_rate.toFixed(1) + "%" : "—", cls: "", sub: s.wins + "W / " + s.losses + "L / " + s.scratches + "S" },
+      { k: "Profit Factor", v: pfStr, cls: "", sub: s.total_trades + " round-trip trades" },
+      { k: "Share Volume", v: fmtShares(s.volume), cls: "", sub: "Bought + sold shares/contracts" },
+      { k: "Best Trade", v: s.best_trade !== null ? fmtMoney(s.best_trade, true) : "—", cls: pnlClass(s.best_trade), sub: "Single trade peak" },
+      { k: "Worst Trade", v: s.worst_trade !== null ? fmtMoney(s.worst_trade, true) : "—", cls: pnlClass(s.worst_trade), sub: "Single trade trough" }
+    ];
+    document.getElementById("dayStatStrip").innerHTML = cards.map(function(c) {
+      return '<div class="stat-card"><div class="k">' + esc(c.k) + '</div>'
+           + '<div class="v num ' + esc(c.cls) + '">' + esc(c.v) + '</div>'
+           + '<div class="sub num">' + esc(c.sub) + '</div></div>';
+    }).join("");
+
+    renderIntradayCurve(data.intraday_curve || []);
+
+    const tBody = document.getElementById("dayTickersBody");
+    if (!data.tickers || data.tickers.length === 0) {
+      tBody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:18px;">No realized trades on this date.</td></tr>';
+    } else {
+      tBody.innerHTML = data.tickers.map(function(tk) {
+        return '<tr>'
+             + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + '</td>'
+             + '<td class="r num">' + esc(tk.trades) + '</td>'
+             + '<td class="r num">' + esc(tk.win_rate.toFixed(1)) + '%</td>'
+             + '<td class="r num">' + esc(fmtShares(tk.volume)) + '</td>'
+             + '<td class="r num">' + (allUnavail && Number(tk.fees_total || 0) === 0 ? '<span class="flat">N/A</span>' : esc(fmtMoney(tk.fees_total, false))) + '</td>'
+             + '<td class="r num ' + pnlClass(tk.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tk.display_pnl, true)) + '</td>'
+             + '</tr>';
+      }).join("");
+    }
+
+    const dn = data.daily_note || {};
+    const notesIn = document.getElementById("dayNotesInput");
+    const tagsIn = document.getElementById("dayTagsInput");
+    const moodIn = document.getElementById("dayMoodInput");
+    const preserveLiveNote = (state.loadedNoteDate === data.date && state.dayNoteDirty);
+    if (!preserveLiveNote) {
+      const nextNotes = dn.notes || "";
+      const nextTags = (dn.tags || []).join(", ");
+      const nextMood = dn.mood_discipline || "";
+      if (state.loadedNoteDate !== data.date || notesIn.value !== nextNotes) notesIn.value = nextNotes;
+      if (state.loadedNoteDate !== data.date || tagsIn.value !== nextTags) tagsIn.value = nextTags;
+      if (state.loadedNoteDate !== data.date || moodIn.value !== nextMood) moodIn.value = nextMood;
+      document.getElementById("dayNoteSaveStatus").textContent = dn.updated_at_utc ? "Saved" : "";
+      state.loadedNoteDate = data.date;
+      state.dayNoteDirty = false;
+      state.noteEditSeq += 1;
+    }
+
+    const trBody = document.getElementById("dayTradesBody");
+    if (!data.trades || data.trades.length === 0) {
+      trBody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--text-muted);padding:20px;">No trades recorded for this session.</td></tr>';
+    } else {
+      let rowsHtml = "";
+      data.trades.forEach(function(tr) {
+        const sideCls = tr.side === "Long" ? "side-long" : "side-short";
+        const feeTot = Number(tr.commissions || 0) + Number(tr.fees || 0);
+        const partialBadge = tr.is_partial_multiday ? ' <span style="font-size:11px;color:var(--amber-fg);" title="Multi-day / partial exit realized on this date">(partial)</span>' : '';
+        const noteDot = (tr.notes || (tr.tags && tr.tags.length)) ? ' <span style="color:var(--accent-sky);" title="Has trade note">&#9998;</span>' : '';
+
+        rowsHtml += '<tr class="trade-row" data-tid="' + esc(tr.trade_id) + '">'
+                  + '<td class="chev" style="color:var(--accent-sky);font-weight:700;">&#9656;</td>'
+                  + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tr.symbol) + partialBadge + noteDot + '</td>'
+                  + '<td><span class="side-pill ' + sideCls + '">' + esc(tr.side) + '</span></td>'
+                  + '<td class="num">' + esc(fmtDayTime(tr.entry_time_et, data.date)) + '</td>'
+                  + '<td class="num">' + esc(tr.exit_time_et ? fmtDayTime(tr.exit_time_et, data.date) : "OPEN") + '</td>'
+                  + '<td class="r num">' + esc(fmtHold(tr.hold_seconds)) + '</td>'
+                  + '<td class="r num">' + esc(fmtShares(tr.day_closed_shares)) + '</td>'
+                  + '<td class="r num">' + esc(fmtPrice(tr.avg_entry)) + '</td>'
+                  + '<td class="r num">' + esc(tr.avg_exit !== null ? fmtPrice(tr.avg_exit) : "—") + '</td>'
+                  + '<td class="r num">' + fmtFeesCell(feeTot, tr.fees_status) + '</td>'
+                  + '<td class="r num ' + pnlClass(tr.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tr.display_pnl, true)) + '</td>'
+                  + '</tr>';
+
+        const fillsRows = (tr.executions || []).map(function(ex) {
+          const exFee = Number(ex.commission || 0) + Number(ex.fees || 0);
+          return '<tr>'
+               + '<td>' + esc(ex.leg_role) + '</td>'
+               + '<td class="num">' + esc(ex.exec_time_et) + '</td>'
+               + '<td>' + esc(ex.side) + '</td>'
+               + '<td>' + esc(ex.pos_effect) + '</td>'
+               + '<td class="r num">' + esc(fmtShares(ex.matched_qty)) + '</td>'
+               + '<td class="r num">' + esc(fmtPrice(ex.price)) + '</td>'
+               + '<td class="r num">' + fmtFeesCell(exFee, ex.fees_status) + '</td>'
+               + '<td>' + esc(ex.fees_status === "unavailable" ? "N/A (Webull)" : ex.fees_status) + '</td>'
+               + '</tr>';
+        }).join("");
+
+        rowsHtml += '<tr class="fills-row" id="fills-' + esc(tr.trade_id) + '">'
+                  + '<td colspan="11"><div class="fills-box">'
+                  + '<div style="font-size:11.5px;font-weight:700;color:var(--accent-sky);margin-bottom:6px;">Underlying Executions (' + esc((tr.executions || []).length) + ' fills — ' + esc(tr.account || "") + ')</div>'
+                  + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th><th>Exec Time (ET)</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Alloc Fees</th><th>Fee Status</th></tr></thead>'
+                  + '<tbody>' + fillsRows + '</tbody></table>'
+                  + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
+                  + '<input type="text" class="note-field tr-tags-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;width:210px;padding:6px 9px;" placeholder="Trade tags (comma-sep)" value="' + esc((tr.tags || []).join(", ")) + '">'
+                  + '<input type="text" class="note-field tr-note-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;flex:1;min-width:220px;padding:6px 9px;" placeholder="Trade note..." value="' + esc(tr.notes || "") + '">'
+                  + '<button type="button" class="btn btn-subtle save-tr-note-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:5px 11px;font-size:12px;">Save Trade Note</button>'
+                  + '<span class="tr-save-msg" id="trmsg-' + esc(tr.trade_id) + '" style="font-size:11.5px;color:var(--green-fg);"></span>'
+                  + '</div></div></td></tr>';
+      });
+      trBody.innerHTML = rowsHtml;
+
+      trBody.querySelectorAll(".trade-row").forEach(function(rowEl) {
+        rowEl.addEventListener("click", function() {
+          const tid = rowEl.getAttribute("data-tid");
+          const fRow = document.getElementById("fills-" + tid);
+          if (!fRow) return;
+          const open = fRow.classList.toggle("open");
+          rowEl.querySelector(".chev").innerHTML = open ? "&#9662;" : "&#9656;";
+        });
+      });
+
+      trBody.querySelectorAll(".save-tr-note-btn").forEach(function(btn) {
+        btn.addEventListener("click", async function(ev) {
+          ev.stopPropagation();
+          const tid = btn.getAttribute("data-tid");
+          const noteIn = trBody.querySelector('.tr-note-in[data-tid="' + tid + '"]');
+          const tagsIn = trBody.querySelector('.tr-tags-in[data-tid="' + tid + '"]');
+          const msgEl = document.getElementById("trmsg-" + tid);
+          try {
+            await apiCall("/api/trades/" + encodeURIComponent(tid) + "/notes", "POST", {
+              notes: noteIn ? noteIn.value : "",
+              tags: tagsIn ? tagsIn.value : ""
+            });
+            if (msgEl) msgEl.textContent = "Saved";
+          } catch (e) {
+            if (!e || !e.isOffline) {
+              showStatus("Could not save trade note: " + e.message, "err");
+            }
+          }
+        });
+      });
+    }
+    return true;
+  }
+
+  function renderIntradayCurve(points) {
+    const host = document.getElementById("daySvgHost");
+    const tip = document.getElementById("dayChartTip");
+    const cap = document.getElementById("dayCurveCaption");
+    tip.style.display = "none";
+
+    if (!points || points.length < 2) {
+      cap.textContent = "";
+      host.innerHTML = '<div style="padding:28px;text-align:center;color:var(--text-muted);">Not enough intraday exit points to plot curve.</div>';
+      return;
+    }
+
+    cap.textContent = (points.length - 1) + " exit timestamps";
+    const W = 960, H = 220, padL = 68, padR = 20, padT = 16, padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const ys = points.map(function(p) { return Number(p.pnl); });
+    const minY = Math.min(0, Math.min.apply(null, ys));
+    const maxY = Math.max(0, Math.max.apply(null, ys));
+    const spanY = (maxY - minY) || 1;
+
+    function xAt(i) { return padL + (i / (points.length - 1)) * plotW; }
+    function yAt(v) { return padT + plotH - ((v - minY) / spanY) * plotH; }
+
+    const zeroY = yAt(0);
+    const polyPts = points.map(function(p, i) { return xAt(i).toFixed(1) + "," + yAt(p.pnl).toFixed(1); }).join(" ");
+    const endPnl = points[points.length - 1].pnl;
+    const strokeCol = endPnl >= 0 ? "#34d399" : "#f87171";
+    const fillCol = endPnl >= 0 ? "rgba(52, 211, 153, 0.13)" : "rgba(248, 113, 113, 0.13)";
+    const areaPts = xAt(0).toFixed(1) + "," + zeroY.toFixed(1) + " " + polyPts + " " + xAt(points.length - 1).toFixed(1) + "," + zeroY.toFixed(1);
+
+    let yTicksHtml = "";
+    [minY, (minY + maxY) / 2, maxY].forEach(function(yv) {
+      const yy = yAt(yv).toFixed(1);
+      yTicksHtml += '<line x1="' + padL + '" y1="' + yy + '" x2="' + (W - padR) + '" y2="' + yy + '" stroke="#1a2738" stroke-width="1"/>'
+                  + '<text x="' + (padL - 8) + '" y="' + (Number(yy) + 4) + '" fill="#7c8fa6" font-size="11" font-family="Consolas, monospace" text-anchor="end">' + esc(fmtMoney(yv, false)) + '</text>';
+    });
+
+    let xTicksHtml = "";
+    const step = Math.max(1, Math.floor((points.length - 1) / 5));
+    for (let i = 0; i < points.length; i += step) {
+      const xx = xAt(i).toFixed(1);
+      xTicksHtml += '<text x="' + xx + '" y="' + (H - 7) + '" fill="#7c8fa6" font-size="11" font-family="Consolas, monospace" text-anchor="middle">' + esc(points[i].time) + '</text>';
+    }
+
+    const circlesHtml = points.map(function(p, i) {
+      return '<circle cx="' + xAt(i).toFixed(1) + '" cy="' + yAt(p.pnl).toFixed(1) + '" r="3.5" fill="' + strokeCol + '" data-idx="' + i + '" class="curve-pt"/>';
+    }).join("");
+
+    host.innerHTML =
+      '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;" id="dayCurveSvg">'
+      + yTicksHtml
+      + '<line x1="' + padL + '" y1="' + zeroY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + zeroY.toFixed(1) + '" stroke="#38506e" stroke-dasharray="4,4" stroke-width="1"/>'
+      + '<polygon points="' + areaPts + '" fill="' + fillCol + '"/>'
+      + '<polyline points="' + polyPts + '" fill="none" stroke="' + strokeCol + '" stroke-width="2.2" stroke-linejoin="round"/>'
+      + circlesHtml
+      + xTicksHtml
+      + '</svg>';
+
+    const svgEl = document.getElementById("dayCurveSvg");
+    svgEl.addEventListener("mousemove", function(ev) {
+      const rect = svgEl.getBoundingClientRect();
+      const relX = ((ev.clientX - rect.left) / rect.width) * W;
+      const ratio = Math.max(0, Math.min(1, (relX - padL) / plotW));
+      const idx = Math.round(ratio * (points.length - 1));
+      const pt = points[idx];
+      if (!pt) return;
+      tip.textContent = pt.time + " ET  |  Cum: " + fmtMoney(pt.pnl, true) + "  (Δ " + fmtMoney(pt.delta, true) + ")";
+      tip.style.display = "block";
+      tip.style.left = Math.min(rect.width - 220, Math.max(8, ev.clientX - rect.left + 12)) + "px";
+      tip.style.top = Math.max(6, ev.clientY - rect.top - 28) + "px";
+    });
+    svgEl.addEventListener("mouseleave", function() { tip.style.display = "none"; });
+  }
+
+  /* ---------------- DETAILED STATS & BREAKDOWNS VIEW ---------------- */
+  async function loadDetailedStats(actionSeq) {
+    const seq = (actionSeq !== undefined && actionSeq !== null) ? actionSeq : state.navActionSeq;
+    const q = buildFilterQuery();
+    const data = await apiCall("/api/stats?" + q, "GET");
+    if (seq !== state.navActionSeq) return false;
+    state.statsCache = data;
+
+    const m = data.metrics;
+    const pfVal = m.profit_factor_infinite ? "∞" : (m.profit_factor !== null ? m.profit_factor.toFixed(2) : "—");
+    let feeSubStr = "Comm " + fmtMoney(m.total_commissions, false) + " + Reg " + fmtMoney(m.total_fees, false);
+    if (m.unavailable_fee_trades > 0) {
+      feeSubStr += " · " + m.unavailable_fee_trades + " Webull N/A";
+    }
+    const items = [
+      { k: "Total Gain / Loss", v: fmtMoney(m.total_pnl, true), cls: pnlClass(m.total_pnl), sub: "Gross " + fmtMoney(m.gross_pnl, true) },
+      { k: "Avg Daily Gain / Loss", v: fmtMoney(m.avg_daily_pnl, true), cls: pnlClass(m.avg_daily_pnl), sub: m.trading_days + " days (" + m.winning_days + "W / " + m.losing_days + "L)" },
+      { k: "Avg Daily Volume", v: fmtShares(m.avg_daily_volume), cls: "", sub: "Shares / contracts per day" },
+      { k: "Avg Per-Share Gain / Loss", v: "$" + Number(m.avg_per_share_pnl || 0).toFixed(4), cls: pnlClass(m.avg_per_share_pnl), sub: "Per round-trip share/contract" },
+      { k: "Avg Trade Gain / Loss", v: fmtMoney(m.avg_trade_pnl, true), cls: pnlClass(m.avg_trade_pnl), sub: fmtInt(m.total_trades) + " closed trades" },
+      { k: "Avg Winning Trade", v: fmtMoney(m.avg_winning_trade, true), cls: "pos", sub: fmtInt(m.winning_trades) + " winners" },
+      { k: "Avg Losing Trade", v: fmtMoney(m.avg_losing_trade, false), cls: "neg", sub: fmtInt(m.losing_trades) + " losers" },
+      { k: "Largest Gain", v: fmtMoney(m.largest_gain, true), cls: "pos", sub: "Best closed round-trip" },
+      { k: "Largest Loss", v: fmtMoney(m.largest_loss, false), cls: "neg", sub: "Worst closed round-trip" },
+      { k: "Total Trades", v: fmtInt(m.total_trades), cls: "", sub: "Closed flat-to-flat" },
+      { k: "Winning Trades", v: fmtInt(m.winning_trades) + " (" + m.winning_pct.toFixed(1) + "%)", cls: "pos", sub: "Win rate" },
+      { k: "Losing Trades", v: fmtInt(m.losing_trades) + " (" + m.losing_pct.toFixed(1) + "%)", cls: "neg", sub: "Loss rate" },
+      { k: "Scratch Trades", v: fmtInt(m.scratch_trades) + " (" + m.scratch_pct.toFixed(1) + "%)", cls: "", sub: "Within tolerance" },
+      { k: "Profit Factor", v: pfVal, cls: "", sub: "Gross wins / gross losses" },
+      { k: "Hold Time (Win / Loss / Scratch)", v: fmtHold(m.avg_hold_win_seconds) + " / " + fmtHold(m.avg_hold_loss_seconds), cls: "", sub: "Scratch: " + fmtHold(m.avg_hold_scratch_seconds) },
+      { k: "Max Consecutive Wins / Losses", v: m.max_consecutive_wins + "W / " + m.max_consecutive_losses + "L", cls: "", sub: "Chronological streaks" },
+      { k: "Trade P&L Std Dev", v: m.trade_pnl_std_dev !== null ? fmtMoney(m.trade_pnl_std_dev, false) : "—", cls: "", sub: "Sample σ (N-1)" },
+      { k: "System Quality Number (SQN)", v: m.sqn !== null ? m.sqn.toFixed(2) : "—", cls: pnlClass(m.sqn), sub: "√N × Mean / StdDev" },
+      { k: "Kelly %", v: m.kelly_pct !== null ? m.kelly_pct.toFixed(2) + "%" : "—", cls: pnlClass(m.kelly_pct), sub: "W - (1 - W) / R" },
+      { k: "K-Ratio", v: m.k_ratio !== null ? m.k_ratio.toFixed(3) : "—", cls: pnlClass(m.k_ratio), sub: "Equity curve consistency" },
+      { k: "Prob. of Random Chance", v: m.prob_random_chance_pct !== null ? m.prob_random_chance_pct.toFixed(2) + "%" : "—", cls: "", sub: "One-tailed Student-t" },
+      { k: "Total Commissions & Fees", v: (m.total_trades > 0 && m.unavailable_fee_trades === m.total_trades) ? "N/A" : fmtMoney(m.total_commissions_and_fees, false), cls: "", sub: feeSubStr },
+      { k: "Avg Position MAE / MFE", v: (m.avg_mae !== null ? fmtMoney(m.avg_mae, false) : "—") + " / " + (m.avg_mfe !== null ? fmtMoney(m.avg_mfe, true) : "—"), cls: "", sub: "Excursion tracking ready" }
+    ];
+
+    document.getElementById("statsMetricsGrid").innerHTML = items.map(function(it) {
+      return '<div class="stat-card"><div class="k">' + esc(it.k) + '</div>'
+           + '<div class="v num ' + esc(it.cls) + '" style="font-size:16.5px;">' + esc(it.v) + '</div>'
+           + '<div class="sub num">' + esc(it.sub) + '</div></div>';
+    }).join("");
+
+    renderActiveBreakdown();
+    return true;
+  }
+
+  function renderActiveBreakdown() {
+    if (!state.statsCache) return;
+    const bds = state.statsCache.breakdowns || {};
+    document.getElementById("todGranularityWrap").style.display = (state.breakdownTab === "time_of_day") ? "inline-flex" : "none";
+    document.getElementById("pvModeWrap").style.display = (state.breakdownTab === "price_volume") ? "inline-flex" : "none";
+
+    let rows = [];
+    if (state.breakdownTab === "time_of_day") {
+      rows = state.todMode === "15m" ? (bds.time_of_day_15m || []) : (bds.time_of_day_custom || []);
+    } else if (state.breakdownTab === "day_of_week") {
+      rows = bds.day_of_week || [];
+    } else if (state.breakdownTab === "ticker") {
+      rows = bds.ticker || [];
+    } else if (state.breakdownTab === "hold_duration") {
+      rows = bds.hold_duration || [];
+    } else if (state.breakdownTab === "price_volume") {
+      rows = state.pvMode === "volume" ? (bds.volume_tiers || []) : (bds.price_tiers || []);
+    }
+
+    const chartRows = state.breakdownTab === "ticker" ? rows.slice(0, 20) : rows;
+    const chartHost = document.getElementById("breakdownChartHost");
+    if (!chartRows.length || chartRows.every(function(r) { return r.trades === 0; })) {
+      chartHost.innerHTML = '<div style="padding:22px;text-align:center;color:var(--text-muted);">No matching closed trades for this breakdown.</div>';
+    } else {
+      const maxAbs = Math.max.apply(null, chartRows.map(function(r) { return Math.abs(Number(r.pnl || 0)); })) || 1;
+      const rowH = 27;
+      const W = 940, padL = 185, padR = 105, padT = 10, padB = 10;
+      const H = padT + padB + chartRows.length * rowH;
+      const midX = padL + (W - padL - padR) / 2;
+      const halfW = (W - padL - padR) / 2;
+
+      let barsSvg = '<line x1="' + midX + '" y1="' + padT + '" x2="' + midX + '" y2="' + (H - padB) + '" stroke="#314763" stroke-width="1"/>';
+      chartRows.forEach(function(r, idx) {
+        const y = padT + idx * rowH;
+        const val = Number(r.pnl || 0);
+        const bw = (Math.abs(val) / maxAbs) * (halfW - 8);
+        const bx = val >= 0 ? midX : (midX - bw);
+        const col = val > 0 ? "#34d399" : (val < 0 ? "#f87171" : "#475569");
+        barsSvg += '<text x="' + (padL - 10) + '" y="' + (y + 17) + '" fill="#cbd5e1" font-size="12" text-anchor="end">' + esc(r.label) + '</text>'
+                 + '<rect x="' + bx.toFixed(1) + '" y="' + (y + 5) + '" width="' + Math.max(1.5, bw).toFixed(1) + '" height="15" rx="3" fill="' + col + '"/>'
+                 + '<text x="' + (W - 10) + '" y="' + (y + 17) + '" fill="' + col + '" font-size="12" font-family="Consolas, monospace" text-anchor="end">' + esc(fmtMoney(val, true)) + '</text>';
+      });
+      chartHost.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;">' + barsSvg + '</svg>';
+    }
+
+    const tbody = document.getElementById("breakdownTableBody");
+    tbody.innerHTML = rows.map(function(r) {
+      const pfS = r.profit_factor_infinite ? "∞" : (r.profit_factor !== null ? r.profit_factor.toFixed(2) : "—");
+      return '<tr>'
+           + '<td style="font-weight:600;color:var(--text-primary);">' + esc(r.label) + '</td>'
+           + '<td class="r num">' + esc(fmtInt(r.trades)) + '</td>'
+           + '<td class="r num pos">' + esc(fmtInt(r.wins)) + '</td>'
+           + '<td class="r num neg">' + esc(fmtInt(r.losses)) + '</td>'
+           + '<td class="r num">' + (r.trades > 0 ? esc(r.win_rate.toFixed(1)) + '%' : '—') + '</td>'
+           + '<td class="r num">' + esc(pfS) + '</td>'
+           + '<td class="r num ' + pnlClass(r.avg_pnl) + '">' + (r.trades > 0 ? esc(fmtMoney(r.avg_pnl, true)) : '—') + '</td>'
+           + '<td class="r num">' + esc(fmtShares(r.volume)) + '</td>'
+           + '<td class="r num ' + pnlClass(r.pnl) + '" style="font-weight:700;">' + (r.trades > 0 ? esc(fmtMoney(r.pnl, true)) : '$0.00') + '</td>'
+           + '</tr>';
+    }).join("");
+  }
+
+  /* ---------------- BACKGROUND JOB POLLING & BOOTSTRAP ---------------- */
+  async function waitForJob(initialJob) {
+    let job = initialJob;
+    while (job && job.running && !state.serverStopped) {
+      await new Promise(function(r) { setTimeout(r, 320); });
+      if (state.serverStopped) break;
+      const st = await apiCall("/api/job-status", "GET");
+      job = st.job;
+    }
+    return job;
+  }
+
+  function applyBrokerSyncToolbarVisibility(bootOrSnap) {
+    const isConfigured = Boolean(bootOrSnap && bootOrSnap.broker_sync_configured);
+    state.brokerSyncConfigured = isConfigured;
+    state.enforcerDetected = Boolean(bootOrSnap && bootOrSnap.enforcer_detected);
+    state.useEnforcerCredentials = Boolean(bootOrSnap && bootOrSnap.use_enforcer_credentials);
+
+    const syncGrp = document.getElementById("syncControlsGroup");
+    const autoWrap = document.getElementById("autoSyncLabelWrap");
+    if (syncGrp) syncGrp.style.display = isConfigured ? "flex" : "none";
+    if (autoWrap) autoWrap.style.display = isConfigured ? "flex" : "none";
+
+    const scSt = bootOrSnap && (bootOrSnap.schwab && bootOrSnap.schwab.status ? bootOrSnap.schwab.status : bootOrSnap.schwab);
+    const wbSt = bootOrSnap && (bootOrSnap.webull && bootOrSnap.webull.status ? bootOrSnap.webull.status : bootOrSnap.webull);
+    const scNeedsAttn = Boolean(isConfigured && scSt && (scSt.status === "reauth_required" || scSt.status === "awaiting_oauth"));
+    const wbNeedsAttn = Boolean(isConfigured && wbSt && wbSt.status === "auth_failed");
+    state.brokerAlertTab = scNeedsAttn ? "schwab" : (wbNeedsAttn ? "webull" : "");
+    const needsAttn = Boolean(scNeedsAttn || wbNeedsAttn);
+    const dot = document.getElementById("settingsAlertDot");
+    if (dot) dot.classList.toggle("visible", needsAttn);
+  }
+
+  async function reloadBootstrapMeta(jumpToLatest) {
+    const acctParam = (state.accountFilter && state.accountFilter !== "ALL")
+      ? ("?account=" + encodeURIComponent(state.accountFilter))
+      : "";
+    const boot = await apiCall("/api/bootstrap" + acctParam, "GET");
+    state.todayEt = boot.today_et;
+    state.latestTradeDate = boot.latest_trade_date;
+    state.activeDates = boot.active_dates || [];
+    state.hasTrades = Boolean(boot.has_trades);
+    state.defaultTosFolder = boot.default_tos_folder || "";
+    const emptyCard = document.getElementById("emptyCsvOnboardingCard");
+    if (emptyCard) {
+      emptyCard.style.display = state.hasTrades ? "none" : "block";
+    }
+    applyBrokerSyncToolbarVisibility(boot);
+
+    const wbCfg = boot.webull_config || {};
+    state.webullAccounts = wbCfg.accounts || [];
+    state.defaultWebullAccount = wbCfg.default_csv_account || "WEBULL_DEFAULT";
+
+    // Populate Account dropdown cleanly while preserving active selection
+    const acctSel = document.getElementById("fAccount");
+    const prevAcct = state.accountFilter;
+    const cat = boot.accounts || [];
+    acctSel.innerHTML = '<option value="ALL">All Accounts</option>' + cat.map(function(a) {
+      return '<option value="' + esc(a.account) + '">' + esc(a.label) + '</option>';
+    }).join("");
+    const validAcctValues = ["ALL"].concat(cat.map(function(a) { return a.account; }));
+    if (validAcctValues.indexOf(prevAcct) >= 0) {
+      acctSel.value = prevAcct;
+    } else {
+      state.accountFilter = "ALL";
+      acctSel.value = "ALL";
+      if (prevAcct && prevAcct !== "ALL") {
+        // Re-fetch unscoped active_dates / latest_trade_date now that evicted account filter reset to ALL
+        const bootAll = await apiCall("/api/bootstrap", "GET");
+        state.latestTradeDate = bootAll.latest_trade_date;
+        state.activeDates = bootAll.active_dates || [];
+      }
+    }
+
+    // Populate Webull account options ONLY (visibility is driven strictly by `updateWbSelectorVisibility()`)
+    const wbSel = document.getElementById("impWebullAccountSel");
+    if (state.webullAccounts.length > 1) {
+      const prevWbChoice = wbSel.value || "";
+      wbSel.innerHTML = '<option value="">— Select Webull Account —</option>' + state.webullAccounts.map(function(wa) {
+        return '<option value="' + esc(wa.account) + '">' + esc(wa.label) + '</option>';
+      }).join("");
+      const validWb = state.webullAccounts.map(function(wa) { return wa.account; });
+      wbSel.value = validWb.indexOf(prevWbChoice) >= 0 ? prevWbChoice : "";
+    } else {
+      wbSel.innerHTML = "";
+    }
+    updateWbSelectorVisibility();
+
+    const yrSel = document.getElementById("fYear");
+    const prevYr = state.yearFilter;
+    yrSel.innerHTML = '<option value="ALL">All Years</option>' + (boot.available_years || []).map(function(y) {
+      return '<option value="' + esc(y) + '">' + esc(y) + '</option>';
+    }).join("");
+    yrSel.value = (boot.available_years || []).indexOf(prevYr) >= 0 ? prevYr : "ALL";
+
+    if (jumpToLatest) {
+      const anchor = boot.latest_trade_date || boot.today_et;
+      if (anchor) {
+        state.calYear = Number(anchor.slice(0, 4));
+        state.calMonth = Number(anchor.slice(5, 7));
+      }
+    }
+    return boot;
+  }
+
+  function formatImportSummaryMessage(r) {
+    const parts = [];
+    parts.push("CSV Import Complete: " + r.files_scanned + " file(s) processed");
+    if (r.files_unchanged_skipped) parts[0] += " (" + r.files_unchanged_skipped + " unchanged skipped)";
+    parts.push(r.new_fills + " new fills");
+    if (r.upgraded_fills) parts.push(r.upgraded_fills + " fee-upgraded");
+    if (r.price_upgraded_fills) parts.push(r.price_upgraded_fills + " price-upgraded");
+    parts.push(r.skipped_fills + " duplicates skipped");
+    if (r.superseded_days && r.superseded_days.length) {
+      parts.push(r.superseded_days.length + " partial day(s) upgraded");
+    }
+    if (r.pending_partials_count) {
+      parts.push(r.pending_partials_count + " active partial order(s) deferred until terminal");
+    }
+    if (r.quarantined_added) {
+      parts.push(r.quarantined_added + " unsupported/combo rows quarantined");
+    }
+    if (r.warnings_count) {
+      parts.push("[" + r.warnings_count + " warning(s)]");
+    }
+    return parts.join(", ") + ".";
+  }
+
+  /* ---------------- EVENT WIRING ---------------- */
+  document.getElementById("tabCalendarBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      if (state.activeView === "day") {
+        const flushed = await flushDayNote();
+        if (!flushed) throw makeNoteFlushAbortError();
+      }
+      const ok = await loadCalendar(seq);
+      if (ok) switchView("calendar");
+    });
+  });
+  document.getElementById("tabStatsBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      if (state.activeView === "day") {
+        const flushed = await flushDayNote();
+        if (!flushed) throw makeNoteFlushAbortError();
+      }
+      const ok = await loadDetailedStats(seq);
+      if (ok) switchView("stats");
+    });
+  });
+  document.getElementById("backToCalBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      const flushed = await flushDayNote();
+      if (!flushed) throw makeNoteFlushAbortError();
+      const ok = await loadCalendar(seq);
+      if (ok) switchView("calendar");
+    });
+  });
+
+  document.getElementById("calPrevBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      state.calMonth -= 1;
+      if (state.calMonth < 1) { state.calMonth = 12; state.calYear -= 1; }
+      await loadCalendar(seq);
+    });
+  });
+  document.getElementById("calNextBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      state.calMonth += 1;
+      if (state.calMonth > 12) { state.calMonth = 1; state.calYear += 1; }
+      await loadCalendar(seq);
+    });
+  });
+  document.getElementById("calTodayBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      const anchor = state.latestTradeDate || state.todayEt;
+      if (anchor) {
+        state.calYear = Number(anchor.slice(0, 4));
+        state.calMonth = Number(anchor.slice(5, 7));
+      }
+      await loadCalendar(seq);
+    });
+  });
+
+  document.getElementById("calModeWorkweekBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      state.calWeekMode = "workweek";
+      safeStorageSet("pj_cal_week_mode", "workweek");
+      await loadCalendar(seq);
+    });
+  });
+  document.getElementById("calModeFullBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      state.calWeekMode = "full";
+      safeStorageSet("pj_cal_week_mode", "full");
+      await loadCalendar(seq);
+    });
+  });
+  document.getElementById("calWeekendNoticeBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      state.calWeekMode = "full";
+      safeStorageSet("pj_cal_week_mode", "full");
+      await loadCalendar(seq);
+    });
+  });
+
+  document.getElementById("prevActiveDayBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      const idx = state.activeDates.indexOf(state.selectedDate);
+      if (idx > 0) await openDayView(state.activeDates[idx - 1], seq);
+    });
+  });
+  document.getElementById("nextActiveDayBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      const idx = state.activeDates.indexOf(state.selectedDate);
+      if (idx >= 0 && idx < state.activeDates.length - 1) await openDayView(state.activeDates[idx + 1], seq);
+    });
+  });
+
+  // Account filter
+  document.getElementById("fAccount").addEventListener("change", function(ev) {
+    runUiAction(async function(seq) {
+      if (state.activeView === "day") {
+        const flushed = await flushDayNote();
+        if (!flushed) throw makeNoteFlushAbortError();
+      }
+      state.accountFilter = ev.target.value || "ALL";
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView(seq);
+    });
+  });
+
+  // Ticker filter
+  document.getElementById("fSymbol").addEventListener("input", function(ev) {
+    clearTimeout(symTimer);
+    symTimer = setTimeout(function() {
+      runUiAction(async function(seq) {
+        state.symbol = ev.target.value.trim().toUpperCase();
+        await refreshCurrentView(seq);
+      });
+    }, 220);
+  });
+  document.getElementById("clearSymbolBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      document.getElementById("fSymbol").value = "";
+      state.symbol = "";
+      await refreshCurrentView(seq);
+    });
+  });
+
+  // Year filter
+  document.getElementById("fYear").addEventListener("change", function(ev) {
+    runUiAction(async function(seq) {
+      state.yearFilter = ev.target.value;
+      state.activePreset = null;
+      if (state.yearFilter !== "ALL") {
+        state.calYear = Number(state.yearFilter);
+      }
+      await refreshCurrentView(seq);
+    });
+  });
+
+  // Date range inputs
+  document.getElementById("fFrom").addEventListener("change", function(ev) {
+    runUiAction(async function(seq) {
+      state.dateFrom = ev.target.value;
+      state.activePreset = null;
+      if (state.dateFrom) {
+        state.yearFilter = "ALL";
+        document.getElementById("fYear").value = "ALL";
+        state.calYear = Number(state.dateFrom.slice(0, 4));
+        state.calMonth = Number(state.dateFrom.slice(5, 7));
+      }
+      await refreshCurrentView(seq);
+    });
+  });
+  document.getElementById("fTo").addEventListener("change", function(ev) {
+    runUiAction(async function(seq) {
+      state.dateTo = ev.target.value;
+      state.activePreset = null;
+      if (state.dateTo) {
+        state.yearFilter = "ALL";
+        document.getElementById("fYear").value = "ALL";
+      }
+      await refreshCurrentView(seq);
+    });
+  });
+  document.getElementById("clearDatesBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      document.getElementById("fFrom").value = "";
+      document.getElementById("fTo").value = "";
+      state.dateFrom = "";
+      state.dateTo = "";
+      state.activePreset = null;
+      await refreshCurrentView(seq);
+    });
+  });
+
+  // 1-Click ET Date Preset Pills
+  document.querySelectorAll("#datePresetStrip .preset-btn").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      runUiAction(async function(seq) {
+        const key = btn.getAttribute("data-preset");
+        if (state.activePreset === key) {
+          // Clicking the active preset toggles date range off cleanly
+          state.activePreset = null;
+          state.dateFrom = "";
+          state.dateTo = "";
+          document.getElementById("fFrom").value = "";
+          document.getElementById("fTo").value = "";
+          await refreshCurrentView(seq);
+          return;
+        }
+        const range = computeEtPresetRange(key);
+        if (!range) return;
+        state.activePreset = key;
+        state.yearFilter = "ALL";
+        document.getElementById("fYear").value = "ALL";
+        state.dateFrom = range.from;
+        state.dateTo = range.to;
+        document.getElementById("fFrom").value = range.from;
+        document.getElementById("fTo").value = range.to;
+
+        const focusIso = key === "last_month" ? range.from : (state.todayEt || range.to);
+        state.calYear = Number(focusIso.slice(0, 4));
+        state.calMonth = Number(focusIso.slice(5, 7));
+        await refreshCurrentView(seq);
+      });
+    });
+  });
+
+  // Clear ALL Filters button
+  document.getElementById("clearAllFiltersBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      if (state.activeView === "day") {
+        const flushed = await flushDayNote();
+        if (!flushed) throw makeNoteFlushAbortError();
+      }
+      const acctChanged = state.accountFilter !== "ALL";
+      state.accountFilter = "ALL";
+      state.symbol = "";
+      state.yearFilter = "ALL";
+      state.dateFrom = "";
+      state.dateTo = "";
+      state.activePreset = null;
+
+      document.getElementById("fAccount").value = "ALL";
+      document.getElementById("fSymbol").value = "";
+      document.getElementById("fYear").value = "ALL";
+      document.getElementById("fFrom").value = "";
+      document.getElementById("fTo").value = "";
+
+      if (acctChanged) {
+        await reloadBootstrapMeta(false);
+      }
+      const anchor = state.latestTradeDate || state.todayEt;
+      if (anchor) {
+        state.calYear = Number(anchor.slice(0, 4));
+        state.calMonth = Number(anchor.slice(5, 7));
+      }
+      await refreshCurrentView(seq);
+    });
+  });
+
+  document.getElementById("modeNetBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      state.pnlMode = "net";
+      document.getElementById("modeNetBtn").classList.add("active");
+      document.getElementById("modeGrossBtn").classList.remove("active");
+      await refreshCurrentView(seq);
+    });
+  });
+  document.getElementById("modeGrossBtn").addEventListener("click", function() {
+    runUiAction(async function(seq) {
+      state.pnlMode = "gross";
+      document.getElementById("modeGrossBtn").classList.add("active");
+      document.getElementById("modeNetBtn").classList.remove("active");
+      await refreshCurrentView(seq);
+    });
+  });
+
+  document.getElementById("fScratch").addEventListener("change", function(ev) {
+    runUiAction(async function(seq) {
+      state.scratchThreshold = Math.max(0, Number(ev.target.value || 0));
+      await refreshCurrentView(seq);
+    });
+  });
+
+  // Auto-Sync on Open preference
+  const autoSyncChk = document.getElementById("autoSyncOnOpenChk");
+  autoSyncChk.checked = safeStorageGet("pj_auto_sync_open", "0") === "1";
+  autoSyncChk.addEventListener("change", function() {
+    safeStorageSet("pj_auto_sync_open", autoSyncChk.checked ? "1" : "0");
+  });
+
+  // Single-flight Daily Note persistence (prevents blur vs. button / shutdown races)
+  async function persistDayNoteOnce() {
+    const targetDate = state.loadedNoteDate;
+    if (!targetDate || !state.dayNoteDirty) return true;
+    const seqAtStart = state.noteEditSeq;
+    const payload = {
+      notes: document.getElementById("dayNotesInput").value,
+      tags: document.getElementById("dayTagsInput").value,
+      mood_discipline: document.getElementById("dayMoodInput").value
+    };
+    const statusEl = document.getElementById("dayNoteSaveStatus");
+    if (statusEl && state.loadedNoteDate === targetDate) {
+      statusEl.textContent = "Saving...";
+    }
+    try {
+      await apiCall("/api/day/" + encodeURIComponent(targetDate) + "/notes", "POST", payload);
+      if (state.loadedNoteDate === targetDate && state.noteEditSeq === seqAtStart) {
+        state.dayNoteDirty = false;
+        clearStashedDayNoteDraft(targetDate);
+        if (statusEl) statusEl.textContent = "Saved \u2713";
+      }
+      return true;
+    } catch (e) {
+      if (state.loadedNoteDate === targetDate) {
+        state.dayNoteDirty = true;
+        if (statusEl) statusEl.textContent = "Save failed";
+      }
+      if (!e || !e.isOffline) {
+        showStatus("Failed saving daily notes: " + ((e && e.message) || "Request failed"), "err");
+      }
+      return false;
+    }
+  }
+
+  function persistDayNote() {
+    const run = async function() {
+      return await persistDayNoteOnce();
+    };
+    const chained = state.noteSavePromise
+      ? state.noteSavePromise.then(run, run)
+      : run();
+    const tracked = chained.finally(function() {
+      if (state.noteSavePromise === tracked) {
+        state.noteSavePromise = null;
+      }
+    });
+    state.noteSavePromise = tracked;
+    return tracked;
+  }
+
+  async function flushDayNote() {
+    if (state.noteSavePromise) {
+      const okInFlight = await state.noteSavePromise;
+      if (!okInFlight) return false;
+    }
+    let guard = 0;
+    while (state.loadedNoteDate && state.dayNoteDirty && guard < 4) {
+      guard += 1;
+      const ok = await persistDayNote();
+      if (!ok) return false;
+    }
+    return !state.dayNoteDirty;
+  }
+
+  document.getElementById("saveDayNoteBtn").addEventListener("click", function() {
+    persistDayNote();
+  });
+  ["dayNotesInput", "dayTagsInput", "dayMoodInput"].forEach(function(id) {
+    const el = document.getElementById(id);
+    el.addEventListener("input", function() {
+      if (!state.loadedNoteDate) return;
+      state.noteEditSeq += 1;
+      state.dayNoteDirty = true;
+      const statusEl = document.getElementById("dayNoteSaveStatus");
+      if (statusEl) statusEl.textContent = "Unsaved...";
+    });
+    el.addEventListener("blur", function() {
+      if (state.dayNoteDirty && state.loadedNoteDate && !state.serverStopped) {
+        persistDayNote();
+      }
+    });
+  });
+
+  // Best-effort keepalive note flush if user closes tab directly while a note is unblurred & dirty
+  window.addEventListener("pagehide", function() {
+    if (state.serverStopped || !state.loadedNoteDate || !state.dayNoteDirty) return;
+    const payload = JSON.stringify({
+      notes: document.getElementById("dayNotesInput").value,
+      tags: document.getElementById("dayTagsInput").value,
+      mood_discipline: document.getElementById("dayMoodInput").value
+    });
+    if (payload.length > 60000) return;
+    try {
+      fetch("/api/day/" + encodeURIComponent(state.loadedNoteDate) + "/notes", {
+        method: "POST",
+        headers: {
+          "X-Journal-Token": CSRF_TOKEN,
+          "Content-Type": "application/json"
+        },
+        body: payload,
+        keepalive: true
+      }).catch(function() {});
+    } catch (_) {}
+  });
+
+  // Breakdown sub-tabs
+  document.querySelectorAll("#breakdownTabs .subtab").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      document.querySelectorAll("#breakdownTabs .subtab").forEach(function(b) { b.classList.remove("active"); });
+      btn.classList.add("active");
+      state.breakdownTab = btn.getAttribute("data-bd");
+      renderActiveBreakdown();
+    });
+  });
+  document.getElementById("todCustomBtn").addEventListener("click", function() {
+    state.todMode = "custom";
+    document.getElementById("todCustomBtn").classList.add("active");
+    document.getElementById("tod15mBtn").classList.remove("active");
+    renderActiveBreakdown();
+  });
+  document.getElementById("tod15mBtn").addEventListener("click", function() {
+    state.todMode = "15m";
+    document.getElementById("tod15mBtn").classList.add("active");
+    document.getElementById("todCustomBtn").classList.remove("active");
+    renderActiveBreakdown();
+  });
+  document.getElementById("pvPriceBtn").addEventListener("click", function() {
+    state.pvMode = "price";
+    document.getElementById("pvPriceBtn").classList.add("active");
+    document.getElementById("pvVolBtn").classList.remove("active");
+    renderActiveBreakdown();
+  });
+  document.getElementById("pvVolBtn").addEventListener("click", function() {
+    state.pvMode = "volume";
+    document.getElementById("pvVolBtn").classList.add("active");
+    document.getElementById("pvPriceBtn").classList.remove("active");
+    renderActiveBreakdown();
+  });
+
+  document.getElementById("statusCloseBtn").addEventListener("click", hideStatus);
+
+  /* ---------------- UNIFIED CSV IMPORT MODAL (FILES + FOLDER) ---------------- */
+  function openImportModal(returnFocusEl) {
+    state.importReturnFocusEl = returnFocusEl || document.getElementById("openImportModalBtn");
+    importModal.classList.add("open");
+    const focusEl = document.getElementById(state.importMode === "folder" ? "csvFolderInput" : "impModeFilesBtn");
+    if (focusEl) {
+      try { focusEl.focus(); } catch (_) {}
+    }
+    syncAppInertState();
+  }
+
+  function closeImportModal(restoreFocus) {
+    importModal.classList.remove("open");
+    syncAppInertState();
+    const targetBtn = state.importReturnFocusEl || document.getElementById("openImportModalBtn");
+    state.importReturnFocusEl = null;
+    if (restoreFocus && !state.serverStopped) {
+      if (targetBtn && !targetBtn.disabled) {
+        try { targetBtn.focus(); } catch (_) {}
+      }
+    }
+  }
+
+  function setImportModalHint(msg) {
+    const el = document.getElementById("impModalHint");
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.style.display = "block";
+    } else {
+      el.textContent = "";
+      el.style.display = "none";
+    }
+  }
+
+  function updateWbSelectorVisibility() {
+    const wbWrap = document.getElementById("wbAccountSelectWrap");
+    if (!wbWrap) return;
+    if (state.webullAccounts.length <= 1) {
+      wbWrap.style.display = "none";
+      return;
+    }
+    let shouldShow = Boolean(state.forceShowWbSelector);
+    if (!shouldShow) {
+      if (state.importMode === "files") {
+        shouldShow = Boolean(state.selectedFilesHasWebull);
+      } else {
+        shouldShow = (state.folderWebullCount > 0) || Boolean(state.folderInspectTruncated);
+      }
+    }
+    wbWrap.style.display = shouldShow ? "block" : "none";
+  }
+
+  function setImportModalMode(mode) {
+    state.importMode = mode;
+    setImportModalHint("");
+    document.getElementById("impModeFilesBtn").classList.toggle("active", mode === "files");
+    document.getElementById("impModeFolderBtn").classList.toggle("active", mode === "folder");
+    document.getElementById("impFilesPane").style.display = mode === "files" ? "block" : "none";
+    document.getElementById("impFolderPane").style.display = mode === "folder" ? "block" : "none";
+    updateWbSelectorVisibility();
+    if (mode === "folder") {
+      const fVal = document.getElementById("csvFolderInput").value.trim();
+      if (fVal) inspectFolderForModal(fVal);
+    }
+  }
+
+  function fmtChipBadge(fmt) {
+    if (fmt === "tos_csv") return " · TOS";
+    if (fmt === "webull_csv") return " · Webull";
+    if (fmt === "excel_utf16") return " · UTF-16!";
+    return "";
+  }
+
+  function renderSelectedFiles() {
+    const host = document.getElementById("selectedFilesList");
+    if (!state.selectedFiles.length) {
+      host.innerHTML = "";
+      return;
+    }
+    const preview = state.selectedFiles.slice(0, 8).map(function(f) {
+      const badge = fmtChipBadge(state.selectedFileFormats[f.name]);
+      return '<span class="file-chip">' + esc(f.name + badge) + '</span>';
+    }).join("");
+    const extra = state.selectedFiles.length > 8
+      ? '<span class="file-chip">+' + (state.selectedFiles.length - 8) + ' more</span>'
+      : '';
+    host.innerHTML = preview + extra;
+  }
+
+  function readBlobAsBase64(blob) {
+    return new Promise(function(resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function() {
+        const res = String(reader.result || "");
+        const commaIdx = res.indexOf(",");
+        resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+      };
+      reader.onerror = function() { reject(new Error("Could not read local file")); };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function acceptChosenFileList(fileList) {
+    const arr = Array.prototype.slice.call(fileList || []).filter(function(f) {
+      return f && /\.csv$/i.test(f.name);
+    });
+    state.selectedFiles = arr;
+    state.selectedFileFormats = {};
+    state.selectedFilesHasWebull = false;
+    state.forceShowWbSelector = false;
+    setImportModalHint("");
+    renderSelectedFiles();
+    updateWbSelectorVisibility();
+
+    if (!arr.length) return;
+    const seq = ++state.sniffSeq;
+    try {
+      const heads = [];
+      const capped = arr.slice(0, 50);
+      for (let i = 0; i < capped.length; i++) {
+        const f = capped[i];
+        const b64 = await readBlobAsBase64(f.slice(0, 8192));
+        heads.push({ name: f.name, head_b64: b64 });
+      }
+      const res = await apiCall("/api/sniff-csv-heads", "POST", { heads: heads });
+      if (seq !== state.sniffSeq) return; // Drop stale response
+      const fmap = {};
+      (res.formats || []).forEach(function(it) { fmap[it.name] = it.format; });
+      state.selectedFileFormats = fmap;
+      state.selectedFilesHasWebull = Boolean(res.has_webull);
+      renderSelectedFiles();
+      updateWbSelectorVisibility();
+    } catch (_) {
+      // Server-side 409 gate still guards import even if preview sniff fails
+    }
+  }
+
+  function formatDetectedCsvCountsText(res) {
+    const parts = [];
+    if (res && res.tos_count) parts.push(res.tos_count + " Thinkorswim CSV(s)");
+    if (res && res.webull_count) parts.push(res.webull_count + " Webull CSV(s)");
+    if (!parts.length) parts.push("No TOS or Webull trade CSVs detected yet");
+    else parts[0] = "Detected " + parts[0];
+    if (res && res.truncated) parts.push("(preview capped)");
+    return parts.join(", ");
+  }
+
+  async function inspectFolderForModal(folderPath) {
+    const sumEl = document.getElementById("folderInspectSummary");
+    const trimmed = String(folderPath || "").trim();
+    const seq = ++state.folderInspectSeq;
+    if (!trimmed) {
+      state.folderWebullCount = 0;
+      state.folderInspectTruncated = false;
+      if (sumEl) sumEl.textContent = "";
+      updateWbSelectorVisibility();
+      return;
+    }
+    try {
+      const res = await apiCall("/api/inspect-csv-folder", "POST", { folder_path: trimmed });
+      if (seq !== state.folderInspectSeq) return; // Drop stale response
+      if (!res.exists) {
+        state.folderWebullCount = 0;
+        state.folderInspectTruncated = false;
+        if (sumEl) {
+          sumEl.textContent = res.relative_rejected
+            ? "Please enter a full folder path (e.g. ~/Downloads or full drive path)."
+            : "Folder not found — choose another local folder.";
+        }
+        updateWbSelectorVisibility();
+        return;
+      }
+      state.folderWebullCount = Number(res.webull_count || 0);
+      state.folderInspectTruncated = Boolean(res.truncated);
+      if (sumEl) {
+        if (res.unc_skipped) {
+          sumEl.textContent = "Network folder — select target Webull account below if folder contains Webull CSVs.";
+        } else {
+          sumEl.textContent = formatDetectedCsvCountsText(res);
+        }
+      }
+      updateWbSelectorVisibility();
+    } catch (_) {}
+  }
+
+  function launchImportModalWithMode(preferredMode, returnFocusEl) {
+    const inp = document.getElementById("csvFolderInput");
+    const rememberedFolder = safeStorageGet(LAST_FOLDER_STORAGE_KEY, "");
+    if (!inp.value && (rememberedFolder || state.defaultTosFolder)) {
+      inp.value = rememberedFolder || state.defaultTosFolder;
+    }
+    const wbSel = document.getElementById("impWebullAccountSel");
+    if (wbSel && state.webullAccounts.length > 1) {
+      wbSel.value = "";
+    }
+    state.forceShowWbSelector = false;
+    setImportModalHint("");
+    if (preferredMode === "files" || preferredMode === "folder") {
+      setImportModalMode(preferredMode);
+    } else {
+      updateWbSelectorVisibility();
+      if (state.importMode === "folder" && inp.value.trim()) {
+        inspectFolderForModal(inp.value.trim());
+      }
+    }
+    openImportModal(returnFocusEl);
+  }
+
+  document.getElementById("openImportModalBtn").addEventListener("click", function() {
+    launchImportModalWithMode(null, document.getElementById("openImportModalBtn"));
+  });
+  document.getElementById("emptyDropCsvBtn").addEventListener("click", function() {
+    launchImportModalWithMode("files", document.getElementById("openImportModalBtn"));
+  });
+  document.getElementById("emptyPickFolderBtn").addEventListener("click", function() {
+    launchImportModalWithMode("folder", document.getElementById("openImportModalBtn"));
+  });
+  document.getElementById("cancelImportModalBtn").addEventListener("click", function() {
+    closeImportModal(true);
+  });
+  importModal.addEventListener("click", function(ev) {
+    if (ev.target === importModal) closeImportModal(true);
+  });
+  document.getElementById("impModeFilesBtn").addEventListener("click", function() { setImportModalMode("files"); });
+  document.getElementById("impModeFolderBtn").addEventListener("click", function() { setImportModalMode("folder"); });
+  document.getElementById("impWebullAccountSel").addEventListener("change", function() { setImportModalHint(""); });
+
+  csvDropzone.addEventListener("click", function() { csvFileInput.click(); });
+  csvFileInput.addEventListener("change", function(ev) { acceptChosenFileList(ev.target.files); });
+  csvDropzone.addEventListener("dragover", function(ev) {
+    ev.preventDefault();
+    csvDropzone.classList.add("dragover");
+  });
+  csvDropzone.addEventListener("dragleave", function() { csvDropzone.classList.remove("dragover"); });
+  csvDropzone.addEventListener("drop", function(ev) {
+    ev.preventDefault();
+    csvDropzone.classList.remove("dragover");
+    if (ev.dataTransfer && ev.dataTransfer.files) {
+      acceptChosenFileList(ev.dataTransfer.files);
+    }
+  });
+
+  document.getElementById("csvFolderInput").addEventListener("input", function(ev) {
+    clearTimeout(folderInTimer);
+    state.forceShowWbSelector = false;
+    setImportModalHint("");
+    const val = ev.target.value;
+    folderInTimer = setTimeout(function() { inspectFolderForModal(val); }, 260);
+  });
+  document.getElementById("csvFolderInput").addEventListener("blur", function(ev) {
+    inspectFolderForModal(ev.target.value);
+  });
+
+  document.getElementById("browseFolderBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("browseFolderBtn");
+    const origLabel = btn.textContent;
+    const pickSeq = ++state.folderPickSeq;
+    btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
+    btn.textContent = "Window Open...";
+    setImportModalHint("Select your CSV folder in the popup window (or paste a folder path into the box above)...");
+    try {
+      const inp = document.getElementById("csvFolderInput");
+      const res = await apiCall("/api/pick-folder", "POST", { initial_dir: inp.value });
+      if (pickSeq !== state.folderPickSeq) return;
+      if (res && res.folder_path) {
+        state.forceShowWbSelector = false;
+        setImportModalHint("");
+        inp.value = res.folder_path;
+        safeStorageSet(LAST_FOLDER_STORAGE_KEY, res.folder_path);
+        await inspectFolderForModal(res.folder_path);
+      } else if (res && res.timed_out) {
+        setImportModalHint(
+          "Folder selection window closed after " + (res.timeout_sec || 150) + "s without a choice — try again or paste your folder path above."
+        );
+      } else if (res && res.unavailable) {
+        setImportModalHint("Native folder dialog unavailable on this Python setup — paste your folder path into the box above.");
+      } else {
+        setImportModalHint("");
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) {
+        if (e && e.code === "folder_picker_busy") {
+          setImportModalHint("A folder selection window is already open — check your active monitor or taskbar.");
+        } else {
+          setImportModalHint("Native folder dialog unavailable — paste your folder path into the box above.");
+        }
+      }
+    } finally {
+      btn.textContent = origLabel;
+      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+    }
+  });
+
+  document.getElementById("startImportBtn").addEventListener("click", async function() {
+    const force = document.getElementById("impForceRescan").checked;
+    const wbWrap = document.getElementById("wbAccountSelectWrap");
+    const wbSel = document.getElementById("impWebullAccountSel");
+    const wbVisible = wbWrap && wbWrap.style.display !== "none";
+
+    // Only send an explicit `webull_account` when the selector is actually visible (or 1-account setup).
+    // When >1 Webull account exists and selector is visible with blank placeholder, prompt right inside the modal!
+    let chosenWbAcct = null;
+    if (state.webullAccounts.length > 1) {
+      if (wbVisible) {
+        if (!wbSel || !wbSel.value) {
+          setImportModalHint("Please select which Webull account (Margin vs. Cash) to import these Webull CSVs into.");
+          if (wbSel) wbSel.focus();
+          return;
+        }
+        chosenWbAcct = wbSel.value;
+      } else {
+        chosenWbAcct = null; // Server 409 gate catches any unsniffed Webull CSV fail-closed
+      }
+    } else {
+      chosenWbAcct = state.defaultWebullAccount;
+    }
+
+    const openBtn = document.getElementById("openImportModalBtn");
+    if (state.importMode === "files") {
+      if (!state.selectedFiles.length) {
+        setImportModalHint("Please drop or choose at least one .csv file.");
+        return;
+      }
+      if (state.selectedFiles.length > 50) {
+        setImportModalHint("Maximum 50 files per browser upload — switch to 'Scan Folder' for bulk folder archives.");
+        return;
+      }
+      closeImportModal();
+      openBtn.disabled = true;
+      showStatus("Uploading " + state.selectedFiles.length + " CSV file(s) and rebuilding FIFO round-trips...", "");
+      try {
+        const encoded = [];
+        for (let i = 0; i < state.selectedFiles.length; i++) {
+          const f = state.selectedFiles[i];
+          const b64 = await readBlobAsBase64(f);
+          encoded.push({ name: f.name, content_b64: b64 });
+        }
+        const launched = await apiCall("/api/import-csv-files", "POST", {
+          files: encoded,
+          force_rescan: force,
+          webull_account: chosenWbAcct
+        });
+        const finished = await waitForJob(launched.job);
+        if (!finished || !finished.ok) {
+          showStatus("CSV Upload failed: " + ((finished && finished.error) || "Unknown error"), "err");
+        } else {
+          showStatus(formatImportSummaryMessage(finished.result), finished.result.warnings_count ? "warn" : "ok");
+          state.selectedFiles = [];
+          state.selectedFileFormats = {};
+          state.selectedFilesHasWebull = false;
+          csvFileInput.value = "";
+          renderSelectedFiles();
+          updateWbSelectorVisibility();
+          await reloadBootstrapMeta(true);
+          await refreshCurrentView();
+        }
+      } catch (e) {
+        if (e && e.code === "webull_account_required") {
+          state.forceShowWbSelector = true;
+          updateWbSelectorVisibility();
+          setImportModalHint(e.message);
+          hideStatus();
+          openImportModal();
+          if (wbSel) wbSel.focus();
+        } else if (!e || !e.isOffline) {
+          showStatus("CSV Upload error: " + e.message, "err");
+        }
+      } finally {
+        if (!state.serverStopped) openBtn.disabled = false;
+      }
+    } else {
+      const folder = document.getElementById("csvFolderInput").value.trim();
+      if (!folder) {
+        setImportModalHint("Please select or enter a folder path containing TOS or Webull CSVs.");
+        return;
+      }
+      closeImportModal();
+      openBtn.disabled = true;
+      showStatus("Scanning CSV folder and rebuilding FIFO round-trips...", "");
+      try {
+        const launched = await apiCall("/api/import-csv-folder", "POST", {
+          folder_path: folder,
+          force_rescan: force,
+          webull_account: chosenWbAcct
+        });
+        const finished = await waitForJob(launched.job);
+        if (!finished || !finished.ok) {
+          showStatus("Folder Import failed: " + ((finished && finished.error) || "Unknown error"), "err");
+        } else {
+          safeStorageSet(LAST_FOLDER_STORAGE_KEY, folder);
+          renderRememberedFolderInSettings();
+          showStatus(formatImportSummaryMessage(finished.result), finished.result.warnings_count ? "warn" : "ok");
+          await reloadBootstrapMeta(true);
+          await refreshCurrentView();
+        }
+      } catch (e) {
+        if (e && e.code === "webull_account_required") {
+          state.forceShowWbSelector = true;
+          updateWbSelectorVisibility();
+          setImportModalHint(e.message);
+          hideStatus();
+          openImportModal();
+          if (wbSel) wbSel.focus();
+        } else if (!e || !e.isOffline) {
+          showStatus("Folder Import error: " + e.message, "err");
+        }
+      } finally {
+        if (!state.serverStopped) openBtn.disabled = false;
+      }
+    }
+  });
+
+  /* ---------------- BROKER SYNC (SCHWAB / WEBULL / ALL) ---------------- */
+  async function triggerBrokerSync(isAuto) {
+    const syncBtn = document.getElementById("syncBrokersBtn");
+    const brokerVal = isAuto ? "ALL" : (document.getElementById("syncBrokerSel").value || "ALL");
+    const lookbackVal = isAuto ? 7 : Number(document.getElementById("syncLookbackSel").value || 7);
+
+    syncBtn.disabled = true;
+    if (!isAuto) {
+      showStatus("Running read-only " + brokerVal + " sync (" + lookbackVal + "d window)...", "");
+    }
+    try {
+      const launched = await apiCall("/api/sync-brokers", "POST", {
+        broker: brokerVal,
+        lookback_days: lookbackVal,
+        auto: Boolean(isAuto)
+      });
+      if (launched.skipped) {
+        if (!isAuto && launched.message) showStatus(launched.message, "");
+        return;
+      }
+      const finished = await waitForJob(launched.job);
+      const res = finished ? finished.result : null;
+      if (finished && finished.ok && res && res.ok) {
+        showStatus(res.message, res.partial ? "warn" : "ok");
+        await reloadBootstrapMeta(false);
+        await refreshCurrentView();
+      } else if (!isAuto) {
+        const msg = (res && res.message) || (finished && finished.error) || "Broker sync unavailable.";
+        showStatus(msg, "warn");
+      }
+    } catch (e) {
+      if (!isAuto && (!e || !e.isOffline)) showStatus("Sync error: " + e.message, "err");
+    } finally {
+      if (!state.serverStopped) syncBtn.disabled = false;
+    }
+  }
+
+  document.getElementById("syncBrokersBtn").addEventListener("click", function() {
+    triggerBrokerSync(false);
+  });
+
+  /* ---------------- TABBED SETTINGS MODAL (SCHWAB / WEBULL / GENERAL) ---------------- */
+  function setSettingsModalMsg(msg, tone) {
+    state.settingsPickInFlightMsg = false;
+    const el = document.getElementById("settingsModalMsg");
+    if (!el) return;
+    if (!msg) {
+      el.textContent = "";
+      el.style.display = "none";
+      return;
+    }
+    el.textContent = msg;
+    el.style.display = "block";
+    if (tone === "ok") {
+      el.style.color = "var(--green-fg)";
+      el.style.background = "var(--green-bg)";
+      el.style.border = "1px solid var(--green-border)";
+    } else if (tone === "err") {
+      el.style.color = "var(--red-fg)";
+      el.style.background = "var(--red-bg)";
+      el.style.border = "1px solid var(--red-border)";
+    } else if (tone === "info") {
+      el.style.color = "var(--accent-sky)";
+      el.style.background = "rgba(56, 189, 248, 0.09)";
+      el.style.border = "1px solid rgba(125, 211, 252, 0.35)";
+    } else {
+      el.style.color = "var(--amber-fg)";
+      el.style.background = "var(--amber-bg)";
+      el.style.border = "1px solid rgba(251, 191, 36, 0.36)";
+    }
+  }
+
+  function switchSettingsTab(tabKey) {
+    state.activeSettingsTab = tabKey;
+    document.querySelectorAll("#settingsTabs [data-stab]").forEach(function(btn) {
+      const isAct = btn.getAttribute("data-stab") === tabKey;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    });
+    document.querySelectorAll("#settingsModal [data-spane]").forEach(function(pane) {
+      pane.classList.toggle("active", pane.getAttribute("data-spane") === tabKey);
+    });
+  }
+
+  function maskLocalPathForDisplay(rawPath) {
+    const s = String(rawPath || "").trim();
+    if (!s) return "";
+    const norm = s.replace(/\\/g, "/").replace(/\/+$/, "");
+    // Scrub company suffix on OneDrive folders (e.g. "OneDrive - Employer" -> "OneDrive")
+    const cleanCorp = norm.replace(/\/OneDrive\s*-\s*[^/]+/gi, "/OneDrive");
+    const mWinUser = /^[A-Za-z]:\/(?:Users|Documents and Settings)\/[^/]+(\/.*)?$/i.exec(cleanCorp);
+    if (mWinUser) {
+      return "~" + (mWinUser[1] || "");
+    }
+    const mPosixUser = /^\/(?:Users|home)\/[^/]+(\/.*)?$/.exec(cleanCorp);
+    if (mPosixUser) {
+      return "~" + (mPosixUser[1] || "");
+    }
+    if (cleanCorp.startsWith("~/") || cleanCorp === "~" || cleanCorp.startsWith("./")) {
+      return cleanCorp;
+    }
+    const parts = cleanCorp.split("/").filter(Boolean);
+    const tail = parts.length ? parts[parts.length - 1] : cleanCorp;
+    const mDrive = /^([A-Za-z]:)\//.exec(cleanCorp);
+    if (mDrive) {
+      return parts.length <= 2 ? (mDrive[1] + "/" + tail) : (mDrive[1] + "/.../" + tail);
+    }
+    if (cleanCorp.startsWith("//")) {
+      return "//.../" + tail;
+    }
+    return parts.length > 1 ? (".../" + tail) : tail;
+  }
+
+  function renderAccountChipNodes(hostEl, accounts) {
+    if (!hostEl) return;
+    hostEl.textContent = "";
+    (accounts || []).forEach(function(a) {
+      const chip = document.createElement("span");
+      chip.className = "file-chip";
+      chip.textContent = String((a && a.label) || (a && a.account) || "Account");
+      hostEl.appendChild(chip);
+    });
+  }
+
+  function renderRememberedFolderInSettings() {
+    const rem = safeStorageGet(LAST_FOLDER_STORAGE_KEY, "");
+    const txtEl = document.getElementById("genRememberedFolderText");
+    const clrBtn = document.getElementById("clearRememberedFolderBtn");
+    if (txtEl) {
+      txtEl.textContent = rem ? maskLocalPathForDisplay(rem) : "Not set (opens ~/Downloads)";
+      txtEl.removeAttribute("title");
+    }
+    if (clrBtn) {
+      clrBtn.disabled = !rem;
+    }
+  }
+
+  function applySettingsSnapshotToModal(snap) {
+    if (!snap) return;
+    state.settingsSnap = snap;
+    applyBrokerSyncToolbarVisibility(snap);
+
+    const enfCard = document.getElementById("enforcerLinkCard");
+    const enfChk = document.getElementById("useEnforcerCredsChk");
+    const isLinked = Boolean(snap.enforcer_detected && snap.use_enforcer_credentials);
+    if (enfCard) enfCard.style.display = snap.enforcer_detected ? "block" : "none";
+    if (enfChk) enfChk.checked = isLinked;
+
+    // Schwab Pane
+    const sc = snap.schwab || {};
+    const scSt = sc.status || {};
+    const scBadge = document.getElementById("scSettingsStatusBadge");
+    const scText = document.getElementById("scSettingsStatusText");
+    if (scBadge) {
+      if (scSt.ready) {
+        scBadge.className = "settings-badge ok";
+        scBadge.textContent = isLinked ? "Connected (Enforcer Link)" : "Connected";
+      } else if (scSt.status === "reauth_required" || scSt.status === "awaiting_oauth" || scSt.status === "token_expired") {
+        scBadge.className = "settings-badge warn";
+        scBadge.textContent = scSt.status === "awaiting_oauth" ? "Awaiting OAuth" : "Re-Auth Needed";
+      } else {
+        scBadge.className = "settings-badge";
+        scBadge.textContent = "Not Configured";
+      }
+    }
+    if (scText) scText.textContent = scSt.message || "";
+
+    document.getElementById("scEnforcerLinkedNote").style.display = isLinked ? "block" : "none";
+    document.getElementById("scStandaloneFormWrap").style.display = isLinked ? "none" : "block";
+
+    const scKeyIn = document.getElementById("scAppKeyInput");
+    const scSecIn = document.getElementById("scAppSecretInput");
+    const scCbIn = document.getElementById("scCallbackUrlInput");
+    if (scKeyIn) {
+      scKeyIn.placeholder = sc.has_app_key
+        ? ("Saved (" + sc.app_key_masked + ") — leave blank to keep")
+        : "Enter Schwab App Key";
+    }
+    if (scSecIn) {
+      scSecIn.placeholder = sc.has_app_secret
+        ? "Saved — leave blank to keep"
+        : "Enter Schwab App Secret";
+    }
+    if (scCbIn && !scCbIn.value && sc.callback_url) {
+      scCbIn.value = sc.callback_url;
+    }
+
+    const scAccts = sc.accounts || [];
+    document.getElementById("scAccountsWrap").style.display = scAccts.length ? "block" : "none";
+    renderAccountChipNodes(document.getElementById("scAccountsList"), scAccts);
+    document.getElementById("scDisconnectWrap").style.display =
+      (!isLinked && (sc.has_app_key || sc.has_token_file)) ? "block" : "none";
+
+    // Webull Pane
+    const wb = snap.webull || {};
+    const wbSt = wb.status || {};
+    const wbBadge = document.getElementById("wbSettingsStatusBadge");
+    const wbText = document.getElementById("wbSettingsStatusText");
+    if (wbBadge) {
+      if (wbSt.ready) {
+        wbBadge.className = "settings-badge ok";
+        wbBadge.textContent = isLinked ? "Connected (Enforcer Link)" : "Connected";
+      } else if (wbSt.status === "auth_failed") {
+        wbBadge.className = "settings-badge warn";
+        wbBadge.textContent = "Auth Error";
+      } else {
+        wbBadge.className = "settings-badge";
+        wbBadge.textContent = "Not Configured";
+      }
+    }
+    if (wbText) wbText.textContent = wbSt.message || "";
+
+    document.getElementById("wbEnforcerLinkedNote").style.display = isLinked ? "block" : "none";
+    document.getElementById("wbStandaloneFormWrap").style.display = isLinked ? "none" : "block";
+
+    const wbKeyIn = document.getElementById("wbAppKeyInput");
+    const wbSecIn = document.getElementById("wbAppSecretInput");
+    if (wbKeyIn) {
+      wbKeyIn.placeholder = wb.has_app_key
+        ? ("Saved (" + wb.app_key_masked + ") — leave blank to keep")
+        : "Enter Webull App Key";
+    }
+    if (wbSecIn) {
+      wbSecIn.placeholder = wb.has_app_secret
+        ? "Saved — leave blank to keep"
+        : "Enter Webull App Secret";
+    }
+
+    const wbAccts = wb.accounts || [];
+    document.getElementById("wbAccountsWrap").style.display = wbAccts.length ? "block" : "none";
+    renderAccountChipNodes(document.getElementById("wbAccountsList"), wbAccts);
+    document.getElementById("wbDisconnectWrap").style.display =
+      (!isLinked && wb.has_app_key) ? "block" : "none";
+
+    // General Pane
+    const dbMeta = snap.database || {};
+    const verEl = document.getElementById("genAppVersionText");
+    if (verEl) {
+      verEl.textContent = "PnL Journal v" + (snap.app_version || APP_VERSION) + " · 127.0.0.1:" + (snap.bound_port || "8765");
+    }
+    const modeEl = document.getElementById("genSyncModeText");
+    if (modeEl) {
+      if (snap.mode === "enforcer_readonly") modeEl.textContent = "PnL Enforcer Read-Only Link";
+      else if (snap.mode === "standalone") modeEl.textContent = "Standalone Broker Sync";
+      else modeEl.textContent = "CSV-Only Mode";
+    }
+    const dbPathEl = document.getElementById("genDbPathText");
+    if (dbPathEl) dbPathEl.textContent = dbMeta.display_path || "~/pnl_journal.db";
+    const dbCntEl = document.getElementById("genDbCountsText");
+    if (dbCntEl) {
+      dbCntEl.textContent = fmtInt(dbMeta.executions_count || 0) + " executions · " + fmtInt(dbMeta.closed_trades_count || 0) + " closed trades";
+    }
+    renderRememberedFolderInSettings();
+
+    // Preferences, Opt-In Updater, Safe Bug Reporting & Support visibility
+    const prefs = snap.preferences || {};
+    const updMeta = snap.updater || {};
+    const bugMeta = snap.bug_reporting || {};
+    state.hideSupportPrompt = Boolean(prefs.hide_support_prompt);
+
+    const rbBox = document.getElementById("genRollbackNoticeBox");
+    if (rbBox) {
+      const rb = updMeta.last_rollback_notice;
+      if (rb && rb.reason) {
+        rbBox.style.display = "block";
+        rbBox.textContent = "Previous update attempt to v" + (rb.to_version || "?") + " was automatically rolled back (" + rb.reason + "). Your database and settings were unaffected.";
+      } else {
+        rbBox.style.display = "none";
+        rbBox.textContent = "";
+      }
+    }
+
+    const autoUpdChk = document.getElementById("autoCheckUpdatesChk");
+    if (autoUpdChk) autoUpdChk.checked = Boolean(prefs.auto_check_updates);
+    const optInHint = document.getElementById("genUpdateOptInHint");
+    if (optInHint) {
+      optInHint.style.display = (!prefs.auto_check_updates && !prefs.dismissed_update_optin_hint) ? "block" : "none";
+    }
+    const updStatTxt = document.getElementById("genUpdateStatusText");
+    if (updStatTxt) {
+      if (updMeta.git_checkout_detected) {
+        updStatTxt.textContent = "Git working copy detected — update checks notify you of new tags while 'git pull' manages local files.";
+      } else if (prefs.auto_check_updates) {
+        updStatTxt.textContent = "Opted in: checks GitHub Releases quietly in the background (at most once every 6 hours).";
+      } else {
+        updStatTxt.textContent = "Off by default — zero background calls unless enabled or checked manually.";
+      }
+    }
+
+    const bugCntEl = document.getElementById("genBugSigCountText");
+    if (bugCntEl) {
+      const bCnt = Number(bugMeta.buffered_signatures || 0);
+      bugCntEl.textContent = bCnt + (bCnt === 1 ? " signature buffered" : " signatures buffered");
+    }
+    const autoDailyWrap = document.getElementById("genAutoDailyBugWrap");
+    if (autoDailyWrap) {
+      autoDailyWrap.style.display = bugMeta.relay_configured ? "block" : "none";
+    }
+    const autoDailyChk = document.getElementById("autoDailyBugChk");
+    if (autoDailyChk) autoDailyChk.checked = Boolean(prefs.auto_send_daily_bug_report);
+    const relayHostEl = document.getElementById("genRelayHostText");
+    if (relayHostEl) relayHostEl.textContent = bugMeta.relay_host || "relay";
+    const viewLastBtn = document.getElementById("viewLastSentBugBtn");
+    if (viewLastBtn) {
+      viewLastBtn.style.display = bugMeta.has_last_sent_report ? "inline-flex" : "none";
+    }
+
+    bindSafeExternalAnchor(document.getElementById("genSupportLink"), snap.support_url, "buymeacoffee.com");
+    bindSafeExternalAnchor(document.getElementById("updateSupportLink"), snap.support_url, "buymeacoffee.com");
+    bindSafeExternalAnchor(document.getElementById("openGithubIssuesLink"), snap.issues_url, "github.com");
+    applySupportVisibility(state.hideSupportPrompt);
+
+    if (snap.journal_config_error) {
+      setSettingsModalMsg("Config warning: " + snap.journal_config_error, "err");
+    } else if (bugMeta.relay_error) {
+      setSettingsModalMsg("Bug report relay URL warning: " + bugMeta.relay_error, "warn");
+    }
+  }
+
+  function collapseSettingsManualFolderRow(restoreToggleFocus) {
+    const wrap = document.getElementById("settingsManualFolderWrap");
+    const inp = document.getElementById("settingsManualFolderInput");
+    const tog = document.getElementById("settingsToggleManualFolderBtn");
+    if (inp) inp.value = "";
+    if (wrap) wrap.style.display = "none";
+    if (tog) {
+      tog.setAttribute("aria-expanded", "false");
+      if (restoreToggleFocus && !tog.disabled) {
+        try { tog.focus(); } catch (_) {}
+      }
+    }
+  }
+
+  async function openSettingsModal(preferredTab) {
+    setSettingsModalMsg("", "");
+    collapseSettingsManualFolderRow(false);
+    document.getElementById("scAppKeyInput").value = "";
+    document.getElementById("scAppSecretInput").value = "";
+    document.getElementById("scRedirectInput").value = "";
+    document.getElementById("wbAppKeyInput").value = "";
+    document.getElementById("wbAppSecretInput").value = "";
+    const targetTab = preferredTab || state.brokerAlertTab || "general";
+    switchSettingsTab(targetTab);
+    renderRememberedFolderInSettings();
+    settingsModal.classList.add("open");
+    syncAppInertState();
+    try {
+      const res = await apiCall("/api/settings", "GET");
+      if (res && res.settings) {
+        document.getElementById("scCallbackUrlInput").value = (res.settings.schwab && res.settings.schwab.callback_url) || "";
+        applySettingsSnapshotToModal(res.settings);
+        if (!preferredTab && state.brokerAlertTab) {
+          switchSettingsTab(state.brokerAlertTab);
+        }
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    }
+  }
+
+  function closeSettingsModal(restoreFocus) {
+    settingsModal.classList.remove("open");
+    collapseSettingsManualFolderRow(false);
+    document.getElementById("scAppSecretInput").value = "";
+    document.getElementById("scRedirectInput").value = "";
+    document.getElementById("wbAppSecretInput").value = "";
+    syncAppInertState();
+    if (restoreFocus && !state.serverStopped) {
+      const btn = document.getElementById("openSettingsModalBtn");
+      if (btn && !btn.disabled) {
+        try { btn.focus(); } catch (_) {}
+      }
+    }
+  }
+
+  document.getElementById("openSettingsModalBtn").addEventListener("click", function() {
+    openSettingsModal();
+  });
+  document.getElementById("closeSettingsModalBtn").addEventListener("click", function() {
+    closeSettingsModal(true);
+  });
+  document.getElementById("closeSettingsTopBtn").addEventListener("click", function() {
+    closeSettingsModal(true);
+  });
+  settingsModal.addEventListener("click", function(ev) {
+    if (ev.target === settingsModal) closeSettingsModal(true);
+  });
+
+  document.querySelectorAll("#settingsTabs [data-stab]").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      setSettingsModalMsg("", "");
+      switchSettingsTab(btn.getAttribute("data-stab"));
+    });
+  });
+
+  document.getElementById("useEnforcerCredsChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    setSettingsModalMsg("Updating credential source...", "");
+    try {
+      const res = await apiCall("/api/settings/mode", "POST", { use_enforcer_credentials: desired });
+      applySettingsSnapshotToModal(res.settings);
+      setSettingsModalMsg(res.message || "Updated credential mode.", "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  document.getElementById("scSaveKeysBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("scSaveKeysBtn");
+    btn.disabled = true;
+    setSettingsModalMsg("Saving Schwab credentials...", "");
+    try {
+      const res = await apiCall("/api/settings/schwab/save", "POST", {
+        app_key: document.getElementById("scAppKeyInput").value.trim(),
+        app_secret: document.getElementById("scAppSecretInput").value,
+        callback_url: document.getElementById("scCallbackUrlInput").value.trim()
+      });
+      document.getElementById("scAppKeyInput").value = "";
+      document.getElementById("scAppSecretInput").value = "";
+      applySettingsSnapshotToModal(res.settings);
+      setSettingsModalMsg(res.message || "Saved Schwab keys.", "ok");
+      await reloadBootstrapMeta(false);
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("scOpenAuthBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("scOpenAuthBtn");
+    btn.disabled = true;
+    setSettingsModalMsg("Generating Schwab OAuth authorization session...", "");
+    try {
+      const res = await apiCall("/api/settings/schwab/auth-url", "POST", {
+        app_key: document.getElementById("scAppKeyInput").value.trim(),
+        app_secret: document.getElementById("scAppSecretInput").value,
+        callback_url: document.getElementById("scCallbackUrlInput").value.trim(),
+        open_browser: true
+      });
+      document.getElementById("scAppKeyInput").value = "";
+      document.getElementById("scAppSecretInput").value = "";
+      applySettingsSnapshotToModal(res.settings);
+      setSettingsModalMsg(res.message || "Schwab login opened — paste the redirect URL in Step 2.", "ok");
+      document.getElementById("scRedirectInput").focus();
+      await reloadBootstrapMeta(false);
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("scExchangeCodeBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("scExchangeCodeBtn");
+    const redIn = document.getElementById("scRedirectInput");
+    const pasted = redIn.value.trim();
+    if (!pasted) {
+      setSettingsModalMsg("Paste the full 127.0.0.1 redirect URL from your browser first.", "warn");
+      redIn.focus();
+      return;
+    }
+    btn.disabled = true;
+    setSettingsModalMsg("Exchanging authorization code with Schwab...", "");
+    try {
+      const res = await apiCall("/api/settings/schwab/exchange", "POST", { redirect_url: pasted });
+      redIn.value = "";
+      applySettingsSnapshotToModal(res.settings);
+      setSettingsModalMsg(res.message || "Schwab connected!", "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      redIn.value = "";
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("scDisconnectBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("scDisconnectBtn");
+    btn.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/schwab/disconnect", "POST", { clear_keys: true });
+      applySettingsSnapshotToModal(res.settings);
+      setSettingsModalMsg(res.message || "Disconnected Schwab.", "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("wbSaveDiscoverBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("wbSaveDiscoverBtn");
+    btn.disabled = true;
+    setSettingsModalMsg("Verifying Webull HMAC-SHA256 signature & discovering accounts...", "");
+    try {
+      const res = await apiCall("/api/settings/webull/save", "POST", {
+        app_key: document.getElementById("wbAppKeyInput").value.trim(),
+        app_secret: document.getElementById("wbAppSecretInput").value
+      });
+      document.getElementById("wbAppKeyInput").value = "";
+      document.getElementById("wbAppSecretInput").value = "";
+      applySettingsSnapshotToModal(res.settings);
+      setSettingsModalMsg(res.message || "Webull connected!", "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("wbDisconnectBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("wbDisconnectBtn");
+    btn.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/webull/disconnect", "POST", {});
+      applySettingsSnapshotToModal(res.settings);
+      setSettingsModalMsg(res.message || "Disconnected Webull.", "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  function hasUnsavedBrokerInputsInSettings() {
+    const ids = ["scAppKeyInput", "scAppSecretInput", "scRedirectInput", "wbAppKeyInput", "wbAppSecretInput"];
+    for (let i = 0; i < ids.length; i++) {
+      const el = document.getElementById(ids[i]);
+      if (el && String(el.value || "").trim()) return true;
+    }
+    return false;
+  }
+
+  document.getElementById("settingsPickCsvFolderBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("settingsPickCsvFolderBtn");
+    const origLabel = btn.textContent;
+    const pickSeq = ++state.folderPickSeq;
+    btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
+    btn.textContent = "Folder Window Open...";
+    setSettingsModalMsg(
+      "Select your CSV folder in the popup window — or click 'Type / Paste Path' to enter a folder path directly.",
+      "info"
+    );
+    state.settingsPickInFlightMsg = true;
+    try {
+      const currentSaved = safeStorageGet(LAST_FOLDER_STORAGE_KEY, "");
+      const res = await apiCall("/api/pick-folder", "POST", { initial_dir: currentSaved });
+      if (pickSeq !== state.folderPickSeq) return;
+      if (res && res.folder_path) {
+        safeStorageSet(LAST_FOLDER_STORAGE_KEY, res.folder_path);
+        const inp = document.getElementById("csvFolderInput");
+        if (inp) inp.value = res.folder_path;
+        collapseSettingsManualFolderRow(false);
+        renderRememberedFolderInSettings();
+        setSettingsModalMsg(
+          "Saved local CSV folder (" + maskLocalPathForDisplay(res.folder_path) + "). Click 'Import / Scan CSV...' to scan it.",
+          "ok"
+        );
+      } else if (res && res.timed_out) {
+        setSettingsModalMsg(
+          "Folder selection window closed after " + (res.timeout_sec || 150) + "s without a selection — try again or click 'Type / Paste Path' to paste your folder path.",
+          "warn"
+        );
+      } else if (res && res.unavailable) {
+        setSettingsModalMsg(
+          "Native folder dialog unavailable on this Python setup — click 'Type / Paste Path' to enter your folder path directly.",
+          "warn"
+        );
+      } else if (state.settingsPickInFlightMsg) {
+        setSettingsModalMsg("", "");
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) {
+        if (e && e.code === "folder_picker_busy") {
+          setSettingsModalMsg("A folder selection window is already open — check your active monitor or taskbar.", "info");
+        } else {
+          setSettingsModalMsg("Folder dialog unavailable — click 'Type / Paste Path' to paste your folder path directly.", "warn");
+        }
+      }
+    } finally {
+      btn.textContent = origLabel;
+      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+    }
+  });
+
+  document.getElementById("settingsToggleManualFolderBtn").addEventListener("click", function() {
+    const wrap = document.getElementById("settingsManualFolderWrap");
+    const inp = document.getElementById("settingsManualFolderInput");
+    const tog = document.getElementById("settingsToggleManualFolderBtn");
+    if (!wrap || !inp || !tog) return;
+    const isHidden = wrap.style.display === "none";
+    if (isHidden) {
+      wrap.style.display = "block";
+      tog.setAttribute("aria-expanded", "true");
+      inp.value = safeStorageGet(LAST_FOLDER_STORAGE_KEY, "");
+      try { inp.focus(); inp.select(); } catch (_) {}
+    } else {
+      collapseSettingsManualFolderRow(false);
+    }
+  });
+
+  document.getElementById("settingsCancelManualFolderBtn").addEventListener("click", function() {
+    collapseSettingsManualFolderRow(true);
+  });
+
+  async function saveManualFolderFromSettings() {
+    const inp = document.getElementById("settingsManualFolderInput");
+    const saveBtn = document.getElementById("settingsSaveManualFolderBtn");
+    const rawVal = String((inp && inp.value) || "").trim();
+    if (!rawVal) {
+      setSettingsModalMsg("Paste or enter a local folder path first (for example ~/Downloads).", "warn");
+      if (inp) {
+        try { inp.focus(); } catch (_) {}
+      }
+      return;
+    }
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const res = await apiCall("/api/inspect-csv-folder", "POST", { folder_path: rawVal });
+      if (!res || !res.exists) {
+        if (res && res.relative_rejected) {
+          setSettingsModalMsg("Please enter a full folder path (for example ~/Downloads or a full drive path).", "warn");
+        } else {
+          setSettingsModalMsg("Folder not found on disk — check the path and try again.", "warn");
+        }
+        return;
+      }
+      const canonical = String(res.normalized_path || rawVal).trim();
+      ++state.folderPickSeq; // Ensure any still-open native dialog cannot overwrite this manual choice
+      safeStorageSet(LAST_FOLDER_STORAGE_KEY, canonical);
+      const modalInp = document.getElementById("csvFolderInput");
+      if (modalInp) modalInp.value = canonical;
+      collapseSettingsManualFolderRow(true);
+      renderRememberedFolderInSettings();
+      if (res.unc_skipped) {
+        setSettingsModalMsg(
+          "Saved network folder (" + maskLocalPathForDisplay(canonical) + " — not pre-scanned over SMB). Click 'Import / Scan CSV...' when ready.",
+          "ok"
+        );
+      } else {
+        setSettingsModalMsg(
+          "Saved local CSV folder (" + maskLocalPathForDisplay(canonical) + " — " + formatDetectedCsvCountsText(res) + "). Click 'Import / Scan CSV...' to scan it.",
+          "ok"
+        );
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  document.getElementById("settingsSaveManualFolderBtn").addEventListener("click", function() {
+    saveManualFolderFromSettings();
+  });
+
+  document.getElementById("settingsManualFolderInput").addEventListener("keydown", function(ev) {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      saveManualFolderFromSettings();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      collapseSettingsManualFolderRow(true);
+    }
+  });
+
+  document.getElementById("settingsOpenImporterBtn").addEventListener("click", function() {
+    if (hasUnsavedBrokerInputsInSettings()) {
+      setSettingsModalMsg("Save or clear your typed API key fields before switching to the CSV Importer.", "warn");
+      return;
+    }
+    const savedFolder = safeStorageGet(LAST_FOLDER_STORAGE_KEY, "");
+    const inp = document.getElementById("csvFolderInput");
+    if (savedFolder && inp) {
+      inp.value = savedFolder;
+    }
+    const targetMode = savedFolder ? "folder" : "files";
+    closeSettingsModal(false);
+    launchImportModalWithMode(targetMode, document.getElementById("openSettingsModalBtn"));
+  });
+
+  document.getElementById("clearRememberedFolderBtn").addEventListener("click", function() {
+    ++state.folderPickSeq;
+    collapseSettingsManualFolderRow(false);
+    const pickBtn = document.getElementById("settingsPickCsvFolderBtn");
+    if (pickBtn && !pickBtn.disabled) {
+      try { pickBtn.focus(); } catch (_) {}
+    }
+    safeStorageRemove(LAST_FOLDER_STORAGE_KEY);
+    const inp = document.getElementById("csvFolderInput");
+    if (inp) inp.value = "";
+    renderRememberedFolderInSettings();
+    setSettingsModalMsg("Cleared remembered CSV import folder.", "ok");
+  });
+
+  /* ---------------- OPT-IN AUTO-UPDATER, WHAT'S NEW & SANITIZED BUG REPORTER ---------------- */
+  function bindSafeExternalAnchor(el, rawUrl, allowedHost) {
+    if (!el) return false;
+    try {
+      const u = new URL(String(rawUrl || ""));
+      if (u.protocol === "https:" && u.hostname.toLowerCase() === allowedHost && !u.username && !u.password) {
+        el.setAttribute("href", u.toString());
+        return true;
+      }
+    } catch (_) {}
+    el.removeAttribute("href");
+    return false;
+  }
+
+  function applySupportVisibility(hidden) {
+    state.hideSupportPrompt = Boolean(hidden);
+    const genCard = document.getElementById("genSupportCard");
+    const modFoot = document.getElementById("updateSupportFooter");
+    if (genCard) genCard.style.display = state.hideSupportPrompt ? "none" : "block";
+    if (modFoot) modFoot.style.display = state.hideSupportPrompt ? "none" : "block";
+  }
+
+  async function hideSupportPromptsForever() {
+    applySupportVisibility(true);
+    try {
+      await apiCall("/api/settings/preferences", "POST", { hide_support_prompt: true });
+      if (settingsModal && settingsModal.classList.contains("open")) {
+        setSettingsModalMsg("Support prompt hidden permanently — enjoy the commission savings!", "ok");
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) showStatus(e.message, "err");
+    }
+  }
+
+  document.getElementById("hideSupportForeverGenBtn").addEventListener("click", hideSupportPromptsForever);
+  document.getElementById("hideSupportForeverModalBtn").addEventListener("click", hideSupportPromptsForever);
+
+  function renderBulletArrayIntoList(ulEl, bullets, emptyFallbackText) {
+    if (!ulEl) return;
+    ulEl.innerHTML = "";
+    const items = Array.isArray(bullets) ? bullets : [];
+    if (!items.length) {
+      if (emptyFallbackText) {
+        const li = document.createElement("li");
+        li.textContent = emptyFallbackText;
+        ulEl.appendChild(li);
+      }
+      return;
+    }
+    items.forEach(function(b) {
+      const li = document.createElement("li");
+      li.textContent = String(b || "");
+      ulEl.appendChild(li);
+    });
+  }
+
+  function setUpdateProgressBanner(msg, tone) {
+    const box = document.getElementById("updateProgressBox");
+    const txt = document.getElementById("updateProgressText");
+    if (!box || !txt) return;
+    if (!msg) {
+      box.style.display = "none";
+      txt.textContent = "";
+      return;
+    }
+    box.style.display = "block";
+    txt.textContent = msg;
+    if (tone === "err") {
+      box.style.background = "var(--red-bg)";
+      box.style.borderColor = "var(--red-border)";
+      box.style.color = "var(--red-fg)";
+    } else if (tone === "ok") {
+      box.style.background = "var(--green-bg)";
+      box.style.borderColor = "var(--green-border)";
+      box.style.color = "var(--green-fg)";
+    } else {
+      box.style.background = "rgba(56,189,248,0.1)";
+      box.style.borderColor = "rgba(125,211,252,0.35)";
+      box.style.color = "var(--accent-sky)";
+    }
+  }
+
+  function openUpdateOrWhatsNewModal(info, mode) {
+    const isUpdate = (mode === "update" && Boolean(info && info.update_available));
+    state.latestUpdateInfo = info || null;
+
+    const badge = document.getElementById("updateModalBadge");
+    const title = document.getElementById("updateModalTitle");
+    const detWrap = document.getElementById("updateDetailedWrap");
+    const fbNote = document.getElementById("updateFallbackNote");
+    const disBox = document.getElementById("updateDisabledReasonBox");
+    const acceptBtn = document.getElementById("acceptUpdateBtn");
+    const skipBtn = document.getElementById("skipUpdateVersionBtn");
+    const inspectLink = document.getElementById("inspectReleaseGithubLink");
+
+    const verLabel = (info && (info.latest_version || info.version)) || APP_VERSION;
+    if (badge) {
+      badge.className = isUpdate ? "settings-badge ok" : "settings-badge";
+      badge.textContent = isUpdate ? "Update Available" : "Release Notes";
+    }
+    if (title) {
+      title.textContent = isUpdate
+        ? ("PnL Journal v" + verLabel + " Is Ready")
+        : ("What's New in PnL Journal v" + verLabel);
+    }
+
+    const friendly = (info && info.friendly_summary) || [];
+    const detailed = (info && info.detailed_summary) || [];
+    renderBulletArrayIntoList(
+      document.getElementById("updateFriendlyList"),
+      friendly,
+      "See the GitHub Release page below for complete release details."
+    );
+    if (detWrap) {
+      detWrap.open = false;
+      detWrap.style.display = detailed.length ? "block" : "none";
+    }
+    renderBulletArrayIntoList(document.getElementById("updateDetailedList"), detailed, "");
+    if (fbNote) {
+      fbNote.style.display = (!friendly.length && !detailed.length) ? "block" : "none";
+    }
+
+    if (disBox) {
+      const reason = isUpdate ? String((info && info.install_disabled_reason) || "") : "";
+      disBox.style.display = reason ? "block" : "none";
+      disBox.textContent = reason;
+    }
+    setUpdateProgressBanner("", "");
+
+    if (acceptBtn) {
+      acceptBtn.style.display = isUpdate ? "inline-flex" : "none";
+      acceptBtn.disabled = !(isUpdate && info && info.can_auto_install);
+    }
+    if (skipBtn) {
+      skipBtn.style.display = isUpdate ? "inline-flex" : "none";
+      skipBtn.disabled = false;
+    }
+    if (inspectLink) {
+      const okUrl = bindSafeExternalAnchor(inspectLink, (info && (info.release_url || info.repo_url)) || "", "github.com");
+      inspectLink.style.display = okUrl ? "inline-flex" : "none";
+    }
+    if (info && info.support_url) {
+      bindSafeExternalAnchor(document.getElementById("updateSupportLink"), info.support_url, "buymeacoffee.com");
+    }
+    if (info && typeof info.hide_support_prompt === "boolean") {
+      applySupportVisibility(info.hide_support_prompt);
+    } else {
+      applySupportVisibility(state.hideSupportPrompt);
+    }
+
+    updateModal.classList.add("open");
+    syncAppInertState();
+  }
+
+  function closeUpdateModal() {
+    if (state.updatingToVersion) return;
+    updateModal.classList.remove("open");
+    syncAppInertState();
+  }
+
+  document.getElementById("closeUpdateModalTopBtn").addEventListener("click", closeUpdateModal);
+  document.getElementById("closeUpdateModalBtn").addEventListener("click", closeUpdateModal);
+  updateModal.addEventListener("click", function(ev) {
+    if (ev.target === updateModal) closeUpdateModal();
+  });
+
+  document.getElementById("updateAvailPill").addEventListener("click", function() {
+    if (state.latestUpdateInfo) {
+      openUpdateOrWhatsNewModal(state.latestUpdateInfo, "update");
+    }
+  });
+
+  document.getElementById("openWhatsNewBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("openWhatsNewBtn");
+    btn.disabled = true;
+    try {
+      const doc = await apiCall("/api/changelog", "GET");
+      openUpdateOrWhatsNewModal(doc, "whats_new");
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("autoCheckUpdatesChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      await apiCall("/api/settings/preferences", "POST", { auto_check_updates: desired });
+      const optHint = document.getElementById("genUpdateOptInHint");
+      if (optHint) optHint.style.display = "none";
+      const statTxt = document.getElementById("genUpdateStatusText");
+      if (statTxt) {
+        statTxt.textContent = desired
+          ? "Opted in: checks GitHub Releases quietly in the background (at most once every 6 hours)."
+          : "Off by default — zero background calls unless enabled or checked manually.";
+      }
+      setSettingsModalMsg(
+        desired ? "Enabled background GitHub Release checks." : "Disabled automatic GitHub Release checks.",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  document.getElementById("dismissUpdateOptInHintBtn").addEventListener("click", async function() {
+    const optHint = document.getElementById("genUpdateOptInHint");
+    if (optHint) optHint.style.display = "none";
+    try {
+      await apiCall("/api/settings/preferences", "POST", { dismissed_update_optin_hint: true });
+    } catch (_) {}
+  });
+
+  async function runPassiveStartupUpdateCheck() {
+    try {
+      const chk = await apiCall("/api/update/check", "POST", { auto: true });
+      if (chk && chk.ok && chk.update_available && !chk.is_skipped_version) {
+        state.latestUpdateInfo = chk;
+        const pill = document.getElementById("updateAvailPill");
+        const pillVer = document.getElementById("updateAvailPillVer");
+        if (pillVer) pillVer.textContent = "v" + chk.latest_version;
+        if (pill) pill.classList.add("visible");
+      }
+    } catch (_) {
+      // Silent by design: passive opt-in update check never interrupts trade review
+    }
+  }
+
+  document.getElementById("checkUpdatesNowBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("checkUpdatesNowBtn");
+    btn.disabled = true;
+    setSettingsModalMsg("Checking GitHub Releases for verified updates...", "");
+    try {
+      const chk = await apiCall("/api/update/check", "POST", { auto: false });
+      const optHint = document.getElementById("genUpdateOptInHint");
+      if (optHint && optHint.style.display !== "none") {
+        optHint.style.display = "none";
+        apiCall("/api/settings/preferences", "POST", { dismissed_update_optin_hint: true }).catch(function() {});
+      }
+      if (chk.update_available) {
+        state.latestUpdateInfo = chk;
+        const pill = document.getElementById("updateAvailPill");
+        const pillVer = document.getElementById("updateAvailPillVer");
+        if (pillVer) pillVer.textContent = "v" + chk.latest_version;
+        if (pill) pill.classList.add("visible");
+        setSettingsModalMsg("Update v" + chk.latest_version + " is available!", "ok");
+        openUpdateOrWhatsNewModal(chk, "update");
+      } else {
+        setSettingsModalMsg("You're up to date on PnL Journal v" + (chk.current_version || APP_VERSION) + ".", "ok");
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("skipUpdateVersionBtn").addEventListener("click", async function() {
+    const info = state.latestUpdateInfo;
+    const ver = (info && info.latest_version) || "";
+    if (!ver) {
+      closeUpdateModal();
+      return;
+    }
+    const btn = document.getElementById("skipUpdateVersionBtn");
+    btn.disabled = true;
+    try {
+      await apiCall("/api/settings/preferences", "POST", { skipped_release_version: ver });
+      const pill = document.getElementById("updateAvailPill");
+      if (pill) pill.classList.remove("visible");
+      closeUpdateModal();
+      showStatus("Skipped update notification for v" + ver + " (you can still install it anytime via Settings > Check for Updates Now).", "");
+    } catch (e) {
+      if (!e || !e.isOffline) setUpdateProgressBanner(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function pollUntilUpdatedServerReady(targetVer) {
+    const deadline = Date.now() + 38000;
+    let sawRestarting = false;
+    while (Date.now() < deadline) {
+      await new Promise(function(r) { setTimeout(r, 420); });
+      const ping = await probeServerPing(1200);
+      if (ping && ping.version === targetVer && (!ping.db_id || !SERVER_DB_ID || ping.db_id === SERVER_DB_ID)) {
+        setUpdateProgressBanner("PnL Journal v" + targetVer + " is live — reloading dashboard...", "ok");
+        stashDirtyDayNoteDraft();
+        try { window.sessionStorage.removeItem(CSRF_RELOAD_TS_KEY); } catch (_) {}
+        window.location.reload();
+        return;
+      }
+      if (!sawRestarting && ping && ping.version === APP_VERSION) {
+        try {
+          const st = await fetch("/api/update/status", {
+            method: "GET",
+            headers: { "X-Journal-Token": CSRF_TOKEN, "Accept": "application/json" },
+            cache: "no-store"
+          });
+          if (st.ok) {
+            const doc = await st.json();
+            const prog = (doc && doc.progress) || {};
+            if (prog.message) setUpdateProgressBanner(prog.message, prog.stage === "error" ? "err" : "");
+            if (prog.restarting) sawRestarting = true;
+            if (prog.stage === "error" && !prog.running) {
+              state.updatingToVersion = "";
+              document.getElementById("acceptUpdateBtn").disabled = false;
+              document.getElementById("skipUpdateVersionBtn").disabled = false;
+              document.getElementById("closeUpdateModalBtn").disabled = false;
+              return;
+            }
+          }
+        } catch (_) {
+          sawRestarting = true;
+        }
+      }
+    }
+    state.updatingToVersion = "";
+    document.getElementById("acceptUpdateBtn").disabled = false;
+    document.getElementById("skipUpdateVersionBtn").disabled = false;
+    document.getElementById("closeUpdateModalBtn").disabled = false;
+    const finalPing = await probeServerPing(1500);
+    if (finalPing && finalPing.version === APP_VERSION) {
+      setUpdateProgressBanner("Update timed out during handoff and automatically rolled back to v" + APP_VERSION + " (.prev restored).", "err");
+    } else {
+      setUpdateProgressBanner("Restart is taking longer than expected — refresh this tab in a few seconds or double-click Launch_Journal.bat.", "err");
+    }
+  }
+
+  document.getElementById("acceptUpdateBtn").addEventListener("click", async function() {
+    const info = state.latestUpdateInfo;
+    const targetVer = (info && info.latest_version) || "";
+    if (!targetVer) return;
+    const acceptBtn = document.getElementById("acceptUpdateBtn");
+    const skipBtn = document.getElementById("skipUpdateVersionBtn");
+    const closeBtn = document.getElementById("closeUpdateModalBtn");
+
+    stashDirtyDayNoteDraft();
+    state.updatingToVersion = targetVer;
+    acceptBtn.disabled = true;
+    skipBtn.disabled = true;
+    closeBtn.disabled = true;
+    setUpdateProgressBanner("Downloading & verifying PnL Journal v" + targetVer + " (SHA-256 + sandbox self-check)...", "");
+
+    try {
+      await apiCall("/api/update/apply", "POST", { version: targetVer });
+      await pollUntilUpdatedServerReady(targetVer);
+    } catch (e) {
+      state.updatingToVersion = "";
+      acceptBtn.disabled = false;
+      skipBtn.disabled = false;
+      closeBtn.disabled = false;
+      setUpdateProgressBanner((e && e.message) || "Could not start update.", "err");
+    }
+  });
+
+  /* ---------------- PREVIEW-LOCKED SANITIZED BUG REPORT MODAL ---------------- */
+  function setBugModalMsg(msg, tone) {
+    const el = document.getElementById("bugModalMsg");
+    if (!el) return;
+    if (!msg) {
+      el.style.display = "none";
+      el.textContent = "";
+      return;
+    }
+    el.style.display = "block";
+    el.textContent = msg;
+    if (tone === "ok") {
+      el.style.color = "var(--green-fg)";
+      el.style.background = "var(--green-bg)";
+      el.style.border = "1px solid var(--green-border)";
+    } else if (tone === "err") {
+      el.style.color = "var(--red-fg)";
+      el.style.background = "var(--red-bg)";
+      el.style.border = "1px solid var(--red-border)";
+    } else {
+      el.style.color = "var(--amber-fg)";
+      el.style.background = "var(--amber-bg)";
+      el.style.border = "1px solid rgba(251, 191, 36, 0.36)";
+    }
+  }
+
+  async function refreshBugReportPreview() {
+    const noteVal = document.getElementById("bugUserNoteInput").value || "";
+    const res = await apiCall("/api/bug-report/preview", "POST", { user_note: noteVal });
+    state.activePreviewHash = res.preview_hash || "";
+    state.activePreviewJson = res.pretty_json || "{}";
+    document.getElementById("bugJsonPreviewPre").textContent = state.activePreviewJson;
+    const redCount = Number(res.redaction_count || 0);
+    const badge = document.getElementById("bugRedactionBadge");
+    if (badge) {
+      badge.textContent = redCount + (redCount === 1 ? " item auto-redacted" : " items auto-redacted");
+    }
+    const sendBtn = document.getElementById("sendBugReportNowBtn");
+    if (sendBtn) {
+      sendBtn.style.display = res.relay_configured ? "inline-flex" : "none";
+      sendBtn.disabled = !res.relay_configured;
+    }
+    if (res.issues_url) {
+      bindSafeExternalAnchor(document.getElementById("openGithubIssuesLink"), res.issues_url, "github.com");
+    }
+    return res;
+  }
+
+  async function openBugReportModal(viewLastSentOnly) {
+    setBugModalMsg("", "");
+    const titleEl = document.getElementById("bugModalTitle");
+    const noteWrap = document.getElementById("bugNoteWrap");
+    const sendBtn = document.getElementById("sendBugReportNowBtn");
+    const clrBtn = document.getElementById("clearBugBufferBtn");
+    const badge = document.getElementById("bugRedactionBadge");
+
+    bugReportModal.classList.add("open");
+    syncAppInertState();
+
+    if (viewLastSentOnly && state.settingsSnap && state.settingsSnap.bug_reporting && state.settingsSnap.bug_reporting.last_sent_report) {
+      if (titleEl) titleEl.textContent = "Last Auto-Sent Sanitized Report";
+      if (noteWrap) noteWrap.style.display = "none";
+      if (sendBtn) sendBtn.style.display = "none";
+      if (clrBtn) clrBtn.style.display = "none";
+      if (badge) badge.textContent = "Historical auto-sent snapshot";
+      const pretty = JSON.stringify(state.settingsSnap.bug_reporting.last_sent_report, null, 2);
+      state.activePreviewJson = pretty;
+      state.activePreviewHash = "";
+      document.getElementById("bugJsonPreviewPre").textContent = pretty;
+      return;
+    }
+
+    if (titleEl) titleEl.textContent = "Sanitized Bug Report Preview";
+    if (noteWrap) noteWrap.style.display = "block";
+    if (clrBtn) clrBtn.style.display = "inline-flex";
+    document.getElementById("bugUserNoteInput").value = "";
+    try {
+      await refreshBugReportPreview();
+    } catch (e) {
+      if (!e || !e.isOffline) setBugModalMsg(e.message, "err");
+    }
+  }
+
+  function closeBugReportModal() {
+    clearTimeout(bugNotePreviewTimer);
+    bugReportModal.classList.remove("open");
+    syncAppInertState();
+  }
+
+  document.getElementById("openBugReportModalBtn").addEventListener("click", function() {
+    openBugReportModal(false);
+  });
+  document.getElementById("viewLastSentBugBtn").addEventListener("click", function() {
+    openBugReportModal(true);
+  });
+  document.getElementById("closeBugModalTopBtn").addEventListener("click", closeBugReportModal);
+  document.getElementById("closeBugModalBtn").addEventListener("click", closeBugReportModal);
+  bugReportModal.addEventListener("click", function(ev) {
+    if (ev.target === bugReportModal) closeBugReportModal();
+  });
+
+  document.getElementById("bugUserNoteInput").addEventListener("input", function() {
+    clearTimeout(bugNotePreviewTimer);
+    bugNotePreviewTimer = setTimeout(function() {
+      refreshBugReportPreview().catch(function() {});
+    }, 220);
+  });
+
+  document.getElementById("copyBugJsonBtn").addEventListener("click", async function() {
+    const txt = state.activePreviewJson || document.getElementById("bugJsonPreviewPre").textContent || "{}";
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(txt);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setBugModalMsg("Copied sanitized JSON to clipboard — safe to paste into a GitHub Issue.", "ok");
+    } catch (_) {
+      setBugModalMsg("Select the JSON preview box above and press Ctrl+C to copy.", "warn");
+    }
+  });
+
+  document.getElementById("sendBugReportNowBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("sendBugReportNowBtn");
+    btn.disabled = true;
+    setBugModalMsg("Sending preview-locked sanitized report...", "");
+    try {
+      if (!state.activePreviewHash) {
+        await refreshBugReportPreview();
+      }
+      await apiCall("/api/bug-report/send", "POST", { preview_hash: state.activePreviewHash });
+      setBugModalMsg("Sanitized bug report sent — thank you!", "ok");
+    } catch (e) {
+      if (e && e.code === "preview_stale") {
+        await refreshBugReportPreview().catch(function() {});
+      }
+      if (!e || !e.isOffline) setBugModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("clearBugBufferBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("clearBugBufferBtn");
+    btn.disabled = true;
+    try {
+      await apiCall("/api/bug-report/clear", "POST", {});
+      await refreshBugReportPreview();
+      const cntEl = document.getElementById("genBugSigCountText");
+      if (cntEl) cntEl.textContent = "0 signatures buffered";
+      setBugModalMsg("Cleared buffered error signatures.", "ok");
+    } catch (e) {
+      if (!e || !e.isOffline) setBugModalMsg(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("autoDailyBugChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      await apiCall("/api/settings/preferences", "POST", { auto_send_daily_bug_report: desired });
+      setSettingsModalMsg(
+        desired
+          ? "Enabled daily quiet-inbox sanitized error summary (sends only on days when an error occurred)."
+          : "Disabled automatic daily error summary.",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  /* ---------------- OFFLINE RECONNECT & MODAL ESCAPE WIRING ---------------- */
+  document.getElementById("openMismatchedDbBtn").addEventListener("click", function() {
+    try { window.sessionStorage.removeItem(CSRF_RELOAD_TS_KEY); } catch (_) {}
+    window.location.reload();
+  });
+
+  document.addEventListener("visibilitychange", function() {
+    if (!state.serverStopped) return;
+    if (document.hidden) {
+      if (state.offlinePollTimer) {
+        clearTimeout(state.offlinePollTimer);
+        state.offlinePollTimer = null;
+      }
+    } else {
+      checkOfflineReconnect();
+    }
+  });
+
+  document.addEventListener("keydown", function(ev) {
+    if (ev.key !== "Escape" || state.serverStopped) return;
+    if (bugReportModal && bugReportModal.classList.contains("open")) {
+      ev.preventDefault();
+      closeBugReportModal();
+      return;
+    }
+    if (updateModal && updateModal.classList.contains("open")) {
+      ev.preventDefault();
+      closeUpdateModal();
+      return;
+    }
+    if (settingsModal && settingsModal.classList.contains("open")) {
+      ev.preventDefault();
+      closeSettingsModal(true);
+      return;
+    }
+    if (importModal && importModal.classList.contains("open")) {
+      ev.preventDefault();
+      closeImportModal(true);
+    }
+  });
+
+  async function restoreStashedDayNoteDraftIfAny() {
+    let parsed = null;
+    try {
+      const raw = window.sessionStorage.getItem(DRAFT_STORAGE_KEY);
+      if (!raw) return false;
+      parsed = JSON.parse(raw);
+    } catch (_) {
+      return false;
+    }
+    if (!parsed || !parsed.date) return false;
+    if (parsed.db_id && SERVER_DB_ID && parsed.db_id !== SERVER_DB_ID) return false;
+    if (parsed.ts && (Date.now() - Number(parsed.ts)) > 43200000) {
+      clearStashedDayNoteDraft(null);
+      return false;
+    }
+    try {
+      const opened = await openDayView(parsed.date);
+      if (!opened) return false;
+      document.getElementById("dayNotesInput").value = parsed.notes || "";
+      document.getElementById("dayTagsInput").value = parsed.tags || "";
+      document.getElementById("dayMoodInput").value = parsed.mood_discipline || "";
+      state.noteEditSeq += 1;
+      state.dayNoteDirty = true;
+      const statusEl = document.getElementById("dayNoteSaveStatus");
+      if (statusEl) statusEl.textContent = "Restored draft — saving...";
+      const saved = await persistDayNote();
+      if (saved) {
+        showStatus("Reconnected and saved your restored session note for " + parsed.date + ".", "ok");
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Initial load
+  (async function init() {
+    try {
+      applyWeekModeButtons();
+      const boot = await reloadBootstrapMeta(true);
+      syncFilterBarHighlights();
+      await loadCalendar();
+      const restoredDraft = await restoreStashedDayNoteDraftIfAny();
+      if (!boot.has_trades && !restoredDraft) {
+        const welcomeMsg = boot.broker_sync_configured
+          ? "Welcome to PnL Journal! Click 'Import CSV / Folder' to upload Thinkorswim or Webull CSVs, or click 'Sync Now' to pull recent trades."
+          : "Welcome to PnL Journal! Click 'Import CSV / Folder' to drop Thinkorswim or Webull CSVs (or try sample_trades.csv), or open 'Settings' for optional broker sync.";
+        showStatus(welcomeMsg, "");
+      } else if (boot.has_trades && boot.broker_sync_configured && autoSyncChk.checked) {
+        triggerBrokerSync(true);
+      }
+      if (typeof boot.hide_support_prompt === "boolean") {
+        applySupportVisibility(boot.hide_support_prompt);
+      }
+      if (boot.auto_check_updates === true) {
+        runPassiveStartupUpdateCheck();
+      }
+    } catch (e) {
+      if (!e || !e.isOffline) {
+        showStatus("Startup error: " + e.message, "err");
+      }
+    }
+  })();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ==============================================================================
+# Server Boot, Port Discovery, Single-Instance Handoff & Background Detach
+# ==============================================================================
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+
+def _build_loopback_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
+def _can_exclusively_bind_loopback(port: int) -> bool:
+    """Fast `<0.1ms` kernel check whether `127.0.0.1:port` has no active listener
+    (`SO_EXCLUSIVEADDRUSE` on Windows; `SO_REUSEADDR` without `SO_REUSEPORT` on POSIX so
+    `TCP_TIME_WAIT` from a just-stopped server does not falsely report the port busy)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if os.name == "nt":
+            excl_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if excl_opt is not None:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, excl_opt, 1)
+                except OSError:
+                    pass
+        else:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            except OSError:
+                pass
+        try:
+            sock.bind((DEFAULT_HOST, port))
+            return True
+        except OSError:
+            return False
+
+
+def _probe_journal_ping(port: int, timeout: float = 0.6) -> Optional[Dict[str, Any]]:
+    url = f"http://127.0.0.1:{port}/api/ping"
+    opener = _build_loopback_opener()
+    req = urllib.request.Request(url, method="GET", headers={"Host": f"127.0.0.1:{port}"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 0) != 200:
+                return None
+            data = json.loads(resp.read(16384).decode("utf-8", errors="replace"))
+            if isinstance(data, dict) and data.get("app") in ACCEPTED_APP_SIGNATURES:
+                return {
+                    "port": port,
+                    "app": str(data.get("app")),
+                    "version": str(data.get("version") or "0.0.0"),
+                    "db_id": data.get("db_id") if isinstance(data.get("db_id"), str) else None,
+                }
+    except Exception:
+        return None
+    return None
+
+
+def _probe_existing_journal_instance(port: int, db_path: Optional[str] = None) -> bool:
+    ping = _probe_journal_ping(port)
+    if ping is None:
+        return False
+    if db_path is not None and ping.get("db_id") is not None:
+        if ping["db_id"] != _compute_db_id(db_path):
+            return False
+    return _parse_version_tuple(ping.get("version")) >= _parse_version_tuple(APP_VERSION)
+
+
+_META_CSRF_RE = re.compile(
+    r'<meta\s+name=["\']journal-csrf["\']\s+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+_INLINE_CSRF_RE = re.compile(r'const\s+CSRF_TOKEN\s*=\s*("[^"]+")\s*;')
+
+
+def _fetch_local_csrf_token(port: int, timeout: float = 1.0) -> Optional[str]:
+    """Fetches `GET http://127.0.0.1:{port}/` locally over loopback (with redirects disabled
+    and no `Origin` header) and extracts the `<meta name="journal-csrf">` shutdown token."""
+    url = f"http://127.0.0.1:{port}/"
+    opener = _build_loopback_opener()
+    req = urllib.request.Request(url, method="GET", headers={"Host": f"127.0.0.1:{port}"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 0) != 200:
+                return None
+            body_txt = resp.read(262_144).decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    m_meta = _META_CSRF_RE.search(body_txt)
+    if m_meta:
+        return html.unescape(m_meta.group(1)).strip() or None
+    m_js = _INLINE_CSRF_RE.search(body_txt)
+    if m_js:
+        try:
+            tok = json.loads(m_js.group(1))
+            return str(tok).strip() if isinstance(tok, str) and tok.strip() else None
+        except Exception:
+            return None
+    return None
+
+
+def _request_local_shutdown(port: int, csrf_token: str, timeout: float = 1.5) -> Tuple[int, Dict[str, Any]]:
+    url = f"http://127.0.0.1:{port}/api/shutdown"
+    opener = _build_loopback_opener()
+    # Send empty 0-byte body (`Content-Length: 0`, which `_read_json_body` parses as `{}`)
+    # so even legacy servers that reject without reading `rfile` never trigger Winsock TCP RST!
+    req = urllib.request.Request(
+        url,
+        data=b"",
+        method="POST",
+        headers={
+            "Host": f"127.0.0.1:{port}",
+            "Content-Type": "application/json",
+            "X-Journal-Token": csrf_token,
+        },
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", 200))
+            raw = resp.read(32768).decode("utf-8", errors="replace")
+            doc = json.loads(raw) if raw else {}
+            return status, (doc if isinstance(doc, dict) else {})
+    except urllib.error.HTTPError as he:
+        try:
+            raw = he.read(32768).decode("utf-8", errors="replace")
+            doc = json.loads(raw) if raw else {}
+        except Exception:
+            doc = {}
+        finally:
+            try:
+                he.close()
+            except Exception:
+                pass
+        return int(he.code), (doc if isinstance(doc, dict) else {})
+    except Exception as exc:
+        return 0, {"ok": False, "error": str(exc)}
+
+
+def _resolve_startup_port_and_handoff(
+    db_path: Optional[str],
+    preferred_port: int = DEFAULT_PORT,
+    max_port_tries: int = 11,
+    app_version: str = APP_VERSION,
+    default_db_path: Optional[str] = None,
+    shutdown_wait_sec: float = 4.0,
+) -> Dict[str, Any]:
+    """Resolves canonical port `8765` single-instance behavior BEFORE opening `JournalDB`:
+    - Reuses an existing server when `db_id` matches and `running_version >= app_version`.
+    - Cleanly shuts down an older same-`db_id` server via `POST /api/shutdown` and reclaims `8765`.
+    - Prompts once (without stacking onto `8768`) if legacy `<= 2.0.1` console windows lack `/api/shutdown`.
+    - Leaves any different-`db_id` or non-Journal service untouched and picks the next free port."""
+    if preferred_port == 0:
+        return {"action": "bind", "port": 0}
+    if preferred_port < 0 or preferred_port > 65535:
+        return {
+            "action": "error",
+            "message": f"Invalid --port {preferred_port} (expected 0 or 1..65535).",
+        }
+
+    eff_default_db = default_db_path or resolve_default_db_path()
+    abs_target_db = os.path.normcase(os.path.abspath(db_path or eff_default_db))
+    abs_default_db = os.path.normcase(os.path.abspath(eff_default_db))
+    is_default_db = abs_target_db == abs_default_db
+    target_db_id = _compute_db_id(db_path or eff_default_db)
+    target_ver = _parse_version_tuple(app_version)
+    candidate_ports = [
+        p for p in range(preferred_port, preferred_port + max(1, max_port_tries)) if 1 <= p <= 65535
+    ]
+
+    same_db_older: List[Dict[str, Any]] = []
+    legacy_unknown_db: List[Dict[str, Any]] = []
+
+    for p in candidate_ports:
+        if _can_exclusively_bind_loopback(p):
+            continue
+        ping = _probe_journal_ping(p)
+        if ping is None:
+            continue
+        p_db_id = ping.get("db_id")
+        p_ver = _parse_version_tuple(ping.get("version"))
+        if p_db_id == target_db_id:
+            if p_ver >= target_ver:
+                return {"action": "reuse", "port": p, "version": ping["version"]}
+            same_db_older.append(ping)
+        elif p_db_id is None and is_default_db:
+            if p_ver >= target_ver:
+                return {"action": "reuse", "port": p, "version": ping["version"]}
+            legacy_unknown_db.append(ping)
+
+    legacy_ports: List[int] = [int(x["port"]) for x in legacy_unknown_db]
+    for old_inst in same_db_older:
+        old_p = int(old_inst["port"])
+        tok = _fetch_local_csrf_token(old_p)
+        if not tok:
+            if _can_exclusively_bind_loopback(old_p):
+                continue
+            legacy_ports.append(old_p)
+            continue
+        st_code, st_doc = _request_local_shutdown(old_p, tok)
+        if st_code == 200 or (st_code == 0 and _can_exclusively_bind_loopback(old_p)):
+            deadline = time.monotonic() + max(0.2, shutdown_wait_sec)
+            released = False
+            while time.monotonic() < deadline:
+                if _can_exclusively_bind_loopback(old_p):
+                    released = True
+                    break
+                time.sleep(0.05)
+            if not released and not _can_exclusively_bind_loopback(old_p):
+                return {
+                    "action": "error",
+                    "message": (
+                        f"Older PnL Journal server on port {old_p} accepted shutdown "
+                        f"but did not release the port within {shutdown_wait_sec:.1f}s."
+                    ),
+                }
+        elif st_code == 409:
+            return {
+                "action": "reuse_busy",
+                "port": old_p,
+                "version": old_inst["version"],
+                "message": str(
+                    st_doc.get("error")
+                    or "An import or broker sync job is running — opening active PnL Journal session."
+                ),
+            }
+        elif st_code in (404, 405):
+            legacy_ports.append(old_p)
+        else:
+            return {
+                "action": "error",
+                "message": f"Could not shut down older PnL Journal on port {old_p} (HTTP {st_code}).",
+            }
+
+    if legacy_ports:
+        ports_csv = ", ".join(str(x) for x in sorted(set(legacy_ports)))
+        return {
+            "action": "legacy_manual_close",
+            "ports": sorted(set(legacy_ports)),
+            "message": (
+                f"Detected open Journal terminal window(s) on port(s) {ports_csv} "
+                f"from an older version that predates automatic background handoff.\n\n"
+                f"Please close those existing Journal terminal window(s) one last time, "
+                f"then run Launch_Journal.bat again to switch permanently to silent background mode on port {preferred_port}."
+            ),
+        }
+
+    for p in candidate_ports:
+        if _can_exclusively_bind_loopback(p):
+            return {"action": "bind", "port": p}
+
+    return {
+        "action": "error",
+        "message": f"All localhost ports {candidate_ports[0]}..{candidate_ports[-1]} are currently occupied.",
+    }
+
+
+def _stop_running_journal_instances(
+    db_path: Optional[str],
+    preferred_port: int = DEFAULT_PORT,
+    max_port_tries: int = 11,
+    default_db_path: Optional[str] = None,
+    shutdown_wait_sec: float = 4.0,
+) -> Dict[str, Any]:
+    """Gracefully stops any running PnL Journal server matching `db_path` over loopback."""
+    if preferred_port <= 0 or preferred_port > 65535:
+        return {
+            "ok": False,
+            "exit_code": 1,
+            "stopped_ports": [],
+            "message": "--stop requires a valid --port between 1 and 65535 (default: 8765).",
+        }
+
+    eff_default_db = default_db_path or resolve_default_db_path()
+    abs_target_db = os.path.normcase(os.path.abspath(db_path or eff_default_db))
+    abs_default_db = os.path.normcase(os.path.abspath(eff_default_db))
+    is_default_db = abs_target_db == abs_default_db
+    target_db_id = _compute_db_id(db_path or eff_default_db)
+    candidate_ports = [
+        p for p in range(preferred_port, preferred_port + max(1, max_port_tries)) if 1 <= p <= 65535
+    ]
+
+    matches: List[Dict[str, Any]] = []
+    other_db_ports: List[int] = []
+    for p in candidate_ports:
+        if _can_exclusively_bind_loopback(p):
+            continue
+        ping = _probe_journal_ping(p)
+        if ping is None and not _can_exclusively_bind_loopback(p):
+            # Brief retry in case a worker just bound the socket and is finishing DB init before listen()
+            time.sleep(0.18)
+            ping = _probe_journal_ping(p, timeout=0.8)
+        if ping is None:
+            continue
+        p_db_id = ping.get("db_id")
+        if p_db_id == target_db_id or (p_db_id is None and is_default_db):
+            matches.append(ping)
+        else:
+            other_db_ports.append(int(p))
+
+    if not matches:
+        if other_db_ports:
+            ports_csv = ", ".join(str(x) for x in other_db_ports)
+            return {
+                "ok": True,
+                "exit_code": 0,
+                "stopped_ports": [],
+                "message": (
+                    f"No running server found for this database "
+                    f"(Journal server for a different database on port(s) {ports_csv} left untouched)."
+                ),
+            }
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stopped_ports": [],
+            "message": "No running PnL Journal server found (already stopped).",
+        }
+
+    stopped_ports: List[int] = []
+    for inst in matches:
+        p = int(inst["port"])
+        tok = _fetch_local_csrf_token(p)
+        if not tok:
+            if _can_exclusively_bind_loopback(p):
+                stopped_ports.append(p)
+                continue
+            return {
+                "ok": False,
+                "exit_code": 1,
+                "stopped_ports": stopped_ports,
+                "message": f"Running server on port {p} predates automatic shutdown — please close its terminal window.",
+            }
+        st_code, st_doc = _request_local_shutdown(p, tok)
+        if st_code == 200 or (st_code == 0 and _can_exclusively_bind_loopback(p)):
+            deadline = time.monotonic() + max(0.2, shutdown_wait_sec)
+            released = False
+            while time.monotonic() < deadline:
+                if _can_exclusively_bind_loopback(p):
+                    released = True
+                    break
+                time.sleep(0.05)
+            if not released and not _can_exclusively_bind_loopback(p):
+                return {
+                    "ok": False,
+                    "exit_code": 1,
+                    "stopped_ports": stopped_ports,
+                    "message": (
+                        f"Server on port {p} accepted shutdown but did not release the port "
+                        f"within {shutdown_wait_sec:.1f}s."
+                    ),
+                }
+            stopped_ports.append(p)
+        elif st_code == 409:
+            err_s = str(st_doc.get("error") or "An import or broker sync job is currently running.")
+            return {
+                "ok": False,
+                "exit_code": 2,
+                "stopped_ports": stopped_ports,
+                "message": f"Cannot stop server on port {p}: {err_s}",
+            }
+        elif st_code in (404, 405):
+            return {
+                "ok": False,
+                "exit_code": 1,
+                "stopped_ports": stopped_ports,
+                "message": f"Running server on port {p} predates automatic shutdown — please close its terminal window.",
+            }
+        else:
+            return {
+                "ok": False,
+                "exit_code": 1,
+                "stopped_ports": stopped_ports,
+                "message": f"Could not stop server on port {p} (HTTP {st_code}).",
+            }
+
+    ports_s = ", ".join(f"http://127.0.0.1:{p}/" for p in stopped_ports)
+    return {
+        "ok": True,
+        "exit_code": 0,
+        "stopped_ports": stopped_ports,
+        "message": f"Stopped PnL Journal background server on {ports_s}.",
+    }
+
+
+def _wait_for_matching_journal_ping(
+    port: int,
+    expected_db_id: str,
+    min_version: str = APP_VERSION,
+    timeout_sec: float = 8.0,
+    proc: Optional[Any] = None,
+) -> Tuple[bool, Optional[int]]:
+    """Polls `GET /api/ping` until the background worker (or a double-click race winner) answers."""
+    min_ver_t = _parse_version_tuple(min_version)
+    deadline = time.monotonic() + max(0.2, timeout_sec)
+    while time.monotonic() < deadline:
+        ping = _probe_journal_ping(port, timeout=0.45)
+        if (
+            ping is not None
+            and ping.get("db_id") == expected_db_id
+            and _parse_version_tuple(ping.get("version")) >= min_ver_t
+        ):
+            return True, None
+        if proc is not None:
+            rc = proc.poll()
+            if rc is not None:
+                # Re-check ping once more in case a sibling double-click worker won the bind race and our duplicate exited 0
+                ping_after = _probe_journal_ping(port, timeout=0.45)
+                if (
+                    ping_after is not None
+                    and ping_after.get("db_id") == expected_db_id
+                    and _parse_version_tuple(ping_after.get("version")) >= min_ver_t
+                ):
+                    return True, 0
+                return False, int(rc)
+        time.sleep(0.06)
+    return False, (proc.poll() if proc is not None else None)
+
+
+def _show_windows_notice(title: str, message: str) -> None:
+    if os.name != "nt":
+        return
+    try:
+        # MB_OK (0x0) | MB_ICONINFORMATION (0x40) | MB_SETFOREGROUND (0x10000)
+        ctypes.windll.user32.MessageBoxW(0, str(message), str(title), 0x00010040)
+    except Exception:
+        pass
+
+
+def _spawn_detached_background_worker(
+    port: int,
+    db_path: str,
+    log_path: str,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> Any:
+    worker_exe = _resolve_windowless_python_executable(sys.executable)
+    cmd = [
+        worker_exe,
+        os.path.abspath(__file__),
+        "--background-worker",
+        "--no-browser",
+        "--port",
+        str(port),
+        "--db",
+        os.path.abspath(db_path),
+        "--log-file",
+        os.path.abspath(log_path) if log_path else "",
+    ]
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "cwd": os.path.dirname(os.path.abspath(__file__)),
+    }
+    if os.name == "nt":
+        # CRITICAL Windows CreateProcessW rule: combine CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        # (NEVER combine DETACHED_PROCESS with CREATE_NO_WINDOW, which causes Windows to ignore CREATE_NO_WINDOW).
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    return popen_fn(cmd, **popen_kwargs)
+
+
+def _spawn_update_takeover_process(
+    port: int,
+    db_path: str,
+    log_path: str,
+    app_dir: Optional[str] = None,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> Any:
+    """Spawns the freshly installed `journal_server.py` in `--detach --complete-update-takeover`
+    mode so `_resolve_startup_port_and_handoff` gracefully shuts down the older running instance,
+    reclaims `127.0.0.1:<port>`, boots the new background worker, and rolls back `.prev` if unhealthy."""
+    target_dir = os.path.abspath(app_dir or _MODULE_DIR)
+    worker_exe = _resolve_windowless_python_executable(sys.executable)
+    cmd = [
+        worker_exe,
+        os.path.join(target_dir, "journal_server.py"),
+        "--detach",
+        "--no-browser",
+        "--complete-update-takeover",
+        "--port",
+        str(port),
+        "--db",
+        os.path.abspath(db_path),
+        "--log-file",
+        os.path.abspath(log_path) if log_path else "",
+    ]
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "cwd": target_dir,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    return popen_fn(cmd, **popen_kwargs)
+
+
+def create_journal_server(
+    db_path: Optional[str] = None,
+    port: int = DEFAULT_PORT,
+    max_port_tries: int = 11,
+    schwab_adapter: Optional[BrokerSyncAdapter] = None,
+    webull_adapter: Optional[BrokerSyncAdapter] = None,
+    config_path: Optional[str] = None,
+    token_path: Optional[str] = None,
+    sync_cooldown_sec: float = 12.0,
+    log_path: str = "",
+    *,
+    journal_config_path: Optional[str] = None,
+    journal_token_path: Optional[str] = None,
+    schwab_http_get_fn: Optional[Callable[[str, str], Tuple[int, Any]]] = None,
+    schwab_oauth_post_fn: Optional[Callable[[str, Dict[str, str], Dict[str, str]], Tuple[int, Any]]] = None,
+    webull_http_get_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Tuple[int, Any]]] = None,
+    enforcer_running_fn: Optional[Callable[[], bool]] = None,
+    browser_open_fn: Optional[Callable[[str], Any]] = None,
+    app_dir: Optional[str] = None,
+    diagnostics_path: str = "",
+    bug_buffer_path: str = "",
+    update_fetch_fn: Optional[Callable[[str, int, float], Tuple[int, bytes]]] = None,
+    update_spawn_fn: Optional[Callable[[int, str, str, str], Any]] = None,
+    bug_report_post_fn: Optional[Callable[[str, bytes], int]] = None,
+) -> Tuple[ExclusiveThreadingHTTPServer, JournalAppContext]:
+    """Binds `127.0.0.1` under `SO_EXCLUSIVEADDRUSE` FIRST (acting as an atomic OS mutex
+    before `JournalDB` opens or migrates), then initializes `JournalDB` and activates `listen()`.
+    Note: `diagnostics_path` and `bug_buffer_path` default to `""` (disabled) so programmatic/test
+    servers never write to `~/` unless explicitly supplied (such as by `main()`)."""
+    last_err: Optional[Exception] = None
+    bound_srv: Optional[ExclusiveThreadingHTTPServer] = None
+    if port < 0 or port > 65535:
+        raise ValueError(f"Invalid port {port} (expected 0 or 1..65535)")
+    cand_range = [0] if port == 0 else [
+        p for p in range(port, port + max(1, max_port_tries)) if 1 <= p <= 65535
+    ]
+    for candidate_port in cand_range:
+        srv = ExclusiveThreadingHTTPServer(
+            (DEFAULT_HOST, candidate_port),
+            http.server.BaseHTTPRequestHandler,
+            bind_and_activate=False,
+        )
+        srv.log_path = log_path
+        try:
+            srv.server_bind()
+            bound_srv = srv
+            break
+        except OSError as exc:
+            last_err = exc
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+            if port == 0:
+                break
+            continue
+
+    if bound_srv is None:
+        raise RuntimeError(
+            f"Could not bind PnL Journal server on 127.0.0.1:{port}: {last_err}"
+        ) from last_err
+
+    try:
+        actual_port = int(bound_srv.server_address[1])
+        db = JournalDB(db_path=db_path or resolve_default_db_path())
+        ctx = JournalAppContext(
+            db=db,
+            schwab_adapter=schwab_adapter,
+            webull_adapter=webull_adapter,
+            config_path=config_path,
+            token_path=token_path,
+            sync_cooldown_sec=sync_cooldown_sec,
+            log_path=log_path,
+            journal_config_path=journal_config_path,
+            journal_token_path=journal_token_path,
+            schwab_http_get_fn=schwab_http_get_fn,
+            schwab_oauth_post_fn=schwab_oauth_post_fn,
+            webull_http_get_fn=webull_http_get_fn,
+            enforcer_running_fn=enforcer_running_fn,
+            browser_open_fn=browser_open_fn,
+            app_dir=app_dir,
+            diagnostics_path=diagnostics_path,
+            bug_buffer_path=bug_buffer_path,
+            update_fetch_fn=update_fetch_fn,
+            update_spawn_fn=update_spawn_fn,
+            bug_report_post_fn=bug_report_post_fn,
+        )
+        ctx.bound_port = actual_port
+        bound_srv.RequestHandlerClass = make_request_handler(ctx)
+        bound_srv.server_activate()
+        _confirm_pending_update_boot(ctx.app_dir, APP_VERSION)
+        return bound_srv, ctx
+    except Exception:
+        try:
+            bound_srv.server_close()
+        except Exception:
+            pass
+        raise
+
+
+def _execute_isolated_self_check() -> int:
+    """FROZEN `--self-check` CLI entrypoint: verifies module imports, SQLite WAL init,
+    ephemeral `127.0.0.1:0` server bind, and loopback `GET /api/ping` inside a disposable tempdir."""
+    tmp_dir = tempfile.mkdtemp(prefix="pnl_journal_selfcheck_")
+    try:
+        srv, ctx = create_journal_server(
+            db_path=os.path.join(tmp_dir, "selfcheck.db"),
+            port=0,
+            max_port_tries=1,
+            log_path="",
+            diagnostics_path="",
+            bug_buffer_path="",
+            config_path=os.path.join(tmp_dir, "enf_cfg.json"),
+            token_path=os.path.join(tmp_dir, "enf_tok.json"),
+            journal_config_path=os.path.join(tmp_dir, "j_cfg.json"),
+            journal_token_path=os.path.join(tmp_dir, "j_tok.json"),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            ping = _probe_journal_ping(ctx.bound_port, timeout=2.0)
+            if ping is None or str(ping.get("version") or "") != APP_VERSION:
+                print(json.dumps({"ok": False, "error": "Self-check loopback ping mismatch"}), file=sys.stderr)
+                return 1
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        print(json.dumps({"ok": True, "version": APP_VERSION}))
+        return 0
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    browser_open_fn: Callable[[str], Any] = webbrowser.open,
+    notify_user_fn: Callable[[str, str], None] = _show_windows_notice,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> int:
+    _ensure_safe_stdio()
+
+    dyn_home = os.path.expanduser("~")
+    dyn_default_db = resolve_default_db_path()
+    dyn_default_log = os.path.join(dyn_home, "pnl_journal.log")
+
+    parser = argparse.ArgumentParser(description="PnL Journal local 127.0.0.1 web server")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Localhost port (default: 8765)")
+    parser.add_argument(
+        "--db",
+        default=dyn_default_db,
+        help="SQLite database path (default: ~/pnl_journal.db, with ~/enforcer_journal.db fallback)",
+    )
+    parser.add_argument("--no-browser", action="store_true", help="Do not open browser automatically on launch")
+    parser.add_argument(
+        "--detach",
+        action="store_true",
+        help="Launch server in a silent windowless background process and exit once ready",
+    )
+    parser.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Keep server attached to current terminal (overrides --detach)",
+    )
+    parser.add_argument(
+        "--stop",
+        action="store_true",
+        help="Gracefully stop a running PnL Journal server for --db and exit",
+    )
+    parser.add_argument("--background-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--self-check", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--complete-update-takeover", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--build-release-bundle",
+        metavar="OUT_DIR",
+        default="",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--release-tag",
+        default="",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--log-file",
+        default=dyn_default_log,
+        help="Redacted size-capped background log path (default: ~/pnl_journal.log)",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.self_check:
+        return _execute_isolated_self_check()
+
+    if args.build_release_bundle:
+        bundle_info = build_verified_release_bundle(
+            app_dir=_MODULE_DIR,
+            out_dir=os.path.abspath(args.build_release_bundle),
+            release_tag=args.release_tag or None,
+        )
+        print(json.dumps(bundle_info, indent=2))
+        return 0
+
+    if args.foreground:
+        args.detach = False
+    if args.port < 0 or args.port > 65535:
+        print(f"[ERROR] Invalid --port {args.port} (expected 1..65535, or 0 for ephemeral).", file=sys.stderr)
+        return 1
+
+    target_db_id = _compute_db_id(args.db)
+    log_path = str(args.log_file or "")
+    # Enable Tier-1 confidential JSONL & Tier-2 bug buffer in `~/` ONLY when disk logging is enabled
+    diag_path = os.path.join(dyn_home, DEFAULT_DIAGNOSTICS_FILENAME) if log_path else ""
+    bug_buf_path = os.path.join(dyn_home, DEFAULT_BUG_BUFFER_FILENAME) if log_path else ""
+
+    # ------------------------------------------------------------------
+    # CLI Stop Mode (`python journal_server.py --stop` or `Launch_Journal.bat --stop`)
+    # Must execute FIRST before `--background-worker` or `--detach` startup!
+    # ------------------------------------------------------------------
+    if args.stop:
+        stop_res = _stop_running_journal_instances(
+            db_path=args.db,
+            preferred_port=args.port,
+            max_port_tries=11,
+        )
+        out_stream = sys.stdout if stop_res["ok"] else sys.stderr
+        print(f"[PnL Journal] {stop_res['message']}", file=out_stream)
+        if not stop_res["ok"] and log_path:
+            _append_journal_log(f"CLI --stop error: {stop_res['message']}", log_path=log_path)
+        return int(stop_res["exit_code"])
+
+    # ------------------------------------------------------------------
+    # Child Mode: Silent Windowless Background Worker (`--background-worker`)
+    # ------------------------------------------------------------------
+    if args.background_worker:
+        sys.stdout = _NullTextIO()  # type: ignore[assignment]
+        sys.stderr = _NullTextIO()  # type: ignore[assignment]
+        try:
+            server, ctx = create_journal_server(
+                db_path=args.db,
+                port=args.port,
+                max_port_tries=1,
+                log_path=log_path,
+                diagnostics_path=diag_path,
+                bug_buffer_path=bug_buf_path,
+            )
+        except RuntimeError as bind_exc:
+            if isinstance(bind_exc.__cause__, OSError) and args.port > 0:
+                ok_race, _ = _wait_for_matching_journal_ping(
+                    port=args.port,
+                    expected_db_id=target_db_id,
+                    min_version=APP_VERSION,
+                    timeout_sec=1.5,
+                )
+                if ok_race:
+                    return 0
+            _append_journal_log(
+                f"Background worker failed to bind 127.0.0.1:{args.port}:\n{traceback.format_exc()}",
+                log_path=log_path,
+            )
+            return 1
+        except Exception:
+            _append_journal_log(
+                f"Background worker startup crash:\n{traceback.format_exc()}",
+                log_path=log_path,
+            )
+            return 1
+
+        _append_journal_log(
+            f"Background worker started on http://127.0.0.1:{ctx.bound_port}/ (v{APP_VERSION}, db_id={ctx.db_id}).",
+            log_path=log_path,
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        except Exception:
+            _append_journal_log(
+                f"Background worker serve_forever crash:\n{traceback.format_exc()}",
+                log_path=log_path,
+            )
+            return 1
+        finally:
+            server.server_close()
+        return 0
+
+    # ------------------------------------------------------------------
+    # Parent / Foreground Mode: Pre-DB Port Discovery & Single-Instance Takeover
+    # ------------------------------------------------------------------
+    chosen_port = args.port
+    if args.port > 0:
+        plan = _resolve_startup_port_and_handoff(
+            db_path=args.db,
+            preferred_port=args.port,
+            max_port_tries=1 if args.complete_update_takeover else 11,
+            app_version=APP_VERSION,
+        )
+        action = plan["action"]
+        if action in ("reuse", "reuse_busy"):
+            url = f"http://127.0.0.1:{plan['port']}/"
+            msg = plan.get("message") or f"Existing server detected at {url} (v{plan.get('version')}) — opening dashboard."
+            print(f"[PnL Journal] {msg}")
+            if not args.no_browser:
+                browser_open_fn(url)
+            return 0
+        if action == "legacy_manual_close":
+            print(f"\n[PnL Journal] {plan['message']}\n")
+            if args.detach:
+                notify_user_fn("PnL Journal — One-Time Terminal Cleanup", plan["message"])
+            return 0
+        if action == "error":
+            if args.complete_update_takeover:
+                _rollback_pending_update_state(_MODULE_DIR, f"Port takeover handoff failed: {plan['message']}")
+            _append_journal_log(f"Startup port resolution error: {plan['message']}", log_path=log_path)
+            print(f"[ERROR] {plan['message']}", file=sys.stderr)
+            return 1
+        chosen_port = int(plan["port"])
+
+    # ------------------------------------------------------------------
+    # Detached Parent Handoff (`Launch_Journal.bat --detach`)
+    # ------------------------------------------------------------------
+    if args.detach:
+        try:
+            proc = _spawn_detached_background_worker(
+                port=chosen_port,
+                db_path=args.db,
+                log_path=log_path,
+                popen_fn=popen_fn,
+            )
+        except Exception as exc:
+            if args.complete_update_takeover:
+                if _rollback_pending_update_state(_MODULE_DIR, f"Failed spawning updated worker: {type(exc).__name__}"):
+                    try:
+                        _spawn_detached_background_worker(
+                            port=chosen_port, db_path=args.db, log_path=log_path, popen_fn=popen_fn
+                        )
+                    except Exception:
+                        pass
+            _append_journal_log(f"Failed to spawn detached background worker: {exc}", log_path=log_path)
+            print(f"[ERROR] Failed to launch background worker: {exc}", file=sys.stderr)
+            return 1
+
+        healthy, exit_rc = _wait_for_matching_journal_ping(
+            port=chosen_port,
+            expected_db_id=target_db_id,
+            min_version=APP_VERSION,
+            timeout_sec=8.0,
+            proc=proc,
+        )
+        if not healthy:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            if args.complete_update_takeover:
+                if _rollback_pending_update_state(
+                    _MODULE_DIR,
+                    f"Updated background worker v{APP_VERSION} failed health ping (exit_code={exit_rc})",
+                ):
+                    _append_journal_log(
+                        f"Rolled back failed v{APP_VERSION} update to .prev backups and respawning previous server.",
+                        log_path=log_path,
+                    )
+                    try:
+                        _spawn_detached_background_worker(
+                            port=chosen_port, db_path=args.db, log_path=log_path, popen_fn=popen_fn
+                        )
+                    except Exception:
+                        pass
+            err_msg = (
+                f"Background server failed to start on http://127.0.0.1:{chosen_port}/ "
+                f"(exit_code={exit_rc}). Check {log_path} for details."
+            )
+            _append_journal_log(err_msg, log_path=log_path)
+            print(f"[ERROR] {err_msg}", file=sys.stderr)
+            return int(exit_rc) if exit_rc else 1
+
+        url = f"http://127.0.0.1:{chosen_port}/"
+        if not args.no_browser:
+            browser_open_fn(url)
+        return 0
+
+    # ------------------------------------------------------------------
+    # Direct Foreground Mode (`python journal_server.py`)
+    # ------------------------------------------------------------------
+    try:
+        server, ctx = create_journal_server(
+            db_path=args.db,
+            port=chosen_port,
+            max_port_tries=1 if chosen_port > 0 else 11,
+            log_path=log_path,
+            diagnostics_path=diag_path,
+            bug_buffer_path=bug_buf_path,
+        )
+    except RuntimeError as bind_exc:
+        if isinstance(bind_exc.__cause__, OSError) and chosen_port > 0:
+            ok_race, _ = _wait_for_matching_journal_ping(
+                port=chosen_port,
+                expected_db_id=target_db_id,
+                min_version=APP_VERSION,
+                timeout_sec=1.5,
+            )
+            if ok_race:
+                url = f"http://127.0.0.1:{chosen_port}/"
+                print(f"[PnL Journal] Concurrent server startup won {url} — opening dashboard.")
+                if not args.no_browser:
+                    browser_open_fn(url)
+                return 0
+        raise
+
+    url = f"http://127.0.0.1:{ctx.bound_port}/"
+    print(f"[PnL Journal] Database : {ctx.db.db_path}")
+    print(f"[PnL Journal] Listening: {url} (strictly 127.0.0.1 loopback)")
+    print("[PnL Journal] Press Ctrl+C in this window (or run 'python journal_server.py --stop') to stop the server.")
+
+    if not args.no_browser:
+        threading.Timer(0.25, lambda: browser_open_fn(url)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[PnL Journal] Shutting down cleanly...")
+    finally:
+        server.server_close()
+    if ctx._upgraded_to_version:
+        print(
+            f"\n[PnL Journal] Upgraded to v{ctx._upgraded_to_version} — new background server is active on {url}\n"
+            f"              (Use 'python journal_server.py --stop' or 'Launch_Journal.bat --stop' to stop it.)"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

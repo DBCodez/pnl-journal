@@ -1,0 +1,4475 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""
+PnL Journal — Permanent Automated Verification Suite (`test_journal.py`).
+
+Covers:
+  1. Sandboxed SQLite WAL initialization, schema invariants & legacy DB path fallback
+     (sandboxes USERPROFILE/HOME before imports so real ~/ files are never touched).
+  2. US Eastern pure-stdlib DST transitions (2026 spring-forward & fall-back).
+  3. Bulk TOS & Webull CSV parsing, overlapping 2-day file idempotency, unsettled -> settled
+     Cash Balance fee upgrade commutativity (A->B == B->A), same-second partial fills,
+     masked/unmasked banner normalization, RAD option expirations, and FUTURE row quarantining.
+  4. Deterministic Decimal FIFO matching: scale-ins, partial exits, shorts, across-zero flips,
+     pro-rata largest-remainder fee conservation, multi-day `lot_matches` Calendar reconciliation,
+     and orphan `TO CLOSE` quarantine.
+  5. Schwab & Webull sync adapters: zero-write Enforcer token safety, standalone OAuth 2.0
+     code exchange & proactive 300s auto-refresh, standalone HMAC-SHA256 Webull account discovery,
+     recursive bracket `childOrderStrategies`, and cross-source in-place merging with note preservation.
+  6. Statistical formulas: SQN, Kelly %, K-Ratio, Profit Factor, streaks, hold times, Gross/Net
+     toggle, and Student-t p-value table benchmarks.
+  7. Hardened 127.0.0.1 HTTP server: zero external CDN URLs, CSP headers, Host/Origin/CSRF token
+     enforcement on GET & POST, Settings modal APIs, single-instance port handoff, and public hygiene.
+"""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+import pathlib
+import re
+import shutil
+import sqlite3
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# CRITICAL SANDBOX GUARD: Capture the real OS user home FIRST, then point USERPROFILE & HOME
+# to an isolated session temp directory BEFORE importing any application modules (inherited by
+# all spawned `--background-worker` subprocesses as well).
+_REAL_USER_HOME = os.path.abspath(os.path.expanduser("~"))
+_SESSION_TEST_HOME_TMP = tempfile.TemporaryDirectory(prefix="pnl_journal_session_home_")
+atexit.register(_SESSION_TEST_HOME_TMP.cleanup)
+os.environ["USERPROFILE"] = _SESSION_TEST_HOME_TMP.name
+os.environ["HOME"] = _SESSION_TEST_HOME_TMP.name
+
+from broker_sync import (
+    SchwabSyncAdapter,
+    WebullSyncAdapter,
+    _assert_never_enforcer_path,
+    _redact_sensitive,
+    _remove_file_guarded,
+    _write_json_atomic,
+    build_schwab_authorize_url,
+    build_webull_signed_headers,
+    parse_schwab_redirect_input,
+    resolve_broker_mode,
+    resolve_webull_csv_target_account,
+    update_journal_config,
+    validate_schwab_callback_url,
+)
+from journal_db import (
+    DEFAULT_DB_PATH,
+    Decimal,
+    JournalDB,
+    _prices_match_ulp,
+    allocate_pro_rata,
+    canonicalize_account,
+    canonicalize_webull_account,
+    et_naive_to_utc,
+    et_str_to_utc_iso,
+    parse_iso_to_utc_and_et,
+    parse_trade_csv_bytes,
+    resolve_default_db_path,
+    sniff_csv_format,
+    student_t_one_tailed_pvalue,
+    to_decimal,
+    utc_naive_to_et,
+)
+from journal_server import (
+    ACCEPTED_APP_SIGNATURES,
+    APP_SIGNATURE,
+    APP_VERSION,
+    ConfidentialDiagnosticsLogger,
+    ExclusiveThreadingHTTPServer,
+    FOLDER_PICKER_TIMEOUT_SEC,
+    FolderPickerTimeout,
+    FolderPickerUnavailable,
+    KEEP_LOG_TAIL_BYTES,
+    MAX_LOG_BYTES,
+    UPDATABLE_FILES,
+    _FOLDER_PICKER_CHILD_SCRIPT,
+    _append_journal_log,
+    _can_exclusively_bind_loopback,
+    _compute_db_id,
+    _ensure_safe_stdio,
+    _extract_safe_app_location,
+    _fetch_local_csrf_token,
+    _format_display_path_privacy_safe,
+    _is_public_global_ip,
+    _normalize_local_folder_input,
+    _parse_strict_semver,
+    _parse_version_tuple,
+    _pick_folder_via_subprocess,
+    _probe_journal_ping,
+    _recover_interrupted_update_if_needed,
+    _resolve_console_python_executable,
+    _resolve_startup_port_and_handoff,
+    _resolve_windowless_python_executable,
+    _sanitize_user_bug_note,
+    _spawn_detached_background_worker,
+    _validate_allowlisted_github_url,
+    build_verified_release_bundle,
+    create_journal_server,
+    default_bug_report_https_post,
+    main as journal_server_main,
+    validate_bug_report_relay_url,
+)
+
+_PROTECTED_REAL_HOME_FILENAMES = (
+    "enforcer_journal.db",
+    "pnl_journal.db",
+    "enforcer_config.json",
+    "pnl_journal_config.json",
+    "schwab_token.json",
+    "pnl_journal_schwab_token.json",
+    "enforcer_journal.log",
+    "pnl_journal.log",
+    "pnl_journal_diagnostics.jsonl",
+    "pnl_journal_bug_buffer.json",
+)
+
+
+def _assert_sandboxed_path(path: str) -> None:
+    cand_abs = os.path.normcase(os.path.abspath(path))
+    cand_real = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    for fname in _PROTECTED_REAL_HOME_FILENAMES:
+        prot = os.path.join(_REAL_USER_HOME, fname)
+        prot_abs = os.path.normcase(os.path.abspath(prot))
+        prot_real = os.path.normcase(os.path.realpath(os.path.abspath(prot)))
+        if cand_abs in (prot_abs, prot_real) or cand_real in (prot_abs, prot_real):
+            raise AssertionError(f"SAFETY VIOLATION: Test attempted to touch real user file ~/{fname}!")
+
+
+SAMPLE_TOS_HEADER_ATH = ",Exec Time,Spread,Side,Qty,Pos Effect,Symbol,Price,Exp,Strike,Type,Net Price,Order Type"
+SAMPLE_TOS_HEADER_CB = "DATE,TIME,TYPE,REF #,DESCRIPTION,Misc Fees,Commissions & Fees,AMOUNT,BALANCE"
+
+
+def _build_tos_csv(
+    banner_acct: str,
+    date_range: str,
+    cb_rows: list[str],
+    ath_rows_newest_first: list[str],
+) -> str:
+    parts = [
+        f"Account Statement for {banner_acct} (DB) {date_range}",
+        "",
+        "Cash Balance",
+        SAMPLE_TOS_HEADER_CB,
+        *cb_rows,
+        "",
+        "Account Trade History",
+        SAMPLE_TOS_HEADER_ATH,
+        *ath_rows_newest_first,
+        "",
+    ]
+    return "\n".join(parts)
+
+
+class SandboxedJournalTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="pnl_journal_test_")
+        self.tmp_path = pathlib.Path(self._tmpdir.name)
+        self._prev_userprofile = os.environ.get("USERPROFILE")
+        self._prev_home = os.environ.get("HOME")
+        os.environ["USERPROFILE"] = str(self.tmp_path)
+        os.environ["HOME"] = str(self.tmp_path)
+        self.db_path = str(self.tmp_path / "test_journal.db")
+        _assert_sandboxed_path(self.db_path)
+        self.db = JournalDB(db_path=self.db_path)
+
+    def tearDown(self) -> None:
+        if self._prev_userprofile is None:
+            os.environ.pop("USERPROFILE", None)
+        else:
+            os.environ["USERPROFILE"] = self._prev_userprofile
+        if self._prev_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._prev_home
+        self._tmpdir.cleanup()
+
+
+class TestSQLiteWALAndTimezones(SandboxedJournalTestCase):
+    def test_wal_mode_and_user_version(self) -> None:
+        conn = self.db._connect()
+        try:
+            mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            ver = conn.execute("PRAGMA user_version;").fetchone()[0]
+            self.assertEqual(str(mode).lower(), "wal")
+            self.assertEqual(int(ver), 2)
+        finally:
+            conn.close()
+
+    def test_us_eastern_dst_2026_transitions(self) -> None:
+        # 2026 DST starts March 8, 2026 at 02:00 local; ends November 1, 2026 at 02:00 local
+        self.assertEqual(et_str_to_utc_iso("2026-03-08 01:59:59"), "2026-03-08T06:59:59Z")
+        with self.assertRaises(ValueError):
+            et_naive_to_utc(dt.datetime(2026, 3, 8, 2, 30, 0))
+        self.assertEqual(et_str_to_utc_iso("2026-03-08 03:00:00"), "2026-03-08T07:00:00Z")
+
+        # Summer EDT (-04:00) vs Winter EST (-05:00)
+        self.assertEqual(et_str_to_utc_iso("2026-06-17 09:30:05"), "2026-06-17T13:30:05Z")
+        self.assertEqual(et_str_to_utc_iso("2026-11-20 09:30:05"), "2026-11-20T14:30:05Z")
+
+        # Fall-back November 1, 2026: 05:30 UTC == 01:30 EDT; 06:30 UTC == 01:30 EST
+        self.assertEqual(utc_naive_to_et(dt.datetime(2026, 11, 1, 5, 30, 0)), dt.datetime(2026, 11, 1, 1, 30, 0))
+        self.assertEqual(utc_naive_to_et(dt.datetime(2026, 11, 1, 6, 30, 0)), dt.datetime(2026, 11, 1, 1, 30, 0))
+
+        # Schwab +0000 ISO timestamp parsing
+        utc_s, et_s, d_s = parse_iso_to_utc_and_et("2026-11-20T15:33:14+0000")
+        self.assertEqual(utc_s, "2026-11-20T15:33:14Z")
+        self.assertEqual(et_s, "2026-11-20 10:33:14")
+        self.assertEqual(d_s, "2026-11-20")
+
+    def test_account_canonicalization_hides_raw_digits_and_unifies_masks(self) -> None:
+        a1 = canonicalize_account("*****101SCHW")
+        a2 = canonicalize_account("998877101SCHW")
+        a3 = canonicalize_account("998877101", "SCHWAB")
+        self.assertEqual(a1, "SCHWAB_101")
+        self.assertEqual(a1, a2)
+        self.assertEqual(a2, a3)
+        self.assertNotIn("998877", a2)
+
+
+class TestTOSFolderImporterAndCommutativity(SandboxedJournalTestCase):
+    def _create_overlapping_pair(self, folder: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+        # File A: Same-day unsettled export on 11/19/26 (0 Cash Balance TRD rows for 11/19,
+        # includes two identical same-second partial fills + sub-dollar '.5514' + unmasked banner + 1 /MESZ26 future)
+        file_a = folder / "2026-11-19-AccountStatement.csv"
+        file_a.write_text(
+            _build_tos_csv(
+                "12345101SCHW",
+                "since 11/19/26 through 11/19/26",
+                cb_rows=[
+                    '11/19/26,00:00:00,BAL,,Cash balance at the start of business day 19.11,,,,1000.00',
+                ],
+                ath_rows_newest_first=[
+                    ',11/19/26 10:19:07,STOCK,SELL,-500,TO CLOSE,ACME,.5814,,,STOCK,.5814,MKT',
+                    ',11/19/26 10:19:07,STOCK,SELL,-500,TO CLOSE,ACME,.5814,,,STOCK,.5814,MKT',
+                    ',11/19/26 10:15:00,STOCK,BUY,+1000,TO OPEN,ACME,.5514,,,STOCK,.5514,MKT',
+                    ',11/19/26 06:15:12,FUTURE,BUY,+1,TO OPEN,/MESZ26,7613.25,DEC 26,,FUTURE,7613.25,LMT',
+                ],
+            ),
+            encoding="utf-8-sig",
+        )
+
+        # File B: Next-day overlapping export (11/19..11/20) with masked banner *****101SCHW,
+        # settled Cash Balance TRD Misc Fees for 11/19, plus a new 11/20 trade!
+        file_b = folder / "2026-11-20-AccountStatement.csv"
+        file_b.write_text(
+            _build_tos_csv(
+                "*****101SCHW",
+                "since 11/19/26 through 11/20/26",
+                cb_rows=[
+                    '11/19/26,10:15:00,TRD,="1001",BOT +1,000 ACME @.5514,,,-551.40,1000.00',
+                    '11/19/26,10:19:07,TRD,="1002",SOLD -500 ACME @.5814,-0.08,,290.70,1000.00',
+                    '11/19/26,10:19:07,TRD,="1003",SOLD -500 ACME @.5814,-0.08,,290.70,1000.00',
+                    '11/20/26,09:35:00,TRD,="2001",BOT +200 BETA @2.00,,,-400.00,1000.00',
+                    '11/20/26,09:40:00,TRD,="2002",SOLD -200 BETA @2.50,-0.10,,500.00,1000.00',
+                ],
+                ath_rows_newest_first=[
+                    ',11/20/26 09:40:00,STOCK,SELL,-200,TO CLOSE,BETA,2.50,,,STOCK,2.50,MKT',
+                    ',11/20/26 09:35:00,STOCK,BUY,+200,TO OPEN,BETA,2.00,,,STOCK,2.00,MKT',
+                    ',11/19/26 10:19:07,STOCK,SELL,-500,TO CLOSE,ACME,.5814,,,STOCK,.5814,MKT',
+                    ',11/19/26 10:19:07,STOCK,SELL,-500,TO CLOSE,ACME,.5814,,,STOCK,.5814,MKT',
+                    ',11/19/26 10:15:00,STOCK,BUY,+1000,TO OPEN,ACME,.5514,,,STOCK,.5514,MKT',
+                ],
+            ),
+            encoding="utf-8-sig",
+        )
+        # Also drop a non-TOS unrelated CSV to verify signature sniffing skips it cleanly
+        (folder / "unrelated_notes.csv").write_text("col1,col2\nfoo,bar\n", encoding="utf-8")
+        return file_a, file_b
+
+    def test_overlapping_files_idempotency_and_fee_upgrade_commutativity(self) -> None:
+        dir_ab = self.tmp_path / "ab"
+        dir_ab.mkdir()
+        fa, fb = self._create_overlapping_pair(dir_ab)
+
+        # Order 1: Import A (provisional 11/19) then B (upgrades 11/19 fees + adds 11/20)
+        db1 = JournalDB(str(self.tmp_path / "db1.db"))
+        tmp_only_a = self.tmp_path / "only_a"
+        tmp_only_a.mkdir()
+        (tmp_only_a / fa.name).write_bytes(fa.read_bytes())
+        r1_a = db1.import_tos_folder(str(tmp_only_a))
+        self.assertEqual(r1_a["new_fills"], 3)  # 1000 BUY + two 500 SELLs (neither same-second fill dropped!)
+        self.assertEqual(r1_a["quarantined_added"], 1)  # /MESZ26 future quarantined
+
+        # Attach a trade note before File B upgrades fees -> note MUST survive!
+        day_19_before = db1.get_day_detail("2026-11-19")
+        self.assertEqual(len(day_19_before["trades"]), 1)
+        tid_19 = day_19_before["trades"][0]["trade_id"]
+        self.assertAlmostEqual(day_19_before["summary"]["net_pnl"], 30.00, places=2)
+        db1.save_trade_annotation(tid_19, notes="Clean morning breakout", tags=["ORB"])
+
+        r1_ab = db1.import_tos_folder(str(dir_ab))
+        self.assertEqual(r1_ab["new_fills"], 2)       # 11/20 BETA buy + sell
+        self.assertEqual(r1_ab["upgraded_fills"], 3)  # 11/19 ACME 3 fills upgraded provisional -> final!
+        self.assertEqual(r1_ab["non_tos_skipped"], 1)
+
+        # Re-importing same folder with force_rescan=True skips all 8 fills (3 in file_a + 5 in file_b)
+        r1_noop = db1.import_tos_folder(str(dir_ab), force_rescan=True)
+        self.assertEqual(r1_noop["new_fills"], 0)
+        self.assertEqual(r1_noop["upgraded_fills"], 0)
+        self.assertEqual(r1_noop["skipped_fills"], 8)
+
+        # Order 2: Import B first, then A -> must converge to identical P&L, trade count, and final fees!
+        db2 = JournalDB(str(self.tmp_path / "db2.db"))
+        tmp_only_b = self.tmp_path / "only_b"
+        tmp_only_b.mkdir()
+        (tmp_only_b / fb.name).write_bytes(fb.read_bytes())
+        db2.import_tos_folder(str(tmp_only_b))
+        db2.import_tos_folder(str(tmp_only_a))
+
+        s1 = db1.get_detailed_stats()
+        s2 = db2.get_detailed_stats()
+        self.assertEqual(s1["metrics"]["total_trades"], 2)
+        self.assertEqual(s1["metrics"]["total_pnl"], s2["metrics"]["total_pnl"])
+        self.assertEqual(s1["metrics"]["total_fees"], s2["metrics"]["total_fees"])
+        # ACME gross +30.00 - 0.16 fees = +29.84; BETA gross +100.00 - 0.10 fees = +99.90 => +129.74
+        self.assertAlmostEqual(s1["metrics"]["total_pnl"], 129.74, places=2)
+        self.assertEqual(s1["metrics"]["provisional_fee_trades"], 0)
+
+        # Verify trade note survived fee upgrade & rebuild
+        day_19_after = db1.get_day_detail("2026-11-19")
+        self.assertEqual(day_19_after["trades"][0]["trade_id"], tid_19)
+        self.assertEqual(day_19_after["trades"][0]["notes"], "Clean morning breakout")
+        self.assertEqual(day_19_after["trades"][0]["tags"], ["ORB"])
+
+    def test_by_order_collapsed_vs_individual_fills_overlap_commutativity_and_note_relink(self) -> None:
+        # Simulates real TOS quirk: Day 1 CSV exported "By Order" (collapsed VWAP 1000 @ .6825),
+        # Day 2 overlapping CSV exported "Individual Fills" (300 @ .6800 + 700 @ .683571 = 1000 sh).
+        f_collapsed = self.tmp_path / "collapsed"
+        f_expanded = self.tmp_path / "expanded"
+        f_collapsed.mkdir()
+        f_expanded.mkdir()
+
+        (f_collapsed / "2026-06-08-AccountStatement.csv").write_text(
+            _build_tos_csv(
+                "*****101SCHW",
+                "since 6/8/26 through 6/8/26",
+                cb_rows=[
+                    '6/8/26,08:53:27,TRD,="1",BOT +1,000 GAMM @.6700,,,-670.00,1000.00',
+                    '6/8/26,08:53:38,TRD,="2",SOLD -300 GAMM @.6800,-0.04,,204.00,1000.00',
+                    '6/8/26,08:53:38,TRD,="2",SOLD -700 GAMM @.6850,-0.08,,479.50,1000.00',
+                ],
+                ath_rows_newest_first=[
+                    ',6/8/26 08:53:38,STOCK,SELL,-1000,TO CLOSE,GAMM,.6835,,,STOCK,.6835,MKT',
+                    ',6/8/26 08:53:27,STOCK,BUY,+1000,TO OPEN,GAMM,.6700,,,STOCK,.6700,MKT',
+                ],
+            ),
+            encoding="utf-8-sig",
+        )
+        (f_expanded / "2026-06-09-AccountStatement.csv").write_text(
+            _build_tos_csv(
+                "*****101SCHW",
+                "since 6/8/26 through 6/8/26",
+                cb_rows=[
+                    '6/8/26,08:53:27,TRD,="1",BOT +1,000 GAMM @.6700,,,-670.00,1000.00',
+                    '6/8/26,08:53:38,TRD,="2",SOLD -300 GAMM @.6800,-0.04,,204.00,1000.00',
+                    '6/8/26,08:53:38,TRD,="2",SOLD -700 GAMM @.6850,-0.08,,479.50,1000.00',
+                ],
+                ath_rows_newest_first=[
+                    ',6/8/26 08:53:38,STOCK,SELL,-700,TO CLOSE,GAMM,.6850,,,STOCK,.6850,MKT',
+                    ',6/8/26 08:53:38,STOCK,SELL,-300,TO CLOSE,GAMM,.6800,,,STOCK,.6800,MKT',
+                    ',6/8/26 08:53:27,STOCK,BUY,+1000,TO OPEN,GAMM,.6700,,,STOCK,.6700,MKT',
+                ],
+            ),
+            encoding="utf-8-sig",
+        )
+
+        # Path 1: Collapsed first -> attach note -> Expanded second
+        db_ce = JournalDB(str(self.tmp_path / "db_ce.db"))
+        db_ce.import_tos_folder(str(f_collapsed))
+        d_c = db_ce.get_day_detail("2026-06-08")
+        self.assertEqual(len(d_c["trades"]), 1)
+        self.assertAlmostEqual(d_c["summary"]["net_pnl"], 13.38, places=2)  # +13.50 gross - 0.12 fees
+        db_ce.save_trade_annotation(d_c["trades"][0]["trade_id"], notes="GAMM premarket scalp", tags=["PM"])
+
+        db_ce.import_tos_folder(str(f_expanded))
+        d_ce = db_ce.get_day_detail("2026-06-08")
+        self.assertEqual(len(d_ce["trades"]), 1)
+        self.assertEqual(len(d_ce["trades"][0]["executions"]), 3)  # Upgraded to 3 individual fills, zero double-count!
+        self.assertAlmostEqual(d_ce["summary"]["net_pnl"], 13.38, places=2)
+        self.assertEqual(d_ce["trades"][0]["notes"], "GAMM premarket scalp")
+
+        # Path 2: Expanded first -> Collapsed second (must keep 3 individual fills!)
+        db_ec = JournalDB(str(self.tmp_path / "db_ec.db"))
+        db_ec.import_tos_folder(str(f_expanded))
+        db_ec.import_tos_folder(str(f_collapsed))
+        d_ec = db_ec.get_day_detail("2026-06-08")
+        self.assertEqual(len(d_ec["trades"]), 1)
+        self.assertEqual(len(d_ec["trades"][0]["executions"]), 3)
+        self.assertAlmostEqual(d_ec["summary"]["net_pnl"], 13.38, places=2)
+
+
+class TestFIFOEngineEdgeCases(SandboxedJournalTestCase):
+    def test_scale_in_partial_exit_short_flip_multiday_and_orphan_quarantine(self) -> None:
+        execs = [
+            # 1. Orphan SELL TO CLOSE before any open -> MUST be quarantined, NOT open a phantom short!
+            {
+                "account": "SCHWAB_101",
+                "exec_time_utc": "2026-11-16T14:31:00Z",
+                "exec_time_et": "2026-11-16 09:31:00",
+                "trade_date_et": "2026-11-16",
+                "symbol": "AAPL",
+                "underlying": "AAPL",
+                "asset_type": "EQUITY",
+                "multiplier": Decimal("1"),
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": Decimal("100"),
+                "price": Decimal("220.00"),
+                "commission": Decimal("0"),
+                "fees": Decimal("0.05"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "tos1|orphan_aapl",
+            },
+            # 2. Multi-day scale-in + partial exit across Nov 17 -> Nov 18 (tests Calendar lot_matches rollup!)
+            {
+                "account": "SCHWAB_101",
+                "exec_time_utc": "2026-11-17T15:00:00Z",
+                "exec_time_et": "2026-11-17 10:00:00",
+                "trade_date_et": "2026-11-17",
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": Decimal("1"),
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": Decimal("100"),
+                "price": Decimal("100.00"),
+                "commission": Decimal("0"),
+                "fees": Decimal("0"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "tos1|nvda_b1",
+            },
+            {
+                "account": "SCHWAB_101",
+                "exec_time_utc": "2026-11-17T15:05:00Z",
+                "exec_time_et": "2026-11-17 10:05:00",
+                "trade_date_et": "2026-11-17",
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": Decimal("1"),
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": Decimal("100"),
+                "price": Decimal("102.00"),
+                "commission": Decimal("0"),
+                "fees": Decimal("0"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "tos1|nvda_b2",
+            },
+            # Partial exit of 100 sh on Nov 17 @ 105.00 -> matches FIFO first lot (100 @ 100.00 => +$500 on Nov 17!)
+            {
+                "account": "SCHWAB_101",
+                "exec_time_utc": "2026-11-17T20:00:00Z",
+                "exec_time_et": "2026-11-17 15:00:00",
+                "trade_date_et": "2026-11-17",
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": Decimal("1"),
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": Decimal("100"),
+                "price": Decimal("105.00"),
+                "commission": Decimal("0"),
+                "fees": Decimal("0.10"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "tos1|nvda_s1",
+            },
+            # Final exit of remaining 100 sh on Nov 18 @ 106.00 -> matches second lot (100 @ 102.00 => +$400 on Nov 18!)
+            {
+                "account": "SCHWAB_101",
+                "exec_time_utc": "2026-11-18T14:45:00Z",
+                "exec_time_et": "2026-11-18 09:45:00",
+                "trade_date_et": "2026-11-18",
+                "symbol": "NVDA",
+                "underlying": "NVDA",
+                "asset_type": "EQUITY",
+                "multiplier": Decimal("1"),
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": Decimal("100"),
+                "price": Decimal("106.00"),
+                "commission": Decimal("0"),
+                "fees": Decimal("0.10"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "tos1|nvda_s2",
+            },
+            # 3. Across-zero Long -> Short flip (BUY 100 @ 50 -> SELL 250 @ 52 AUTO -> BUY 150 @ 49 TO CLOSE)
+            {
+                "account": "SCHWAB_101",
+                "exec_time_utc": "2026-11-19T14:35:00Z",
+                "exec_time_et": "2026-11-19 09:35:00",
+                "trade_date_et": "2026-11-19",
+                "symbol": "TSLA",
+                "underlying": "TSLA",
+                "asset_type": "EQUITY",
+                "multiplier": Decimal("1"),
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": Decimal("100"),
+                "price": Decimal("50.00"),
+                "commission": Decimal("0"),
+                "fees": Decimal("0"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "tos1|tsla_1",
+            },
+            {
+                "account": "SCHWAB_101",
+                "exec_time_utc": "2026-11-19T14:40:00Z",
+                "exec_time_et": "2026-11-19 09:40:00",
+                "trade_date_et": "2026-11-19",
+                "symbol": "TSLA",
+                "underlying": "TSLA",
+                "asset_type": "EQUITY",
+                "multiplier": Decimal("1"),
+                "side": "SELL",
+                "pos_effect": "AUTO",
+                "qty": Decimal("250"),
+                "price": Decimal("52.00"),
+                "commission": Decimal("0"),
+                "fees": Decimal("0.25"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "tos1|tsla_flip",
+            },
+            {
+                "account": "SCHWAB_101",
+                "exec_time_utc": "2026-11-19T14:50:00Z",
+                "exec_time_et": "2026-11-19 09:50:00",
+                "trade_date_et": "2026-11-19",
+                "symbol": "TSLA",
+                "underlying": "TSLA",
+                "asset_type": "EQUITY",
+                "multiplier": Decimal("1"),
+                "side": "BUY",
+                "pos_effect": "TO CLOSE",
+                "qty": Decimal("150"),
+                "price": Decimal("49.00"),
+                "commission": Decimal("0"),
+                "fees": Decimal("0"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "tos1|tsla_cover",
+            },
+        ]
+
+        res = self.db.ingest_executions(execs, source_label="tos_csv")
+        self.assertEqual(res["orphan_closes"], 1)
+        self.assertEqual(res["trades_built"], 3)  # 1 NVDA Long + 1 TSLA Long + 1 TSLA Short
+
+        # Verify Calendar tiles sum realized P&L from `lot_matches` by `close_date_et`!
+        cal = self.db.get_calendar_month(2026, 11, pnl_mode="gross")
+        tile_by_date = {d["date"]: d for wk in cal["weeks"] for d in wk["days"] if d["in_month"]}
+        self.assertIsNone(tile_by_date["2026-11-16"]["pnl"])  # Orphan close quarantined!
+        self.assertAlmostEqual(tile_by_date["2026-11-17"]["pnl"], 500.00, places=2)
+        self.assertAlmostEqual(tile_by_date["2026-11-18"]["pnl"], 400.00, places=2)
+        self.assertAlmostEqual(tile_by_date["2026-11-19"]["pnl"], 650.00, places=2)  # +200 Long + +450 Short
+
+        # Day Drill-Down on Nov 17 reconciles 100% with Calendar tile (+500 gross / +499.90 net)
+        d17 = self.db.get_day_detail("2026-11-17", pnl_mode="net")
+        self.assertAlmostEqual(d17["summary"]["day_pnl"], 499.90, places=2)
+        self.assertTrue(d17["trades"][0]["is_partial_multiday"])
+
+        # Largest-remainder pro-rata fee conservation check
+        splits = allocate_pro_rata(Decimal("0.01"), [Decimal("1"), Decimal("1"), Decimal("1")], Decimal("0.0001"))
+        self.assertEqual(sum(splits), Decimal("0.0100"))
+
+
+class TestSchwabReadOnlySyncAndCrossSourceMerge(SandboxedJournalTestCase):
+    def test_expired_token_is_strictly_readonly_and_non_blocking(self) -> None:
+        tok_file = self.tmp_path / "schwab_token.json"
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        tok_payload = {
+            "creation_timestamp": 1700000000,
+            "token": {
+                "access_token": "expired_tok_value",
+                "refresh_token": "ref_tok_value",
+                "expires_at": int(time.time()) - 3600,
+            },
+        }
+        tok_bytes_before = json.dumps(tok_payload, indent=2).encode("utf-8")
+        tok_file.write_bytes(tok_bytes_before)
+        cfg_file.write_text(json.dumps({"brokers": {"SCHWAB": {"selected_account_id": "HASH123"}}}), encoding="utf-8")
+
+        http_calls = []
+
+        def _forbidden_http(url: str, tok: str):
+            http_calls.append(url)
+            raise AssertionError("Should NEVER make HTTP calls when token is expired!")
+
+        adapter = SchwabSyncAdapter(
+            token_path=str(tok_file),
+            config_path=str(cfg_file),
+            http_get_fn=_forbidden_http,
+            enforcer_running_fn=lambda: False,
+        )
+        res = adapter.sync_recent(self.db)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "token_expired")
+        self.assertEqual(len(http_calls), 0)
+        # Byte-for-byte unchanged token file!
+        self.assertEqual(tok_file.read_bytes(), tok_bytes_before)
+
+    def test_bracket_orders_to_transactions_to_tos_csv_inplace_merge_preserves_notes(self) -> None:
+        tok_file = self.tmp_path / "schwab_token.json"
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        tok_file.write_text(
+            json.dumps({"token": {"access_token": "valid_tok", "expires_at": int(time.time()) + 1800}}),
+            encoding="utf-8",
+        )
+        cfg_file.write_text(
+            json.dumps({"brokers": {"SCHWAB": {"selected_account_id": "ACCTHASH999999999999"}}}),
+            encoding="utf-8",
+        )
+
+        # Phase A: Intraday Schwab /orders has entry (partially filled CANCELED) + nested bracket child exit (provisional fees)
+        orders_stage1 = [
+            {
+                "orderId": 501,
+                "status": "CANCELED",
+                "filledQuantity": 100,
+                "orderLegCollection": [
+                    {"legId": 1, "instruction": "BUY", "positionEffect": "OPENING", "instrument": {"assetType": "EQUITY", "symbol": "AMD"}}
+                ],
+                "orderActivityCollection": [
+                    {"activityType": "EXECUTION", "activityId": 9001, "executionLegs": [{"legId": 1, "quantity": 100, "price": 140.00, "time": "2026-11-20T14:35:10+0000"}]}
+                ],
+                "childOrderStrategies": [
+                    {
+                        "orderId": 502,
+                        "status": "FILLED",
+                        "filledQuantity": 100,
+                        "orderLegCollection": [
+                            {"legId": 1, "instruction": "SELL", "positionEffect": "CLOSING", "instrument": {"assetType": "EQUITY", "symbol": "AMD"}}
+                        ],
+                        "orderActivityCollection": [
+                            {"activityType": "EXECUTION", "activityId": 9002, "executionLegs": [{"legId": 1, "quantity": 100, "price": 142.50, "time": "2026-11-20T14:42:20+0000"}]}
+                        ],
+                    }
+                ],
+            }
+        ]
+        tx_stage1: list = []
+
+        def _mock_http_stage1(url: str, tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888101", "hashValue": "ACCTHASH999999999999"}]
+            if "/transactions?" in url:
+                return 200, tx_stage1
+            if "/orders?" in url:
+                return 200, orders_stage1
+            return 404, None
+
+        adapter1 = SchwabSyncAdapter(
+            token_path=str(tok_file),
+            config_path=str(cfg_file),
+            http_get_fn=_mock_http_stage1,
+            enforcer_running_fn=lambda: True,
+        )
+        r1 = adapter1.sync_recent(self.db, lookback_days=3)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["new_fills"], 2)
+
+        d1 = self.db.get_day_detail("2026-11-20")
+        self.assertEqual(len(d1["trades"]), 1)
+        tid_orig = d1["trades"][0]["trade_id"]
+        self.assertEqual(d1["trades"][0]["fees_status"], "provisional")
+        self.assertAlmostEqual(d1["summary"]["net_pnl"], 250.00, places=2)
+
+        # User writes a trade note immediately after intraday sync!
+        self.db.save_trade_annotation(tid_orig, notes="Held runner to R2 target", tags=["Bracket"])
+
+        # Phase B: Schwab /transactions settles with $0.18 regulatory fee
+        tx_stage1.extend(
+            [
+                {
+                    "activityId": 77001,
+                    "orderId": 501,
+                    "type": "TRADE",
+                    "time": "2026-11-20T14:35:10+0000",
+                    "transferItems": [
+                        {"instrument": {"assetType": "EQUITY", "symbol": "AMD"}, "amount": 100, "price": 140.00, "positionEffect": "OPENING"}
+                    ],
+                },
+                {
+                    "activityId": 77002,
+                    "orderId": 502,
+                    "type": "TRADE",
+                    "time": "2026-11-20T14:42:20+0000",
+                    "transferItems": [
+                        {"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -0.18},
+                        {"instrument": {"assetType": "EQUITY", "symbol": "AMD"}, "amount": -100, "price": 142.50, "positionEffect": "CLOSING"},
+                    ],
+                },
+            ]
+        )
+        r2 = adapter1.sync_recent(self.db, lookback_days=3)
+        self.assertEqual(r2["new_fills"], 0)
+        self.assertEqual(r2["upgraded_fills"], 2)
+
+        # Phase C: Next week user ALSO scans TOS CSV folder containing 11/20 AMD fills (±1s skew!)
+        tos_dir = self.tmp_path / "tos_overlap"
+        tos_dir.mkdir()
+        (tos_dir / "2026-11-20-AccountStatement.csv").write_text(
+            _build_tos_csv(
+                "*****101SCHW",
+                "since 11/20/26 through 11/20/26",
+                cb_rows=[
+                    '11/20/26,09:35:11,TRD,="301",BOT +100 AMD @140.00,,,-14000.00,1000.00',
+                    '11/20/26,09:42:21,TRD,="302",SOLD -100 AMD @142.50,-0.18,,14250.00,1000.00',
+                ],
+                ath_rows_newest_first=[
+                    ',11/20/26 09:42:21,STOCK,SELL,-100,TO CLOSE,AMD,142.50,,,STOCK,142.50,LMT',
+                    ',11/20/26 09:35:11,STOCK,BUY,+100,TO OPEN,AMD,140.00,,,STOCK,140.00,LMT',
+                ],
+            ),
+            encoding="utf-8-sig",
+        )
+        r3 = self.db.import_tos_folder(str(tos_dir))
+        self.assertEqual(r3["new_fills"], 0)
+        self.assertEqual(r3["skipped_fills"], 2)
+
+        d_final = self.db.get_day_detail("2026-11-20")
+        self.assertEqual(len(d_final["trades"]), 1)
+        self.assertEqual(d_final["trades"][0]["trade_id"], tid_orig)
+        self.assertEqual(d_final["trades"][0]["fees_status"], "final")
+        self.assertAlmostEqual(d_final["summary"]["net_pnl"], 249.82, places=2)
+        self.assertEqual(d_final["trades"][0]["notes"], "Held runner to R2 target")
+
+        # Also verify Webull adapter without config reports not_configured cleanly in sandbox
+        wb = WebullSyncAdapter(config_path=str(self.tmp_path / "missing_wb_config.json"))
+        self.assertFalse(wb.get_status()["ready"])
+
+
+class TestStatisticalFormulas(SandboxedJournalTestCase):
+    def test_student_t_table_benchmarks(self) -> None:
+        # Standard t-distribution critical values for df = 10:
+        # P(T_10 >= 1.81246) == 0.0500; P(T_10 >= 2.22814) == 0.0250
+        self.assertAlmostEqual(student_t_one_tailed_pvalue(1.81246, 10), 0.05, places=4)
+        self.assertAlmostEqual(student_t_one_tailed_pvalue(2.22814, 10), 0.025, places=4)
+        self.assertAlmostEqual(student_t_one_tailed_pvalue(0.0, 10), 0.5, places=6)
+
+    def test_sqn_kelly_kratio_pf_streaks_and_gross_net_toggle(self) -> None:
+        # 4 closed trades with known net P&Ls: +100, +200, -50, +150 (comm/fees = $10 each => gross +110, +210, -40, +160)
+        trade_specs = [
+            ("2026-11-16", "09:35:00", "09:40:00", "10.00", "11.10"),  # gross +110, net +100 (hold 300s)
+            ("2026-11-17", "10:05:00", "10:15:00", "20.00", "22.10"),  # gross +210, net +200 (hold 600s)
+            ("2026-11-18", "12:00:00", "12:02:00", "30.00", "29.60"),  # gross -40,  net -50  (hold 120s)
+            ("2026-11-19", "15:10:00", "15:25:00", "15.00", "16.60"),  # gross +160, net +150 (hold 900s)
+        ]
+        execs = []
+        for idx, (d_s, t_in, t_out, p_in, p_out) in enumerate(trade_specs):
+            execs.append(
+                {
+                    "account": "SCHWAB_101",
+                    "exec_time_utc": et_str_to_utc_iso(f"{d_s} {t_in}"),
+                    "exec_time_et": f"{d_s} {t_in}",
+                    "trade_date_et": d_s,
+                    "symbol": "SPY",
+                    "underlying": "SPY",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("100"),
+                    "price": Decimal(p_in),
+                    "commission": Decimal("5.00"),
+                    "fees": Decimal("0"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": f"tos1|stat_b_{idx}",
+                }
+            )
+            execs.append(
+                {
+                    "account": "SCHWAB_101",
+                    "exec_time_utc": et_str_to_utc_iso(f"{d_s} {t_out}"),
+                    "exec_time_et": f"{d_s} {t_out}",
+                    "trade_date_et": d_s,
+                    "symbol": "SPY",
+                    "underlying": "SPY",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": Decimal("100"),
+                    "price": Decimal(p_out),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("5.00"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": f"tos1|stat_s_{idx}",
+                }
+            )
+        self.db.ingest_executions(execs)
+
+        st_net = self.db.get_detailed_stats(pnl_mode="net")["metrics"]
+        st_gross = self.db.get_detailed_stats(pnl_mode="gross")["metrics"]
+
+        self.assertAlmostEqual(st_net["total_pnl"], 400.00, places=2)
+        self.assertAlmostEqual(st_gross["total_pnl"], 440.00, places=2)
+        self.assertAlmostEqual(st_net["profit_factor"], 450.0 / 50.0, places=2)  # 9.00
+        self.assertEqual(st_net["max_consecutive_wins"], 2)
+        self.assertEqual(st_net["max_consecutive_losses"], 1)
+        self.assertEqual(st_net["avg_hold_win_seconds"], 600)
+        self.assertEqual(st_net["avg_hold_loss_seconds"], 120)
+
+        # Manual SQN check on [100, 200, -50, 150]: mean=100, sample var = ((0 + 10000 + 22500 + 2500)/3) = 35000/3 => s = 108.012345
+        expected_s = math.sqrt(35000.0 / 3.0)
+        expected_sqn = math.sqrt(4.0) * (100.0 / expected_s)
+        self.assertAlmostEqual(st_net["trade_pnl_std_dev"], round(expected_s, 2), places=2)
+        self.assertAlmostEqual(st_net["sqn"], round(expected_sqn, 2), places=2)
+
+        # Manual Kelly %: W = 3/4 = 0.75, AvgWin = 150, AvgLoss = 50 => R = 3.0 => 0.75 - 0.25/3 = 2/3 = 66.67%
+        self.assertAlmostEqual(st_net["kelly_pct"], 66.67, places=2)
+        self.assertIsNotNone(st_net["k_ratio"])
+        self.assertGreater(st_net["k_ratio"], 0.0)
+        self.assertIsNone(st_net["avg_mae"])
+        self.assertIsNone(st_net["avg_mfe"])
+
+
+class TestLocalhostHTTPServerSecurityAndAPI(SandboxedJournalTestCase):
+    def test_http_api_security_no_cdns_and_exclusive_bind(self) -> None:
+        sandbox_cfg = str(self.tmp_path / "sandbox_enforcer_config.json")
+        sandbox_tok = str(self.tmp_path / "sandbox_schwab_token.json")
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=sandbox_cfg,
+            token_path=sandbox_tok,
+        )
+        port = ctx.bound_port
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. Windows double-bind guard: attempting to bind a second server on the exact same port MUST fail!
+            with self.assertRaises(RuntimeError):
+                create_journal_server(
+                    db_path=self.db_path,
+                    port=port,
+                    max_port_tries=1,
+                    config_path=sandbox_cfg,
+                    token_path=sandbox_tok,
+                )
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{port}"
+
+            # 2. Root HTML contains zero external http(s) URLs & has strict CSP header
+            with opener.open(f"{base}/", timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                csp = resp.headers.get("Content-Security-Policy") or ""
+                self.assertIn("default-src 'self'", csp)
+                html = resp.read().decode("utf-8")
+                ext_urls = re.findall(r"https?://[^\s\"'<>]+", html)
+                self.assertEqual(ext_urls, [], f"External URLs found in dashboard HTML: {ext_urls}")
+
+            # 3. Missing X-Journal-Token on /api/stats -> 403 Forbidden
+            req_no_tok = urllib.request.Request(f"{base}/api/stats")
+            with self.assertRaises(urllib.error.HTTPError) as cm1:
+                opener.open(req_no_tok, timeout=3.0)
+            self.assertEqual(cm1.exception.code, 403)
+            cm1.exception.close()
+
+            # 4. Spoofed Host header (DNS rebinding guard) -> 403 Forbidden
+            req_bad_host = urllib.request.Request(
+                f"{base}/api/ping",
+                headers={"Host": "attacker.example.com"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm2:
+                opener.open(req_bad_host, timeout=3.0)
+            self.assertEqual(cm2.exception.code, 403)
+            cm2.exception.close()
+
+            # 5. Authenticated Daily Note POST & Day Drill-Down GET round-trip
+            note_body = json.dumps(
+                {"notes": "Stayed disciplined at 10:30 cutoff", "tags": ["A+", "Cutoff"], "mood_discipline": "Focused"}
+            ).encode("utf-8")
+            req_post = urllib.request.Request(
+                f"{base}/api/day/2026-11-20/notes",
+                data=note_body,
+                method="POST",
+                headers={
+                    "X-Journal-Token": ctx.csrf_token,
+                    "Content-Type": "application/json",
+                },
+            )
+            with opener.open(req_post, timeout=3.0) as resp_p:
+                self.assertEqual(resp_p.status, 200)
+                saved_j = json.loads(resp_p.read().decode("utf-8"))
+                self.assertTrue(saved_j["ok"])
+                self.assertEqual(saved_j["daily_note"]["tags"], ["A+", "Cutoff"])
+
+            req_day = urllib.request.Request(
+                f"{base}/api/day/2026-11-20",
+                headers={"X-Journal-Token": ctx.csrf_token},
+            )
+            with opener.open(req_day, timeout=3.0) as resp_d:
+                day_j = json.loads(resp_d.read().decode("utf-8"))
+                self.assertEqual(day_j["daily_note"]["notes"], "Stayed disciplined at 10:30 cutoff")
+                self.assertEqual(day_j["daily_note"]["mood_discipline"], "Focused")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestAuditRegressionEdgeCases(SandboxedJournalTestCase):
+    def test_multileg_option_spread_comma_price_and_comma_strike_rad_expiration(self) -> None:
+        d = self.tmp_path / "spread_test"
+        d.mkdir()
+        (d / "2026-11-20-AccountStatement.csv").write_text(
+            _build_tos_csv(
+                "*****101SCHW",
+                "since 11/20/26 through 11/20/26",
+                cb_rows=[
+                    '11/20/26,09:31:00,TRD,="11","BOT +10 NFLX @1,050.25 NASDAQ",,-0.50,"-10,502.50",1000.00',
+                    '11/20/26,09:35:00,TRD,="12","SOLD -10 NFLX @1,055.25",-.15,-0.50,"10,552.50",1000.00',
+                    '11/20/26,10:00:00,TRD,="13",BOT +1 VERTICAL SPX 100 20 NOV 26 6000/6005 CALL @1.40 CBOE,-0.04,-1.30,-140.00,1000.00',
+                    '11/20/26,16:00:00,RAD,="14","REMOVAL OF OPTION DUE TO EXPIRATION -1.0 SPX 100 20 NOV 26 6,000 CALL",,,0.00,1000.00',
+                    '11/20/26,16:00:00,RAD,="15","REMOVAL OF OPTION DUE TO EXPIRATION +1.0 SPX 100 20 NOV 26 6,005 CALL",,,0.00,1000.00',
+                ],
+                ath_rows_newest_first=[
+                    ',11/20/26 10:00:00,VERTICAL,SELL,-1,TO OPEN,SPX,2.10,20 NOV 26,6005,CALL,1.40,LMT',
+                    ',11/20/26 10:00:00,VERTICAL,BUY,+1,TO OPEN,SPX,3.50,20 NOV 26,6000,CALL,1.40,LMT',
+                    ',11/20/26 09:35:00,STOCK,SELL,-10,TO CLOSE,NFLX,1055.25,,,STOCK,1055.25,LMT',
+                    ',11/20/26 09:31:00,STOCK,BUY,+10,TO OPEN,NFLX,1050.25,,,STOCK,1050.25,LMT',
+                ],
+            ),
+            encoding="utf-8-sig",
+        )
+        res = self.db.import_tos_folder(str(d))
+        self.assertEqual(res["warnings_count"], 0)
+        self.assertEqual(res["trades_built"], 3)  # NFLX + 2 expired SPX legs
+        st = self.db.get_detailed_stats()["metrics"]
+        # Commissions: 0.50 + 0.50 + 1.30 = 2.30; Reg fees: 0.15 + 0.04 = 0.19 => total 2.49
+        self.assertAlmostEqual(st["total_commissions"], 2.30, places=2)
+        self.assertAlmostEqual(st["total_fees"], 0.19, places=2)
+        # Verify BOTH legs of the SPX vertical spread received equal pro-rata split ($0.65 comm + $0.02 fee each)
+        day_detail = self.db.get_day_detail("2026-11-20")
+        spx_legs = [t for t in day_detail["trades"] if t["symbol"].startswith("SPX ")]
+        self.assertEqual(len(spx_legs), 2)
+        for leg in spx_legs:
+            self.assertAlmostEqual(leg["commissions"], 0.65, places=2)
+            self.assertAlmostEqual(leg["fees"], 0.02, places=2)
+
+    def test_ticker_filter_does_not_collide_with_prefix_siblings(self) -> None:
+        execs = []
+        for idx, (sym, asset_t, und, mult) in enumerate(
+            [
+                ("BA", "EQUITY", "BA", Decimal("1")),
+                ("BABA", "EQUITY", "BABA", Decimal("1")),
+                ("BAC", "EQUITY", "BAC", Decimal("1")),
+                ("BA 261120C200", "OPTION", "BA", Decimal("100")),
+            ]
+        ):
+            execs.append(
+                {
+                    "account": "SCHWAB_101",
+                    "exec_time_utc": "2026-11-20T14:35:00Z",
+                    "exec_time_et": "2026-11-20 09:35:00",
+                    "trade_date_et": "2026-11-20",
+                    "symbol": sym,
+                    "underlying": und,
+                    "asset_type": asset_t,
+                    "multiplier": mult,
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("10"),
+                    "price": Decimal("10.00"),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("0"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": f"tos1|pref_b_{idx}",
+                }
+            )
+            execs.append(
+                {
+                    "account": "SCHWAB_101",
+                    "exec_time_utc": "2026-11-20T14:40:00Z",
+                    "exec_time_et": "2026-11-20 09:40:00",
+                    "trade_date_et": "2026-11-20",
+                    "symbol": sym,
+                    "underlying": und,
+                    "asset_type": asset_t,
+                    "multiplier": mult,
+                    "side": "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": Decimal("10"),
+                    "price": Decimal("11.00"),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("0"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": f"tos1|pref_s_{idx}",
+                }
+            )
+        self.db.ingest_executions(execs)
+        ba_stats = self.db.get_detailed_stats(symbol="BA")
+        self.assertEqual(ba_stats["metrics"]["total_trades"], 2)  # ONLY BA equity + BA 261120C200, NOT BABA or BAC!
+
+    def test_schwab_subsecond_ordering_and_redacted_partial_endpoint_failure(self) -> None:
+        tok_file = self.tmp_path / "schwab_token.json"
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        secret_hash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+        tok_file.write_text(
+            json.dumps({"token": {"access_token": "tok_live", "expires_at": int(time.time()) + 1800}}),
+            encoding="utf-8",
+        )
+        cfg_file.write_text(
+            json.dumps({"brokers": {"SCHWAB": {"selected_account_id": secret_hash}}}),
+            encoding="utf-8",
+        )
+
+        # Same-second BUY (.120) with 11-digit orderId '10000000001' and SELL TO CLOSE (.850) with 10-digit orderId '9999999999'
+        # Lexicographic sort on orderId would invert them; sub-second epoch_us keeps BUY before SELL!
+        orders_payload = [
+            {
+                "orderId": 9999999999,
+                "status": "FILLED",
+                "filledQuantity": 100,
+                "orderLegCollection": [{"legId": 1, "instruction": "SELL", "positionEffect": "CLOSING", "instrument": {"assetType": "EQUITY", "symbol": "MSFT"}}],
+                "orderActivityCollection": [{"activityType": "EXECUTION", "activityId": 2, "executionLegs": [{"legId": 1, "quantity": 100, "price": 412.00, "time": "2026-11-20T14:31:05.850+0000"}]}],
+            },
+            {
+                "orderId": 10000000001,
+                "status": "FILLED",
+                "filledQuantity": 100,
+                "orderLegCollection": [{"legId": 1, "instruction": "BUY", "positionEffect": "OPENING", "instrument": {"assetType": "EQUITY", "symbol": "MSFT"}}],
+                "orderActivityCollection": [{"activityType": "EXECUTION", "activityId": 1, "executionLegs": [{"legId": 1, "quantity": 100, "price": 410.00, "time": "2026-11-20T14:31:05.120+0000"}]}],
+            },
+        ]
+
+        def _mock_http(url: str, tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888101", "hashValue": secret_hash}]
+            if "/transactions?" in url:
+                raise OSError(f"Simulated timeout on {url}")
+            if "/orders?" in url:
+                return 200, orders_payload
+            return 404, None
+
+        adapter = SchwabSyncAdapter(
+            token_path=str(tok_file),
+            config_path=str(cfg_file),
+            http_get_fn=_mock_http,
+            enforcer_running_fn=lambda: True,
+        )
+        res = adapter.sync_recent(self.db)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["trades_built"], 1)
+        self.assertEqual(res["orphan_closes"], 0)
+        self.assertEqual(res["open_trades"], 0)
+        self.assertEqual(res["warnings_count"], 1)
+        self.assertNotIn(secret_hash, json.dumps(res))
+
+
+SAMPLE_WEBULL_HEADER = "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time"
+
+
+def _build_webull_csv(rows: list[str]) -> bytes:
+    return ("\n".join([SAMPLE_WEBULL_HEADER, *rows, ""])).encode("utf-8")
+
+
+class TestSchemaV2SelfHealAndAccountIdempotency(SandboxedJournalTestCase):
+    def test_canonicalize_account_is_idempotent_on_webull_hex_keys(self) -> None:
+        wb_key = canonicalize_webull_account("WB_RAW_ACCT_99887766")
+        self.assertRegex(wb_key, r"^WEBULL_[0-9A-F]{8}$")
+        self.assertEqual(canonicalize_account(wb_key), wb_key)
+        self.assertEqual(canonicalize_account("WEBULL_DEFAULT"), "WEBULL_DEFAULT")
+        self.assertEqual(canonicalize_account("SCHWAB_202"), "SCHWAB_202")
+
+    def test_v1_to_v2_self_heal_purges_corrupt_sync_rows_fixes_neg_tos_and_preserves_backup(self) -> None:
+        v1_path = str(self.tmp_path / "legacy_v1.db")
+        # Seed a DB, then inject the 3 historical v1 anomalies and reset user_version = 1
+        seed_db = JournalDB(v1_path)
+        seed_db.ingest_executions(
+            [
+                # Clean TOS buy + negative-priced single-leg TOS sell (Aug 17 anomaly)
+                {
+                    "account": "SCHWAB_202",
+                    "exec_time_utc": "2026-08-17T13:35:00Z",
+                    "exec_time_et": "2026-08-17 09:35:00",
+                    "trade_date_et": "2026-08-17",
+                    "symbol": "ABCD",
+                    "underlying": "ABCD",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("100"),
+                    "price": Decimal("7.50"),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("0"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "tos1|SCHWAB_202|2026-08-17 09:35:00|ABCD|EQUITY|BUY|100|7.5|0",
+                },
+                # Mixed day Dec 3: clean TOS By-Order 200 sh + redundant Schwab API 200 sh + $0 canceled order leg
+                {
+                    "account": "SCHWAB_202",
+                    "exec_time_utc": "2026-12-03T14:35:00Z",
+                    "exec_time_et": "2026-12-03 09:35:00",
+                    "trade_date_et": "2026-12-03",
+                    "symbol": "XYZ",
+                    "underlying": "XYZ",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("200"),
+                    "price": Decimal("10.00"),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("0"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "tos1|SCHWAB_202|2026-12-03 09:35:00|XYZ|EQUITY|BUY|200|10|0",
+                },
+                {
+                    "account": "SCHWAB_202",
+                    "exec_time_utc": "2026-12-03T14:40:00Z",
+                    "exec_time_et": "2026-12-03 09:40:00",
+                    "trade_date_et": "2026-12-03",
+                    "symbol": "XYZ",
+                    "underlying": "XYZ",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": Decimal("200"),
+                    "price": Decimal("11.00"),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("0.10"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "tos1|SCHWAB_202|2026-12-03 09:40:00|XYZ|EQUITY|SELL|200|11|0",
+                },
+            ]
+        )
+        seed_db.save_daily_note("2026-12-03", "Keep this note across v2 heal", ["V2Test"], "Calm")
+
+        # Directly inject v1 corruption rows + stamp user_version = 1
+        raw_conn = sqlite3.connect(v1_path)
+        try:
+            with raw_conn:
+                # 1) Negative TOS single-leg sell on Aug 17
+                raw_conn.execute(
+                    """
+                    INSERT INTO executions (
+                        exec_id, account, exec_time_utc, exec_time_et, trade_date_et, source_seq,
+                        symbol, underlying, asset_type, multiplier, side, pos_effect, qty, price,
+                        commission, fees, fees_status, source, raw_ref
+                    ) VALUES (
+                        'neg_eid_1', 'SCHWAB_202', '2026-08-17T13:40:00Z', '2026-08-17 09:40:00', '2026-08-17', 2,
+                        'ABCD', 'ABCD', 'EQUITY', '1', 'SELL', 'TO CLOSE', '100', '-7.80',
+                        '0', '0.05', 'final', 'tos_csv', '2026-08-17.csv:L10'
+                    )
+                    """
+                )
+                raw_conn.execute(
+                    """
+                    INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc)
+                    VALUES ('tos_csv', 'tos1|SCHWAB_202|2026-08-17 09:40:00|ABCD|EQUITY|SELL|100|-7.8|0', 'neg_eid_1', '2026-08-17T13:40:00Z')
+                    """
+                )
+                # 2) Bogus $0.00 schwab_orders canceled leg
+                raw_conn.execute(
+                    """
+                    INSERT INTO executions (
+                        exec_id, account, exec_time_utc, exec_time_et, trade_date_et, source_seq,
+                        symbol, underlying, asset_type, multiplier, side, pos_effect, qty, price,
+                        commission, fees, fees_status, source, raw_ref
+                    ) VALUES (
+                        'zero_ord_1', 'SCHWAB_202', '2026-12-03T14:41:00Z', '2026-12-03 09:41:00', '2026-12-03', 3,
+                        'XYZ', 'XYZ', 'EQUITY', '1', 'SELL', 'TO CLOSE', '200', '0',
+                        NULL, NULL, 'provisional', 'schwab_orders', 'schwab_ord:...999'
+                    )
+                    """
+                )
+                raw_conn.execute(
+                    "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('schwab_orders', 'sc_ord1|zero', 'zero_ord_1', '2026-12-03T14:41:00Z')"
+                )
+                # 3) Stacked duplicate schwab_tx sub-fill on Dec 3
+                raw_conn.execute(
+                    """
+                    INSERT INTO executions (
+                        exec_id, account, exec_time_utc, exec_time_et, trade_date_et, source_seq,
+                        symbol, underlying, asset_type, multiplier, side, pos_effect, qty, price,
+                        commission, fees, fees_status, source, raw_ref
+                    ) VALUES (
+                        'dup_api_1', 'SCHWAB_202', '2026-12-03T14:35:02Z', '2026-12-03 09:35:02', '2026-12-03', 4,
+                        'XYZ', 'XYZ', 'EQUITY', '1', 'BUY', 'TO OPEN', '200', '10.00',
+                        '0', '0', 'final', 'schwab_tx', 'schwab_tx:...111'
+                    )
+                    """
+                )
+                raw_conn.execute(
+                    "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('schwab_tx', 'sc_tx1|dup', 'dup_api_1', '2026-12-03T14:35:02Z')"
+                )
+                raw_conn.execute("PRAGMA user_version = 1;")
+        finally:
+            raw_conn.close()
+
+        # Re-open via JournalDB -> triggers automatic v1 -> v2 heal + backup!
+        healed_db = JournalDB(v1_path)
+        bak_path = v1_path + ".pre_v2.bak"
+        self.assertTrue(os.path.isfile(bak_path))
+
+        c_check = healed_db._connect()
+        try:
+            self.assertEqual(c_check.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(
+                c_check.execute("SELECT COUNT(*) FROM executions WHERE exec_id IN ('zero_ord_1', 'dup_api_1')").fetchone()[0],
+                0,
+            )
+            fixed_prc = c_check.execute("SELECT price FROM executions WHERE exec_id = 'neg_eid_1'").fetchone()[0]
+            self.assertEqual(fixed_prc, "7.8")
+        finally:
+            c_check.close()
+
+        # Aug 17 trade is now +$30.00 gross / +$29.95 net (instead of -$1,530!)
+        aug17 = healed_db.get_day_detail("2026-08-17")
+        self.assertAlmostEqual(aug17["summary"]["net_pnl"], 29.95, places=2)
+        # Dec 3 trade is +$199.90 net with daily note intact and 0 open/orphan shares
+        dec3 = healed_db.get_day_detail("2026-12-03")
+        self.assertAlmostEqual(dec3["summary"]["net_pnl"], 199.90, places=2)
+        self.assertEqual(dec3["daily_note"]["notes"], "Keep this note across v2 heal")
+
+        # Re-importing the negative-price TOS CSV after heal skips cleanly via updated positive alias
+        aug_csv = _build_tos_csv(
+            "*****202SCHW",
+            "since 8/17/26 through 8/17/26",
+            cb_rows=[
+                '8/17/26,09:35:00,TRD,="1",BOT +100 ABCD @7.50,,,-750.00,1000.00',
+                '8/17/26,09:40:00,TRD,="2",SOLD -100 ABCD @7.80,-0.05,,780.00,1000.00',
+            ],
+            ath_rows_newest_first=[
+                ',8/17/26 09:40:00,STOCK,SELL,-100,TO CLOSE,ABCD,-7.80,,,STOCK,-7.80,MKT',
+                ',8/17/26 09:35:00,STOCK,BUY,+100,TO OPEN,ABCD,7.50,,,STOCK,7.50,MKT',
+            ],
+        ).encode("utf-8")
+        reimp = healed_db.import_csv_files([("2026-08-17-AccountStatement.csv", aug_csv)], force_rescan=True)
+        self.assertEqual(reimp["new_fills"], 0)
+        self.assertEqual(reimp["skipped_fills"], 2)
+
+        # Second open must NOT overwrite .pre_v2.bak
+        sentinel_bytes = pathlib.Path(bak_path).read_bytes()
+        _ = JournalDB(v1_path)
+        self.assertEqual(pathlib.Path(bak_path).read_bytes(), sentinel_bytes)
+
+
+class TestSchwabSyncFixesAndBidirectionalReconciler(SandboxedJournalTestCase):
+    def test_ulp_subpenny_matcher_floor_and_canceled_zero_price_order_rejection(self) -> None:
+        # 4-dp TOS vs 6-dp Schwab matches within 1 ULP, while 2-dp $10.50 vs $10.51 NEVER matches
+        self.assertTrue(_prices_match_ulp("0.8036", "0.803596", min_scale=4))
+        self.assertTrue(_prices_match_ulp("0.79896", "0.798956", min_scale=4))
+        self.assertFalse(_prices_match_ulp("10.50", "10.51", min_scale=4))
+
+        # Step 1: Import TOS CSV with 4-dp rounded price 0.8036
+        tos_bytes = _build_tos_csv(
+            "*****202SCHW",
+            "since 12/1/26 through 12/1/26",
+            cb_rows=[
+                '12/1/26,09:31:00,TRD,="1","BOT +1,000 DELT @.7500",,,-750.00,1000.00',
+                '12/1/26,09:35:00,TRD,="2","SOLD -1,000 DELT @.8036",-0.12,,803.60,1000.00',
+            ],
+            ath_rows_newest_first=[
+                ',12/1/26 09:35:00,STOCK,SELL,-1000,TO CLOSE,DELT,.8036,,,STOCK,.8036,LMT',
+                ',12/1/26 09:31:00,STOCK,BUY,+1000,TO OPEN,DELT,.7500,,,STOCK,.7500,LMT',
+            ],
+        ).encode("utf-8")
+        self.db.import_csv_files([("2026-12-01-AccountStatement.csv", tos_bytes)])
+
+        # Step 2: Run Sync Schwab with 6-dp 0.803596 in /transactions PLUS a CANCELED $0.00 leg in /orders
+        tok_file = self.tmp_path / "schwab_token.json"
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        tok_file.write_text(
+            json.dumps({"token": {"access_token": "tok_ok", "expires_at": int(time.time()) + 1800}}),
+            encoding="utf-8",
+        )
+        cfg_file.write_text(json.dumps({"brokers": {"SCHWAB": {"selected_account_id": "H202"}}}), encoding="utf-8")
+
+        tx_payload = [
+            {
+                "activityId": 8801,
+                "orderId": 701,
+                "type": "TRADE",
+                "time": "2026-12-01T14:31:00+0000",
+                "transferItems": [{"instrument": {"assetType": "EQUITY", "symbol": "DELT"}, "amount": 1000, "price": 0.75, "positionEffect": "OPENING"}],
+            },
+            {
+                "activityId": 8802,
+                "orderId": 702,
+                "type": "TRADE",
+                "time": "2026-12-01T14:35:00+0000",
+                "transferItems": [
+                    {"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -0.12},
+                    {"instrument": {"assetType": "EQUITY", "symbol": "DELT"}, "amount": -1000, "price": 0.803596, "positionEffect": "CLOSING"},
+                ],
+            },
+        ]
+        ord_payload = [
+            {
+                "orderId": 799,
+                "status": "CANCELED",
+                "filledQuantity": 0,
+                "orderLegCollection": [{"legId": 1, "instruction": "BUY", "positionEffect": "OPENING", "instrument": {"assetType": "EQUITY", "symbol": "DELT"}}],
+                "orderActivityCollection": [
+                    {
+                        "activityType": "EXECUTION",
+                        "executionType": "CANCELED",
+                        "activityId": 999,
+                        "executionLegs": [{"legId": 1, "quantity": 1000, "price": 0.0, "time": "2026-12-01T14:36:00+0000"}],
+                    }
+                ],
+            }
+        ]
+
+        def _mock_http(url: str, tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "99999202", "hashValue": "H202"}]
+            if "/transactions?" in url:
+                return 200, tx_payload
+            if "/orders?" in url:
+                return 200, ord_payload
+            return 404, None
+
+        adapter = SchwabSyncAdapter(
+            token_path=str(tok_file),
+            config_path=str(cfg_file),
+            http_get_fn=_mock_http,
+            enforcer_running_fn=lambda: False,
+        )
+        sync_res = adapter.sync_recent(self.db, lookback_days=14)
+        self.assertTrue(sync_res["ok"])
+        self.assertEqual(sync_res["new_fills"], 0)
+        self.assertEqual(sync_res["skipped_fills"], 2)
+
+        d_dec1 = self.db.get_day_detail("2026-12-01")
+        self.assertEqual(d_dec1["summary"]["total_trades"], 1)
+        self.assertAlmostEqual(d_dec1["summary"]["net_pnl"], 53.48, places=2)
+
+    def test_cross_source_by_order_tos_vs_schwab_subfills_bidirectional_commutativity(self) -> None:
+        by_order_tos = _build_tos_csv(
+            "*****202SCHW",
+            "since 12/3/26 through 12/3/26",
+            cb_rows=[
+                '12/3/26,09:31:00,TRD,="1",BOT +1,000 GAMM @1.00,,,-1000.00,1000.00',
+                '12/3/26,09:35:00,TRD,="2",SOLD -400 GAMM @1.10,-0.04,,440.00,1000.00',
+                '12/3/26,09:35:02,TRD,="3",SOLD -600 GAMM @1.20,-0.06,,720.00,1000.00',
+            ],
+            ath_rows_newest_first=[
+                ',12/3/26 09:35:02,STOCK,SELL,-1000,TO CLOSE,GAMM,1.16,,,STOCK,1.16,LMT',
+                ',12/3/26 09:31:00,STOCK,BUY,+1000,TO OPEN,GAMM,1.00,,,STOCK,1.00,LMT',
+            ],
+        ).encode("utf-8")
+
+        tok_file = self.tmp_path / "tok.json"
+        cfg_file = self.tmp_path / "cfg.json"
+        tok_file.write_text(json.dumps({"token": {"access_token": "t", "expires_at": int(time.time()) + 1800}}), encoding="utf-8")
+        cfg_file.write_text(json.dumps({"brokers": {"SCHWAB": {"selected_account_id": "H202"}}}), encoding="utf-8")
+
+        tx_subfills = [
+            {"activityId": 1, "orderId": 10, "type": "TRADE", "time": "2026-12-03T14:31:00+0000", "transferItems": [{"instrument": {"assetType": "EQUITY", "symbol": "GAMM"}, "amount": 1000, "price": 1.00, "positionEffect": "OPENING"}]},
+            {"activityId": 2, "orderId": 11, "type": "TRADE", "time": "2026-12-03T14:35:00+0000", "transferItems": [{"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -0.04}, {"instrument": {"assetType": "EQUITY", "symbol": "GAMM"}, "amount": -400, "price": 1.10, "positionEffect": "CLOSING"}]},
+            {"activityId": 3, "orderId": 11, "type": "TRADE", "time": "2026-12-03T14:35:02+0000", "transferItems": [{"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -0.06}, {"instrument": {"assetType": "EQUITY", "symbol": "GAMM"}, "amount": -600, "price": 1.20, "positionEffect": "CLOSING"}]},
+        ]
+
+        def _mock_http(url: str, tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "99999202", "hashValue": "H202"}]
+            if "/transactions?" in url:
+                return 200, tx_subfills
+            if "/orders?" in url:
+                return 200, []
+            return 404, None
+
+        adapter = SchwabSyncAdapter(str(tok_file), str(cfg_file), _mock_http, lambda: False)
+
+        # Direction A: TOS By-Order first -> Sync Schwab sub-fills second
+        db_a = JournalDB(str(self.tmp_path / "dir_a.db"))
+        db_a.import_csv_files([("tos_dec3.csv", by_order_tos)])
+        adapter.sync_recent(db_a, lookback_days=14)
+
+        # Direction B: Sync Schwab sub-fills first -> TOS By-Order second
+        db_b = JournalDB(str(self.tmp_path / "dir_b.db"))
+        adapter.sync_recent(db_b, lookback_days=14)
+        db_b.import_csv_files([("tos_dec3.csv", by_order_tos)])
+
+        da = db_a.get_day_detail("2026-12-03")
+        db_res = db_b.get_day_detail("2026-12-03")
+        self.assertEqual(da["summary"]["total_trades"], 1)
+        self.assertEqual(db_res["summary"]["total_trades"], 1)
+        self.assertEqual(len(da["trades"][0]["executions"]), 3)
+        self.assertEqual(len(db_res["trades"][0]["executions"]), 3)
+        self.assertAlmostEqual(da["summary"]["net_pnl"], 159.90, places=2)
+        self.assertAlmostEqual(db_res["summary"]["net_pnl"], 159.90, places=2)
+
+
+class TestWebullCSVImporterAndAccountUnification(SandboxedJournalTestCase):
+    def test_webull_overlapping_csvs_cancelled_partials_options_quarantine_and_rekey(self) -> None:
+        # Part 1: Sub-penny equity + Cancelled partial fill (Filled=150 of 300) + OCC option + active working partial + unknown combo
+        part1 = _build_webull_csv(
+            [
+                # Equity round-trip using a Cancelled partial exit (with blank Filled Time fallback!) + remaining exit
+                " Rocket Lab ,RKLB,Buy,Filled,300,300,4.15505,4.1550500000,DAY,08/25/2026 09:31:00 EDT,08/25/2026 09:31:01 EDT",
+                "Rocket Lab USA,RKLB,Sell,Cancelled,150,300,@4.50,4.5050500000,DAY,08/25/2026 09:35:04 EDT,",
+                "Rocket Lab USA,RKLB,Sell,Filled,150,150,4.60,4.6050500000,DAY,08/25/2026 09:36:00 EDT,08/25/2026 09:36:01 EDT",
+                # OCC Option round-trip (2 contracts * 100x multiplier: buy @ 1.25, sell @ 1.75 => +$100.00)
+                "TSLA 250C,TSLA261218C00250000,Buy,Filled,2,2,1.25,1.25,DAY,08/25/2026 10:00:00 EDT,08/25/2026 10:00:01 EDT",
+                "TSLA 250C,TSLA261218C00250000,Sell,Filled,2,2,1.75,1.75,DAY,08/25/2026 10:05:00 EDT,08/25/2026 10:05:02 EDT",
+                # Working active partial -> must defer to pending_partials, NOT ingest early!
+                "Apple Inc,AAPL,Buy,Partial Filled,25,100,220.00,220.00,DAY,08/25/2026 10:10:00 EDT,08/25/2026 10:10:03 EDT",
+                # Unrecognized / combo symbol -> fail-closed quarantine, NEVER 1x equity!
+                "SPX Vertical Spread,SPX_VERT_6000_6005,Buy,Filled,1,1,1.40,1.40,DAY,08/25/2026 10:15:00 EDT,08/25/2026 10:15:01 EDT",
+            ]
+        )
+        # Superset file with slightly different cosmetic Name column ("Rocket Lab Corp") + 1 new day trade
+        superset = _build_webull_csv(
+            [
+                "Rocket Lab Corp,RKLB,Buy,Filled,300,300,4.15505,4.1550500000,DAY,08/25/2026 09:31:00 EDT,08/25/2026 09:31:01 EDT",
+                "Rocket Lab Corp,RKLB,Sell,Cancelled,150,300,@4.50,4.5050500000,DAY,08/25/2026 09:35:04 EDT,",
+                "Rocket Lab Corp,RKLB,Sell,Filled,150,150,4.60,4.6050500000,DAY,08/25/2026 09:36:00 EDT,08/25/2026 09:36:01 EDT",
+                "TSLA 250C,TSLA261218C00250000,Buy,Filled,2,2,1.25,1.25,DAY,08/25/2026 10:00:00 EDT,08/25/2026 10:00:01 EDT",
+                "TSLA 250C,TSLA261218C00250000,Sell,Filled,2,2,1.75,1.75,DAY,08/25/2026 10:05:00 EDT,08/25/2026 10:05:02 EDT",
+                "NVIDIA,NVDA,Short,Filled,100,100,130.00,130.00,DAY,08/26/2026 09:35:00 EDT,08/26/2026 09:35:01 EDT",
+                "NVIDIA,NVDA,Buy to Cover,Filled,100,100,128.50,128.50,DAY,08/26/2026 09:40:00 EDT,08/26/2026 09:40:01 EDT",
+            ]
+        )
+
+        # 1. Import part1 under WEBULL_DEFAULT (0 accounts configured initially)
+        r1 = self.db.import_csv_files([("wb_part1.csv", part1)], webull_account="WEBULL_DEFAULT")
+        self.assertEqual(r1["new_fills"], 5)
+        self.assertEqual(r1["pending_partials_count"], 1)
+        self.assertEqual(r1["quarantined_added"], 1)
+        self.assertEqual(r1["trades_built"], 2)  # RKLB (+120.00) + TSLA 250C (+100.00)
+
+        d25 = self.db.get_day_detail("2026-08-25")
+        self.assertAlmostEqual(d25["summary"]["day_pnl"], 220.00, places=2)
+        for tr in d25["trades"]:
+            self.assertEqual(tr["fees_status"], "unavailable")
+        self.db.save_trade_annotation(d25["trades"][0]["trade_id"], notes="Webull RKLB scalp", tags=["WB"])
+
+        # Calendar tile has_provisional_fees must be False for Webull 'unavailable' fees
+        cal_aug = self.db.get_calendar_month(2026, 8)
+        tile_25 = next(d for wk in cal_aug["weeks"] for d in wk["days"] if d["date"] == "2026-08-25")
+        self.assertFalse(tile_25["has_provisional_fees"])
+        self.assertTrue(tile_25["has_unavailable_fees"])
+
+        # 2. User later configures 1 Webull account -> atomic rekey_account("WEBULL_DEFAULT", target_wb)
+        target_wb = canonicalize_webull_account("WB_LIVE_777")
+        rk = self.db.rekey_account("WEBULL_DEFAULT", target_wb)
+        self.assertEqual(rk["moved_executions"], 5)
+
+        # 3. Re-import overlapping superset under `target_wb` -> 5 existing skipped, 2 new NVDA short fills added, note preserved!
+        r2 = self.db.import_csv_files([("wb_superset.csv", superset)], webull_account=target_wb)
+        self.assertEqual(r2["new_fills"], 2)
+        self.assertEqual(r2["skipped_fills"], 5)
+
+        d25_after = self.db.get_day_detail("2026-08-25", account=target_wb)
+        self.assertAlmostEqual(d25_after["summary"]["day_pnl"], 220.00, places=2)
+        self.assertEqual(d25_after["trades"][0]["notes"], "Webull RKLB scalp")
+
+    def test_webull_csv_rejects_excel_utf16_and_stripped_timestamps(self) -> None:
+        utf16_bytes = "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n".encode("utf-16")
+        with self.assertRaises(ValueError):
+            parse_trade_csv_bytes(utf16_bytes, "excel_utf16.csv")
+
+        excel_ts = _build_webull_csv(
+            ["Apple,AAPL,Buy,Filled,10,10,220,220,DAY,8/25/2026 9:31,8/25/2026 9:31"]
+        )
+        with self.assertRaises(ValueError):
+            parse_trade_csv_bytes(excel_ts, "excel_stripped.csv")
+        imp_excel = self.db.import_csv_files([("excel_stripped.csv", excel_ts)])
+        self.assertEqual(imp_excel["new_fills"], 0)
+        self.assertGreaterEqual(imp_excel["warnings_count"], 1)
+
+
+class TestWebullReadOnlySyncAdapter(SandboxedJournalTestCase):
+    def test_stdlib_hmac_sha256_matches_webull_sdk_v3_test_vector(self) -> None:
+        hdrs = build_webull_signed_headers(
+            uri_path="/trading/orders/historical-orders/list",
+            query_params={
+                "account_id": "ACCT12345",
+                "page_size": 100,
+                "start_date": "2026-12-01",
+                "end_date": "2026-12-07",
+            },
+            app_key="test_key_abc",
+            app_secret="test_secret_xyz",
+            api_version="v2",
+            timestamp_iso="2026-12-07T15:30:00Z",
+            nonce="11111111-2222-3333-4444-555555555555",
+        )
+        self.assertEqual(hdrs["x-version"], "v2")
+        self.assertEqual(hdrs["x-signature"], "wIPFOldGtW3C2nIQOfiHmvqbSYLWJaItSxF5p0OGW4I=")
+
+    def test_webull_live_sync_pacing_pagination_options_csv_price_upgrade_and_429_guard(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        raw_wb_id = "WB_SECRET_ACCOUNT_98765"
+        canon_wb = canonicalize_webull_account(raw_wb_id)
+        cfg_doc = {
+            "brokers": {
+                "WEBULL": {
+                    "app_key": "WB_KEY_SECRET_12345",
+                    "app_secret": "WB_SEC_SECRET_67890",
+                    "selected_account_id": raw_wb_id,
+                    "cached_accounts": [{"id": raw_wb_id, "label": "Webull Margin (...8765)"}],
+                }
+            }
+        }
+        cfg_bytes_orig = json.dumps(cfg_doc, indent=2).encode("utf-8")
+        cfg_file.write_bytes(cfg_bytes_orig)
+
+        # Verify single-account Webull CSV resolver picks `canon_wb` automatically!
+        self.assertEqual(resolve_webull_csv_target_account(str(cfg_file)), canon_wb)
+
+        # Pre-import a 4-dp Webull CSV fill (4.1551) so Webull API sync upgrades it to 6-dp (4.155052) in-place!
+        pre_csv = _build_webull_csv(
+            [
+                "RKLB,RKLB,Buy,Filled,100,100,4.1551,4.1551,DAY,12/04/2026 09:31:00 EST,12/04/2026 09:31:01 EST",
+                "RKLB,RKLB,Sell,Filled,100,100,4.50,4.50,DAY,12/04/2026 09:35:00 EST,12/04/2026 09:35:02 EST",
+            ]
+        )
+        self.db.import_csv_files([("pre_wb.csv", pre_csv)], webull_account=canon_wb)
+
+        sleeps: list[float] = []
+        pages_called: list[Optional[str]] = []
+
+        page1 = {
+            "has_next": True,
+            "last_client_order_id": "CURSOR_P1",
+            "orders": [
+                # Matches CSV buy within +-2s placed_time and upgrades 4.1551 -> 4.155052!
+                {
+                    "order_id": "WB_ORD_1",
+                    "client_order_id": "CURSOR_P1",
+                    "symbol": "RKLB",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "filled_qty": "100",
+                    "avg_fill_price": "4.155052",
+                    "placed_time": "2026-12-04T14:31:00Z",
+                    "filled_time": "2026-12-04T14:31:01Z",
+                },
+                {
+                    "order_id": "WB_ORD_2",
+                    "symbol": "RKLB",
+                    "side": "SELL",
+                    "status": "FILLED",
+                    "filled_qty": "100",
+                    "avg_fill_price": "4.50",
+                    "placed_time": "2026-12-04T14:35:00Z",
+                    "filled_time": "2026-12-04T14:35:02Z",
+                },
+            ],
+        }
+        page2 = {
+            "has_next": False,
+            "orders": [
+                # Combo OTO container unwrapping + explicit option fields
+                {
+                    "order_id": "WB_CONTAINER",
+                    "filled_qty": "0",
+                    "orders": [
+                        {
+                            "order_id": "WB_OPT_BUY",
+                            "symbol": "SPY",
+                            "instrument_type": "OPTION",
+                            "option_type": "CALL",
+                            "option_expire_date": "2026-12-18",
+                            "option_exercise_price": "600",
+                            "side": "BUY",
+                            "status": "FILLED",
+                            "filled_qty": "1",
+                            "filled_price": "2.10",
+                            "placed_time": "2026-12-04T15:00:00Z",
+                            "filled_time": "2026-12-04T15:00:01Z",
+                        },
+                        {
+                            "order_id": "WB_OPT_SELL",
+                            "symbol": "SPY261218C00600000",
+                            "side": "SELL",
+                            "status": "FILLED",
+                            "filled_qty": "1",
+                            "filled_price": "2.60",
+                            "placed_time": "2026-12-04T15:05:00Z",
+                            "filled_time": "2026-12-04T15:05:01Z",
+                        },
+                    ],
+                },
+                # Multi-leg spread WITHOUT per-leg fill prices -> must quarantine fail-closed!
+                {
+                    "order_id": "WB_SPREAD_NOPRICE",
+                    "symbol": "QQQ",
+                    "status": "FILLED",
+                    "filled_qty": "1",
+                    "filled_price": "0.85",
+                    "filled_time": "2026-12-04T15:10:00Z",
+                    "legs": [
+                        {"leg_id": "1", "symbol": "QQQ261218C00500000", "side": "BUY", "filled_qty": "1"},
+                        {"leg_id": "2", "symbol": "QQQ261218C00505000", "side": "SELL", "filled_qty": "1"},
+                    ],
+                },
+            ],
+        }
+
+        def _mock_wb_get(uri: str, params: dict, headers: dict):
+            self.assertEqual(uri, "/trading/orders/historical-orders/list")
+            self.assertIn("x-signature", headers)
+            cur = params.get("last_client_order_id")
+            pages_called.append(cur)
+            return (200, page2) if cur == "CURSOR_P1" else (200, page1)
+
+        adapter = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=_mock_wb_get,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+        res = adapter.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["new_fills"], 2)  # 2 SPY option fills added; 2 RKLB CSV fills deduplicated!
+        self.assertEqual(res["price_upgraded_fills"], 1)
+        self.assertEqual(res["quarantined_added"], 1)
+        self.assertTrue(any(s >= 1.0 for s in sleeps))  # >= 1.0s pacing while Enforcer mutex is live!
+        self.assertEqual(cfg_file.read_bytes(), cfg_bytes_orig)  # Zero writes to enforcer_config.json!
+
+        # Verify redactor strips raw secrets & account_id
+        leaked = _redact_sensitive(
+            f"err account_id={raw_wb_id} x-app-key: WB_KEY_SECRET_12345 secret=WB_SEC_SECRET_67890",
+            extra_secrets=[raw_wb_id, "WB_KEY_SECRET_12345", "WB_SEC_SECRET_67890"],
+        )
+        self.assertNotIn(raw_wb_id, leaked)
+        self.assertNotIn("WB_KEY_SECRET_12345", leaked)
+        self.assertNotIn("WB_SEC_SECRET_67890", leaked)
+
+
+class TestPhase2HTTPServerEndpointsFiltersAndWorkweek(SandboxedJournalTestCase):
+    def test_csv_file_upload_api_account_filter_weekend_reconciliation_and_sync_cooldown(self) -> None:
+        cfg_file = self.tmp_path / "sandbox_cfg.json"
+        raw_wb_id = "WB_HTTP_ACCT_5555"
+        canon_wb = canonicalize_webull_account(raw_wb_id)
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "k_test",
+                            "app_secret": "s_test",
+                            "selected_account_id": raw_wb_id,
+                            "cached_accounts": [{"id": raw_wb_id, "label": "Webull Cash (...5555)"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        tok_file = self.tmp_path / "sandbox_tok.json"
+        mock_wb = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=lambda uri, params, hdrs: (200, {"has_next": False, "orders": []}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _: None,
+        )
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            webull_adapter=mock_wb,
+            config_path=str(cfg_file),
+            token_path=str(tok_file),
+            sync_cooldown_sec=5.0,
+        )
+        port = ctx.bound_port
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{port}"
+            auth_hdrs = {
+                "X-Journal-Token": ctx.csrf_token,
+                "Content-Type": "application/json",
+            }
+
+            # 1. Upload 1 TOS CSV (weekday trade on Fri 2026-12-04) + 1 Webull CSV (weekend trade on Sat 2026-12-05!)
+            tos_b64 = base64.b64encode(
+                _build_tos_csv(
+                    "*****202SCHW",
+                    "since 12/4/26 through 12/4/26",
+                    cb_rows=[],
+                    ath_rows_newest_first=[
+                        ",12/4/26 09:40:00,STOCK,SELL,-100,TO CLOSE,MSFT,425.00,,,STOCK,425.00,LMT",
+                        ",12/4/26 09:35:00,STOCK,BUY,+100,TO OPEN,MSFT,420.00,,,STOCK,420.00,LMT",
+                    ],
+                ).encode("utf-8")
+            ).decode("ascii")
+            wb_b64 = base64.b64encode(
+                _build_webull_csv(
+                    [
+                        "Bitcoin ETF,IBIT,Buy,Filled,100,100,50.00,50.00,DAY,12/05/2026 10:00:00 EST,12/05/2026 10:00:01 EST",
+                        "Bitcoin ETF,IBIT,Sell,Filled,100,100,51.50,51.50,DAY,12/05/2026 10:10:00 EST,12/05/2026 10:10:01 EST",
+                    ]
+                )
+            ).decode("ascii")
+
+            req_up = urllib.request.Request(
+                f"{base}/api/import-csv-files",
+                data=json.dumps(
+                    {
+                        "files": [
+                            {"name": "2026-12-04-AccountStatement.csv", "content_b64": tos_b64},
+                            {"name": "Webull_Orders_Records.csv", "content_b64": wb_b64},
+                        ]
+                    }
+                ).encode("utf-8"),
+                method="POST",
+                headers=auth_hdrs,
+            )
+            with opener.open(req_up, timeout=5.0) as r_up:
+                self.assertEqual(r_up.status, 202)
+
+            # Wait for background job completion
+            for _ in range(40):
+                with opener.open(
+                    urllib.request.Request(f"{base}/api/job-status", headers={"X-Journal-Token": ctx.csrf_token}),
+                    timeout=3.0,
+                ) as r_js:
+                    js_doc = json.loads(r_js.read().decode("utf-8"))
+                    if not js_doc["job"]["running"]:
+                        self.assertTrue(js_doc["job"]["ok"])
+                        break
+                time.sleep(0.05)
+
+            # 2. Non-.csv extension rejected cleanly with 400
+            req_bad_ext = urllib.request.Request(
+                f"{base}/api/import-csv-files",
+                data=json.dumps({"files": [{"name": "evil.exe", "content_b64": tos_b64}]}).encode("utf-8"),
+                method="POST",
+                headers=auth_hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_ext:
+                opener.open(req_bad_ext, timeout=3.0)
+            self.assertEqual(cm_ext.exception.code, 400)
+            cm_ext.exception.close()
+
+            # 3. Verify Calendar weekend reconciliation + Account filtering (`ALL` vs `SCHWAB_202` vs `canon_wb`)
+            with opener.open(
+                urllib.request.Request(f"{base}/api/calendar?year=2026&month=12", headers={"X-Journal-Token": ctx.csrf_token}),
+                timeout=3.0,
+            ) as r_cal_all:
+                cal_all = json.loads(r_cal_all.read().decode("utf-8"))
+            self.assertAlmostEqual(cal_all["monthly_pnl"], 650.00, places=2)  # +500 MSFT + +150 IBIT
+            self.assertEqual(cal_all["weekend_trades"], 1)
+            self.assertAlmostEqual(cal_all["weekend_pnl"], 150.00, places=2)
+
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/stats?account={canon_wb}",
+                    headers={"X-Journal-Token": ctx.csrf_token},
+                ),
+                timeout=3.0,
+            ) as r_st_wb:
+                st_wb = json.loads(r_st_wb.read().decode("utf-8"))
+            self.assertAlmostEqual(st_wb["metrics"]["total_pnl"], 150.00, places=2)
+            self.assertEqual(st_wb["metrics"]["unavailable_fee_trades"], 1)
+            dow_labels = [row["label"] for row in st_wb["breakdowns"]["day_of_week"]]
+            self.assertIn("Saturday", dow_labels)
+
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/stats?account=SCHWAB_202",
+                    headers={"X-Journal-Token": ctx.csrf_token},
+                ),
+                timeout=3.0,
+            ) as r_st_sc:
+                st_sc = json.loads(r_st_sc.read().decode("utf-8"))
+            self.assertAlmostEqual(st_sc["metrics"]["total_pnl"], 500.00, places=2)
+
+            # 4. Verify `/api/sync-brokers` runs mocked Webull sync cleanly and enforces 429 cooldown on immediate repeat
+            req_sync1 = urllib.request.Request(
+                f"{base}/api/sync-brokers",
+                data=json.dumps({"broker": "WEBULL", "lookback_days": 7}).encode("utf-8"),
+                method="POST",
+                headers=auth_hdrs,
+            )
+            with opener.open(req_sync1, timeout=3.0) as r_s1:
+                self.assertEqual(r_s1.status, 202)
+            for _ in range(40):
+                with opener.open(
+                    urllib.request.Request(f"{base}/api/job-status", headers={"X-Journal-Token": ctx.csrf_token}),
+                    timeout=3.0,
+                ) as r_js2:
+                    if not json.loads(r_js2.read().decode("utf-8"))["job"]["running"]:
+                        break
+                time.sleep(0.05)
+
+            req_sync2 = urllib.request.Request(
+                f"{base}/api/sync-brokers",
+                data=json.dumps({"broker": "WEBULL", "lookback_days": 7}).encode("utf-8"),
+                method="POST",
+                headers=auth_hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_cd:
+                opener.open(req_sync2, timeout=3.0)
+            self.assertEqual(cm_cd.exception.code, 429)
+            cm_cd.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestWebullV2LiveSchemaAndImportGate(SandboxedJournalTestCase):
+    def test_to_decimal_containers_nonfinite_and_fail_closed_corrupt_csv_avg_price(self) -> None:
+        self.assertEqual(to_decimal({}, Decimal("0")), Decimal("0"))
+        self.assertIsNone(to_decimal([], None))
+        self.assertIsNone(to_decimal(True, None))
+        self.assertIsNone(to_decimal("NaN", None))
+        self.assertEqual(to_decimal(Decimal("Infinity"), Decimal("0")), Decimal("0"))
+        with self.assertRaises(ValueError):
+            to_decimal("1.2.3")
+
+        # Corrupted Avg Price ("1.2.3") MUST raise/reject rather than silently falling back to limit Price ("4.50")!
+        corrupt_wb = _build_webull_csv(
+            ["Rocket Lab,RKLB,Buy,Filled,100,100,@4.50,1.2.3,DAY,10/22/2026 12:35:50 EDT,10/22/2026 12:35:50 EDT"]
+        )
+        with self.assertRaises(ValueError):
+            parse_trade_csv_bytes(corrupt_wb, "corrupt_avg.csv")
+
+    def test_sniff_csv_format_large_tos_cash_balance_mixed_case_webull_and_bom(self) -> None:
+        big_cb = [f'11/19/26,10:15:00,TRD,="{i}",BOT +100 AAPL @220.00,,,-22000.00,1000.00' for i in range(250)]
+        tos_big = _build_tos_csv(
+            "*****202SCHW",
+            "since 11/19/26 through 11/19/26",
+            cb_rows=big_cb,
+            ath_rows_newest_first=[",11/19/26 10:15:00,STOCK,BUY,+100,TO OPEN,AAPL,220.00,,,STOCK,220.00,LMT"],
+        ).encode("utf-8-sig")
+        self.assertGreater(tos_big.index(b"Account Trade History"), 8192)
+        self.assertEqual(sniff_csv_format(tos_big[:4096]), "tos_csv")
+
+        wb_bom = (
+            "\ufeffname,SYMBOL,Side,status,Filled,Total Qty,Price,avg price,Time-in-Force,Filled Time\n"
+            "AAPL,AAPL,Buy,Filled,10,10,220,220,DAY,10/22/2026 12:35:50 EDT\n"
+        ).encode("utf-8")
+        self.assertEqual(sniff_csv_format(wb_bom[:4096]), "webull_csv")
+        self.assertEqual(sniff_csv_format("a,b\n1,2\n".encode("utf-16")), "excel_utf16")
+        self.assertEqual(sniff_csv_format(b"col1,col2\nx,y\n"), "unknown")
+
+    def test_webull_v2_live_envelope_sec_fees_csv_upgrade_placed_2s_rank0_and_multi_account_isolation(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_config.json"
+        margin_raw = "WB_MARGIN_1A2B"
+        cash_raw = "WB_CASH_3C4D"
+        canon_margin = canonicalize_webull_account(margin_raw)
+        canon_cash = canonicalize_webull_account(cash_raw)
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "k_live",
+                            "app_secret": "s_live",
+                            "selected_account_id": margin_raw,
+                            "cached_accounts": [
+                                {"id": margin_raw, "label": "Webull MARGIN (...1A2B)"},
+                                {"id": cash_raw, "label": "Webull CASH (...3C4D)"},
+                            ],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Pre-import Webull CSV into MARGIN (fees unavailable) PLUS 1 misplaced fill into CASH (to test cross-account warning!)
+        # Also include a Cancelled partial fill whose CSV Filled Time was 12:35:50 EDT (16:35:50Z) while API cancel/update time is 4 hours later!
+        csv_margin = _build_webull_csv(
+            [
+                "SOXL,SOXL,Buy,Filled,100,100,30.00,30.00,DAY,10/22/2026 12:35:50 EDT,10/22/2026 12:35:50 EDT",
+                "SOXL,SOXL,Sell,Cancelled,100,200,31.00,31.00,DAY,10/22/2026 12:40:00 EDT,10/22/2026 12:40:02 EDT",
+            ]
+        )
+        self.db.import_csv_files([("wb_m.csv", csv_margin)], webull_account=canon_margin)
+        d_pre = self.db.get_day_detail("2026-10-22", account=canon_margin)
+        self.assertEqual(d_pre["trades"][0]["fees_status"], "unavailable")
+        self.db.save_trade_annotation(d_pre["trades"][0]["trade_id"], notes="SOXL v2 upgrade note", tags=["V2"])
+
+        # Misplaced duplicate in CASH account to trigger cross-account twin warning
+        csv_dup_wrong = _build_webull_csv(
+            ["NVDA,NVDA,Buy,Filled,50,50,120.00,120.00,DAY,10/22/2026 13:00:00 EDT,10/22/2026 13:00:00 EDT"]
+        )
+        self.db.import_csv_files([("wb_wrong.csv", csv_dup_wrong)], webull_account=canon_cash)
+
+        # Exact live Webull v2 list-of-NORMAL-containers payload (including `commission: {}` + `fees: [{'type': 'SEC_FEE', ...}]`,
+        # `place_time` epoch ms + `place_time_at` ISO, unknown commission dict shape, and `actual=0, receivable=0.02`!)
+        v2_margin_payload = [
+            {
+                "client_order_id": "c1",
+                "combo_type": "NORMAL",
+                "combo_order_id": "co1",
+                "orders": [
+                    {
+                        "order_id": "M_BUY_1",
+                        "client_order_id": "c1",
+                        "symbol": "SOXL",
+                        "instrument_type": "EQUITY",
+                        "side": "BUY",
+                        "status": "FILLED",
+                        "filled_quantity": "100",
+                        "filled_price": "30.00",
+                        "commission": {},
+                        "fees": [],
+                        "place_time": "1792686950586",       # 2026-10-22T16:35:50.586Z
+                        "place_time_at": "2026-10-22T16:35:50.586Z",
+                        "filled_time": "1792686950629",
+                        "filled_time_at": "2026-10-22T16:35:50.629Z",
+                    }
+                ],
+            },
+            {
+                "client_order_id": "c2",
+                "combo_type": "NORMAL",
+                "orders": [
+                    {
+                        "order_id": "M_SELL_1",
+                        "client_order_id": "c2",
+                        "symbol": "SOXL",
+                        "instrument_type": "EQUITY",
+                        "side": "SELL",
+                        "status": "CANCELLED",
+                        "filled_quantity": "100",
+                        "filled_price": "31.00",
+                        "commission": {},
+                        "fees": [{"type": "SEC_FEE", "actual_value": "0.01", "receivable_value": "0.01"}],
+                        # Placed at 16:40:00.200Z (+-1s of CSV 16:40:00Z), but update/filled_time 4 hours later at 20:40:00Z!
+                        "place_time": "1792687200200",
+                        "filled_time_at": "2026-10-22T20:40:00.000Z",
+                    }
+                ],
+            },
+            {
+                "client_order_id": "c3",
+                "combo_type": "NORMAL",
+                "orders": [
+                    # Matches misplaced NVDA fill in CASH -> triggers cross-account twin warning; also tests unknown commission dict keys!
+                    {
+                        "order_id": "M_NVDA_BUY",
+                        "symbol": "NVDA",
+                        "instrument_type": "EQUITY",
+                        "side": "BUY",
+                        "status": "FILLED",
+                        "filled_quantity": "50",
+                        "filled_price": "120.00",
+                        "commission": {"unseen_fee_field": "0.99"},
+                        "fees": [],
+                        "place_time_at": "2026-10-22T17:00:00.000Z",
+                        "filled_time_at": "2026-10-22T17:00:00.000Z",
+                    },
+                    {
+                        "order_id": "M_NVDA_SELL",
+                        "symbol": "NVDA",
+                        "instrument_type": "EQUITY",
+                        "side": "SELL",
+                        "status": "FILLED",
+                        "filled_quantity": "50",
+                        "filled_price": "122.00",
+                        "commission": {},
+                        "fees": [{"type": "SEC_FEE", "actual_value": "0", "receivable_value": "0.02"}],
+                        "place_time_at": "2026-10-22T17:05:00.000Z",
+                        "filled_time_at": "2026-10-22T17:05:00.000Z",
+                    },
+                ],
+            },
+        ]
+
+        called_accounts: list[str] = []
+
+        def _mock_wb_http(uri: str, params: dict, hdrs: dict):
+            aid = params.get("account_id")
+            called_accounts.append(aid)
+            if aid == cash_raw:
+                # Simulate 401 on secondary Cash account -> Margin account MUST still ingest cleanly!
+                return 401, {"msg": "cash account unauthorized"}
+            if params.get("start_date") == "2026-10-11" or len([x for x in called_accounts if x == margin_raw]) == 1:
+                return 200, v2_margin_payload
+            return 200, []
+
+        adapter = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=_mock_wb_http,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _: None,
+        )
+        res = adapter.sync_recent(self.db, lookback_days=58)
+        self.assertTrue(res["ok"])
+        self.assertIn(margin_raw, called_accounts)
+        self.assertIn(cash_raw, called_accounts)
+        self.assertTrue(res["partial_history"])
+        # SOXL buy + SOXL 4h-skewed cancelled partial both upgraded in-place to `final` ($0.01 SEC_FEE)!
+        self.assertEqual(res["upgraded_fills"], 2)
+        self.assertEqual(res["new_fills"], 2)  # NVDA buy + sell
+
+        # Verify warnings include cross-account twin warning AND unknown commission key warning
+        joined_warns = " | ".join(res["warnings"])
+        self.assertIn("Cross-account duplicate warning", joined_warns)
+        self.assertIn("unseen_fee_field", joined_warns)
+
+        d_post = self.db.get_day_detail("2026-10-22", account=canon_margin)
+        soxl_tr = next(t for t in d_post["trades"] if t["symbol"] == "SOXL")
+        nvda_tr = next(t for t in d_post["trades"] if t["symbol"] == "NVDA")
+        self.assertEqual(soxl_tr["fees_status"], "final")
+        self.assertAlmostEqual(soxl_tr["fees"], 0.01, places=2)
+        self.assertAlmostEqual(soxl_tr["net_pnl"], 99.99, places=2)
+        self.assertEqual(soxl_tr["notes"], "SOXL v2 upgrade note")
+        # NVDA had unknown commission dict on buy + actual=0/receivable=0.02 on sell -> stays provisional!
+        self.assertEqual(nvda_tr["fees_status"], "provisional")
+        self.assertAlmostEqual(nvda_tr["fees"], 0.02, places=2)
+
+        # Re-importing CSV after API finalization must NOT downgrade `final` fees!
+        re_csv = self.db.import_csv_files([("wb_m.csv", csv_margin)], force_rescan=True, webull_account=canon_margin)
+        self.assertEqual(re_csv["new_fills"], 0)
+        d_re = self.db.get_day_detail("2026-10-22", account=canon_margin)
+        soxl_re = next(t for t in d_re["trades"] if t["symbol"] == "SOXL")
+        self.assertEqual(soxl_re["fees_status"], "final")
+        self.assertAlmostEqual(soxl_re["net_pnl"], 99.99, places=2)
+
+    def test_multi_webull_account_server_409_gate_and_unc_inspect_guard(self) -> None:
+        cfg_file = self.tmp_path / "multi_wb_cfg.json"
+        tok_file = self.tmp_path / "sandbox_tok.json"
+        m_id = "WB_M_1"
+        c_id = "WB_C_2"
+        canon_c = canonicalize_webull_account(c_id)
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "k",
+                            "app_secret": "s",
+                            "selected_account_id": m_id,
+                            "cached_accounts": [
+                                {"id": m_id, "label": "Webull MARGIN (...1A2B)"},
+                                {"id": c_id, "label": "Webull CASH (...3C4D)"},
+                            ],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(cfg_file),
+            token_path=str(tok_file),
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            tos_b64 = base64.b64encode(
+                _build_tos_csv(
+                    "*****202SCHW",
+                    "since 12/4/26 through 12/4/26",
+                    cb_rows=[],
+                    ath_rows_newest_first=[
+                        ",12/4/26 09:40:00,STOCK,SELL,-10,TO CLOSE,AAPL,221.00,,,STOCK,221.00,LMT",
+                        ",12/4/26 09:35:00,STOCK,BUY,+10,TO OPEN,AAPL,220.00,,,STOCK,220.00,LMT",
+                    ],
+                ).encode("utf-8")
+            ).decode("ascii")
+            wb_b64 = base64.b64encode(
+                _build_webull_csv(
+                    [
+                        "AAPL,AAPL,Buy,Filled,10,10,220,220,DAY,12/04/2026 09:35:00 EST,12/04/2026 09:35:01 EST",
+                        "AAPL,AAPL,Sell,Filled,10,10,221,221,DAY,12/04/2026 09:40:00 EST,12/04/2026 09:40:01 EST",
+                    ]
+                )
+            ).decode("ascii")
+
+            # 1. TOS-only upload with `webull_account: null` succeeds in 1 click (202, NO 409 prompt!)
+            req_tos = urllib.request.Request(
+                f"{base}/api/import-csv-files",
+                data=json.dumps({"files": [{"name": "tos.csv", "content_b64": tos_b64}], "webull_account": None}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_tos, timeout=3.0) as r_tos:
+                self.assertEqual(r_tos.status, 202)
+            for _ in range(40):
+                with opener.open(urllib.request.Request(f"{base}/api/job-status", headers=hdrs), timeout=3.0) as rj:
+                    if not json.loads(rj.read().decode("utf-8"))["job"]["running"]:
+                        break
+                time.sleep(0.03)
+
+            # 2. Webull upload with `webull_account: null` MUST return 409 `webull_account_required`!
+            req_wb_no_acct = urllib.request.Request(
+                f"{base}/api/import-csv-files",
+                data=json.dumps({"files": [{"name": "wb.csv", "content_b64": wb_b64}], "webull_account": None}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm409:
+                opener.open(req_wb_no_acct, timeout=3.0)
+            self.assertEqual(cm409.exception.code, 409)
+            err_doc = json.loads(cm409.exception.read().decode("utf-8"))
+            cm409.exception.close()
+            self.assertEqual(err_doc["code"], "webull_account_required")
+
+            # 3. Selecting explicit `canon_c` (Cash account) succeeds cleanly and lands in `canon_c`!
+            req_wb_cash = urllib.request.Request(
+                f"{base}/api/import-csv-files",
+                data=json.dumps({"files": [{"name": "wb.csv", "content_b64": wb_b64}], "webull_account": canon_c}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_wb_cash, timeout=3.0) as r_wc:
+                self.assertEqual(r_wc.status, 202)
+            for _ in range(40):
+                with opener.open(urllib.request.Request(f"{base}/api/job-status", headers=hdrs), timeout=3.0) as rj2:
+                    if not json.loads(rj2.read().decode("utf-8"))["job"]["running"]:
+                        break
+                time.sleep(0.03)
+            self.assertIn(canon_c, self.db.list_accounts())
+
+            # 4. `/api/inspect-csv-folder` refuses outbound SMB on UNC paths and returns `unc_skipped: True, truncated: True`
+            req_unc = urllib.request.Request(
+                f"{base}/api/inspect-csv-folder",
+                data=json.dumps({"folder_path": r"\\192.0.2.99\share\trades"}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_unc, timeout=3.0) as r_unc:
+                unc_doc = json.loads(r_unc.read().decode("utf-8"))
+            self.assertTrue(unc_doc["unc_skipped"])
+            self.assertTrue(unc_doc["truncated"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def _find_consecutive_free_ports(count: int = 2) -> int:
+    """Finds `count` consecutive free loopback ports for isolated handoff tests."""
+    for base_p in range(28910, 29400, count + 1):
+        if all(_can_exclusively_bind_loopback(base_p + offset) for offset in range(count)):
+            return base_p
+    raise RuntimeError("Could not locate consecutive free loopback ports for test")
+
+
+class TestWindowlessShutdownAndSingleInstanceHandoff(SandboxedJournalTestCase):
+    def test_shutdown_endpoint_security_job_busy_409_and_clean_port_reclaim(self) -> None:
+        cfg_file = self.tmp_path / "empty_cfg.json"
+        tok_file = self.tmp_path / "empty_tok.json"
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(cfg_file),
+            token_path=str(tok_file),
+        )
+        port = ctx.bound_port
+
+        def _serve_and_close(srv: ExclusiveThreadingHTTPServer) -> None:
+            try:
+                srv.serve_forever()
+            finally:
+                srv.server_close()
+
+        t = threading.Thread(target=_serve_and_close, args=(server,), daemon=True)
+        t.start()
+        server2 = None
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{port}"
+
+            # 1. GET / exposes `<meta name="journal-csrf">` + `#offlineOverlay` (with zero header Stop/Quit UI), and `/api/ping` exposes `db_id`
+            scraped_tok = _fetch_local_csrf_token(port)
+            self.assertEqual(scraped_tok, ctx.csrf_token)
+            with opener.open(f"{base}/", timeout=3.0) as r_html:
+                html_txt = r_html.read().decode("utf-8")
+            self.assertIn('id="appShell"', html_txt)
+            self.assertIn('id="offlineOverlay"', html_txt)
+            self.assertIn('id="openMismatchedDbBtn"', html_txt)
+            self.assertIn("this tab will wake up automatically once running", html_txt)
+            self.assertIn('name="journal-csrf"', html_txt)
+            for removed_ui in (
+                'id="quitServerBtn"',
+                "Stop Server",
+                'id="quitModal"',
+                'id="confirmQuitServerBtn"',
+                'id="cancelQuitServerBtn"',
+                'id="reconnectServerBtn"',
+                'id="offlinePollStatus"',
+                "window.confirm(",
+            ):
+                self.assertNotIn(removed_ui, html_txt)
+            self.assertIsNone(re.search(r"__[A-Z0-9_]+__", html_txt))
+            self.assertIn(f"const APP_SIGNATURE = {json.dumps(APP_SIGNATURE)};", html_txt)
+            self.assertIn(f"const APP_VERSION = {json.dumps(APP_VERSION)};", html_txt)
+            self.assertIn(f"const SERVER_DB_ID = {json.dumps(ctx.db_id)};", html_txt)
+
+            ping = _probe_journal_ping(port)
+            self.assertIsNotNone(ping)
+            assert ping is not None
+            self.assertEqual(ping["version"], APP_VERSION)
+            self.assertEqual(ping["db_id"], _compute_db_id(self.db_path))
+
+            # 2. Bad Host, foreign Origin, null Origin, and missing CSRF token MUST all return 403
+            for bad_hdrs in (
+                {"Host": f"evil.local:{port}", "X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"},
+                {"Origin": "https://evil.example", "X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"},
+                {"Origin": "null", "X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"},
+                {"Content-Type": "application/json"},
+                {"X-Journal-Token": "wrong_token", "Content-Type": "application/json"},
+            ):
+                req_bad = urllib.request.Request(
+                    f"{base}/api/shutdown",
+                    data=b"{}",
+                    method="POST",
+                    headers=bad_hdrs,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm403:
+                    opener.open(req_bad, timeout=3.0)
+                self.assertEqual(cm403.exception.code, 403)
+                cm403.exception.close()
+
+            # 3. Active background job MUST block `/api/shutdown` with 409 `job_running`
+            job_started_ev = threading.Event()
+            release_job_ev = threading.Event()
+
+            def _blocking_job():
+                job_started_ev.set()
+                release_job_ev.wait(3.0)
+                return {"ok": True}
+
+            started, _ = ctx.jobs.start_job("test_active_job", _blocking_job)
+            self.assertTrue(started)
+            self.assertTrue(job_started_ev.wait(2.0))
+            try:
+                req_busy = urllib.request.Request(
+                    f"{base}/api/shutdown",
+                    data=b"{}",
+                    method="POST",
+                    headers={"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm409:
+                    opener.open(req_busy, timeout=3.0)
+                self.assertEqual(cm409.exception.code, 409)
+                busy_doc = json.loads(cm409.exception.read().decode("utf-8"))
+                cm409.exception.close()
+                self.assertEqual(busy_doc.get("code"), "job_running")
+            finally:
+                release_job_ev.set()
+
+            for _ in range(40):
+                if not ctx.jobs.get_state()["running"]:
+                    break
+                time.sleep(0.03)
+
+            # 4. Once idle, `/api/shutdown` returns 200, locks out new jobs, and releases `port` cleanly
+            req_ok = urllib.request.Request(
+                f"{base}/api/shutdown",
+                data=b"{}",
+                method="POST",
+                headers={"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"},
+            )
+            with opener.open(req_ok, timeout=3.0) as r_ok:
+                self.assertEqual(r_ok.status, 200)
+                ok_doc = json.loads(r_ok.read().decode("utf-8"))
+            self.assertTrue(ok_doc["shutting_down"])
+            self.assertTrue(ctx.jobs.is_closing())
+            late_started, _ = ctx.jobs.start_job("after_closing", lambda: {"ok": True})
+            self.assertFalse(late_started)
+
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(_can_exclusively_bind_loopback(port))
+
+            # Immediate rebind on the exact canonical port succeeds cleanly
+            server2, ctx2 = create_journal_server(
+                db_path=self.db_path,
+                port=port,
+                max_port_tries=1,
+                config_path=str(cfg_file),
+                token_path=str(tok_file),
+            )
+            self.assertEqual(ctx2.bound_port, port)
+        finally:
+            if server2 is not None:
+                server2.server_close()
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+
+    def test_single_instance_handoff_matrix_reuse_upgrade_isolation_and_legacy_404(self) -> None:
+        self.assertLess(_parse_version_tuple("2.0.1"), _parse_version_tuple("2.0.2"))
+        self.assertGreater(_parse_version_tuple("2.0.10"), _parse_version_tuple("2.0.2"))
+
+        p0 = _find_consecutive_free_ports(2)
+        cfg_file = self.tmp_path / "handoff_cfg.json"
+        tok_file = self.tmp_path / "handoff_tok.json"
+        other_db = str(self.tmp_path / "other_isolated.db")
+
+        server, _ = create_journal_server(
+            db_path=self.db_path,
+            port=p0,
+            max_port_tries=1,
+            config_path=str(cfg_file),
+            token_path=str(tok_file),
+        )
+
+        def _serve_and_close(srv: ExclusiveThreadingHTTPServer) -> None:
+            try:
+                srv.serve_forever()
+            finally:
+                srv.server_close()
+
+        t = threading.Thread(target=_serve_and_close, args=(server,), daemon=True)
+        t.start()
+        try:
+            # A. Same version -> reuse `p0`
+            plan_same = _resolve_startup_port_and_handoff(
+                db_path=self.db_path,
+                preferred_port=p0,
+                max_port_tries=2,
+                app_version=APP_VERSION,
+            )
+            self.assertEqual(plan_same["action"], "reuse")
+            self.assertEqual(plan_same["port"], p0)
+
+            # B. Older caller (`1.9.9`) against newer running server -> reuse `p0` (never downgrade!)
+            plan_older_caller = _resolve_startup_port_and_handoff(
+                db_path=self.db_path,
+                preferred_port=p0,
+                max_port_tries=2,
+                app_version="1.9.9",
+            )
+            self.assertEqual(plan_older_caller["action"], "reuse")
+            self.assertEqual(plan_older_caller["port"], p0)
+
+            # C. Different `db_id` -> NEVER shuts down `p0`; selects `p0 + 1` instead!
+            plan_diff_db = _resolve_startup_port_and_handoff(
+                db_path=other_db,
+                preferred_port=p0,
+                max_port_tries=2,
+                app_version="9.9.9",
+            )
+            self.assertEqual(plan_diff_db["action"], "bind")
+            self.assertEqual(plan_diff_db["port"], p0 + 1)
+            self.assertIsNotNone(_probe_journal_ping(p0))  # Original server untouched!
+
+            # D. Newer version (`9.9.9`) on SAME `db_id` -> gracefully shuts down `p0` and reclaims `p0`!
+            plan_upgrade = _resolve_startup_port_and_handoff(
+                db_path=self.db_path,
+                preferred_port=p0,
+                max_port_tries=2,
+                app_version="9.9.9",
+            )
+            self.assertEqual(plan_upgrade["action"], "bind")
+            self.assertEqual(plan_upgrade["port"], p0)
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(_can_exclusively_bind_loopback(p0))
+        finally:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+
+        # E. Legacy `<= 2.0.1` server (no `db_id` in `/api/ping` and `404` on `/api/shutdown`)
+        # MUST trigger `legacy_manual_close`, call `notify_user_fn`, and NOT stack onto `p_leg + 1`!
+        p_leg = _find_consecutive_free_ports(2)
+        target_db_id = _compute_db_id(self.db_path)
+
+        class _Legacy201Handler(urllib.request.BaseHandler):
+            pass
+
+        import http.server as _hs
+
+        class _MockLegacyHTTPHandler(_hs.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/ping":
+                    raw = json.dumps({"ok": True, "app": APP_SIGNATURE, "version": "2.0.1", "db_id": target_db_id}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif self.path == "/":
+                    raw = b'<html><script>const CSRF_TOKEN = "legacy_tok_123";</script></html>'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            def do_POST(self):
+                raw = json.dumps({"ok": False, "error": "Unknown POST endpoint: /api/shutdown"}).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        leg_srv = ExclusiveThreadingHTTPServer(("127.0.0.1", p_leg), _MockLegacyHTTPHandler)
+        t_leg = threading.Thread(target=leg_srv.serve_forever, daemon=True)
+        t_leg.start()
+        try:
+            notices: list[tuple[str, str]] = []
+            popens: list[Any] = []
+            rc = journal_server_main(
+                argv=["--port", str(p_leg), "--db", self.db_path, "--detach", "--no-browser", "--log-file", ""],
+                browser_open_fn=lambda u: None,
+                notify_user_fn=lambda title, msg: notices.append((title, msg)),
+                popen_fn=lambda *a, **kw: popens.append((a, kw)),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(notices), 1)
+            self.assertIn(str(p_leg), notices[0][1])
+            self.assertEqual(len(popens), 0)  # Zero background server stacked onto p_leg + 1!
+
+            # Also verify `db_id is None` legacy ping against `default_db_path`
+            class _NoDbIdHandler(_MockLegacyHTTPHandler):
+                def do_GET(self):
+                    if self.path == "/api/ping":
+                        raw = json.dumps({"ok": True, "app": APP_SIGNATURE, "version": "2.0.0"}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+            leg_srv.RequestHandlerClass = _NoDbIdHandler
+            plan_nodb = _resolve_startup_port_and_handoff(
+                db_path=self.db_path,
+                preferred_port=p_leg,
+                max_port_tries=2,
+                app_version=APP_VERSION,
+                default_db_path=self.db_path,
+            )
+            self.assertEqual(plan_nodb["action"], "legacy_manual_close")
+            self.assertEqual(plan_nodb["ports"], [p_leg])
+        finally:
+            leg_srv.shutdown()
+            leg_srv.server_close()
+
+    def test_windowless_stdio_redacted_rolling_log_and_no_window_subprocess_flags(self) -> None:
+        # 1. `sys.stdout = None` / `sys.stderr = None` safety (under `pythonw.exe`)
+        orig_out, orig_err = sys.stdout, sys.stderr
+        try:
+            sys.stdout = None  # type: ignore[assignment]
+            sys.stderr = None  # type: ignore[assignment]
+            _ensure_safe_stdio()
+            print("windowless stdout safe")
+            print("windowless stderr safe", file=sys.stderr)
+        finally:
+            sys.stdout, sys.stderr = orig_out, orig_err
+
+        # 2. Secret redaction + 256 KB -> 128 KB rolling truncation in `_append_journal_log`
+        log_file = str(self.tmp_path / "sandbox_journal.log")
+        secret_hash = "99887766554433221100FFEEDDCCBBAA99887766"
+        _append_journal_log(
+            f'Authorization: Bearer super_secret_oauth_tok account={secret_hash}',
+            log_path=log_file,
+        )
+        txt1 = pathlib.Path(log_file).read_text(encoding="utf-8")
+        self.assertNotIn("super_secret_oauth_tok", txt1)
+        self.assertNotIn(secret_hash, txt1)
+
+        chunk = "A" * 16000
+        for i in range(20):
+            _append_journal_log(f"line-{i}-{chunk}", log_path=log_file)
+        final_size = os.path.getsize(log_file)
+        self.assertLessEqual(final_size, MAX_LOG_BYTES)
+        self.assertGreaterEqual(final_size, KEEP_LOG_TAIL_BYTES // 2)
+        rolled_txt = pathlib.Path(log_file).read_text(encoding="utf-8")
+        self.assertIn("rolled to recent 128 KB", rolled_txt)
+        self.assertIn("line-19-", rolled_txt)
+
+        # 3. Windows subprocess flags: `CREATE_NO_WINDOW` + sibling `python.exe` for folder picker,
+        # and `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` (NEVER `DETACHED_PROCESS`) + `DEVNULL` for detached worker!
+        fake_dir = str(self.tmp_path / "py_install")
+        os.makedirs(fake_dir, exist_ok=True)
+        fake_py = os.path.join(fake_dir, "python.exe")
+        fake_pyw = os.path.join(fake_dir, "pythonw.exe")
+        pathlib.Path(fake_py).write_bytes(b"")
+        pathlib.Path(fake_pyw).write_bytes(b"")
+
+        if os.name == "nt":
+            self.assertEqual(_resolve_console_python_executable(fake_pyw), fake_py)
+            self.assertEqual(_resolve_windowless_python_executable(fake_py), fake_pyw)
+
+        captured_run: dict[str, Any] = {}
+
+        def _fake_picker_popen(cmd, **kwargs):
+            captured_run["cmd"] = cmd
+            captured_run["kwargs"] = kwargs
+            proc = mock.Mock()
+            proc.returncode = 0
+            proc.communicate.return_value = (r"C:\Picked\Folder", "")
+            proc.poll.return_value = 0
+            return proc
+
+        with mock.patch("journal_server.subprocess.Popen", side_effect=_fake_picker_popen), mock.patch.object(
+            sys, "executable", fake_pyw
+        ):
+            picked = _pick_folder_via_subprocess("")
+        self.assertEqual(picked, r"C:\Picked\Folder")
+        self.assertEqual(captured_run["kwargs"].get("stderr"), subprocess.DEVNULL)
+        if os.name == "nt":
+            self.assertEqual(captured_run["cmd"][0], fake_py)
+            expected_no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self.assertEqual(captured_run["kwargs"].get("creationflags", 0) & expected_no_win, expected_no_win)
+
+        captured_popen: dict[str, Any] = {}
+
+        def _fake_popen(cmd, **kwargs):
+            captured_popen["cmd"] = cmd
+            captured_popen["kwargs"] = kwargs
+            return mock.Mock()
+
+        with mock.patch.object(sys, "executable", fake_py):
+            _spawn_detached_background_worker(
+                port=8765,
+                db_path=self.db_path,
+                log_path=log_file,
+                popen_fn=_fake_popen,
+            )
+        self.assertIn("--background-worker", captured_popen["cmd"])
+        self.assertEqual(captured_popen["kwargs"]["stdin"], subprocess.DEVNULL)
+        self.assertEqual(captured_popen["kwargs"]["stdout"], subprocess.DEVNULL)
+        self.assertEqual(captured_popen["kwargs"]["stderr"], subprocess.DEVNULL)
+        if os.name == "nt":
+            self.assertEqual(captured_popen["cmd"][0], fake_pyw)
+            cflags = captured_popen["kwargs"]["creationflags"]
+            self.assertTrue(bool(cflags & getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+            self.assertTrue(bool(cflags & getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)))
+            self.assertFalse(bool(cflags & getattr(subprocess, "DETACHED_PROCESS", 0)))
+
+    def test_end_to_end_detached_worker_boot_reuse_and_graceful_shutdown(self) -> None:
+        p_det = _find_consecutive_free_ports(2)
+        det_log = str(self.tmp_path / "e2e_detached.log")
+        spawned_procs: list[Any] = []
+
+        def _tracking_popen(*args, **kwargs):
+            pr = subprocess.Popen(*args, **kwargs)
+            spawned_procs.append(pr)
+            return pr
+
+        try:
+            opened_urls: list[str] = []
+            rc1 = journal_server_main(
+                argv=["--port", str(p_det), "--db", self.db_path, "--detach", "--log-file", det_log],
+                browser_open_fn=lambda u: opened_urls.append(u),
+                popen_fn=_tracking_popen,
+            )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(opened_urls, [f"http://127.0.0.1:{p_det}/"])
+            self.assertEqual(len(spawned_procs), 1)
+            self.assertIsNone(spawned_procs[0].poll())
+
+            # Second launch with same DB reuses `p_det` without spawning a second background worker
+            rc2 = journal_server_main(
+                argv=["--port", str(p_det), "--db", self.db_path, "--detach", "--log-file", det_log],
+                browser_open_fn=lambda u: opened_urls.append(u),
+                popen_fn=_tracking_popen,
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(spawned_procs), 1)
+            self.assertEqual(len(opened_urls), 2)
+
+            # Shut down the real windowless worker via authenticated `POST /api/shutdown`
+            tok = _fetch_local_csrf_token(p_det)
+            self.assertIsNotNone(tok)
+            assert tok is not None
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req_stop = urllib.request.Request(
+                f"http://127.0.0.1:{p_det}/api/shutdown",
+                data=b"{}",
+                method="POST",
+                headers={"X-Journal-Token": tok, "Content-Type": "application/json"},
+            )
+            with opener.open(req_stop, timeout=3.0) as r_stop:
+                self.assertEqual(r_stop.status, 200)
+
+            spawned_procs[0].wait(timeout=4.0)
+            self.assertEqual(spawned_procs[0].returncode, 0)
+            self.assertTrue(_can_exclusively_bind_loopback(p_det))
+
+            log_contents = pathlib.Path(det_log).read_text(encoding="utf-8")
+            self.assertIn("Background worker started", log_contents)
+            self.assertIn("Graceful shutdown requested", log_contents)
+        finally:
+            for pr in spawned_procs:
+                if pr.poll() is None:
+                    try:
+                        pr.terminate()
+                        pr.wait(timeout=2.0)
+                    except Exception:
+                        pass
+
+    def test_v204_dashboard_js_syntax_dom_id_integrity_upgrade_and_cli_stop(self) -> None:
+        self.assertGreaterEqual(_parse_version_tuple(APP_VERSION), (2, 0, 4))
+
+        # 1. Verify embedded `<script>` syntax, static DOM ID integrity, & required v2.0.4 UX functions
+        cfg_file = self.tmp_path / "js_check_cfg.json"
+        tok_file = self.tmp_path / "js_check_tok.json"
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(cfg_file),
+            token_path=str(tok_file),
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{ctx.bound_port}/", timeout=3.0) as resp:
+                html_txt = resp.read().decode("utf-8")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        m_script = re.search(r"<script>([\s\S]*?)</script>", html_txt)
+        self.assertIsNotNone(m_script)
+        assert m_script is not None
+        js_code = m_script.group(1)
+        html_before_script = html_txt[: m_script.start()]
+
+        # Every static `document.getElementById("X")` literal MUST exist in static HTML (except runtime SVG IDs)
+        static_html_ids = set(re.findall(r'\bid="([^"]+)"', html_before_script))
+        dynamic_runtime_ids = {"dayCurveSvg"}
+        referenced_js_ids = set(re.findall(r'getElementById\(\s*"([^"]+)"\s*\)', js_code))
+        missing_ids = referenced_js_ids - static_html_ids - dynamic_runtime_ids
+        self.assertEqual(
+            missing_ids,
+            set(),
+            msg=f"JS references getElementById(...) missing from static HTML: {sorted(missing_ids)}",
+        )
+
+        for required_sym in (
+            "function syncAppInertState(",
+            "function enterOfflineState(",
+            "async function checkOfflineReconnect(",
+            "async function flushDayNote(",
+            "async function restoreStashedDayNoteDraftIfAny(",
+            "async function runUiAction(",
+            "this tab will wake up automatically once running",
+            "pagehide",
+        ):
+            self.assertIn(required_sym, js_code)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_file = self.tmp_path / "dashboard_check.js"
+            js_file.write_text(js_code, encoding="utf-8")
+            chk = subprocess.run(
+                [node_bin, "--check", str(js_file)],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            self.assertEqual(chk.returncode, 0, msg=f"Embedded JS syntax error:\n{chk.stderr}")
+
+        # 2. Verify an older background server (`v2.0.2`) is automatically shut down and upgraded
+        p_202 = _find_consecutive_free_ports(2)
+        target_db_id = _compute_db_id(self.db_path)
+        mock_csrf = "v202_csrf_tok_abc"
+
+        import http.server as _hs
+
+        class _Mock202Handler(_hs.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/ping":
+                    raw = json.dumps(
+                        {"ok": True, "app": APP_SIGNATURE, "version": "2.0.2", "db_id": target_db_id}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif self.path == "/":
+                    raw = f'<html><head><meta name="journal-csrf" content="{mock_csrf}"></head></html>'.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            def do_POST(self):
+                if self.path == "/api/shutdown" and self.headers.get("X-Journal-Token") == mock_csrf:
+                    raw = json.dumps({"ok": True, "shutting_down": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    srv_ref = self.server
+                    threading.Thread(target=srv_ref.shutdown, daemon=True).start()
+                    return
+                self.send_response(403)
+                self.end_headers()
+
+        srv_202 = ExclusiveThreadingHTTPServer(("127.0.0.1", p_202), _Mock202Handler)
+
+        def _run_202():
+            try:
+                srv_202.serve_forever()
+            finally:
+                srv_202.server_close()
+
+        t_202 = threading.Thread(target=_run_202, daemon=True)
+        t_202.start()
+        try:
+            plan = _resolve_startup_port_and_handoff(
+                db_path=self.db_path,
+                preferred_port=p_202,
+                max_port_tries=2,
+                app_version=APP_VERSION,
+            )
+            self.assertEqual(plan["action"], "bind")
+            self.assertEqual(plan["port"], p_202)
+            t_202.join(timeout=3.0)
+            self.assertFalse(t_202.is_alive())
+            self.assertTrue(_can_exclusively_bind_loopback(p_202))
+        finally:
+            try:
+                srv_202.shutdown()
+            except Exception:
+                pass
+            try:
+                srv_202.server_close()
+            except Exception:
+                pass
+
+        # 3. Verify `--stop` CLI flag: idempotent when stopped, exit 2 when job busy, ignores other DBs,
+        # and stops matching DB cleanly even when combined with `--detach` (`Launch_Journal.bat --stop`).
+        p_stop = _find_consecutive_free_ports(11)
+        other_db = str(self.tmp_path / "other_cli_stop.db")
+        opened_urls: list[str] = []
+        popens: list[Any] = []
+
+        # 3a. Nothing running -> exit 0
+        rc_idle = journal_server_main(
+            argv=["--stop", "--port", str(p_stop), "--db", self.db_path, "--log-file", ""],
+            browser_open_fn=lambda u: opened_urls.append(u),
+            popen_fn=lambda *a, **kw: popens.append((a, kw)),
+        )
+        self.assertEqual(rc_idle, 0)
+        self.assertEqual(opened_urls, [])
+        self.assertEqual(popens, [])
+
+        # Spin up a sandboxed server on `p_stop + 1` (simulating fallback port within scan window)
+        srv_stop, ctx_stop = create_journal_server(
+            db_path=self.db_path,
+            port=p_stop + 1,
+            max_port_tries=1,
+            config_path=str(cfg_file),
+            token_path=str(tok_file),
+        )
+
+        def _serve_stop():
+            try:
+                srv_stop.serve_forever()
+            finally:
+                srv_stop.server_close()
+
+        t_stop = threading.Thread(target=_serve_stop, daemon=True)
+        t_stop.start()
+        try:
+            # 3b. Different `--db` -> exit 0, leaves `srv_stop` untouched!
+            rc_other = journal_server_main(
+                argv=["--stop", f"--port={p_stop}", "--db", other_db, "--log-file", ""],
+                browser_open_fn=lambda u: opened_urls.append(u),
+                popen_fn=lambda *a, **kw: popens.append((a, kw)),
+            )
+            self.assertEqual(rc_other, 0)
+            self.assertIsNotNone(_probe_journal_ping(p_stop + 1))
+
+            # 3c. Active job -> exit 2 (`409 job_running`), leaves `srv_stop` running!
+            busy_started = threading.Event()
+            release_busy = threading.Event()
+
+            def _busy_work():
+                busy_started.set()
+                release_busy.wait(3.0)
+                return {"ok": True}
+
+            ok_job, _ = ctx_stop.jobs.start_job("cli_stop_busy_guard", _busy_work)
+            self.assertTrue(ok_job)
+            self.assertTrue(busy_started.wait(2.0))
+            try:
+                rc_busy = journal_server_main(
+                    argv=["--stop", "--port", str(p_stop), "--db", self.db_path, "--log-file", ""],
+                    browser_open_fn=lambda u: opened_urls.append(u),
+                    popen_fn=lambda *a, **kw: popens.append((a, kw)),
+                )
+                self.assertEqual(rc_busy, 2)
+                self.assertIsNotNone(_probe_journal_ping(p_stop + 1))
+            finally:
+                release_busy.set()
+
+            for _ in range(40):
+                if not ctx_stop.jobs.get_state()["running"]:
+                    break
+                time.sleep(0.03)
+
+            # 3d. `--detach --stop` (`Launch_Journal.bat --stop` argv) -> stops `p_stop + 1` cleanly, 0 browser/popen!
+            rc_stopped = journal_server_main(
+                argv=["--detach", "--stop", f"--port={p_stop}", "--db", self.db_path, "--log-file", ""],
+                browser_open_fn=lambda u: opened_urls.append(u),
+                popen_fn=lambda *a, **kw: popens.append((a, kw)),
+            )
+            self.assertEqual(rc_stopped, 0)
+            self.assertEqual(opened_urls, [])
+            self.assertEqual(popens, [])
+            t_stop.join(timeout=3.0)
+            self.assertFalse(t_stop.is_alive())
+            self.assertTrue(_can_exclusively_bind_loopback(p_stop + 1))
+        finally:
+            try:
+                srv_stop.shutdown()
+            except Exception:
+                pass
+            try:
+                srv_stop.server_close()
+            except Exception:
+                pass
+
+
+class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTestCase):
+    def test_resolve_default_db_path_backward_compatibility_with_enforcer_journal_db(self) -> None:
+        home_box = self.tmp_path / "fake_home_db"
+        home_box.mkdir()
+
+        # 1. Fresh install -> defaults to ~/pnl_journal.db
+        expected_new = str((home_box / "pnl_journal.db").resolve())
+        self.assertEqual(os.path.abspath(resolve_default_db_path(str(home_box))), expected_new)
+
+        # 2. Existing ~/enforcer_journal.db -> seamlessly uses ~/enforcer_journal.db in-place!
+        legacy_file = home_box / "enforcer_journal.db"
+        legacy_file.write_bytes(b"sqlite_placeholder")
+        expected_leg = str(legacy_file.resolve())
+        self.assertEqual(os.path.abspath(resolve_default_db_path(str(home_box))), expected_leg)
+
+        # 3. Both exist -> prefers ~/pnl_journal.db
+        (home_box / "pnl_journal.db").write_bytes(b"new_placeholder")
+        self.assertEqual(os.path.abspath(resolve_default_db_path(str(home_box))), expected_new)
+
+    def test_legacy_v204_enforcer_journal_signature_upgrade_handoff(self) -> None:
+        self.assertEqual(APP_SIGNATURE, "pnl-journal")
+        self.assertIn("enforcer-journal", ACCEPTED_APP_SIGNATURES)
+        self.assertGreaterEqual(_parse_version_tuple(APP_VERSION), (2, 1, 0))
+
+        p_204 = _find_consecutive_free_ports(2)
+        target_db_id = _compute_db_id(self.db_path)
+        mock_csrf = "v204_enforcer_csrf_xyz"
+
+        import http.server as _hs
+
+        class _Mock204EnforcerHandler(_hs.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/ping":
+                    # Literal old `"enforcer-journal"` signature!
+                    raw = json.dumps(
+                        {"ok": True, "app": "enforcer-journal", "version": "2.0.4", "db_id": target_db_id}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif self.path == "/":
+                    raw = f'<html><head><meta name="journal-csrf" content="{mock_csrf}"></head></html>'.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            def do_POST(self):
+                if self.path == "/api/shutdown" and self.headers.get("X-Journal-Token") == mock_csrf:
+                    raw = json.dumps({"ok": True, "shutting_down": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    srv_ref = self.server
+                    threading.Thread(target=srv_ref.shutdown, daemon=True).start()
+                    return
+                self.send_response(403)
+                self.end_headers()
+
+        srv_204 = ExclusiveThreadingHTTPServer(("127.0.0.1", p_204), _Mock204EnforcerHandler)
+
+        def _run_204() -> None:
+            try:
+                srv_204.serve_forever()
+            finally:
+                srv_204.server_close()
+
+        t_204 = threading.Thread(target=_run_204, daemon=True)
+        t_204.start()
+        try:
+            plan = _resolve_startup_port_and_handoff(
+                db_path=self.db_path,
+                preferred_port=p_204,
+                max_port_tries=2,
+                app_version=APP_VERSION,
+            )
+            self.assertEqual(plan["action"], "bind")
+            self.assertEqual(plan["port"], p_204)
+            t_204.join(timeout=3.0)
+            srv_204.server_close()
+            self.assertTrue(_can_exclusively_bind_loopback(p_204))
+        finally:
+            try:
+                srv_204.shutdown()
+            except Exception:
+                pass
+            try:
+                srv_204.server_close()
+            except Exception:
+                pass
+
+    def test_first_launch_csv_only_mode_and_settings_general_privacy_masking(self) -> None:
+        dl_dir = self.tmp_path / "Downloads"
+        dl_dir.mkdir()
+        picked_initial_dirs: list[str] = []
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+        )
+        ctx.folder_picker_fn = lambda init_d: (picked_initial_dirs.append(init_d) or str(dl_dir))
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Bootstrap reports clean CSV-only mode with zero pre-filled Downloads path
+            with opener.open(urllib.request.Request(f"{base}/api/bootstrap", headers=hdrs), timeout=3.0) as rb:
+                boot = json.loads(rb.read().decode("utf-8"))
+            self.assertEqual(boot["broker_mode"], "csv_only")
+            self.assertFalse(boot["enforcer_detected"])
+            self.assertFalse(boot["use_enforcer_credentials"])
+            self.assertFalse(boot["broker_sync_configured"])
+            self.assertEqual(boot["default_tos_folder"], "")
+            self.assertNotIn("PnL Enforcer", boot["schwab"]["message"])
+            self.assertNotIn("PnL Enforcer", boot["webull"]["message"])
+
+            # 2. Native folder picker opens at ~/Downloads when initial_dir is empty
+            req_pick = urllib.request.Request(
+                f"{base}/api/pick-folder",
+                data=b"{}",
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_pick, timeout=3.0) as rp:
+                pick_doc = json.loads(rp.read().decode("utf-8"))
+            self.assertEqual(pick_doc["folder_path"], str(dl_dir))
+            self.assertEqual(os.path.abspath(picked_initial_dirs[0]), str(dl_dir.resolve()))
+
+            # 3. GET /api/settings returns tilde-masked DB path (zero OS username leak) & default callback URL
+            with opener.open(urllib.request.Request(f"{base}/api/settings", headers=hdrs), timeout=3.0) as rs:
+                s_doc = json.loads(rs.read().decode("utf-8"))["settings"]
+            self.assertEqual(s_doc["mode"], "csv_only")
+            self.assertFalse(s_doc["enforcer_detected"])
+            self.assertEqual(s_doc["database"]["display_path"], "~/test_journal.db")
+            self.assertEqual(s_doc["schwab"]["callback_url"], "https://127.0.0.1:8182")
+
+            # 4. Cannot enable `use_enforcer_credentials` when enforcer_config.json does not exist
+            req_mode = urllib.request.Request(
+                f"{base}/api/settings/mode",
+                data=json.dumps({"use_enforcer_credentials": True}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm400:
+                opener.open(req_mode, timeout=3.0)
+            self.assertEqual(cm400.exception.code, 400)
+            cm400.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_standalone_schwab_oauth_flow_job_exempt_exchange_auto_refresh_401_retry_and_config_merge(self) -> None:
+        # 1. Validate callback URL & redirect input edge cases (`%40` -> `@`, state mismatch, trailing slash)
+        self.assertEqual(validate_schwab_callback_url("https://127.0.0.1:8182/"), "https://127.0.0.1:8182/")
+        for bad_cb in (
+            "http://127.0.0.1:8182",
+            "https://evil.example.com:8182",
+            "https://127.0.0.1:99999",
+            "https://127.0.0.1:8182?foo=1",
+        ):
+            with self.assertRaises(ValueError):
+                validate_schwab_callback_url(bad_cb)
+
+        decoded_code = parse_schwab_redirect_input(
+            "https://127.0.0.1:8182/?code=C0.auth_tok_abc%40&session=sess123&state=st_good",
+            "https://127.0.0.1:8182",
+            expected_state="st_good",
+        )
+        self.assertEqual(decoded_code, "C0.auth_tok_abc@")
+        with self.assertRaises(ValueError):
+            parse_schwab_redirect_input(
+                "https://127.0.0.1:8182/?code=C0.auth_tok_abc%40&state=WRONG",
+                "https://127.0.0.1:8182",
+                expected_state="st_good",
+            )
+        with self.assertRaises(ValueError):
+            parse_schwab_redirect_input(
+                "https://127.0.0.1:8182/?error=access_denied",
+                "https://127.0.0.1:8182",
+                expected_state="st_good",
+            )
+        self.assertEqual(
+            parse_schwab_redirect_input("C0.raw_only_code%40", "https://127.0.0.1:8182", expected_state=None),
+            "C0.raw_only_code@",
+        )
+        # Scheme-less Chrome/Edge omnibox copy (`127.0.0.1:8182/?code=...` without `https://`)
+        self.assertEqual(
+            parse_schwab_redirect_input(
+                "127.0.0.1:8182/?code=C0.omnibox_tok%40&session=s1&state=st_good",
+                "https://127.0.0.1:8182",
+                expected_state="st_good",
+            ),
+            "C0.omnibox_tok@",
+        )
+        # Non-ASCII state nonce raises clean ValueError (not compare_digest TypeError)
+        with self.assertRaises(ValueError):
+            parse_schwab_redirect_input(
+                "https://127.0.0.1:8182/?code=C0.auth_tok_abc%40&state=st_\u200b",
+                "https://127.0.0.1:8182",
+                expected_state="st_good",
+            )
+        # Fallback JSON/dict key-value secret redaction without extra_secrets
+        redacted_json = _redact_sensitive(
+            '{"access_token": "secret_json_tok_999", "refresh_token": "secret_ref_888", \'app_secret\': \'sec_777\'}'
+        )
+        self.assertNotIn("secret_json_tok_999", redacted_json)
+        self.assertNotIn("secret_ref_888", redacted_json)
+        self.assertNotIn("sec_777", redacted_json)
+
+        # 2. Pre-seed `pnl_journal_config.json` with a future `ai_review` section to prove updates preserve it!
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        j_tok = self.tmp_path / "pnl_journal_schwab_token.json"
+        j_cfg.write_text(
+            json.dumps({"schema_version": 1, "ai_review": {"provider": "future_beta", "enabled": True}}),
+            encoding="utf-8",
+        )
+
+        oauth_calls: list[tuple[str, dict, dict]] = []
+        sc_get_calls: list[tuple[str, str]] = []
+        opened_auth_urls: list[str] = []
+
+        def _mock_oauth_post(url: str, headers: dict, form: dict):
+            oauth_calls.append((url, headers, form))
+            if form.get("grant_type") == "authorization_code":
+                self.assertEqual(form["code"], "C0.live_code_777@")
+                self.assertEqual(form["redirect_uri"], "https://127.0.0.1:8184")
+                return 200, {
+                    "access_token": "sc_access_initial_11111",
+                    "refresh_token": "sc_refresh_initial_22222",
+                    "id_token": "SHOULD_NEVER_BE_SAVED_JWT",
+                    "token_type": "Bearer",
+                    "expires_in": 1800,
+                }
+            if form.get("grant_type") == "refresh_token":
+                return 200, {
+                    "access_token": f"sc_access_refreshed_{len(oauth_calls)}",
+                    "refresh_token": "sc_refresh_rotated_33333",
+                    "token_type": "Bearer",
+                    "expires_in": 1800,
+                }
+            return 400, {"error": "unsupported_grant_type"}
+
+        fail_first_401 = {"armed": False}
+
+        def _mock_sc_get(url: str, access_tok: str):
+            sc_get_calls.append((url, access_tok))
+            if fail_first_401["armed"] and "/accounts/accountNumbers" in url:
+                fail_first_401["armed"] = False
+                return 401, None
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "77777303", "hashValue": "SCHASH_SECRET_3030303030"}]
+            if "/transactions?" in url:
+                return 200, [
+                    {
+                        "activityId": 9101,
+                        "orderId": 401,
+                        "type": "TRADE",
+                        "time": "2026-12-04T14:35:00+0000",
+                        "transferItems": [
+                            {"instrument": {"assetType": "EQUITY", "symbol": "AAPL"}, "amount": 50, "price": 220.00, "positionEffect": "OPENING"}
+                        ],
+                    },
+                    {
+                        "activityId": 9102,
+                        "orderId": 402,
+                        "type": "TRADE",
+                        "time": "2026-12-04T14:45:00+0000",
+                        "transferItems": [
+                            {"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -0.08},
+                            {"instrument": {"assetType": "EQUITY", "symbol": "AAPL"}, "amount": -50, "price": 222.00, "positionEffect": "CLOSING"},
+                        ],
+                    },
+                ]
+            if "/orders?" in url:
+                return 200, []
+            return 404, None
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(j_tok),
+            schwab_http_get_fn=_mock_sc_get,
+            schwab_oauth_post_fn=_mock_oauth_post,
+            enforcer_running_fn=lambda: False,
+            browser_open_fn=lambda u: (opened_auth_urls.append(u) or True),
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # Guard check: non-ASCII CSRF header (`\xe9`) returns clean 403 (never compare_digest TypeError)
+            req_non_ascii_csrf = urllib.request.Request(
+                f"{base}/api/settings",
+                headers={"X-Journal-Token": "bad_tok_\xe9"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_csrf:
+                opener.open(req_non_ascii_csrf, timeout=3.0)
+            self.assertEqual(cm_csrf.exception.code, 403)
+            cm_csrf.exception.close()
+
+            # Guard check: non-ASCII paste artifact (`\u200b`) in app_key returns clean 400
+            req_non_ascii_key = urllib.request.Request(
+                f"{base}/api/settings/schwab/save",
+                data=json.dumps(
+                    {"app_key": "SC_KEY_\u200b", "app_secret": "SC_SECRET_1234", "callback_url": "https://127.0.0.1:8184"}
+                ).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_ascii:
+                opener.open(req_non_ascii_key, timeout=3.0)
+            self.assertEqual(cm_ascii.exception.code, 400)
+            cm_ascii.exception.close()
+
+            # Step A: Start OAuth login (`/api/settings/schwab/auth-url`)
+            req_auth = urllib.request.Request(
+                f"{base}/api/settings/schwab/auth-url",
+                data=json.dumps(
+                    {
+                        "app_key": "SC_STANDALONE_KEY_9876",
+                        "app_secret": "SC_STANDALONE_SECRET_5432",
+                        "callback_url": "https://127.0.0.1:8184",
+                        "open_browser": True,
+                    }
+                ).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_auth, timeout=3.0) as ra:
+                auth_doc = json.loads(ra.read().decode("utf-8"))
+            self.assertTrue(auth_doc["ok"])
+            self.assertEqual(len(opened_auth_urls), 1)
+            q_auth = urllib.parse.parse_qs(urllib.parse.urlparse(auth_doc["auth_url"]).query)
+            state_nonce = q_auth["state"][0]
+
+            # Step B: Verify Auto-Sync is paused while OAuth login is pending!
+            req_autosync = urllib.request.Request(
+                f"{base}/api/sync-brokers",
+                data=json.dumps({"broker": "ALL", "auto": True}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_autosync, timeout=3.0) as ras:
+                as_doc = json.loads(ras.read().decode("utf-8"))
+            self.assertTrue(as_doc["skipped"])
+            self.assertIn("OAuth", as_doc["message"])
+
+            # Step C: Start a background job, and verify `/api/settings/schwab/exchange` is NOT blocked by 409!
+            job_ev = threading.Event()
+            rel_ev = threading.Event()
+            ctx.jobs.start_job("simulated_bg_import", lambda: (job_ev.set() or rel_ev.wait(3.0) or {"ok": True}))
+            self.assertTrue(job_ev.wait(2.0))
+            try:
+                req_ex = urllib.request.Request(
+                    f"{base}/api/settings/schwab/exchange",
+                    data=json.dumps(
+                        {
+                            "redirect_url": f"https://127.0.0.1:8184/?code=C0.live_code_777%40&session=s1&state={urllib.parse.quote(state_nonce)}"
+                        }
+                    ).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                with opener.open(req_ex, timeout=3.0) as rex:
+                    self.assertEqual(rex.status, 200)
+                    ex_doc = json.loads(rex.read().decode("utf-8"))
+                self.assertTrue(ex_doc["ok"])
+            finally:
+                rel_ev.set()
+            for _ in range(40):
+                if not ctx.jobs.get_state()["running"]:
+                    break
+                time.sleep(0.03)
+
+            # Verify no secrets leaked in GET /api/settings AND `id_token` stripped from disk AND `ai_review` survived!
+            with opener.open(urllib.request.Request(f"{base}/api/settings", headers=hdrs), timeout=3.0) as rs2:
+                raw_settings_txt = rs2.read().decode("utf-8")
+            for secret_val in (
+                "SC_STANDALONE_SECRET_5432",
+                "SC_STANDALONE_KEY_9876",
+                "sc_access_initial_11111",
+                "sc_refresh_initial_22222",
+                "SCHASH_SECRET_3030303030",
+            ):
+                self.assertNotIn(secret_val, raw_settings_txt)
+            s_parsed = json.loads(raw_settings_txt)["settings"]
+            self.assertEqual(s_parsed["schwab"]["app_key_masked"], "...9876")
+            self.assertTrue(s_parsed["schwab"]["has_app_secret"])
+            self.assertEqual(s_parsed["schwab"]["accounts"][0]["account"], "SCHWAB_303")
+
+            disk_tok = json.loads(j_tok.read_text(encoding="utf-8"))
+            self.assertNotIn("id_token", json.dumps(disk_tok))
+            orig_refresh_exp = disk_tok["refresh_expires_at"]
+
+            disk_cfg = json.loads(j_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(disk_cfg.get("ai_review"), {"provider": "future_beta", "enabled": True})
+
+            # Step D: Expire `expires_at` within <300s -> `get_status()` reports `ready_auto_refresh` (zero network I/O!)
+            # and `sync_recent()` proactively refreshes without extending `refresh_expires_at`!
+            disk_tok["token"]["expires_at"] = int(time.time()) - 10
+            j_tok.write_text(json.dumps(disk_tok, indent=2), encoding="utf-8")
+            oauth_count_before_status = len(oauth_calls)
+            st_check = ctx.schwab_adapter.get_status()
+            self.assertTrue(st_check["ready"])
+            self.assertEqual(st_check["status"], "ready_auto_refresh")
+            self.assertEqual(len(oauth_calls), oauth_count_before_status)  # Zero network I/O in get_status()!
+
+            sync1 = ctx.schwab_adapter.sync_recent(self.db, lookback_days=7)
+            self.assertTrue(sync1["ok"])
+            self.assertEqual(sync1["new_fills"], 2)
+            refreshed_disk_tok = json.loads(j_tok.read_text(encoding="utf-8"))
+            self.assertEqual(refreshed_disk_tok["refresh_expires_at"], orig_refresh_exp)
+            self.assertTrue(refreshed_disk_tok["token"]["access_token"].startswith("sc_access_refreshed_"))
+
+            # Step E: Arm a mid-sync HTTP 401 on an apparently unexpired token -> adapter refreshes once & succeeds!
+            fail_first_401["armed"] = True
+            oauth_before_401 = len(oauth_calls)
+            sync2 = ctx.schwab_adapter.sync_recent(self.db, lookback_days=7)
+            self.assertTrue(sync2["ok"])
+            self.assertEqual(len(oauth_calls), oauth_before_401 + 1)
+
+            # Step F: Disconnect standalone Schwab removes token file cleanly
+            req_disc = urllib.request.Request(
+                f"{base}/api/settings/schwab/disconnect",
+                data=json.dumps({"clear_keys": True}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_disc, timeout=3.0) as rdisc:
+                self.assertEqual(rdisc.status, 200)
+            self.assertFalse(j_tok.exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_enforcer_readonly_toggle_app_key_collision_guard_and_zero_write_delete_protection(self) -> None:
+        enf_cfg = self.tmp_path / "enforcer_config.json"
+        enf_tok = self.tmp_path / "schwab_token.json"
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        j_tok = self.tmp_path / "pnl_journal_schwab_token.json"
+
+        enf_cfg_bytes = json.dumps(
+            {
+                "brokers": {
+                    "SCHWAB": {
+                        "app_key": "ENFORCER_SHARED_SC_APP_KEY",
+                        "selected_account_id": "ENF_HASH_1",
+                    }
+                }
+            },
+            indent=2,
+        ).encode("utf-8")
+        enf_tok_bytes = json.dumps(
+            {"token": {"access_token": "enf_ro_tok", "expires_at": int(time.time()) + 1800}},
+            indent=2,
+        ).encode("utf-8")
+        enf_cfg.write_bytes(enf_cfg_bytes)
+        enf_tok.write_bytes(enf_tok_bytes)
+
+        # Direct low-level write/delete/adapter guards MUST reject Enforcer files with PermissionError!
+        with self.assertRaises(PermissionError):
+            _write_json_atomic(str(enf_cfg), {"hack": 1})
+        with self.assertRaises(PermissionError):
+            _remove_file_guarded(str(enf_tok))
+        with self.assertRaises(PermissionError):
+            SchwabSyncAdapter(token_path=str(enf_tok), config_path=str(j_cfg), owns_token=True)
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(enf_cfg),
+            token_path=str(enf_tok),
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(j_tok),
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Auto-detects Enforcer config and defaults `use_enforcer_credentials` ON
+            with opener.open(urllib.request.Request(f"{base}/api/settings", headers=hdrs), timeout=3.0) as rs:
+                snap1 = json.loads(rs.read().decode("utf-8"))["settings"]
+            self.assertTrue(snap1["enforcer_detected"])
+            self.assertTrue(snap1["use_enforcer_credentials"])
+            self.assertEqual(snap1["mode"], "enforcer_readonly")
+
+            # 2. Saving standalone keys while linked to Enforcer is rejected with 409
+            req_blocked = urllib.request.Request(
+                f"{base}/api/settings/schwab/save",
+                data=json.dumps({"app_key": "OTHER_KEY", "app_secret": "OTHER_SEC"}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_link:
+                opener.open(req_blocked, timeout=3.0)
+            self.assertEqual(cm_link.exception.code, 409)
+            cm_link.exception.close()
+
+            # 3. Toggle `use_enforcer_credentials` OFF -> entering Enforcer's exact Schwab `app_key` is blocked (409 collision guard)!
+            req_off = urllib.request.Request(
+                f"{base}/api/settings/mode",
+                data=json.dumps({"use_enforcer_credentials": False}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_off, timeout=3.0) as roff:
+                self.assertEqual(roff.status, 200)
+
+            req_dup_key = urllib.request.Request(
+                f"{base}/api/settings/schwab/save",
+                data=json.dumps(
+                    {"app_key": "ENFORCER_SHARED_SC_APP_KEY", "app_secret": "ANY_SECRET"}
+                ).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_dup:
+                opener.open(req_dup_key, timeout=3.0)
+            self.assertEqual(cm_dup.exception.code, 409)
+            dup_err = json.loads(cm_dup.exception.read().decode("utf-8"))
+            cm_dup.exception.close()
+            self.assertEqual(dup_err["code"], "enforcer_app_key_collision")
+
+            # Byte-for-byte zero mutation of Enforcer files!
+            self.assertEqual(enf_cfg.read_bytes(), enf_cfg_bytes)
+            self.assertEqual(enf_tok.read_bytes(), enf_tok_bytes)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_standalone_webull_discovery_and_db_bucket_split_fallback(self) -> None:
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        j_tok = self.tmp_path / "pnl_journal_schwab_token.json"
+        raw_wb_1 = "WB_STANDALONE_ACCT_4444"
+        canon_wb_1 = canonicalize_webull_account(raw_wb_1)
+
+        # Pre-import 1 Webull CSV under WEBULL_DEFAULT before configuring standalone Webull keys
+        wb_csv_1 = _build_webull_csv(
+            [
+                "AAPL,AAPL,Buy,Filled,20,20,220.00,220.00,DAY,12/02/2026 09:35:00 EST,12/02/2026 09:35:01 EST",
+                "AAPL,AAPL,Sell,Filled,20,20,222.00,222.00,DAY,12/02/2026 09:40:00 EST,12/02/2026 09:40:01 EST",
+            ]
+        )
+        self.db.import_csv_files([("wb1.csv", wb_csv_1)], webull_account="WEBULL_DEFAULT")
+        self.assertEqual(self.db.list_accounts(), ["WEBULL_DEFAULT"])
+
+        def _mock_wb_http(uri: str, params: dict, hdrs: dict):
+            self.assertIn("x-signature", hdrs)
+            if uri == "/trading/accounts/list":
+                return 200, {"data": [{"account_id": raw_wb_1, "account_type": "MARGIN"}]}
+            return 200, []
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(j_tok),
+            webull_http_get_fn=_mock_wb_http,
+            enforcer_running_fn=lambda: False,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Save Webull keys & discover account -> automatically rekeys WEBULL_DEFAULT -> canon_wb_1!
+            req_wb_save = urllib.request.Request(
+                f"{base}/api/settings/webull/save",
+                data=json.dumps({"app_key": "WB_ST_KEY_1111", "app_secret": "WB_ST_SEC_2222"}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_wb_save, timeout=3.0) as rws:
+                wb_res = json.loads(rws.read().decode("utf-8"))
+            self.assertTrue(wb_res["ok"])
+            self.assertEqual(self.db.list_accounts(), [canon_wb_1])
+
+            # 2. Disconnect standalone Webull (so config now has 0 Webull accounts, while DB has `canon_wb_1`)
+            req_wb_disc = urllib.request.Request(
+                f"{base}/api/settings/webull/disconnect",
+                data=b"{}",
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_wb_disc, timeout=3.0) as rwd:
+                self.assertEqual(rwd.status, 200)
+
+            # 3. Upload a new Webull CSV with `webull_account: null` -> DB fallback targets `canon_wb_1` (NO split to WEBULL_DEFAULT!)
+            wb_csv_2 = base64.b64encode(
+                _build_webull_csv(
+                    [
+                        "NVDA,NVDA,Buy,Filled,10,10,135.00,135.00,DAY,12/03/2026 09:35:00 EST,12/03/2026 09:35:01 EST",
+                        "NVDA,NVDA,Sell,Filled,10,10,137.00,137.00,DAY,12/03/2026 09:40:00 EST,12/03/2026 09:40:01 EST",
+                    ]
+                )
+            ).decode("ascii")
+            req_imp = urllib.request.Request(
+                f"{base}/api/import-csv-files",
+                data=json.dumps({"files": [{"name": "wb2.csv", "content_b64": wb_csv_2}], "webull_account": None}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_imp, timeout=3.0) as rimp:
+                self.assertEqual(rimp.status, 202)
+            for _ in range(40):
+                with opener.open(urllib.request.Request(f"{base}/api/job-status", headers=hdrs), timeout=3.0) as rj:
+                    if not json.loads(rj.read().decode("utf-8"))["job"]["running"]:
+                        break
+                time.sleep(0.03)
+            self.assertEqual(self.db.list_accounts(), [canon_wb_1])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_public_release_files_gplv3_gitignore_sample_csv_and_hygiene(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parent
+
+        # 1. Official unmodified GNU GPLv3 LICENSE exact SHA-256 verification
+        lic_path = repo_root / "LICENSE"
+        self.assertTrue(lic_path.is_file(), "Missing LICENSE file")
+        lic_sha = hashlib.sha256(lic_path.read_bytes()).hexdigest()
+        self.assertEqual(
+            lic_sha,
+            "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+            "LICENSE does not match exact unmodified FSF GNU GPLv3 text!",
+        )
+
+        # 2. DISCLAIMER.md, README.md, CHANGELOG.md, sample_trades.csv, .gitattributes, FUNDING.yml, release.yml
+        for req_name in (
+            "DISCLAIMER.md",
+            "README.md",
+            "CHANGELOG.md",
+            "sample_trades.csv",
+            ".gitattributes",
+            ".github/FUNDING.yml",
+            ".github/workflows/release.yml",
+        ):
+            self.assertTrue((repo_root / req_name).is_file(), f"Missing {req_name}")
+
+        funding_txt = (repo_root / ".github/FUNDING.yml").read_text(encoding="utf-8")
+        self.assertIn("buy_me_a_coffee: dbcodez", funding_txt)
+
+        rel_wf_txt = (repo_root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("--prerelease --latest=false", rel_wf_txt)
+        self.assertIn("--build-release-bundle", rel_wf_txt)
+
+        changelog_txt = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("### Friendly Summary", changelog_txt)
+        self.assertIn("### Detailed Summary", changelog_txt)
+
+        readme_txt = (repo_root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("LICENSE", readme_txt)
+        self.assertIn("DISCLAIMER.md", readme_txt)
+        self.assertIn("sample_trades.csv", readme_txt)
+        self.assertIn("https://github.com/DBCodez/pnl-journal", readme_txt)
+        self.assertIn("https://buymeacoffee.com/dbcodez", readme_txt)
+        self.assertIn("PnL Journal™", readme_txt)
+        self.assertIn("PnL Enforcer™", readme_txt)
+        self.assertIn("docs/screenshots/calendar.png", readme_txt)
+        self.assertIn("docs/screenshots/session-review.png", readme_txt)
+        self.assertIn("docs/screenshots/detailed-stats.png", readme_txt)
+
+        # 3. `sample_trades.csv` imports cleanly with 0 warnings, 0 quarantined rows, and settled fees
+        sample_bytes = (repo_root / "sample_trades.csv").read_bytes()
+        demo_db = JournalDB(str(self.tmp_path / "sample_demo.db"))
+        imp = demo_db.import_csv_files([("sample_trades.csv", sample_bytes)])
+        self.assertEqual(imp["warnings_count"], 0, f"sample_trades.csv warnings: {imp.get('warnings')}")
+        self.assertEqual(imp["quarantined_added"], 0)
+        self.assertGreaterEqual(imp["trades_built"], 10)
+        st = demo_db.get_detailed_stats()["metrics"]
+        self.assertEqual(st["provisional_fee_trades"], 0)
+        self.assertGreater(st["total_commissions"], 0.0)
+        self.assertGreater(st["total_fees"], 0.0)
+
+        # 4. Public file scrub check (zero legacy personal subfolder defaults or personal account suffixes)
+        public_files = (
+            "journal_db.py",
+            "broker_sync.py",
+            "journal_server.py",
+            "test_journal.py",
+            "Launch_Journal.bat",
+            "README.md",
+            "DISCLAIMER.md",
+            "CHANGELOG.md",
+            "sample_trades.csv",
+            ".gitattributes",
+            ".github/FUNDING.yml",
+            ".github/workflows/release.yml",
+        )
+        forbidden_tokens = ("TOS" + " Trades", "647" + "SCHW", "470" + "SCHW", "8EH" + "9", "TEL" + "4")
+        generic_ci_usernames = {
+            "runner",
+            "runneradmin",
+            "root",
+            "user",
+            "admin",
+            "administrator",
+            "ubuntu",
+            "vscode",
+            "codespace",
+            "docker",
+            "guest",
+            "default",
+            "test",
+        }
+        in_ci = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+        real_os_user = os.path.basename(_REAL_USER_HOME).strip()
+        check_real_user_re = (
+            re.compile(rf"\b{re.escape(real_os_user)}\b")
+            if (not in_ci and len(real_os_user) >= 3 and real_os_user.lower() not in generic_ci_usernames)
+            else None
+        )
+        real_home_fwd = _REAL_USER_HOME.replace("\\", "/")
+
+        for pf in public_files:
+            txt = (repo_root / pf).read_text(encoding="utf-8")
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, txt, f"Found un-scrubbed token {tok!r} in {pf}")
+            if not in_ci and len(_REAL_USER_HOME) >= 5:
+                self.assertNotIn(_REAL_USER_HOME, txt, f"Found real OS home path in {pf}")
+                self.assertNotIn(real_home_fwd, txt, f"Found forward-slash real OS home path in {pf}")
+            if check_real_user_re is not None:
+                self.assertIsNone(
+                    check_real_user_re.search(txt),
+                    f"Found un-scrubbed local OS username in public file {pf}",
+                )
+
+        # 5. `.gitignore` rules verification via `git check-ignore`
+        git_bin = shutil.which("git")
+        if git_bin and (repo_root / ".git").exists():
+            must_ignore = (
+                "AGENTS.md",
+                "GEMINI.md",
+                "ask_claude.py",
+                ".claude_debate_prompt.txt",
+                "pnl_journal_config.json",
+                "enforcer_config.json",
+                "pnl_journal_schwab_token.json",
+                "schwab_token.json",
+                "demo.db",
+                "demo.db-wal",
+                "pnl_journal.log",
+                "pnl_journal_diagnostics.jsonl",
+                "pnl_journal_bug_buffer.json",
+                "journal_server.py.prev",
+                ".update_state.json",
+                "private_statement.csv",
+            )
+            for ign_target in must_ignore:
+                res_ign = subprocess.run(
+                    [git_bin, "check-ignore", "-q", ign_target],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    timeout=5.0,
+                )
+                self.assertEqual(res_ign.returncode, 0, f"Expected .gitignore to ignore {ign_target!r}")
+
+            for must_track in ("sample_trades.csv", ".gitattributes", ".github/FUNDING.yml", ".github/workflows/release.yml"):
+                res_trk = subprocess.run(
+                    [git_bin, "check-ignore", "-q", must_track],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    timeout=5.0,
+                )
+                self.assertNotEqual(res_trk.returncode, 0, f"{must_track} MUST NOT be git-ignored!")
+
+    def test_strict_semver_github_url_allowlist_and_optin_zero_network_default(self) -> None:
+        # 1. Strict 3-part ASCII semver parser (`v2.1.1` valid; beta/rc, partial, Unicode digits rejected)
+        self.assertEqual(_parse_strict_semver("v2.1.1"), (2, 1, 1))
+        self.assertEqual(_parse_strict_semver("2.10.0"), (2, 10, 0))
+        self.assertEqual(_parse_version_tuple("v2.1.1"), (2, 1, 1))
+        for bad_ver in ("v2.1.0-beta.1", "2.2.0-rc1", "2.1", "v02.1.0", "2.1.1\u200b", "٢.١.٠", ""):
+            self.assertIsNone(_parse_strict_semver(bad_ver), f"Expected strict semver rejection for {bad_ver!r}")
+
+        # 2. GitHub HTTPS URL allowlist (initial vs. redirect)
+        _validate_allowlisted_github_url("https://api.github.com/repos/DBCodez/pnl-journal/releases/latest")
+        _validate_allowlisted_github_url(
+            "https://github.com/DBCodez/pnl-journal/releases/download/v2.1.1/SHA256SUMS.txt"
+        )
+        _validate_allowlisted_github_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/asset.zip",
+            is_redirect=True,
+        )
+        for bad_gh_url in (
+            "http://api.github.com/repos/DBCodez/pnl-journal/releases/latest",
+            "https://api.github.com:8443/repos/DBCodez/pnl-journal/releases/latest",
+            "https://user:pass@api.github.com/repos/DBCodez/pnl-journal/releases/latest",
+            "https://api.github.com/repos/Attacker/pnl-journal/releases/latest",
+            "https://objects.githubusercontent.com/asset.zip",  # Forbidden as INITIAL URL
+            "https://evil.example.com/repos/DBCodez/pnl-journal/releases/latest",
+        ):
+            with self.assertRaises(ValueError):
+                _validate_allowlisted_github_url(bad_gh_url, is_redirect=False)
+
+        # 3. Default `auto_check_updates: false` makes ZERO network calls and never creates config on disk!
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        git_app_dir = self.tmp_path / "git_checkout_sim"
+        git_app_dir.mkdir()
+        (git_app_dir / ".git").mkdir()
+        shutil.copy2(pathlib.Path(__file__).resolve().parent / "CHANGELOG.md", git_app_dir / "CHANGELOG.md")
+
+        fetch_calls: list[str] = []
+
+        def _mock_fetch(url: str, max_b: int, timeout_s: float):
+            fetch_calls.append(url)
+            rel_payload = {
+                "tag_name": "v2.1.1",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-08T12:00:00Z",
+                "body": "### Friendly Summary\n- Faster sync\n\n### Detailed Summary\n- Technical detail",
+                "assets": [
+                    {"name": "pnl-journal-v2.1.1.zip"},
+                    {"name": "SHA256SUMS.txt"},
+                ],
+            }
+            return 200, json.dumps(rel_payload).encode("utf-8")
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            app_dir=str(git_app_dir),
+            update_fetch_fn=_mock_fetch,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            with opener.open(urllib.request.Request(f"{base}/api/bootstrap", headers=hdrs), timeout=3.0) as rb:
+                boot = json.loads(rb.read().decode("utf-8"))
+            self.assertFalse(boot["auto_check_updates"])
+            self.assertEqual(fetch_calls, [])
+            self.assertFalse(j_cfg.exists())
+
+            # Auto-check POST while disabled -> skipped with 0 network calls!
+            req_auto = urllib.request.Request(
+                f"{base}/api/update/check",
+                data=json.dumps({"auto": True}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_auto, timeout=3.0) as r_auto:
+                auto_doc = json.loads(r_auto.read().decode("utf-8"))
+            self.assertTrue(auto_doc["skipped"])
+            self.assertEqual(fetch_calls, [])
+            self.assertFalse(j_cfg.exists())
+
+            # Offline What's New endpoint (`/api/changelog`) works with 0 network calls!
+            with opener.open(urllib.request.Request(f"{base}/api/changelog", headers=hdrs), timeout=3.0) as rcl:
+                cl_doc = json.loads(rcl.read().decode("utf-8"))
+            self.assertTrue(cl_doc["ok"])
+            self.assertGreaterEqual(len(cl_doc["friendly_summary"]), 3)
+            self.assertEqual(fetch_calls, [])
+
+            # Manual check (`auto: false`) queries once, and `.git` guard hard-disables `can_auto_install`!
+            req_man = urllib.request.Request(
+                f"{base}/api/update/check",
+                data=json.dumps({"auto": False}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_man, timeout=3.0) as r_man:
+                man_doc = json.loads(r_man.read().decode("utf-8"))
+            self.assertEqual(len(fetch_calls), 1)
+            self.assertTrue(man_doc["update_available"])
+            self.assertEqual(man_doc["latest_version"], "2.1.1")
+            self.assertFalse(man_doc["can_auto_install"])
+            self.assertTrue(man_doc["git_checkout_detected"])
+
+            # Attempting `/api/update/apply` inside a `.git` checkout is hard-blocked with 409!
+            req_app_git = urllib.request.Request(
+                f"{base}/api/update/apply",
+                data=json.dumps({"version": "2.1.1"}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_git:
+                opener.open(req_app_git, timeout=3.0)
+            self.assertEqual(cm_git.exception.code, 409)
+            cm_git.exception.close()
+
+            # Preference endpoint: strict boolean check (`"false"` string rejected with 400) & permanent support dismiss
+            req_bad_bool = urllib.request.Request(
+                f"{base}/api/settings/preferences",
+                data=json.dumps({"hide_support_prompt": "true"}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_bool:
+                opener.open(req_bad_bool, timeout=3.0)
+            self.assertEqual(cm_bool.exception.code, 400)
+            cm_bool.exception.close()
+
+            req_hide = urllib.request.Request(
+                f"{base}/api/settings/preferences",
+                data=json.dumps({"hide_support_prompt": True}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with opener.open(req_hide, timeout=3.0) as rh:
+                h_doc = json.loads(rh.read().decode("utf-8"))
+            self.assertTrue(h_doc["preferences"]["hide_support_prompt"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_verified_ota_update_sha256_tamper_abort_staged_self_check_prev_swap_and_preamble_rollback(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parent
+        live_app_dir = self.tmp_path / "standalone_install"
+        build_src_good = self.tmp_path / "src_v211_good"
+        build_src_crash = self.tmp_path / "src_v211_crash"
+        dist_good = self.tmp_path / "dist_good"
+        dist_crash = self.tmp_path / "dist_crash"
+        for d in (live_app_dir, build_src_good, build_src_crash):
+            d.mkdir()
+            for fn in UPDATABLE_FILES:
+                shutil.copy2(repo_root / fn, d / fn)
+
+        # Bump synthetic good release to `2.1.1` (leaving Launch_Journal.bat byte-identical!)
+        srv_txt_210 = (repo_root / "journal_server.py").read_text(encoding="utf-8")
+        srv_txt_211 = srv_txt_210.replace('APP_VERSION = "2.1.0"', 'APP_VERSION = "2.1.1"', 1)
+        (build_src_good / "journal_server.py").write_text(srv_txt_211, encoding="utf-8")
+        good_bundle = build_verified_release_bundle(
+            str(build_src_good), str(dist_good), release_tag="v2.1.1", expected_app_version="2.1.1"
+        )
+        good_zip_bytes = pathlib.Path(good_bundle["zip_path"]).read_bytes()
+        good_sums_bytes = pathlib.Path(good_bundle["sums_path"]).read_bytes()
+
+        # Build a syntactically valid (`compile()` passes!) v2.1.1 bundle that crashes inside `--self-check`!
+        srv_txt_crash = srv_txt_211.replace(
+            "def _execute_isolated_self_check() -> int:",
+            "def _execute_isolated_self_check() -> int:\n    raise RuntimeError('Simulated post-import self-check crash!')",
+            1,
+        )
+        (build_src_crash / "journal_server.py").write_text(srv_txt_crash, encoding="utf-8")
+        crash_bundle = build_verified_release_bundle(
+            str(build_src_crash), str(dist_crash), release_tag="v2.1.1", expected_app_version="2.1.1"
+        )
+        crash_zip_bytes = pathlib.Path(crash_bundle["zip_path"]).read_bytes()
+        crash_sums_bytes = pathlib.Path(crash_bundle["sums_path"]).read_bytes()
+
+        active_assets = {"zip": good_zip_bytes, "sums": good_sums_bytes}
+        spawn_calls: list[tuple] = []
+
+        class _DummyCompletedTakeoverProc:
+            def poll(self):
+                return 0
+
+        def _mock_fetch(url: str, max_b: int, timeout_s: float):
+            if url.endswith("/releases/latest"):
+                rel = {
+                    "tag_name": "v2.1.1",
+                    "draft": False,
+                    "prerelease": False,
+                    "body": "### Friendly Summary\n- Verified v2.1.1 update\n\n### Detailed Summary\n- Checksum & self-check verified",
+                    "assets": [
+                        {
+                            "name": "pnl-journal-v2.1.1.zip",
+                            "digest": f"sha256:{hashlib.sha256(active_assets['zip']).hexdigest()}",
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "digest": f"sha256:{hashlib.sha256(active_assets['sums']).hexdigest()}",
+                        },
+                    ],
+                }
+                return 200, json.dumps(rel).encode("utf-8")
+            if url.endswith("/SHA256SUMS.txt"):
+                return 200, active_assets["sums"]
+            if url.endswith("/pnl-journal-v2.1.1.zip"):
+                return 200, active_assets["zip"]
+            return 404, b""
+
+        def _mock_spawn(port: int, db_p: str, log_p: str, app_d: str):
+            spawn_calls.append((port, db_p, app_d))
+            # Simulate clean port takeover shutting down old server
+            ctx.jobs.begin_shutdown()
+            return _DummyCompletedTakeoverProc()
+
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        j_cfg.write_text(json.dumps({"schema_version": 1, "custom_keep": True}), encoding="utf-8")
+        j_cfg_before = j_cfg.read_bytes()
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            app_dir=str(live_app_dir),
+            update_fetch_fn=_mock_fetch,
+            update_spawn_fn=_mock_spawn,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Check update -> discovers v2.1.1 with `can_auto_install: True`
+            with opener.open(
+                urllib.request.Request(f"{base}/api/update/check", data=b'{"auto": false}', method="POST", headers=hdrs),
+                timeout=3.0,
+            ) as rc1:
+                chk1 = json.loads(rc1.read().decode("utf-8"))
+            self.assertTrue(chk1["can_auto_install"])
+
+            # 2. Tamper 1 byte of `.zip` -> `/api/update/apply` aborts safely before modifying live files!
+            active_assets["zip"] = good_zip_bytes[:-4] + b"\x00\x00\x00\x00"
+            with opener.open(
+                urllib.request.Request(f"{base}/api/update/apply", data=b'{"version": "2.1.1"}', method="POST", headers=hdrs),
+                timeout=3.0,
+            ) as ra1:
+                self.assertEqual(ra1.status, 202)
+            for _ in range(60):
+                st1 = ctx.get_update_status_snapshot()["progress"]
+                if not st1["running"]:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(st1["stage"], "error")
+            self.assertIn("SHA-256", st1["error"])
+            self.assertIn('APP_VERSION = "2.1.0"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
+            self.assertEqual(spawn_calls, [])
+
+            # 3. Valid SHA-256 bundle that crashes `--self-check` -> aborts before swapping any live file!
+            active_assets["zip"] = crash_zip_bytes
+            active_assets["sums"] = crash_sums_bytes
+            ctx._last_update_check_mono = 0.0
+            with opener.open(
+                urllib.request.Request(f"{base}/api/update/check", data=b'{"auto": false}', method="POST", headers=hdrs),
+                timeout=3.0,
+            ):
+                pass
+            with opener.open(
+                urllib.request.Request(f"{base}/api/update/apply", data=b'{"version": "2.1.1"}', method="POST", headers=hdrs),
+                timeout=3.0,
+            ):
+                pass
+            for _ in range(120):
+                st2 = ctx.get_update_status_snapshot()["progress"]
+                if not st2["running"]:
+                    break
+                time.sleep(0.08)
+            self.assertEqual(st2["stage"], "error")
+            self.assertIn("self-check", st2["error"].lower())
+            self.assertIn('APP_VERSION = "2.1.0"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
+            self.assertFalse((live_app_dir / "journal_server.py.prev").exists())
+            self.assertEqual(spawn_calls, [])
+
+            # 4. Valid v2.1.1 bundle -> passes SHA-256 + `--self-check`, saves `.prev`, skips unchanged `.bat`, spawns takeover!
+            active_assets["zip"] = good_zip_bytes
+            active_assets["sums"] = good_sums_bytes
+            ctx._last_update_check_mono = 0.0
+            with opener.open(
+                urllib.request.Request(f"{base}/api/update/check", data=b'{"auto": false}', method="POST", headers=hdrs),
+                timeout=3.0,
+            ):
+                pass
+            with opener.open(
+                urllib.request.Request(f"{base}/api/update/apply", data=b'{"version": "2.1.1"}', method="POST", headers=hdrs),
+                timeout=3.0,
+            ):
+                pass
+            for _ in range(150):
+                st3 = ctx.get_update_status_snapshot()["progress"]
+                if st3["restarting"] or not st3["running"]:
+                    break
+                time.sleep(0.08)
+            self.assertTrue(st3["restarting"], f"Expected restarting stage, got: {st3}")
+            self.assertEqual(len(spawn_calls), 1)
+            self.assertIn('APP_VERSION = "2.1.1"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
+            self.assertIn('APP_VERSION = "2.1.0"', (live_app_dir / "journal_server.py.prev").read_text(encoding="utf-8"))
+            self.assertFalse((live_app_dir / "Launch_Journal.bat.prev").exists())  # Byte-identical file skipped!
+            self.assertEqual(j_cfg.read_bytes(), j_cfg_before)  # Config untouched!
+
+            # 5. Simulate interrupted `"applying"` state -> stdlib preamble auto-restores `.prev` to `2.1.0`!
+            st_file = live_app_dir / ".update_state.json"
+            st_doc = json.loads(st_file.read_text(encoding="utf-8"))
+            st_doc["status"] = "applying"
+            st_file.write_text(json.dumps(st_doc), encoding="utf-8")
+            self.assertTrue(_recover_interrupted_update_if_needed(str(live_app_dir)))
+            self.assertIn('APP_VERSION = "2.1.0"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
+            self.assertFalse(st_file.exists())
+            self.assertTrue((live_app_dir / ".last_update_rollback.json").is_file())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_two_tier_confidential_jsonl_canary_fence_preview_hash_lock_note_word_boundary_and_ssrf_guard(self) -> None:
+        # 1. Word-boundary `\b` username redaction preserves "annual"/"channel"/"cannot"/"scanned" while scrubbing "Ann" & home path!
+        scrubbed_note, red_cnt = _sanitize_user_bug_note(
+            "Checked annual channel stats (cannot fail, scanned clean) for Ann at C:/Users/Ann/Desktop/trades.csv sold at 187.42 ($1,250.00)",
+            known_home_dir="C:\\Users\\Ann",
+            known_username="Ann",
+            known_hostname="TRADERBOX",
+        )
+        for keep_word in ("annual", "channel", "cannot", "scanned"):
+            self.assertIn(keep_word, scrubbed_note)
+        self.assertNotIn("Ann", scrubbed_note)
+        self.assertNotIn("187.42", scrubbed_note)
+        self.assertNotIn("1,250.00", scrubbed_note)
+        self.assertGreaterEqual(red_cnt, 4)
+
+        # 2. Global IP & post-connect peer-IP DNS-rebinding SSRF guard
+        self.assertTrue(_is_public_global_ip("1.1.1.1"))
+        for non_public_ip in (
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.20.1.1",
+            "192.168.1.50",
+            "169.254.169.254",
+            "100.64.12.34",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+        ):
+            self.assertFalse(_is_public_global_ip(non_public_ip), f"Expected non-public rejection for {non_public_ip}")
+        for bad_relay in (
+            "http://relay.example.com/v1/bugs",
+            "https://127.0.0.1/v1/bugs",
+            "https://localhost/v1/bugs",
+            "https://box.local/v1/bugs",
+            "https://relay.example.com:8443/v1/bugs",
+        ):
+            with self.assertRaises(ValueError):
+                validate_bug_report_relay_url(bad_relay)
+
+        sent_requests: list[tuple] = []
+
+        class _MockReboundSocket:
+            def getpeername(self):
+                return ("127.0.0.1", 443)
+
+        class _MockReboundHTTPSConn:
+            def __init__(self, host, port=443, timeout=10.0, context=None):
+                self.sock = None
+
+            def connect(self):
+                self.sock = _MockReboundSocket()
+
+            def request(self, *args, **kwargs):
+                sent_requests.append((args, kwargs))
+
+            def close(self):
+                self.sock = None
+
+        with mock.patch("journal_server.http.client.HTTPSConnection", _MockReboundHTTPSConn):
+            with self.assertRaises(PermissionError):
+                default_bug_report_https_post("https://rebind.example.com/v1/report", b'{"test":1}')
+        self.assertEqual(sent_requests, [])  # Blocked BEFORE writing 1 byte to socket!
+
+        # 3. Tier-1 valid JSONL header + 512KB->256KB roll integrity
+        diag_file = self.tmp_path / "pnl_journal_diagnostics.jsonl"
+        bug_buf_file = self.tmp_path / "pnl_journal_bug_buffer.json"
+        log_file = self.tmp_path / "pnl_journal.log"
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        enf_cfg = self.tmp_path / "enforcer_config.json"
+        enf_tok = self.tmp_path / "schwab_token.json"
+
+        # Seed confidential canaries into SQLite, pnl_journal.log, and Tier-1 diagnostics JSONL!
+        _append_journal_log("CANARY_LOG_SECRET_NOTE_999", log_path=str(log_file))
+        self.db.save_daily_note("2026-12-04", "CANARY_DAILY_NOTE_PROFIT_8888", ["CANARY_TAG"], "Calm")
+
+        # Configure Enforcer closed (expired 30m Schwab token) + working Webull to also verify partial-sync amber warning!
+        enf_cfg.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "SCHWAB": {"selected_account_id": "H1"},
+                        "WEBULL": {
+                            "app_key": "wb_k",
+                            "app_secret": "wb_s",
+                            "selected_account_id": "WB_1",
+                            "cached_accounts": [{"id": "WB_1", "label": "Webull (...1111)"}],
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        enf_tok.write_text(
+            json.dumps({"token": {"access_token": "exp_sc", "expires_at": int(time.time()) - 3600}}),
+            encoding="utf-8",
+        )
+        j_cfg.write_text(
+            json.dumps({"use_enforcer_credentials": True, "bug_report_url": "https://bugs.example.com/v1/intake"}),
+            encoding="utf-8",
+        )
+
+        transmitted_payloads: list[bytes] = []
+        inject_mid_send_event = {"armed": True}
+
+        def _mock_bug_post(url: str, raw_b: bytes) -> int:
+            self.assertEqual(url, "https://bugs.example.com/v1/intake")
+            transmitted_payloads.append(raw_b)
+            if inject_mid_send_event["armed"]:
+                inject_mid_send_event["armed"] = False
+                ctx.bug_buffer.record_bug_signature(
+                    "sqlite_error", "OperationalError", "journal_db.py:init_schema:10", "internal"
+                )
+            return 200
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(enf_cfg),
+            token_path=str(enf_tok),
+            journal_config_path=str(j_cfg),
+            diagnostics_path=str(diag_file),
+            bug_buffer_path=str(bug_buf_file),
+            webull_http_get_fn=lambda u, p, h: (200, {"has_next": False, "orders": []}),
+            enforcer_running_fn=lambda: False,
+            bug_report_post_fn=_mock_bug_post,
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Force >512 KB into Tier-1 diagnostics to verify rolling truncation keeps EVERY line valid JSONL + Line-1 _notice!
+            for idx_r in range(95):
+                ctx.diagnostics.record(
+                    "WARN",
+                    "stress_roll",
+                    "canary_local_event",
+                    {"idx": idx_r, "canary": "CANARY_TIER1_TICKER_ZZZZ_" + ("X" * 6500)},
+                )
+            self.assertTrue(diag_file.is_file())
+            self.assertLessEqual(diag_file.stat().st_size, 524_288)
+            diag_lines = diag_file.read_text(encoding="utf-8").splitlines()
+            first_obj = json.loads(diag_lines[0])
+            self.assertEqual(first_obj["_notice"], "CONFIDENTIAL_LOCAL_ONLY_DO_NOT_TRANSMIT")
+            for ln in diag_lines:
+                json.loads(ln)  # Every single line must be 100% valid JSON!
+
+            # Raise an exception containing canary ticker, price, and OS path through our capture boundary
+            try:
+                raise ValueError("CANARY_EXC_TICKER sold 300 at $4,533.69 in C:\\Users\\CanarySecret\\x.csv")
+            except ValueError as canary_exc:
+                ctx.diagnostics.record("ERROR", "test", "canary_exc", {"err": str(canary_exc)})
+                ctx.bug_buffer.record_bug_signature(
+                    "job_crash",
+                    type(canary_exc).__name__,
+                    _extract_safe_app_location(canary_exc.__traceback__),
+                    "/api/import-csv-files",
+                    flush_now=True,
+                )
+            # Attempt to sneak dynamic canary prose into `record_bug_signature` -> MUST be dropped!
+            self.assertFalse(
+                ctx.bug_buffer.record_bug_signature("job_crash", "bad code with spaces CANARY", "journal_db.py:f:1")
+            )
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # Verify partial multi-broker sync returns `partial: True` and updated Enforcer-closed companion hint!
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/sync-brokers",
+                    data=json.dumps({"broker": "ALL", "auto": False}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as rsync:
+                self.assertEqual(rsync.status, 202)
+            for _ in range(40):
+                with opener.open(urllib.request.Request(f"{base}/api/job-status", headers=hdrs), timeout=3.0) as rjs:
+                    j_doc = json.loads(rjs.read().decode("utf-8"))["job"]
+                    if not j_doc["running"]:
+                        break
+                time.sleep(0.03)
+            self.assertTrue(j_doc["result"]["ok"])
+            self.assertTrue(j_doc["result"]["partial"])
+            self.assertIn("Use PnL Enforcer Credentials", j_doc["result"]["message"])
+            self.assertEqual(transmitted_payloads, [])  # Default auto-send is OFF!
+
+            # Preview 1 -> assert ZERO canary strings anywhere in buffer file or preview JSON!
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/bug-report/preview",
+                    data=json.dumps({"user_note": "Import issue on median day"}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as rp1:
+                prev1 = json.loads(rp1.read().decode("utf-8"))
+            raw_buf_txt = bug_buf_file.read_text(encoding="utf-8")
+            for canary_tok in (
+                "CANARY_LOG_SECRET_NOTE_999",
+                "CANARY_DAILY_NOTE_PROFIT_8888",
+                "CANARY_TAG",
+                "CANARY_TIER1_TICKER_ZZZZ",
+                "CANARY_EXC_TICKER",
+                "4,533.69",
+                "CanarySecret",
+            ):
+                self.assertNotIn(canary_tok, raw_buf_txt)
+                self.assertNotIn(canary_tok, prev1["pretty_json"])
+
+            # Mutate buffer after preview -> `/api/bug-report/send` with stale `preview_hash` MUST fail with 409!
+            ctx.bug_buffer.record_bug_signature("http_5xx", "RuntimeError", "journal_server.py:do_GET:1", "/api/stats")
+            req_stale = urllib.request.Request(
+                f"{base}/api/bug-report/send",
+                data=json.dumps({"preview_hash": prev1["preview_hash"]}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_stale:
+                opener.open(req_stale, timeout=3.0)
+            self.assertEqual(cm_stale.exception.code, 409)
+            cm_stale.exception.close()
+            self.assertEqual(transmitted_payloads, [])
+
+            # Fresh preview -> send succeeds, transmitted bytes EQUAL exact previewed bytes, and mid-send event survived!
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/bug-report/preview",
+                    data=json.dumps({"user_note": "Clean note"}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as rp2:
+                prev2 = json.loads(rp2.read().decode("utf-8"))
+            expected_wire_bytes = (prev2["pretty_json"] + "\n").encode("utf-8")
+
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/bug-report/send",
+                    data=json.dumps({"preview_hash": prev2["preview_hash"]}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as rsend:
+                self.assertEqual(rsend.status, 200)
+            self.assertEqual(len(transmitted_payloads), 1)
+            self.assertEqual(transmitted_payloads[0], expected_wire_bytes)
+            # The OperationalError injected mid-send MUST still have unsent_count == 1!
+            self.assertEqual(ctx.bug_buffer.get_summary_counts()["unsent_signatures"], 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_folder_picker_multimon_timeout_lock_and_paste_normalization(self) -> None:
+        # 1. Child picker helper script compiles cleanly and defines its pre-Tk watchdog + Win32 active-monitor helpers
+        code_obj = compile(_FOLDER_PICKER_CHILD_SCRIPT, "<folder_picker_child>", "exec")
+        self.assertIsNotNone(code_obj)
+        self.assertIn("_compute_win32_active_monitor_anchor", _FOLDER_PICKER_CHILD_SCRIPT)
+        self.assertIn("_start_win32_dialog_raiser", _FOLDER_PICKER_CHILD_SCRIPT)
+        self.assertIn("os._exit, (3,)", _FOLDER_PICKER_CHILD_SCRIPT)
+
+        dl_dir = self.tmp_path / "Downloads"
+        dl_dir.mkdir(exist_ok=True)
+        csv_sub = dl_dir / "Exports"
+        csv_sub.mkdir(exist_ok=True)
+        repo_root = pathlib.Path(__file__).resolve().parent
+        (csv_sub / "sample_trades.csv").write_bytes((repo_root / "sample_trades.csv").read_bytes())
+
+        # 2. Direct unit checks on `_normalize_local_folder_input`
+        self.assertEqual(_normalize_local_folder_input(f'"{csv_sub}"'), os.path.normpath(str(csv_sub)))
+        self.assertEqual(_normalize_local_folder_input("'~/Downloads/Exports'"), os.path.normpath(str(csv_sub)))
+        self.assertEqual(_normalize_local_folder_input("Downloads/Exports"), "")
+        self.assertEqual(_normalize_local_folder_input("./Exports"), "")
+        self.assertEqual(_normalize_local_folder_input(r'"\\192.0.2.99\share\trades"'), r"\\192.0.2.99\share\trades")
+
+        seen_init_dirs: list[str] = []
+        entered_evt = threading.Event()
+        release_evt = threading.Event()
+        mode_box = {"mode": "ok"}
+
+        def _fake_picker(init_d: str) -> str | None:
+            seen_init_dirs.append(init_d)
+            m = mode_box["mode"]
+            if m == "timeout":
+                raise FolderPickerTimeout("Folder selection window timed out.")
+            if m == "unavailable":
+                raise FolderPickerUnavailable("Native folder picker unavailable.")
+            if m == "block_then_fail":
+                entered_evt.set()
+                release_evt.wait(timeout=5.0)
+                raise FolderPickerUnavailable("Cancelled while open.")
+            return str(csv_sub)
+
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            diagnostics_path=str(self.tmp_path / "diag_pick.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "bugs_pick.json"),
+        )
+        ctx.folder_picker_fn = _fake_picker
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 3. Root HTML includes collapsed-by-default manual paste controls
+            with opener.open(urllib.request.Request(f"{base}/"), timeout=3.0) as r_html:
+                html_txt = r_html.read().decode("utf-8")
+            for req_id in (
+                'id="settingsToggleManualFolderBtn"',
+                'id="settingsManualFolderWrap" style="display:none;',
+                'id="settingsManualFolderInput"',
+                'id="settingsSaveManualFolderBtn"',
+                'id="settingsCancelManualFolderBtn"',
+            ):
+                self.assertIn(req_id, html_txt)
+
+            # 4. UNC `initial_dir` never reaches `folder_picker_fn` (falls back to ~/Downloads to avoid outbound SMB)
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/pick-folder",
+                    data=json.dumps({"initial_dir": r"\\192.0.2.99\share\csvs"}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as rp_unc:
+                doc_unc = json.loads(rp_unc.read().decode("utf-8"))
+            self.assertEqual(doc_unc["folder_path"], os.path.normpath(str(csv_sub)))
+            self.assertEqual(os.path.abspath(seen_init_dirs[-1]), str(dl_dir.resolve()))
+
+            # 5. Timeout & Unavailable return clean HTTP 200 flags and record ZERO bug signatures
+            mode_box["mode"] = "timeout"
+            with opener.open(
+                urllib.request.Request(f"{base}/api/pick-folder", data=b"{}", method="POST", headers=hdrs),
+                timeout=3.0,
+            ) as rp_to:
+                doc_to = json.loads(rp_to.read().decode("utf-8"))
+            self.assertTrue(doc_to["ok"])
+            self.assertIsNone(doc_to["folder_path"])
+            self.assertTrue(doc_to["timed_out"])
+            self.assertEqual(doc_to["timeout_sec"], FOLDER_PICKER_TIMEOUT_SEC)
+
+            mode_box["mode"] = "unavailable"
+            with opener.open(
+                urllib.request.Request(f"{base}/api/pick-folder", data=b"{}", method="POST", headers=hdrs),
+                timeout=3.0,
+            ) as rp_un:
+                doc_un = json.loads(rp_un.read().decode("utf-8"))
+            self.assertTrue(doc_un["ok"])
+            self.assertIsNone(doc_un["folder_path"])
+            self.assertTrue(doc_un["unavailable"])
+            self.assertEqual(ctx.bug_buffer.get_summary_counts()["unsent_signatures"], 0)
+
+            # 6. Single-flight lock returns 409 `folder_picker_busy` while open, and releases cleanly after exception
+            mode_box["mode"] = "block_then_fail"
+            bg_res: list[dict] = []
+
+            def _first_call() -> None:
+                with opener.open(
+                    urllib.request.Request(f"{base}/api/pick-folder", data=b"{}", method="POST", headers=hdrs),
+                    timeout=5.0,
+                ) as r1:
+                    bg_res.append(json.loads(r1.read().decode("utf-8")))
+
+            t_first = threading.Thread(target=_first_call, daemon=True)
+            t_first.start()
+            self.assertTrue(entered_evt.wait(timeout=3.0))
+
+            with self.assertRaises(urllib.error.HTTPError) as cm_busy:
+                opener.open(
+                    urllib.request.Request(f"{base}/api/pick-folder", data=b"{}", method="POST", headers=hdrs),
+                    timeout=3.0,
+                )
+            self.assertEqual(cm_busy.exception.code, 409)
+            busy_body = json.loads(cm_busy.exception.read().decode("utf-8"))
+            cm_busy.exception.close()
+            self.assertEqual(busy_body["code"], "folder_picker_busy")
+
+            release_evt.set()
+            t_first.join(timeout=3.0)
+            self.assertEqual(len(bg_res), 1)
+            self.assertTrue(bg_res[0]["unavailable"])
+
+            # Subsequent call succeeds cleanly after lock release
+            mode_box["mode"] = "ok"
+            with opener.open(
+                urllib.request.Request(f"{base}/api/pick-folder", data=b"{}", method="POST", headers=hdrs),
+                timeout=3.0,
+            ) as rp_after:
+                doc_after = json.loads(rp_after.read().decode("utf-8"))
+            self.assertEqual(doc_after["folder_path"], os.path.normpath(str(csv_sub)))
+
+            # 7. `/api/inspect-csv-folder` normalizes Windows "Copy as path" quotes & `~/...`, and rejects relative paths
+            for raw_inp in (f'"{csv_sub}"', "~/Downloads/Exports"):
+                with opener.open(
+                    urllib.request.Request(
+                        f"{base}/api/inspect-csv-folder",
+                        data=json.dumps({"folder_path": raw_inp}).encode("utf-8"),
+                        method="POST",
+                        headers=hdrs,
+                    ),
+                    timeout=3.0,
+                ) as r_ins:
+                    ins_doc = json.loads(r_ins.read().decode("utf-8"))
+                self.assertTrue(ins_doc["exists"], f"Failed for {raw_inp}: {ins_doc}")
+                self.assertEqual(ins_doc["normalized_path"], os.path.normpath(str(csv_sub)))
+                self.assertEqual(ins_doc["tos_count"], 1)
+
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/inspect-csv-folder",
+                    data=json.dumps({"folder_path": "Downloads/Exports"}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as r_rel:
+                rel_doc = json.loads(r_rel.read().decode("utf-8"))
+            self.assertFalse(rel_doc["exists"])
+            self.assertTrue(rel_doc["relative_rejected"])
+
+            # `/api/import-csv-folder` also rejects relative paths with 400 and accepts `~/Downloads/Exports`!
+            with self.assertRaises(urllib.error.HTTPError) as cm_rel_imp:
+                opener.open(
+                    urllib.request.Request(
+                        f"{base}/api/import-csv-folder",
+                        data=json.dumps({"folder_path": "Downloads/Exports"}).encode("utf-8"),
+                        method="POST",
+                        headers=hdrs,
+                    ),
+                    timeout=3.0,
+                )
+            self.assertEqual(cm_rel_imp.exception.code, 400)
+            cm_rel_imp.exception.close()
+
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/import-csv-folder",
+                    data=json.dumps({"folder_path": f'"~/Downloads/Exports"'}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as r_qimp:
+                self.assertEqual(r_qimp.status, 202)
+            for _ in range(50):
+                with opener.open(urllib.request.Request(f"{base}/api/job-status", headers=hdrs), timeout=3.0) as rj:
+                    st_job = json.loads(rj.read().decode("utf-8"))["job"]
+                    if not st_job["running"]:
+                        break
+                time.sleep(0.03)
+            self.assertTrue(st_job["ok"], st_job)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

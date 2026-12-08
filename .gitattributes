@@ -1,0 +1,11 @@
+# Deterministic line endings across Windows/macOS/Linux for SHA-256 release bundles
+* text=auto eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.csv text eol=lf
+*.bat text eol=crlf
+
+# Preserve exact unmodified official FSF GNU GPLv3 bytes (SHA-256 verified)
+LICENSE -text
