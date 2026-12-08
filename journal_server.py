@@ -303,7 +303,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.2.0-beta.2"
+APP_VERSION = "2.2.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -9156,10 +9156,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   textarea.note-field {
     width: 100%;
     background: #0a111b;
-    border: 1px solid #263954;
+    border: 1px solid #2e4668;
     border-radius: 7px;
     padding: 9px 11px;
     color: var(--text-primary);
+    outline: none;
     margin-bottom: 10px;
     resize: vertical;
   }
@@ -9168,6 +9169,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   input[type="password"].note-field:focus,
   select.note-field:focus,
   textarea.note-field:focus { border-color: var(--border-focus); }
+  .note-field::placeholder {
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    opacity: 0.92;
+  }
   .ai-model-chip-row {
     display: flex;
     flex-wrap: wrap;
@@ -9282,7 +9289,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   /* Tabbed Settings Modal (Structured for Schwab, Webull, General + future AI Review tab) */
   .modal-settings {
-    width: 630px;
+    width: 680px;
     max-width: 94vw;
     max-height: 90vh;
     overflow-y: auto;
@@ -10504,7 +10511,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <!-- Mode B: Local Ollama / LM Studio (Strictly Loopback) -->
         <div id="aiCfgLocalPanel" style="display:none;background:#0d1520;border:1px solid var(--border-subtle);border-radius:7px;padding:10px 11px;">
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:8px;">
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:9px;margin-bottom:8px;">
             <div>
               <label for="aiLocalBaseUrlInput" id="aiLocalBaseUrlLabel" class="ctrl-label" style="display:block;margin-bottom:4px;">Loopback Base URL</label>
               <input type="text" id="aiLocalBaseUrlInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="off" spellcheck="false" placeholder="Loopback URL with port (127.0.0.1:11434)">
@@ -10542,7 +10549,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </div>
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:8px;">
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:9px;margin-bottom:8px;">
             <div>
               <label for="aiCloudModelInput" class="ctrl-label" style="display:block;margin-bottom:4px;">Model ID (Pick Preset or Type Any)</label>
               <input type="text" id="aiCloudModelInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="off" spellcheck="false" placeholder="Select preset or type model ID">
@@ -14658,7 +14665,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (keyIn) {
         keyIn.value = "";
         keyIn.placeholder = cp.has_api_key
-          ? ("Saved (" + (cp.api_key_masked || "****") + ") — blank keeps key")
+          ? ("Saved (" + (cp.api_key_masked || "****") + ") - blank keeps key")
           : ("Enter " + formatProviderLabel(prov) + " API key");
       }
       if (keyBadge) {

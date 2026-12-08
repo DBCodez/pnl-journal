@@ -5074,23 +5074,23 @@ class TestV220Beta1HybridAIReviewPass1(SandboxedJournalTestCase):
                 chk_stable = ctx.check_for_updates(is_auto=False)
                 self.assertTrue(chk_stable["update_available"], "2.2.0-beta.1 MUST detect final stable v2.2.0")
 
-            # 4. Launcher handoff: stable `2.2.0` shuts down running `2.2.0-beta.1` worker instead of reusing it!
-            res_reuse_same = _resolve_startup_port_and_handoff(
-                db_path=self.db_path,
-                preferred_port=port,
-                max_port_tries=1,
-                app_version="2.2.0-beta.1",
-            )
-            self.assertEqual(res_reuse_same["action"], "reuse")
+                # 4. Launcher handoff: stable `2.2.0` shuts down running `2.2.0-beta.1` worker instead of reusing it!
+                res_reuse_same = _resolve_startup_port_and_handoff(
+                    db_path=self.db_path,
+                    preferred_port=port,
+                    max_port_tries=1,
+                    app_version="2.2.0-beta.1",
+                )
+                self.assertEqual(res_reuse_same["action"], "reuse")
 
-            res_upgrade_stable = _resolve_startup_port_and_handoff(
-                db_path=self.db_path,
-                preferred_port=port,
-                max_port_tries=1,
-                app_version="2.2.0",
-            )
-            self.assertEqual(res_upgrade_stable["action"], "bind")
-            self.assertEqual(res_upgrade_stable["port"], port)
+                res_upgrade_stable = _resolve_startup_port_and_handoff(
+                    db_path=self.db_path,
+                    preferred_port=port,
+                    max_port_tries=1,
+                    app_version="2.2.0",
+                )
+                self.assertEqual(res_upgrade_stable["action"], "bind")
+                self.assertEqual(res_upgrade_stable["port"], port)
         finally:
             try:
                 server.shutdown()
@@ -6154,7 +6154,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.2.0-beta.2")
+        self.assertEqual(APP_VERSION, "2.2.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
