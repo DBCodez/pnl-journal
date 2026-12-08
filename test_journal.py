@@ -3712,18 +3712,22 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
         (git_app_dir / ".git").mkdir()
         shutil.copy2(pathlib.Path(__file__).resolve().parent / "CHANGELOG.md", git_app_dir / "CHANGELOG.md")
 
+        cur_semver = _parse_strict_semver(APP_VERSION)
+        self.assertIsNotNone(cur_semver)
+        assert cur_semver is not None
+        next_ver = f"{cur_semver[0]}.{cur_semver[1]}.{cur_semver[2] + 1}"
         fetch_calls: list[str] = []
 
         def _mock_fetch(url: str, max_b: int, timeout_s: float):
             fetch_calls.append(url)
             rel_payload = {
-                "tag_name": "v2.1.1",
+                "tag_name": f"v{next_ver}",
                 "draft": False,
                 "prerelease": False,
                 "published_at": "2026-12-08T12:00:00Z",
                 "body": "### Friendly Summary\n- Faster sync\n\n### Detailed Summary\n- Technical detail",
                 "assets": [
-                    {"name": "pnl-journal-v2.1.1.zip"},
+                    {"name": f"pnl-journal-v{next_ver}.zip"},
                     {"name": "SHA256SUMS.txt"},
                 ],
             }
@@ -3781,14 +3785,14 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 man_doc = json.loads(r_man.read().decode("utf-8"))
             self.assertEqual(len(fetch_calls), 1)
             self.assertTrue(man_doc["update_available"])
-            self.assertEqual(man_doc["latest_version"], "2.1.1")
+            self.assertEqual(man_doc["latest_version"], next_ver)
             self.assertFalse(man_doc["can_auto_install"])
             self.assertTrue(man_doc["git_checkout_detected"])
 
             # Attempting `/api/update/apply` inside a `.git` checkout is hard-blocked with 409!
             req_app_git = urllib.request.Request(
                 f"{base}/api/update/apply",
-                data=json.dumps({"version": "2.1.1"}).encode("utf-8"),
+                data=json.dumps({"version": next_ver}).encode("utf-8"),
                 method="POST",
                 headers=hdrs,
             )
@@ -3834,25 +3838,35 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
             for fn in UPDATABLE_FILES:
                 shutil.copy2(repo_root / fn, d / fn)
 
-        # Bump synthetic good release to `2.1.1` (leaving Launch_Journal.bat byte-identical!)
-        srv_txt_210 = (repo_root / "journal_server.py").read_text(encoding="utf-8")
-        srv_txt_211 = srv_txt_210.replace('APP_VERSION = "2.1.0"', 'APP_VERSION = "2.1.1"', 1)
-        (build_src_good / "journal_server.py").write_text(srv_txt_211, encoding="utf-8")
+        cur_semver = _parse_strict_semver(APP_VERSION)
+        self.assertIsNotNone(cur_semver)
+        assert cur_semver is not None
+        cur_ver = APP_VERSION
+        next_ver = f"{cur_semver[0]}.{cur_semver[1]}.{cur_semver[2] + 1}"
+
+        # Bump synthetic good release to `next_ver` and also update `Launch_Journal.bat` (leaving `LICENSE` byte-identical!)
+        srv_txt_cur = (repo_root / "journal_server.py").read_text(encoding="utf-8")
+        srv_txt_next = srv_txt_cur.replace(f'APP_VERSION = "{cur_ver}"', f'APP_VERSION = "{next_ver}"', 1)
+        self.assertNotEqual(srv_txt_next, srv_txt_cur)
+        (build_src_good / "journal_server.py").write_text(srv_txt_next, encoding="utf-8")
+        orig_bat_bytes = (repo_root / "Launch_Journal.bat").read_bytes()
+        updated_bat_bytes = orig_bat_bytes + b"\r\n:: synthetic launcher update marker\r\n"
+        (build_src_good / "Launch_Journal.bat").write_bytes(updated_bat_bytes)
         good_bundle = build_verified_release_bundle(
-            str(build_src_good), str(dist_good), release_tag="v2.1.1", expected_app_version="2.1.1"
+            str(build_src_good), str(dist_good), release_tag=f"v{next_ver}", expected_app_version=next_ver
         )
         good_zip_bytes = pathlib.Path(good_bundle["zip_path"]).read_bytes()
         good_sums_bytes = pathlib.Path(good_bundle["sums_path"]).read_bytes()
 
-        # Build a syntactically valid (`compile()` passes!) v2.1.1 bundle that crashes inside `--self-check`!
-        srv_txt_crash = srv_txt_211.replace(
+        # Build a syntactically valid (`compile()` passes!) `next_ver` bundle that crashes inside `--self-check`!
+        srv_txt_crash = srv_txt_next.replace(
             "def _execute_isolated_self_check() -> int:",
             "def _execute_isolated_self_check() -> int:\n    raise RuntimeError('Simulated post-import self-check crash!')",
             1,
         )
         (build_src_crash / "journal_server.py").write_text(srv_txt_crash, encoding="utf-8")
         crash_bundle = build_verified_release_bundle(
-            str(build_src_crash), str(dist_crash), release_tag="v2.1.1", expected_app_version="2.1.1"
+            str(build_src_crash), str(dist_crash), release_tag=f"v{next_ver}", expected_app_version=next_ver
         )
         crash_zip_bytes = pathlib.Path(crash_bundle["zip_path"]).read_bytes()
         crash_sums_bytes = pathlib.Path(crash_bundle["sums_path"]).read_bytes()
@@ -3867,13 +3881,13 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
         def _mock_fetch(url: str, max_b: int, timeout_s: float):
             if url.endswith("/releases/latest"):
                 rel = {
-                    "tag_name": "v2.1.1",
+                    "tag_name": f"v{next_ver}",
                     "draft": False,
                     "prerelease": False,
-                    "body": "### Friendly Summary\n- Verified v2.1.1 update\n\n### Detailed Summary\n- Checksum & self-check verified",
+                    "body": f"### Friendly Summary\n- Verified v{next_ver} update\n\n### Detailed Summary\n- Checksum & self-check verified",
                     "assets": [
                         {
-                            "name": "pnl-journal-v2.1.1.zip",
+                            "name": f"pnl-journal-v{next_ver}.zip",
                             "digest": f"sha256:{hashlib.sha256(active_assets['zip']).hexdigest()}",
                         },
                         {
@@ -3885,7 +3899,7 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 return 200, json.dumps(rel).encode("utf-8")
             if url.endswith("/SHA256SUMS.txt"):
                 return 200, active_assets["sums"]
-            if url.endswith("/pnl-journal-v2.1.1.zip"):
+            if url.endswith(f"/pnl-journal-v{next_ver}.zip"):
                 return 200, active_assets["zip"]
             return 404, b""
 
@@ -3926,7 +3940,12 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
             # 2. Tamper 1 byte of `.zip` -> `/api/update/apply` aborts safely before modifying live files!
             active_assets["zip"] = good_zip_bytes[:-4] + b"\x00\x00\x00\x00"
             with opener.open(
-                urllib.request.Request(f"{base}/api/update/apply", data=b'{"version": "2.1.1"}', method="POST", headers=hdrs),
+                urllib.request.Request(
+                    f"{base}/api/update/apply",
+                    data=json.dumps({"version": next_ver}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
                 timeout=3.0,
             ) as ra1:
                 self.assertEqual(ra1.status, 202)
@@ -3937,7 +3956,7 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 time.sleep(0.05)
             self.assertEqual(st1["stage"], "error")
             self.assertIn("SHA-256", st1["error"])
-            self.assertIn('APP_VERSION = "2.1.0"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
+            self.assertIn(f'APP_VERSION = "{cur_ver}"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
             self.assertEqual(spawn_calls, [])
 
             # 3. Valid SHA-256 bundle that crashes `--self-check` -> aborts before swapping any live file!
@@ -3950,7 +3969,12 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
             ):
                 pass
             with opener.open(
-                urllib.request.Request(f"{base}/api/update/apply", data=b'{"version": "2.1.1"}', method="POST", headers=hdrs),
+                urllib.request.Request(
+                    f"{base}/api/update/apply",
+                    data=json.dumps({"version": next_ver}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
                 timeout=3.0,
             ):
                 pass
@@ -3961,11 +3985,11 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 time.sleep(0.08)
             self.assertEqual(st2["stage"], "error")
             self.assertIn("self-check", st2["error"].lower())
-            self.assertIn('APP_VERSION = "2.1.0"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
+            self.assertIn(f'APP_VERSION = "{cur_ver}"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
             self.assertFalse((live_app_dir / "journal_server.py.prev").exists())
             self.assertEqual(spawn_calls, [])
 
-            # 4. Valid v2.1.1 bundle -> passes SHA-256 + `--self-check`, saves `.prev`, skips unchanged `.bat`, spawns takeover!
+            # 4. Valid `next_ver` bundle -> passes SHA-256 + `--self-check`, saves `.prev` (including `.bat.prev`), skips unchanged `LICENSE`!
             active_assets["zip"] = good_zip_bytes
             active_assets["sums"] = good_sums_bytes
             ctx._last_update_check_mono = 0.0
@@ -3975,7 +3999,12 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
             ):
                 pass
             with opener.open(
-                urllib.request.Request(f"{base}/api/update/apply", data=b'{"version": "2.1.1"}', method="POST", headers=hdrs),
+                urllib.request.Request(
+                    f"{base}/api/update/apply",
+                    data=json.dumps({"version": next_ver}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
                 timeout=3.0,
             ):
                 pass
@@ -3986,18 +4015,21 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 time.sleep(0.08)
             self.assertTrue(st3["restarting"], f"Expected restarting stage, got: {st3}")
             self.assertEqual(len(spawn_calls), 1)
-            self.assertIn('APP_VERSION = "2.1.1"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
-            self.assertIn('APP_VERSION = "2.1.0"', (live_app_dir / "journal_server.py.prev").read_text(encoding="utf-8"))
-            self.assertFalse((live_app_dir / "Launch_Journal.bat.prev").exists())  # Byte-identical file skipped!
+            self.assertIn(f'APP_VERSION = "{next_ver}"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
+            self.assertIn(f'APP_VERSION = "{cur_ver}"', (live_app_dir / "journal_server.py.prev").read_text(encoding="utf-8"))
+            self.assertTrue((live_app_dir / "Launch_Journal.bat.prev").is_file())
+            self.assertEqual((live_app_dir / "Launch_Journal.bat").read_bytes(), updated_bat_bytes)
+            self.assertFalse((live_app_dir / "LICENSE.prev").exists())  # Byte-identical file skipped!
             self.assertEqual(j_cfg.read_bytes(), j_cfg_before)  # Config untouched!
 
-            # 5. Simulate interrupted `"applying"` state -> stdlib preamble auto-restores `.prev` to `2.1.0`!
+            # 5. Simulate interrupted `"applying"` state -> stdlib preamble auto-restores `.prev` (including `.bat.prev`)!
             st_file = live_app_dir / ".update_state.json"
             st_doc = json.loads(st_file.read_text(encoding="utf-8"))
             st_doc["status"] = "applying"
             st_file.write_text(json.dumps(st_doc), encoding="utf-8")
             self.assertTrue(_recover_interrupted_update_if_needed(str(live_app_dir)))
-            self.assertIn('APP_VERSION = "2.1.0"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
+            self.assertIn(f'APP_VERSION = "{cur_ver}"', (live_app_dir / "journal_server.py").read_text(encoding="utf-8"))
+            self.assertEqual((live_app_dir / "Launch_Journal.bat").read_bytes(), orig_bat_bytes)
             self.assertFalse(st_file.exists())
             self.assertTrue((live_app_dir / ".last_update_rollback.json").is_file())
         finally:
@@ -4469,6 +4501,145 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_launch_journal_bat_crlf_winget_optin_and_windows_sandbox(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parent
+        bat_path = repo_root / "Launch_Journal.bat"
+        raw_bat = bat_path.read_bytes()
+
+        # 1. Cross-platform static byte & batch safety invariants (runs on Windows AND ubuntu-latest CI)
+        self.assertIn(b"\r\n", raw_bat)
+        self.assertNotIn(b"\n", raw_bat.replace(b"\r\n", b""), "Launch_Journal.bat must use strict CRLF line endings")
+        bat_txt = raw_bat.decode("utf-8")
+
+        self.assertIn("setlocal EnableExtensions DisableDelayedExpansion", bat_txt)
+        self.assertNotIn("\nsetlocal EnableDelayedExpansion", bat_txt.replace("\r\n", "\n"))
+        self.assertIn('set "APP_DIR=%~dp0"', bat_txt)
+        self.assertIn('if not exist "%APP_DIR%journal_server.py" goto :not_extracted', bat_txt)
+        self.assertLess(
+            bat_txt.index('set "APP_DIR=%~dp0"'),
+            bat_txt.index('cd /d "%APP_DIR%"'),
+        )
+        self.assertIn('set "PYTHON_MANAGER_AUTOMATIC_INSTALL=0"', bat_txt)
+        self.assertIn('set "PYMANAGER_NO_AUTO_INSTALL=1"', bat_txt)
+        self.assertIn("for %%M in (16 15 14 13 12 11 10 9) do (", bat_txt)
+        self.assertIn("Python3%%M-arm64\\python.exe", bat_txt)
+        self.assertIn("pythoncore-3.%%M-64\\python.exe", bat_txt)
+        self.assertIn("<nul >nul 2>nul || exit /b 1", bat_txt)
+
+        # Upfront `where winget` & `where choice` guards before showing `[Y/N]` prompt
+        idx_where_wg = bat_txt.index("where winget <nul >nul 2>nul || goto :manual_py")
+        idx_choice = bat_txt.index('choice /C YN /N /M "Install Python 3.14 now? [Y/N]: "')
+        self.assertLess(idx_where_wg, idx_choice)
+
+        # Single-variable exact command displayed AND executed, plus explicit post-choice fall-through guard
+        expected_wg_cmd = (
+            "winget install --id Python.Python.3.14 -e --source winget --scope user "
+            "--accept-package-agreements --accept-source-agreements"
+        )
+        self.assertIn(f'set "WG_CMD={expected_wg_cmd}"', bat_txt)
+        self.assertIn("echo     %WG_CMD%", bat_txt)
+        self.assertIn("\r\n%WG_CMD%\r\n", bat_txt)
+        self.assertIn(
+            "if errorlevel 255 goto :manual_py\r\n"
+            "if errorlevel 2 goto :declined_py\r\n"
+            "if errorlevel 1 goto :install_py\r\n"
+            "goto :declined_py",
+            bat_txt,
+        )
+
+        # `:found_py` must remain the final single parenthesized `( ... )` block at EOF for in-place OTA update safety
+        non_empty_lines = [ln.strip() for ln in bat_txt.splitlines() if ln.strip()]
+        self.assertEqual(non_empty_lines[-1], ")")
+        self.assertGreater(bat_txt.index("\r\n:found_py\r\n"), bat_txt.index("\r\n:try_cand\r\n"))
+
+        # 2. Live `cmd.exe` sandboxed execution tests (gated strictly to Windows `os.name == "nt"` so Linux CI skips cleanly)
+        if os.name == "nt":
+            sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+            cmd_exe = os.path.join(sys_root, "System32", "cmd.exe")
+            sys32_dir = os.path.join(sys_root, "System32")
+            self.assertTrue(os.path.isfile(cmd_exe))
+
+            # 2a. Unextracted `.zip` preview double-click (`journal_server.py` missing alongside `.bat`)
+            unextracted_dir = self.tmp_path / "Temp1_pnl-journal.zip"
+            unextracted_dir.mkdir()
+            unextracted_bat = unextracted_dir / "Launch_Journal.bat"
+            unextracted_bat.write_bytes(raw_bat)
+            p_zip = subprocess.run(
+                f'"{cmd_exe}" /d /s /c ""{unextracted_bat}""',
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(p_zip.returncode, 1)
+            self.assertIn("Please extract the downloaded .zip archive first", p_zip.stdout)
+
+            # 2b. Tricky directory name (`PnL (beta) & Co!`) with NO Python and NO winget: `--stop` exits 0 without hanging!
+            tricky_dir = self.tmp_path / "PnL (beta) & Co!"
+            tricky_dir.mkdir()
+            tricky_bat = tricky_dir / "Launch_Journal.bat"
+            tricky_bat.write_bytes(raw_bat)
+            (tricky_dir / "journal_server.py").write_text(
+                "import json, sys\nprint('STUB_LAUNCH_OK:' + json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+
+            empty_local = self.tmp_path / "empty_localappdata"
+            empty_pf = self.tmp_path / "empty_programfiles"
+            empty_local.mkdir()
+            empty_pf.mkdir()
+            no_py_env = os.environ.copy()
+            no_py_env["PATH"] = sys32_dir
+            no_py_env["LocalAppData"] = str(empty_local)
+            no_py_env["LOCALAPPDATA"] = str(empty_local)
+            no_py_env["ProgramFiles"] = str(empty_pf)
+
+            p_stop_nopy = subprocess.run(
+                f'"{cmd_exe}" /d /s /c ""{tricky_bat}" --stop"',
+                env=no_py_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(p_stop_nopy.returncode, 0, f"stdout={p_stop_nopy.stdout} stderr={p_stop_nopy.stderr}")
+            self.assertIn("no running server to stop", p_stop_nopy.stdout)
+
+            # 2c. Normal launch with NO Python and NO winget -> falls back cleanly to `:manual_py` (exit 1, zero winget crash)
+            p_man_nopy = subprocess.run(
+                f'"{cmd_exe}" /d /s /c ""{tricky_bat}""',
+                env=no_py_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(p_man_nopy.returncode, 1)
+            self.assertIn("https://www.python.org/downloads/", p_man_nopy.stdout)
+
+            # 2d. Off-PATH local Python folder discovery inside `PnL (beta) & Co!` when `PATH` has ONLY `System32`
+            real_local_appdata = _REAL_ENV_LOCALAPPDATA = os.path.join(_REAL_USER_HOME, "AppData", "Local")
+            if os.path.isdir(os.path.join(real_local_appdata, "Programs", "Python")) or os.path.isdir(
+                os.path.join(real_local_appdata, "Python")
+            ):
+                offpath_env = no_py_env.copy()
+                offpath_env["LocalAppData"] = real_local_appdata
+                offpath_env["LOCALAPPDATA"] = real_local_appdata
+                p_offpath = subprocess.run(
+                    f'"{cmd_exe}" /d /s /c ""{tricky_bat}" --port 8799"',
+                    env=offpath_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(p_offpath.returncode, 0, f"stdout={p_offpath.stdout} stderr={p_offpath.stderr}")
+                self.assertIn('STUB_LAUNCH_OK:["--detach", "--port", "8799"]', p_offpath.stdout)
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ python journal_server.py --db demo.db
 4. Press `Ctrl+C` in the terminal (or run `python journal_server.py --db demo.db --stop`) and delete `demo.db*` when finished.
 
 ### Everyday Personal Use
-- **Windows (Silent Background Launcher):** Double-click **`Launch_Journal.bat`**. It starts a windowless background server on `http://127.0.0.1:8765/` backed by `~/pnl_journal.db` and opens your browser.
+- **Windows (Silent Background Launcher):** Double-click **`Launch_Journal.bat`**. It automatically locates Python 3.9+ (even if not on `PATH`, or offers a transparent `[Y/N]` official Windows `winget` per-user Python 3.14 install on fresh PCs), starts a windowless background server on `http://127.0.0.1:8765/` backed by `~/pnl_journal.db`, and opens your browser.
   - To stop the background server from a terminal: `Launch_Journal.bat --stop` (or `python journal_server.py --stop`).
 - **macOS / Linux / Windows CLI:**
   ```bash

@@ -9,6 +9,19 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.1.1] - 2026-12-07
+
+### Friendly Summary
+- **One-Key First-Run Python Setup (`Launch_Journal.bat`):** On fresh Windows PCs without Python installed, `Launch_Journal.bat` now shows the exact official Windows `winget` command for Python 3.14 and asks `[Y/N]` — pressing `Y` installs Python per-user and immediately opens PnL Journal without needing a reboot or terminal restart (pressing `N` makes zero network calls).
+- **Automatic Local Python Discovery (Even Off `PATH`):** Scans standard Windows per-user and system Python 3.9+ install folders (x64, ARM64, and x86) automatically so existing Python installs work even if *"Add python.exe to PATH"* was left unchecked.
+- **Unextracted `.zip` Double-Click Guard:** Detects when `Launch_Journal.bat` is double-clicked directly inside an unextracted `.zip` preview window and prompts to run **"Extract All..."** first instead of failing mid-launch.
+
+### Detailed Summary
+- **Hardened Windows Launcher (`Launch_Journal.bat`):**
+  - Enforced `setlocal EnableExtensions DisableDelayedExpansion`, pre-`cd` `%~dp0` capture, `%APP_DIR%journal_server.py` extraction verification, and `PYTHON_MANAGER_AUTOMATIC_INSTALL=0` / `PYMANAGER_NO_AUTO_INSTALL=1` probe guards so Windows Python Install Manager never auto-downloads runtimes prior to consent.
+  - Added descending minor-version (`3.16..3.9`) local directory discovery across `%LocalAppData%\Programs\Python\Python3<M>[-arm64|-32]`, `%LocalAppData%\Python\pythoncore-3.<M>-<64|arm64>`, and `%ProgramFiles%\Python3<M>[-arm64]` using non-interactive `<nul >nul 2>nul` version verification (skipping Microsoft Store `WindowsApps\python.exe` aliases cleanly).
+  - Added upfront `where winget` / `where choice` checks, lazy non-interactive `--stop` exit handling, single-variable verbatim `winget install --id Python.Python.3.14 -e --source winget --scope user --accept-package-agreements --accept-source-agreements` consent prompt with explicit `choice.exe` fall-through protection, post-install disk re-discovery, and EOF parenthesized `:found_py` OTA self-update block.
+
 ## [2.1.0] - 2026-12-07
 
 ### Friendly Summary
