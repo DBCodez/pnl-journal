@@ -9,7 +9,7 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
-## [Unreleased]
+## [2.4.2] - 2026-12-09
 
 ### Friendly Summary
 - **Smarter Multi-Account Webull Sync & Clearer Status Feedback:** Always syncs your active trading account first (then accounts with existing history), paces `v2`/`v3` fallbacks cleanly, adds a safe 1-time retry on temporary Webull rate limits (`HTTP 429`) that respects Webull's `Retry-After` header and protects live PnL Enforcer, turns partial sync banners **amber** with the skipped account names and stale-account hints, shows **`Syncing...`** on the topbar button while in flight, and displays a clear notice whenever Webull auto-sync pauses while PnL Enforcer is open.
