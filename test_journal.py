@@ -80,6 +80,7 @@ from broker_sync import (
     _locate_schwab_token_dict,
     _measure_http_date_skew_sec,
     _merge_refreshed_schwab_token_envelope,
+    _parse_retry_after_sec,
     _parse_webull_token_details,
     _parse_webull_token_text,
     _read_file_bytes_short_readonly,
@@ -12582,6 +12583,704 @@ class TestDayTickersExpandableTrades(SandboxedJournalTestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+
+
+class TestWebullMultiAccountResilienceAndPartialSyncUX(SandboxedJournalTestCase):
+    def _write_wb_cfg(self, path: pathlib.Path, accounts: list[dict], selected_id: str = "") -> None:
+        doc = {
+            "brokers": {
+                "WEBULL": {
+                    "app_key": "us.testkey123",
+                    "app_secret": "testsecret456",
+                    "selected_account_id": selected_id,
+                    "cached_accounts": accounts,
+                }
+            }
+        }
+        path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+    def _sample_order(self, oid: str, sym: str = "AAPL", ts_iso: str = "2026-12-09T15:00:00Z") -> dict:
+        return {
+            "order_id": oid,
+            "symbol": sym,
+            "instrument_type": "EQUITY",
+            "side": "BUY",
+            "status": "FILLED",
+            "filled_qty": "10",
+            "filled_price": "200.00",
+            "filled_time": ts_iso,
+            "fee": "0.00",
+        }
+
+    def test_parse_retry_after_sec_delta_http_date_and_invalid(self) -> None:
+        ref = dt.datetime(2026, 12, 9, 16, 0, 0, tzinfo=dt.timezone.utc)
+        self.assertEqual(_parse_retry_after_sec("5", ref), 5.0)
+        self.assertEqual(_parse_retry_after_sec("2.5", ref), 2.5)
+        self.assertEqual(_parse_retry_after_sec("0", ref), 0.0)
+        self.assertIsNone(_parse_retry_after_sec("-3", ref))
+        self.assertIsNone(_parse_retry_after_sec("NaN", ref))
+        self.assertIsNone(_parse_retry_after_sec("inf", ref))
+        self.assertIsNone(_parse_retry_after_sec("", ref))
+        self.assertIsNone(_parse_retry_after_sec("not-a-date", ref))
+        self.assertAlmostEqual(_parse_retry_after_sec("Wed, 09 Dec 2026 16:00:07 GMT", ref), 7.0, places=3)
+        self.assertEqual(_parse_retry_after_sec("Wed, 09 Dec 2026 15:59:50 GMT", ref), 0.0)
+
+    def test_429_single_paced_retry_succeeds_and_enforcer_restricts_retry_to_priority_account(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_429.json"
+        self._write_wb_cfg(
+            cfg_file,
+            [
+                {"id": "WB_A1", "label": "Webull MARGIN (...1111)"},
+                {"id": "WB_A2", "label": "Webull CASH (...2222)"},
+                {"id": "WB_A3", "label": "Webull MARGIN (...3333)"},
+            ],
+            selected_id="WB_A1",
+        )
+
+        # 1. Enforcer closed: WB_A1 hits 429 once then succeeds on retry with >= 2.5s backoff
+        calls_1: list[str] = []
+        sleeps_1: list[float] = []
+
+        def fake_429_then_200(uri, params, headers):
+            aid = params.get("account_id")
+            calls_1.append(aid)
+            if aid == "WB_A1" and len(calls_1) == 1:
+                return 429, {"message": "Too Many Requests"}
+            if aid == "WB_A1":
+                return 200, {"data": [self._sample_order("ORD_429_OK_1")]}
+            return 200, {"data": []}
+
+        ad1 = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_429_then_200,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda s: sleeps_1.append(s),
+        )
+        res1 = ad1.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["status"], "synced")
+        self.assertFalse(res1["partial_history"])
+        self.assertEqual(res1["new_fills"], 1)
+        self.assertEqual(calls_1, ["WB_A1", "WB_A1", "WB_A2", "WB_A3"])
+        self.assertEqual(len(sleeps_1), 3)  # backoff before retry + pace before WB_A2 + pace before WB_A3 (no double-sleep!)
+        self.assertGreaterEqual(sleeps_1[0], 2.5)
+        self.assertEqual(res1["skipped_accounts"], [])
+        self.assertEqual(len(res1["synced_accounts"]), 3)
+
+        # 2. Enforcer open: priority account WB_A1 succeeds; secondary WB_A2 hits 429 -> ZERO retry on secondary, WB_A3 skipped
+        calls_2: list[str] = []
+        sleeps_2: list[float] = []
+
+        def fake_enf_secondary_429(uri, params, headers):
+            aid = params.get("account_id")
+            calls_2.append(aid)
+            if aid == "WB_A1":
+                return 200, {"data": [self._sample_order("ORD_429_OK_1")]}
+            return 429, {"message": "rate limit"}
+
+        ad2 = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_enf_secondary_429,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda s: sleeps_2.append(s),
+        )
+        res2 = ad2.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["status"], "partial_rate_limited")
+        self.assertTrue(res2["partial_history"])
+        self.assertEqual(calls_2, ["WB_A1", "WB_A2"])  # No retry on secondary WB_A2, WB_A3 unreached!
+        self.assertEqual(res2["synced_accounts"], [canonicalize_webull_account("WB_A1")])
+        self.assertEqual(
+            res2["skipped_accounts"],
+            [canonicalize_webull_account("WB_A2"), canonicalize_webull_account("WB_A3")],
+        )
+        self.assertIn("...2222", res2["message"])
+        self.assertIn("...3333", res2["message"])
+        self.assertIn("HTTP 429", res2["message"])
+
+    def test_retry_after_header_above_cap_skips_retry_and_within_cap_honors_wait(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_ra.json"
+        self._write_wb_cfg(
+            cfg_file,
+            [{"id": "WB_RA_1", "label": "Webull CASH (...9001)"}],
+            selected_id="WB_RA_1",
+        )
+
+        def _make_conn_factory(responses_seq: list[tuple[int, dict[str, str], bytes]]):
+            idx_box = [0]
+
+            class _FakeResp:
+                def __init__(self, status: int, hdrs: dict[str, str], body: bytes) -> None:
+                    self.status = status
+                    self._hdrs = {k.lower(): v for k, v in hdrs.items()}
+                    self._body = body
+
+                def getheader(self, name: str, default=None):
+                    return self._hdrs.get(name.lower(), default)
+
+                def read(self, n: int = -1) -> bytes:
+                    return self._body[:n] if n >= 0 else self._body
+
+            class _FakeConn:
+                def request(self, method, path, headers=None):
+                    pass
+
+                def getresponse(self):
+                    st, hdrs, body = responses_seq[idx_box[0]]
+                    idx_box[0] += 1
+                    return _FakeResp(st, hdrs, body)
+
+                def close(self):
+                    pass
+
+            return (lambda host, port, timeout, ctx: _FakeConn()), idx_box
+
+        # Case A: Retry-After: 30 (> 8s cap) -> MUST NOT retry (only 1 call made, zero retry sleep)
+        sleeps_hi: list[float] = []
+        fac_hi, calls_hi = _make_conn_factory([(429, {"Retry-After": "30"}, b'{"message":"slow down"}')])
+        ad_hi = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_conn_factory=fac_hi,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda s: sleeps_hi.append(s),
+        )
+        res_hi = ad_hi.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_hi["ok"])
+        self.assertEqual(res_hi["status"], "rate_limited")
+        self.assertEqual(calls_hi[0], 1)
+        self.assertEqual(sleeps_hi, [])
+        self.assertIn("Retry-After 30s", res_hi["message"])
+
+        # Case B: Retry-After: 4 (<= 8s cap) -> retries once after sleeping >= 4.0s and succeeds
+        sleeps_ok: list[float] = []
+        ok_body = json.dumps({"data": [self._sample_order("ORD_RA_4S")]}).encode("utf-8")
+        fac_ok, calls_ok = _make_conn_factory(
+            [
+                (429, {"Retry-After": "4"}, b'{"message":"retry soon"}'),
+                (200, {}, ok_body),
+            ]
+        )
+        ad_ok = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_conn_factory=fac_ok,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda s: sleeps_ok.append(s),
+        )
+        res_ok = ad_ok.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["status"], "synced")
+        self.assertEqual(calls_ok[0], 2)
+        self.assertEqual(sleeps_ok, [4.0])
+        self.assertEqual(res_ok["new_fills"], 1)
+
+    def test_v2_v3_404_fallback_paced_sticky_v2_skips_v3_and_stale_account_hint(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_stale.json"
+        # Subcase A: Account #1 gets 404 on v2 and v3 (stale), Account #2 succeeds on v2 ->
+        # verifies sleep between v2 and v3 (no 0ms burst!), Account #2 ingests, and stale hint emitted.
+        self._write_wb_cfg(
+            cfg_file,
+            [
+                {"id": "WB_STALE_4511", "label": "Webull MARGIN (...4511)"},
+                {"id": "WB_LIVE_KYD0", "label": "Webull CASH (...KYD0)"},
+            ],
+            selected_id="WB_STALE_4511",
+        )
+        events_a: list[tuple] = []
+
+        def fake_stale_first(uri, params, headers):
+            aid = params.get("account_id")
+            ver = headers.get("x-version")
+            events_a.append(("req", aid, ver))
+            if aid == "WB_STALE_4511":
+                return 404, {"message": "account not found"}
+            return 200, {"data": [self._sample_order("ORD_LIVE_KYD0")]}
+
+        ad_a = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_stale_first,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda s: events_a.append(("sleep", s)),
+        )
+        res_a = ad_a.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_a["ok"])
+        self.assertEqual(res_a["status"], "partial_synced")
+        self.assertTrue(res_a["partial_history"])
+        self.assertEqual(res_a["new_fills"], 1)
+        self.assertEqual(res_a["synced_accounts"], [canonicalize_webull_account("WB_LIVE_KYD0")])
+        self.assertEqual(res_a["skipped_accounts"], [canonicalize_webull_account("WB_STALE_4511")])
+        # Strict pacing check: there MUST be a sleep event between WB_STALE_4511 v2 and WB_STALE_4511 v3!
+        self.assertEqual(
+            [e[0] for e in events_a],
+            ["req", "sleep", "req", "sleep", "req"],
+        )
+        self.assertEqual(events_a[0], ("req", "WB_STALE_4511", "v2"))
+        self.assertEqual(events_a[2], ("req", "WB_STALE_4511", "v3"))
+        self.assertEqual(events_a[4], ("req", "WB_LIVE_KYD0", "v2"))
+        self.assertIn("stale PnL Enforcer account entry", res_a["message"])
+        self.assertIn("...4511", res_a["message"])
+
+        # Subcase B: Now WB_LIVE_KYD0 is selected (runs first and confirms v2 via 200).
+        # WB_STALE_4511 returns 404 on v2 -> sticky v2 MUST skip wasted v3 probe (1 call on stale account, not 2)!
+        self._write_wb_cfg(
+            cfg_file,
+            [
+                {"id": "WB_STALE_4511", "label": "Webull MARGIN (...4511)"},
+                {"id": "WB_LIVE_KYD0", "label": "Webull CASH (...KYD0)"},
+            ],
+            selected_id="WB_LIVE_KYD0",
+        )
+        calls_b: list[tuple[str, str]] = []
+
+        def fake_sticky_v2(uri, params, headers):
+            aid = params.get("account_id")
+            ver = headers.get("x-version")
+            calls_b.append((aid, ver))
+            if aid == "WB_LIVE_KYD0":
+                return 200, {"data": []}
+            return 404, {"message": "not found"}
+
+        ad_b = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_sticky_v2,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_b = ad_b.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(calls_b, [("WB_LIVE_KYD0", "v2"), ("WB_STALE_4511", "v2")])
+        self.assertIn("stale PnL Enforcer account entry", res_b["message"])
+
+    def test_selected_id_and_db_bucket_account_priority_ordering(self) -> None:
+        cfg_file = self.tmp_path / "enforcer_order.json"
+        id_stale = "WB_ORD_STALE_1"
+        id_db = "WB_ORD_DB_2"
+        id_sel = "WB_ORD_SEL_3"
+        canon_db = canonicalize_webull_account(id_db)
+
+        # Pre-seed SQLite with 1 execution under `canon_db` so DB-bucket tiebreak ranks it ahead of `id_stale`
+        pre_csv = _build_webull_csv(
+            [
+                "AAPL,AAPL,Buy,Filled,10,10,200.00,200.00,DAY,12/08/2026 09:35:00 EST,12/08/2026 09:35:01 EST",
+            ]
+        )
+        self.db.import_csv_files([("wb_seed.csv", pre_csv)], webull_account=canon_db)
+
+        self._write_wb_cfg(
+            cfg_file,
+            [
+                {"id": id_stale, "label": "Webull MARGIN (...4511)"},
+                {"id": id_db, "label": "Webull MARGIN (...RH8A)"},
+                {"id": id_sel, "label": "Webull CASH (...KYD0)"},
+            ],
+            selected_id=id_sel,
+        )
+        seen_order: list[str] = []
+
+        def fake_order(uri, params, headers):
+            seen_order.append(params.get("account_id"))
+            return 200, {"data": []}
+
+        ad = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_order,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res = ad.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res["ok"])
+        self.assertEqual(seen_order, [id_sel, id_db, id_stale])
+
+    def test_sync_brokers_partial_amber_diagnostics_skipped_brokers_and_scoped_cooldown_clear(self) -> None:
+        cfg_file = self.tmp_path / "srv_wb_cfg.json"
+        tok_file = self.tmp_path / "srv_sc_tok.json"
+        diag_file = self.tmp_path / "srv_diag.jsonl"
+        bug_file = self.tmp_path / "srv_bug.json"
+        wb1, wb2, wb3 = "WB_SRV_1", "WB_SRV_2", "WB_SRV_3"
+        self._write_wb_cfg(
+            cfg_file,
+            [
+                {"id": wb1, "label": "Webull MARGIN (...1111)"},
+                {"id": wb2, "label": "Webull CASH (...2222)"},
+                {"id": wb3, "label": "Webull MARGIN (...3333)"},
+            ],
+            selected_id=wb1,
+        )
+
+        enforcer_state = {"live": False}
+
+        def fake_wb_partial_429(uri, params, headers):
+            if params.get("account_id") == wb1:
+                return 200, {"data": [self._sample_order("ORD_SRV_PARTIAL_1")]}
+            return 429, {"message": "rate limit"}
+
+        wb_ad = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_wb_partial_429,
+            enforcer_running_fn=lambda: enforcer_state["live"],
+            sleep_fn=lambda _s: None,
+        )
+        sc_ready = {"ready": False}
+
+        class _StubSchwab(SchwabSyncAdapter):
+            def get_status(self):
+                return {
+                    "broker": "SCHWAB",
+                    "ready": sc_ready["ready"],
+                    "status": "ready" if sc_ready["ready"] else "not_configured",
+                    "enforcer_running": enforcer_state["live"],
+                    "accounts": [{"account": "SCHWAB_101", "label": "Schwab (...101)"}] if sc_ready["ready"] else [],
+                    "message": "ok",
+                }
+
+            def sync_recent(self, db, lookback_days=7, disabled_accounts=None):
+                if not sc_ready["ready"]:
+                    return {"ok": False, "broker": "SCHWAB", "status": "not_configured", "message": "not configured", "new_fills": 0, "skipped_fills": 0, "upgraded_fills": 0}
+                return {"ok": True, "broker": "SCHWAB", "status": "synced", "message": "Schwab sync complete (0 new).", "new_fills": 0, "skipped_fills": 0, "upgraded_fills": 0}
+
+        sc_ad = _StubSchwab(token_path=str(tok_file), config_path=str(cfg_file))
+        server, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            schwab_adapter=sc_ad,
+            webull_adapter=wb_ad,
+            config_path=str(cfg_file),
+            token_path=str(tok_file),
+            diagnostics_path=str(diag_file),
+            bug_buffer_path=str(bug_file),
+            sync_cooldown_sec=30.0,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            def _post(path: str, payload: dict):
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                with opener.open(req, timeout=4.0) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+
+            def _wait_job():
+                for _ in range(60):
+                    with opener.open(
+                        urllib.request.Request(f"{base}/api/job-status", headers={"X-Journal-Token": ctx.csrf_token}),
+                        timeout=3.0,
+                    ) as rj:
+                        job = json.loads(rj.read().decode("utf-8"))["job"]
+                        if not job["running"]:
+                            return job
+                    time.sleep(0.03)
+                raise AssertionError("Background job timed out")
+
+            # 1. Partial Webull 429 on single-broker sync MUST set top-level `partial: True`, log Tier-1 diagnostic,
+            #    and record ZERO Tier-2 bug_buffer signatures!
+            st_sync, _ = _post("/api/sync-brokers", {"broker": "WEBULL", "lookback_days": 7, "auto": False})
+            self.assertEqual(st_sync, 202)
+            job1 = _wait_job()
+            self.assertTrue(job1["ok"])
+            self.assertTrue(job1["result"]["ok"])
+            self.assertTrue(job1["result"]["partial"])
+            self.assertIn("...2222", job1["result"]["message"])
+            self.assertIn("...3333", job1["result"]["message"])
+            self.assertEqual(ctx.bug_buffer.get_summary_counts()["buffered_signatures"], 0)
+            diag_txt = diag_file.read_text(encoding="utf-8")
+            self.assertIn("adapter_partial_sync", diag_txt)
+
+            # 2. Scoped cooldown clear:
+            #    - Toggling a SCHWAB account clears SCHWAB cooldown, NOT WEBULL!
+            ctx._last_sync_ts["SCHWAB"] = time.monotonic()
+            ctx._last_sync_ts["WEBULL"] = time.monotonic()
+            _post("/api/settings/preferences", {"toggle_sync_account": {"account": "SCHWAB_101", "sync_enabled": False}})
+            self.assertNotIn("SCHWAB", ctx._last_sync_ts)
+            self.assertIn("WEBULL", ctx._last_sync_ts)
+
+            #    - No-op toggle (setting SCHWAB_101 False again) does NOT clear SCHWAB cooldown
+            ctx._last_sync_ts["SCHWAB"] = time.monotonic()
+            _post("/api/settings/preferences", {"toggle_sync_account": {"account": "SCHWAB_101", "sync_enabled": False}})
+            self.assertIn("SCHWAB", ctx._last_sync_ts)
+
+            #    - Toggling a WEBULL account while Enforcer IS LIVE keeps WEBULL cooldown intact
+            enforcer_state["live"] = True
+            _post(
+                "/api/settings/preferences",
+                {"toggle_sync_account": {"account": canonicalize_webull_account(wb3), "sync_enabled": False}},
+            )
+            self.assertIn("WEBULL", ctx._last_sync_ts)
+
+            #    - Toggling a WEBULL account while Enforcer is CLOSED clears WEBULL cooldown (not SCHWAB)
+            enforcer_state["live"] = False
+            _post(
+                "/api/settings/preferences",
+                {"toggle_sync_account": {"account": canonicalize_webull_account(wb2), "sync_enabled": False}},
+            )
+            self.assertNotIn("WEBULL", ctx._last_sync_ts)
+            self.assertIn("SCHWAB", ctx._last_sync_ts)
+
+            # 3. Structured `skipped_brokers` for auto-sync while Enforcer is live:
+            #    (a) Schwab unconfigured -> immediate `skipped: True` with `skipped_brokers`
+            enforcer_state["live"] = True
+            sc_ready["ready"] = False
+            ctx.clear_sync_cooldown()
+            st_auto1, doc_auto1 = _post("/api/sync-brokers", {"broker": "ALL", "auto": True})
+            self.assertEqual(st_auto1, 200)
+            self.assertTrue(doc_auto1["skipped"])
+            self.assertEqual(len(doc_auto1["skipped_brokers"]), 1)
+            self.assertEqual(doc_auto1["skipped_brokers"][0]["broker"], "WEBULL")
+            self.assertEqual(doc_auto1["skipped_brokers"][0]["reason"], "enforcer_live")
+
+            #    (b) Schwab ready + enabled -> runs Schwab job and STILL surfaces `skipped_brokers` for Webull
+            sc_ready["ready"] = True
+            _post("/api/settings/preferences", {"toggle_sync_account": {"account": "SCHWAB_101", "sync_enabled": True}})
+            ctx.clear_sync_cooldown()
+            st_auto2, _ = _post("/api/sync-brokers", {"broker": "ALL", "auto": True})
+            self.assertEqual(st_auto2, 202)
+            job2 = _wait_job()
+            self.assertTrue(job2["result"]["ok"])
+            self.assertFalse(job2["result"]["partial"])
+            self.assertEqual(len(job2["result"]["skipped_brokers"]), 1)
+            self.assertEqual(job2["result"]["skipped_brokers"][0]["broker"], "WEBULL")
+            self.assertEqual(job2["result"]["skipped_brokers"][0]["reason"], "enforcer_live")
+
+            #    (c) All Webull accounts disabled while Enforcer is live -> MUST NOT emit `enforcer_live` Webull skip!
+            _post(
+                "/api/settings/preferences",
+                {
+                    "disabled_sync_accounts": [
+                        canonicalize_webull_account(wb1),
+                        canonicalize_webull_account(wb2),
+                        canonicalize_webull_account(wb3),
+                    ]
+                },
+            )
+            ctx.clear_sync_cooldown()
+            st_auto3, _ = _post("/api/sync-brokers", {"broker": "ALL", "auto": True})
+            self.assertEqual(st_auto3, 202)
+            job3 = _wait_job()
+            self.assertTrue(job3["result"]["ok"])
+            self.assertEqual(job3["result"]["skipped_brokers"], [])
+            self.assertNotIn("Webull auto-sync skipped", job3["result"]["message"])
+
+            # 4. Verify embedded dashboard JS includes Syncing... state, skipped_brokers, and passes `node --check`
+            with opener.open(urllib.request.Request(f"{base}/"), timeout=3.0) as r_html:
+                html_doc = r_html.read().decode("utf-8")
+            self.assertIn('syncBtn.textContent = "Syncing..."', html_doc)
+            self.assertIn("AUTO_QUIET_SYNC_STATUSES", html_doc)
+            self.assertIn("skipped_brokers", html_doc)
+            m_js = re.search(r"<script>([\s\S]*?)</script>", html_doc)
+            self.assertIsNotNone(m_js)
+            node_bin = shutil.which("node")
+            if node_bin and m_js:
+                js_tmp = self.tmp_path / "sync_ux_syntax.js"
+                js_tmp.write_text(m_js.group(1), encoding="utf-8")
+                chk = subprocess.run([node_bin, "--check", str(js_tmp)], capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(chk.returncode, 0, msg=f"JS syntax error:\n{chk.stderr}")
+        finally:
+            server.shutdown()
+            server.server_close()
+            t.join(timeout=2.0)
+
+    def test_cold_audit_regressions_mixed_404_429_58d_window2_discovery_pacing_and_schwab_only(self) -> None:
+        # 1. Mixed 3-account sync: Acct1=404 (stale), Acct2=200, Acct3=429 (Enforcer open -> no retry on Acct3).
+        #    HTTP 429 partial reason MUST name ONLY Acct3 (not Acct1!), while Acct1 gets the stale 404 hint.
+        cfg_mix = self.tmp_path / "enforcer_mix.json"
+        self._write_wb_cfg(
+            cfg_mix,
+            [
+                {"id": "WB_MIX_1", "label": "Webull MARGIN (...4511)"},
+                {"id": "WB_MIX_2", "label": "Webull MARGIN (...RH8A)"},
+                {"id": "WB_MIX_3", "label": "Webull CASH (...KYD0)"},
+            ],
+            selected_id="WB_MIX_1",
+        )
+
+        def fake_mix(uri, params, headers):
+            aid = params.get("account_id")
+            if aid == "WB_MIX_1":
+                return 404, {"message": "not found"}
+            if aid == "WB_MIX_2":
+                return 200, {"data": [self._sample_order("ORD_MIX_2")]}
+            return 429, {"message": "rate limit"}
+
+        ad_mix = WebullSyncAdapter(
+            config_path=str(cfg_mix),
+            http_get_fn=fake_mix,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+        )
+        res_mix = ad_mix.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_mix["ok"])
+        self.assertEqual(res_mix["status"], "partial_rate_limited")
+        self.assertEqual(res_mix["synced_accounts"], [canonicalize_webull_account("WB_MIX_2")])
+        self.assertEqual(
+            res_mix["skipped_accounts"],
+            [canonicalize_webull_account("WB_MIX_1"), canonicalize_webull_account("WB_MIX_3")],
+        )
+        pr_429 = [r for r in res_mix["partial_reasons"] if "HTTP 429" in r]
+        self.assertEqual(len(pr_429), 1)
+        self.assertIn("...KYD0", pr_429[0])
+        self.assertNotIn("...4511", pr_429[0])
+        self.assertTrue(any("...4511" in r and "stale PnL Enforcer account entry" in r for r in res_mix["partial_reasons"]))
+
+        # 2. Multi-window (58d) non-200 on Window 2 after 200 on Window 1 MUST record HTTP 500 in partial_reasons
+        #    and exclude the incomplete account from synced_accounts.
+        cfg_58 = self.tmp_path / "enforcer_58.json"
+        self._write_wb_cfg(
+            cfg_58,
+            [{"id": "WB_58_1", "label": "Webull CASH (...5858)"}],
+            selected_id="WB_58_1",
+        )
+        win_calls = [0]
+
+        def fake_58_win2_500(uri, params, headers):
+            win_calls[0] += 1
+            if win_calls[0] == 1:
+                return 200, {"data": [self._sample_order("ORD_58_W1")]}
+            return 500, {"message": "internal error"}
+
+        ad_58 = WebullSyncAdapter(
+            config_path=str(cfg_58),
+            http_get_fn=fake_58_win2_500,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_58 = ad_58.sync_recent(self.db, lookback_days=58)
+        self.assertTrue(res_58["ok"])
+        self.assertEqual(res_58["status"], "partial_synced")
+        self.assertEqual(res_58["synced_accounts"], [])
+        self.assertTrue(any("HTTP 500" in r and "...5858" in r for r in res_58["partial_reasons"]))
+        self.assertIn("HTTP 500", res_58["message"])
+
+        # 3. Live discovery (`cached_accounts == []`) MUST pace before first orders request, AND Enforcer-open
+        #    priority Account #1 429 retry MUST honor `2.0 * pace_sec` (`3.3s`).
+        cfg_disc = self.tmp_path / "enforcer_disc.json"
+        self._write_wb_cfg(cfg_disc, [], selected_id="")
+        disc_events: list[tuple] = []
+        ord_hits = [0]
+
+        def fake_disc_and_429(uri, params, headers):
+            disc_events.append(("req", uri))
+            if uri == "/trading/accounts/list":
+                return 200, [{"account_id": "WB_DISC_1", "account_type": "CASH"}]
+            ord_hits[0] += 1
+            if ord_hits[0] == 1:
+                return 429, {"message": "too fast"}
+            return 200, {"data": []}
+
+        ad_disc = WebullSyncAdapter(
+            config_path=str(cfg_disc),
+            http_get_fn=fake_disc_and_429,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda s: disc_events.append(("sleep", round(s, 2))),
+        )
+        res_disc = ad_disc.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_disc["ok"])
+        self.assertEqual(
+            disc_events,
+            [
+                ("req", "/trading/accounts/list"),
+                ("sleep", 1.65),  # paced after live discovery before first orders call!
+                ("req", "/trading/orders/historical-orders/list"),
+                ("sleep", 3.3),   # 2.0 * 1.65s Enforcer-open priority Account #1 429 backoff!
+                ("req", "/trading/orders/historical-orders/list"),
+            ],
+        )
+
+        # 4. `not any_http_200` with `pre_warnings` (skipped WEBULL_DEFAULT rekey) MUST surface the real 429/network
+        #    error as `message`, NOT the unrelated rekey pre-warning!
+        db_pre = JournalDB(str(self.tmp_path / "pre_warn.db"))
+        csv_row = _build_webull_csv(
+            ["AAPL,AAPL,Buy,Filled,10,10,200.00,200.00,DAY,12/08/2026 09:35:00 EST,12/08/2026 09:35:01 EST"]
+        )
+        db_pre.import_csv_files([("def.csv", csv_row)], webull_account="WEBULL_DEFAULT")
+        db_pre.import_csv_files([("oth.csv", csv_row)], webull_account="WEBULL_DEADBEEF")
+        cfg_pre = self.tmp_path / "enforcer_pre.json"
+        self._write_wb_cfg(cfg_pre, [{"id": "WB_PRE_ONLY", "label": "Webull CASH (...7777)"}], selected_id="WB_PRE_ONLY")
+        ad_pre = WebullSyncAdapter(
+            config_path=str(cfg_pre),
+            http_get_fn=lambda uri, params, headers: (429, {"message": "rate limit"}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_pre = ad_pre.sync_recent(db_pre, lookback_days=7)
+        self.assertFalse(res_pre["ok"])
+        self.assertEqual(res_pre["status"], "rate_limited")
+        self.assertIn("HTTP 429", res_pre["message"])
+        self.assertNotIn("WEBULL_DEFAULT", res_pre["message"])
+
+        # 5. Schwab-only user (Webull not configured) with Enforcer live -> auto-sync MUST NOT emit Webull skipped_brokers!
+        cfg_sc_only = self.tmp_path / "schwab_only_cfg.json"
+        cfg_sc_only.write_text(json.dumps({"brokers": {"SCHWAB": {"app_key": "sc_k"}}}), encoding="utf-8")
+        wb_unconf = WebullSyncAdapter(
+            config_path=str(cfg_sc_only),
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+        )
+
+        class _ReadySchwabOnly(SchwabSyncAdapter):
+            def get_status(self):
+                return {
+                    "broker": "SCHWAB",
+                    "ready": True,
+                    "status": "ready",
+                    "enforcer_running": True,
+                    "accounts": [{"account": "SCHWAB_202", "label": "Schwab (...202)"}],
+                    "message": "ok",
+                }
+
+            def sync_recent(self, db, lookback_days=7, disabled_accounts=None):
+                return {
+                    "ok": True,
+                    "broker": "SCHWAB",
+                    "status": "synced",
+                    "message": "Schwab sync complete (0 new).",
+                    "new_fills": 0,
+                    "skipped_fills": 0,
+                    "upgraded_fills": 0,
+                }
+
+        srv_sc, ctx_sc = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            schwab_adapter=_ReadySchwabOnly(token_path=str(self.tmp_path / "sc_tok.json"), config_path=str(cfg_sc_only)),
+            webull_adapter=wb_unconf,
+            config_path=str(cfg_sc_only),
+            token_path=str(self.tmp_path / "sc_tok.json"),
+        )
+        t_sc = threading.Thread(target=srv_sc.serve_forever, daemon=True)
+        t_sc.start()
+        try:
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            b_sc = f"http://127.0.0.1:{ctx_sc.bound_port}"
+            h_sc = {"X-Journal-Token": ctx_sc.csrf_token, "Content-Type": "application/json"}
+            req_s = urllib.request.Request(
+                f"{b_sc}/api/sync-brokers",
+                data=json.dumps({"broker": "ALL", "auto": True}).encode("utf-8"),
+                method="POST",
+                headers=h_sc,
+            )
+            with op.open(req_s, timeout=4.0) as r_s:
+                self.assertEqual(r_s.status, 202)
+            for _ in range(60):
+                with op.open(urllib.request.Request(f"{b_sc}/api/job-status", headers={"X-Journal-Token": ctx_sc.csrf_token}), timeout=3.0) as r_j:
+                    j_sc = json.loads(r_j.read().decode("utf-8"))["job"]
+                    if not j_sc["running"]:
+                        break
+                time.sleep(0.03)
+            self.assertTrue(j_sc["result"]["ok"])
+            self.assertEqual(j_sc["result"]["skipped_brokers"], [])
+            self.assertNotIn("Webull auto-sync skipped", j_sc["result"]["message"])
+        finally:
+            srv_sc.shutdown()
+            srv_sc.server_close()
+            t_sc.join(timeout=2.0)
 
 
 if __name__ == "__main__":

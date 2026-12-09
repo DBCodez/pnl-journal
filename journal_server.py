@@ -1207,6 +1207,22 @@ ALLOWED_BUG_ROUTES = frozenset(
 )
 _SAFE_BUG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:<>-]{1,64}$")
 _APP_MODULE_BASENAMES = frozenset({"journal_db.py", "broker_sync.py", "journal_server.py"})
+_SYNC_QUIET_STATUS_TAGS = frozenset(
+    {
+        "token_expired",
+        "awaiting_oauth",
+        "enforcer_live_cooldown",
+        "reauth_required",
+        "token_lock_busy",
+        "token_path_changed",
+        "oauth_transient_error",
+        "oauth_network_error",
+        "oauth_client_error",
+        "all_accounts_disabled",
+        "account_suffix_collision",
+        "invalid_credentials_format",
+    }
+)
 
 _EXPLICIT_NON_GLOBAL_NETS = (
     ipaddress.ip_network("100.64.0.0/10"),    # RFC 6598 Carrier-Grade NAT
@@ -6949,13 +6965,21 @@ def make_request_handler(ctx: JournalAppContext):
 
                     # Never run unprompted auto-sync against Webull while live PnL Enforcer holds its mutex
                     auto_skipped_notes: List[str] = []
+                    skipped_brokers: List[Dict[str, str]] = []
                     if is_auto and "WEBULL" in targets:
                         wb_st = ctx.webull_adapter.get_status()
-                        if wb_st.get("enforcer_running"):
+                        if not wb_st.get("ready") or _all_known_broker_accounts_disabled("WEBULL", wb_st):
+                            targets = [t for t in targets if t != "WEBULL"]
+                        elif wb_st.get("enforcer_running"):
                             targets = [t for t in targets if t != "WEBULL"]
                             auto_skipped_notes.append("Webull auto-sync skipped while PnL Enforcer is live")
-                        elif not wb_st.get("ready") or _all_known_broker_accounts_disabled("WEBULL", wb_st):
-                            targets = [t for t in targets if t != "WEBULL"]
+                            skipped_brokers.append(
+                                {
+                                    "broker": "WEBULL",
+                                    "reason": "enforcer_live",
+                                    "message": "Webull auto-sync paused while PnL Enforcer is open — click 'Sync Now' anytime to pull today's fills.",
+                                }
+                            )
 
                     if is_auto and "SCHWAB" in targets:
                         sc_st = ctx.schwab_adapter.get_status()
@@ -6968,6 +6992,7 @@ def make_request_handler(ctx: JournalAppContext):
                             {
                                 "ok": True,
                                 "skipped": True,
+                                "skipped_brokers": list(skipped_brokers),
                                 "message": "; ".join(auto_skipped_notes) or "No ready brokers for auto-sync.",
                             },
                         )
@@ -6976,7 +7001,15 @@ def make_request_handler(ctx: JournalAppContext):
                     allowed, cooled = ctx.filter_brokers_by_cooldown(targets, is_auto=is_auto)
                     if not allowed:
                         if is_auto:
-                            self._send_json(200, {"ok": True, "skipped": True, "message": "Auto-sync cooldown active."})
+                            self._send_json(
+                                200,
+                                {
+                                    "ok": True,
+                                    "skipped": True,
+                                    "skipped_brokers": list(skipped_brokers),
+                                    "message": "Auto-sync cooldown active.",
+                                },
+                            )
                         else:
                             self._send_json(
                                 429,
@@ -6992,6 +7025,7 @@ def make_request_handler(ctx: JournalAppContext):
                         total_skip = 0
                         any_ok = False
                         any_failed = False
+                        any_broker_partial = False
                         ctx.diagnostics.begin_job_scope()
                         try:
                             pref_cur = ctx.read_user_preferences_and_relay()
@@ -7030,6 +7064,20 @@ def make_request_handler(ctx: JournalAppContext):
                                 if res.get("ok"):
                                     any_ok = True
                                     msgs.append(str(res.get("message") or f"{b_name} synced."))
+                                    res_st_tag = str(res.get("status") or "")
+                                    if bool(res.get("partial_history")) or res_st_tag.startswith("partial_"):
+                                        any_broker_partial = True
+                                        ctx.diagnostics.record(
+                                            "WARN",
+                                            "broker_sync",
+                                            "adapter_partial_sync",
+                                            {
+                                                "broker": b_name,
+                                                "status": res_st_tag or "partial_synced",
+                                                "message": str(res.get("message") or ""),
+                                                "partial_reasons": list(res.get("partial_reasons") or [])[:5],
+                                            },
+                                        )
                                     if isinstance(dual_cfg_div, dict):
                                         ctx.diagnostics.record(
                                             "WARN",
@@ -7065,20 +7113,7 @@ def make_request_handler(ctx: JournalAppContext):
                                     else:
                                         any_failed = True
                                         msgs.append(str(res.get("message") or f"{b_name} unavailable."))
-                                        if st_tag not in (
-                                            "token_expired",
-                                            "awaiting_oauth",
-                                            "enforcer_live_cooldown",
-                                            "reauth_required",
-                                            "token_lock_busy",
-                                            "token_path_changed",
-                                            "oauth_transient_error",
-                                            "oauth_network_error",
-                                            "oauth_client_error",
-                                            "all_accounts_disabled",
-                                            "account_suffix_collision",
-                                            "invalid_credentials_format",
-                                        ):
+                                        if st_tag not in _SYNC_QUIET_STATUS_TAGS:
                                             safe_st = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{b_name.lower()}_{st_tag}")[:64]
                                             diag_meta: Dict[str, Any] = {
                                                 "broker": b_name,
@@ -7095,20 +7130,22 @@ def make_request_handler(ctx: JournalAppContext):
                                                 "adapter_sync_issue",
                                                 diag_meta,
                                             )
-                                            ctx.bug_buffer.record_bug_signature(
-                                                "broker_sync_error",
-                                                safe_st,
-                                                "broker_sync.py:sync_recent:0",
-                                                "/api/sync-brokers",
-                                            )
+                                            if st_tag not in ("rate_limited", "partial_rate_limited"):
+                                                ctx.bug_buffer.record_bug_signature(
+                                                    "broker_sync_error",
+                                                    safe_st,
+                                                    "broker_sync.py:sync_recent:0",
+                                                    "/api/sync-brokers",
+                                                )
                             if cooled:
                                 msgs.append(f"({', '.join(cooled)} skipped — synced moments ago)")
                             if auto_skipped_notes:
                                 msgs.extend(auto_skipped_notes)
                             return {
                                 "ok": any_ok,
-                                "partial": bool(any_ok and any_failed),
+                                "partial": bool((any_ok and any_failed) or (any_ok and any_broker_partial)),
                                 "brokers": results,
+                                "skipped_brokers": list(skipped_brokers),
                                 "new_fills": total_new,
                                 "upgraded_fills": total_up,
                                 "skipped_fills": total_skip,
@@ -7483,6 +7520,8 @@ def make_request_handler(ctx: JournalAppContext):
                     )
                     return
 
+            changed_disabled_keys: set[str] = set()
+
             def _pref_mutator(doc: Dict[str, Any]) -> None:
                 for bk in bool_keys:
                     if bk in body:
@@ -7493,17 +7532,22 @@ def make_request_handler(ctx: JournalAppContext):
                     doc["bug_report_schema_consent"] = BUG_REPORT_SCHEMA_VERSION if body["auto_send_daily_bug_report"] else 0
                 if "skipped_release_version" in body:
                     doc["skipped_release_version"] = str(body["skipped_release_version"]).strip().lstrip("vV")
-                if validated_disabled_list is not None:
-                    doc["disabled_sync_accounts"] = validated_disabled_list
-                elif validated_delta is not None:
-                    d_acct, d_en = validated_delta
-                    cur_set = set(normalize_disabled_sync_accounts(doc.get("disabled_sync_accounts")))
-                    if d_en:
-                        cur_set.discard(d_acct)
-                    else:
-                        if len(cur_set) < 64:
-                            cur_set.add(d_acct)
-                    doc["disabled_sync_accounts"] = sorted(cur_set)
+                if validated_disabled_list is not None or validated_delta is not None:
+                    before_set = set(normalize_disabled_sync_accounts(doc.get("disabled_sync_accounts")))
+                    if validated_disabled_list is not None:
+                        doc["disabled_sync_accounts"] = validated_disabled_list
+                    elif validated_delta is not None:
+                        d_acct, d_en = validated_delta
+                        cur_set = set(before_set)
+                        if d_en:
+                            cur_set.discard(d_acct)
+                        else:
+                            if len(cur_set) < 64:
+                                cur_set.add(d_acct)
+                        doc["disabled_sync_accounts"] = sorted(cur_set)
+                    after_set = set(normalize_disabled_sync_accounts(doc.get("disabled_sync_accounts")))
+                    changed_disabled_keys.clear()
+                    changed_disabled_keys.update(before_set ^ after_set)
 
             update_journal_config(
                 ctx.journal_config_path,
@@ -7511,6 +7555,13 @@ def make_request_handler(ctx: JournalAppContext):
                 extra_forbidden=ctx.forbidden_enforcer_paths,
             )
             pref_after = ctx.read_user_preferences_and_relay()
+            if changed_disabled_keys:
+                if any(k.startswith("SCHWAB_") for k in changed_disabled_keys):
+                    ctx.clear_sync_cooldown("SCHWAB")
+                if any(k.startswith("WEBULL_") for k in changed_disabled_keys):
+                    ctx.ensure_adapters_current()
+                    if not bool(ctx.webull_adapter.get_status().get("enforcer_running")):
+                        ctx.clear_sync_cooldown("WEBULL")
             accounts_cat, _ = ctx.build_accounts_catalog()
             self._send_json(
                 200,
@@ -10657,7 +10708,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="btn" id="syncBrokersBtn" type="button" style="padding:3px 10px;">Sync Now</button>
         </div>
 
-        <label class="ctrl-group" id="autoSyncLabelWrap" style="display:none;cursor:pointer;padding:5px 8px;" title="Optional: run a 7-day broker sync automatically when opening the dashboard">
+        <label class="ctrl-group" id="autoSyncLabelWrap" style="display:none;cursor:pointer;padding:5px 8px;" title="Auto-Sync on Open: runs a 7-day broker sync automatically when opening PnL Journal (pauses Webull auto-sync while PnL Enforcer is open; click Sync Now anytime for an on-demand sync)">
           <input type="checkbox" id="autoSyncOnOpenChk" style="margin:0;cursor:pointer;">
           <span class="ctrl-label">Auto-Sync</span>
         </label>
@@ -16425,12 +16476,33 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   /* ---------------- BROKER SYNC (SCHWAB / WEBULL / ALL) ---------------- */
+  const AUTO_QUIET_SYNC_STATUSES = {
+    not_configured: 1,
+    missing_config: 1,
+    missing_token: 1,
+    token_expired: 1,
+    awaiting_oauth: 1,
+    enforcer_live_cooldown: 1,
+    reauth_required: 1,
+    token_lock_busy: 1,
+    token_path_changed: 1,
+    oauth_transient_error: 1,
+    oauth_network_error: 1,
+    oauth_client_error: 1,
+    all_accounts_disabled: 1,
+    account_suffix_collision: 1,
+    invalid_credentials_format: 1
+  };
+
   async function triggerBrokerSync(isAuto) {
     const syncBtn = document.getElementById("syncBrokersBtn");
+    if (syncBtn.disabled) return;
     const brokerVal = isAuto ? "ALL" : (document.getElementById("syncBrokerSel").value || "ALL");
     const lookbackVal = isAuto ? 7 : Number(document.getElementById("syncLookbackSel").value || 7);
 
     syncBtn.disabled = true;
+    syncBtn.textContent = "Syncing...";
+    syncBtn.setAttribute("aria-busy", "true");
     if (!isAuto) {
       showStatus("Running read-only " + brokerVal + " sync (" + lookbackVal + "d window)...", "");
     }
@@ -16441,13 +16513,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         auto: Boolean(isAuto)
       });
       if (launched.skipped) {
-        if (!isAuto && launched.message) showStatus(launched.message, "");
+        const skippedList = Array.isArray(launched.skipped_brokers) ? launched.skipped_brokers : [];
+        const enfSkip = skippedList.find(function(sb) { return sb && sb.reason === "enforcer_live"; });
+        if (isAuto && enfSkip && enfSkip.message) {
+          showStatus(enfSkip.message, "");
+        } else if (!isAuto && launched.message) {
+          showStatus(launched.message, "");
+        }
         return;
       }
       const finished = await waitForJob(launched.job);
       const res = finished ? finished.result : null;
       if (finished && finished.ok && res && res.ok) {
-        showStatus(res.message, res.partial ? "warn" : "ok");
+        const resSkipped = (res && Array.isArray(res.skipped_brokers)) ? res.skipped_brokers : [];
+        const hasEnfSkip = resSkipped.some(function(sb) { return sb && sb.reason === "enforcer_live"; });
+        const tone = res.partial ? "warn" : (hasEnfSkip ? "" : "ok");
+        showStatus(res.message, tone);
         await reloadBootstrapMeta(false);
         await refreshCurrentView();
       } else {
@@ -16464,14 +16545,31 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ) {
           await reloadBootstrapMeta(false);
         }
+        const msg = (res && res.message) || (finished && finished.error) || "Broker sync unavailable.";
         if (!isAuto) {
-          const msg = (res && res.message) || (finished && finished.error) || "Broker sync unavailable.";
           showStatus(msg, "warn");
+        } else {
+          const brokerEntries = Object.keys(bMap).map(function(k) { return bMap[k]; }).filter(Boolean);
+          const hasActionableAutoErr = (!res && Boolean(finished && finished.error)) || brokerEntries.some(function(br) {
+            const stTag = String((br && br.status) || "");
+            return Boolean(br && !br.ok && (!stTag || !AUTO_QUIET_SYNC_STATUSES[stTag]));
+          });
+          if (hasActionableAutoErr) {
+            showStatus(msg, "warn");
+          } else {
+            const resSkippedFail = (res && Array.isArray(res.skipped_brokers)) ? res.skipped_brokers : [];
+            const enfSkipFail = resSkippedFail.find(function(sb) { return sb && sb.reason === "enforcer_live"; });
+            if (enfSkipFail && enfSkipFail.message) {
+              showStatus(enfSkipFail.message, "");
+            }
+          }
         }
       }
     } catch (e) {
       if (!isAuto && (!e || !e.isOffline)) showStatus("Sync error: " + e.message, "err");
     } finally {
+      syncBtn.textContent = "Sync Now";
+      syncBtn.removeAttribute("aria-busy");
       if (!state.serverStopped) syncBtn.disabled = false;
     }
   }

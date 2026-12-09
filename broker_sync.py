@@ -4657,6 +4657,39 @@ def _measure_http_date_skew_sec(date_hdr: Optional[str], local_utc: Optional[dt.
         return None
 
 
+def _parse_retry_after_sec(
+    hdr_val: Optional[str], local_utc: Optional[dt.datetime] = None
+) -> Optional[float]:
+    """Parses an RFC-7231 HTTP `Retry-After` header (delta-seconds or HTTP-date) into non-negative
+    seconds, failing safe to `None` on missing, malformed, or negative/NaN values."""
+    s = str(hdr_val or "").strip()
+    if not s:
+        return None
+    try:
+        val = float(s)
+        if math.isfinite(val) and val >= 0.0:
+            return float(val)
+        return None
+    except ValueError:
+        pass
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(s)
+        if parsed_dt is None:
+            return None
+        target_utc = (
+            parsed_dt.replace(tzinfo=dt.timezone.utc)
+            if parsed_dt.tzinfo is None
+            else parsed_dt.astimezone(dt.timezone.utc)
+        )
+        ref_utc = local_utc if local_utc is not None else dt.datetime.now(dt.timezone.utc)
+        diff = (target_utc - ref_utc).total_seconds()
+        if not math.isfinite(diff):
+            return None
+        return max(0.0, float(diff))
+    except Exception:
+        return None
+
+
 def _format_clock_skew_phrase(skew_sec: int) -> str:
     abs_s = abs(int(skew_sec))
     dir_s = "ahead of" if skew_sec > 0 else "behind"
@@ -5358,6 +5391,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             else ("json_dict" if isinstance(pay_m, dict) else "json_other")
                         ),
                         "clock_skew_sec": None,
+                        "retry_after_sec": None,
                     }
                 )
             return st_m, pay_m
@@ -5401,6 +5435,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 "sent_access_token": sent_has_tok,
                                 "body_shape": "empty",
                                 "clock_skew_sec": skew_sec,
+                                "retry_after_sec": None,
                             }
                         )
                     return status, None
@@ -5415,12 +5450,14 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 "sent_access_token": sent_has_tok,
                                 "body_shape": "json_dict" if isinstance(parsed_body, dict) else "json_other",
                                 "clock_skew_sec": skew_sec,
+                                "retry_after_sec": None,
                             }
                         )
                     return status, parsed_body
                 except json.JSONDecodeError as je:
                     raise ValueError(f"Webull API returned non-JSON response (HTTP {status}).") from je
 
+            retry_after_sec = _parse_retry_after_sec(resp.getheader("Retry-After"), resp_local_utc)
             err_payload = None
             body_shape = "empty"
             try:
@@ -5449,6 +5486,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         "sent_access_token": sent_has_tok,
                         "body_shape": body_shape,
                         "clock_skew_sec": skew_sec,
+                        "retry_after_sec": retry_after_sec,
                     }
                 )
             return status, err_payload
@@ -5766,6 +5804,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             extra_secrets.append(a["raw_id"])
 
         token_ctx = self._init_token_context(app_key, extra_secrets)
+        ran_live_discovery = False
 
         if not configured_accounts:
             disc_auth_diag: Dict[str, Any] = {}
@@ -5819,6 +5858,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     }
                 return fail_res
             configured_accounts = discovered
+            ran_live_discovery = True
 
         discovered_public: List[Dict[str, str]] = []
         seen_wb_canons: set[str] = set()
@@ -5845,6 +5885,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "upgraded_fills": 0,
             }
 
+        existing_db_accts = set(db.list_accounts())
+
         # Automatic atomic unification if user previously imported Webull CSVs under `WEBULL_DEFAULT`
         # before configuring their single Webull account (guarded on `len(configured_accounts) == 1`
         # AFTER `all_accounts_disabled` so a disabled account never triggers a DB backup/rekey)
@@ -5852,7 +5894,6 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         pre_warnings: List[str] = []
         if len(configured_accounts) == 1:
             only_canon = configured_accounts[0]["account"]
-            existing_db_accts = set(db.list_accounts())
             other_wb_hex = {
                 a for a in existing_db_accts
                 if a.startswith("WEBULL_") and a not in ("WEBULL_DEFAULT", only_canon)
@@ -5864,6 +5905,16 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     pre_warnings.append(
                         f"Skipped automatic WEBULL_DEFAULT rekey to {only_canon} because another Webull account bucket already exists in DB."
                     )
+
+        # Stably prioritize Enforcer's active selected account, then accounts already present in SQLite
+        if len(target_accounts) > 1:
+            target_accounts.sort(
+                key=lambda a: (
+                    1 if (selected_id and a["raw_id"] == selected_id) else 0,
+                    1 if (str(a["account"]).strip().upper() in existing_db_accts) else 0,
+                ),
+                reverse=True,
+            )
 
         days_clamped = max(1, min(58, int(lookback_days or 7)))
         today_et_str = now_et_date_str()
@@ -5897,16 +5948,46 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         last_auth_meta: Dict[str, Any] = {}
         abort_all_accounts = False
 
-        for acct_entry in target_accounts:
+        should_pace = (self._http_get_fn is None) or (self._sleep_fn is not time.sleep)
+        next_wait: float = pace_sec if ran_live_discovery else 0.0
+        confirmed_api_ver: Optional[str] = None
+        retry_429_budget: int = 1
+        max_retry_after_sec: float = 8.0
+        synced_account_keys: List[str] = []
+        skipped_account_keys: List[str] = []
+        rate_limited_skipped_labels: List[str] = []
+        partial_reasons: List[str] = []
+        stale_400_404_candidates: List[Tuple[str, int]] = []
+
+        for acct_idx, acct_entry in enumerate(target_accounts):
             if abort_all_accounts or rate_limited:
+                rem_abort_labels: List[str] = []
+                for rem_a in target_accounts[acct_idx:]:
+                    rem_k = rem_a["account"]
+                    rem_lbl = rem_a.get("label") or rem_k
+                    if rem_k not in skipped_account_keys:
+                        skipped_account_keys.append(rem_k)
+                    if rate_limited:
+                        if rem_lbl not in rate_limited_skipped_labels:
+                            rate_limited_skipped_labels.append(rem_lbl)
+                    elif abort_all_accounts and succeeded_accounts > 0:
+                        if rem_lbl not in rem_abort_labels:
+                            rem_abort_labels.append(rem_lbl)
+                if rem_abort_labels:
+                    shown_ab = ", ".join(rem_abort_labels[:3])
+                    more_ab = f" (+{len(rem_abort_labels) - 3} more)" if len(rem_abort_labels) > 3 else ""
+                    partial_reasons.append(f"skipped {shown_ab}{more_ab}")
                 break
             raw_aid = acct_entry["raw_id"]
             canon_acct = acct_entry["account"]
             acct_label = acct_entry.get("label") or canon_acct
             raw_orders_by_key: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
             anon_idx = 0
-            api_ver = "v2"
+            api_ver = confirmed_api_ver or "v2"
             acct_failed_auth = False
+            acct_had_200 = False
+            acct_completed_cleanly = True
+            acct_non200_code: Optional[int] = None
 
             for win_start, win_end in windows:
                 if rate_limited or acct_failed_auth or abort_all_accounts:
@@ -5916,9 +5997,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 page_idx = 0
 
                 while page_idx < self.MAX_PAGES_PER_WINDOW:
-                    if self._http_get_fn is None or self._sleep_fn is not time.sleep:
-                        if page_idx > 0 or win_start != windows[0][0] or acct_entry != target_accounts[0]:
-                            self._sleep_fn(pace_sec)
+                    if should_pace and next_wait > 0.0:
+                        self._sleep_fn(next_wait)
+                    next_wait = pace_sec
 
                     if api_ver == "v2":
                         q_params: Dict[str, Any] = {
@@ -5956,24 +6037,49 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             f"Webull orders network error on {acct_label} ({win_start}..{win_end}): {_format_transport_exc(exc, extra_secrets)}"
                         )
                         partial_history = True
+                        acct_completed_cleanly = False
+                        partial_reasons.append(f"{acct_label} network error")
                         break
 
-                    if st_code == 404 and api_ver == "v2" and page_idx == 0:
-                        # Automatic one-time fallback to Webull OpenAPI v3 historical orders contract
+                    if st_code == 404 and api_ver == "v2" and page_idx == 0 and confirmed_api_ver is None:
+                        # Automatic one-time fallback to Webull OpenAPI v3 historical orders contract (paced via next_wait)
                         api_ver = "v3"
                         continue
 
                     if st_code == 429:
+                        raw_ra = req_meta.get("retry_after_sec")
+                        ra_val = (
+                            float(raw_ra)
+                            if (isinstance(raw_ra, (int, float)) and not isinstance(raw_ra, bool))
+                            else None
+                        )
+                        can_retry_429 = (
+                            retry_429_budget > 0
+                            and not (enforcer_open and acct_idx > 0)
+                            and not (ra_val is not None and ra_val > max_retry_after_sec)
+                        )
+                        if can_retry_429:
+                            retry_429_budget -= 1
+                            min_backoff = (2.0 * pace_sec) if enforcer_open else 2.5
+                            next_wait = max(ra_val if ra_val is not None else 0.0, min_backoff)
+                            continue
                         rate_limited = True
                         partial_history = True
+                        acct_completed_cleanly = False
                         rl_sfx = " to protect live PnL Enforcer" if enforcer_open else ""
+                        ra_note = (
+                            f" (Retry-After {int(round(ra_val))}s)"
+                            if (ra_val is not None and ra_val > max_retry_after_sec)
+                            else ""
+                        )
                         warnings.append(
-                            f"Webull rate limit reached (HTTP 429); stopped pagination immediately{rl_sfx}."
+                            f"Webull rate limit reached (HTTP 429{ra_note}); stopped pagination immediately{rl_sfx}."
                         )
                         break
 
                     if st_code in (401, 403):
                         acct_failed_auth = True
+                        acct_completed_cleanly = False
                         auth_failed_accounts += 1
                         last_auth_code = st_code
                         last_auth_payload = payload
@@ -5983,6 +6089,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             abort_all_accounts = True
                             if succeeded_accounts > 0:
                                 partial_history = True
+                                partial_reasons.append(f"{acct_label} returned HTTP {st_code}")
                                 warnings.append(
                                     _format_webull_auth_error(
                                         st_code,
@@ -5999,6 +6106,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 )
                         elif len(target_accounts) > 1:
                             partial_history = True
+                            partial_reasons.append(f"{acct_label} returned HTTP {st_code}")
                             warnings.append(
                                 f"Webull returned HTTP {st_code} on {acct_label}; skipped that account."
                             )
@@ -6009,9 +6117,14 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             f"Webull historical-orders returned HTTP {st_code} on {acct_label} for {win_start}..{win_end}"
                         )
                         partial_history = True
+                        acct_completed_cleanly = False
+                        acct_non200_code = st_code
                         break
 
                     any_http_200 = True
+                    acct_had_200 = True
+                    if confirmed_api_ver is None:
+                        confirmed_api_ver = api_ver
                     orders_page, next_cursor, has_more = _extract_webull_orders_page(
                         payload, api_version=api_ver, page_size=100
                     )
@@ -6033,14 +6146,32 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 else:
                     # Reached MAX_PAGES_PER_WINDOW while `has_more` remained True
                     partial_history = True
+                    acct_completed_cleanly = False
+                    partial_reasons.append(f"{acct_label} hit {self.MAX_PAGES_PER_WINDOW}-page cap")
                     warnings.append(
                         f"Webull window {win_start}..{win_end} on {acct_label} hit {self.MAX_PAGES_PER_WINDOW}-page safety cap; "
                         "export a Webull CSV for high-frequency backfill beyond 2,500 orders per 30-day slice."
                     )
 
             if acct_failed_auth:
+                if canon_acct not in skipped_account_keys:
+                    skipped_account_keys.append(canon_acct)
                 continue
+
+            if not acct_had_200:
+                if canon_acct not in skipped_account_keys:
+                    skipped_account_keys.append(canon_acct)
+                if rate_limited and acct_label not in rate_limited_skipped_labels:
+                    rate_limited_skipped_labels.append(acct_label)
+                elif acct_non200_code in (400, 404):
+                    stale_400_404_candidates.append((acct_label, acct_non200_code))
+                elif acct_non200_code is not None:
+                    partial_reasons.append(f"{acct_label} returned HTTP {acct_non200_code}")
+                continue
+
             succeeded_accounts += 1
+            if acct_non200_code is not None:
+                partial_reasons.append(f"{acct_label} returned HTTP {acct_non200_code}")
 
             parsed_execs, parsed_quar, parsed_partials, parse_warns, had_ord_err = _parse_webull_api_orders(
                 list(raw_orders_by_key.values()),
@@ -6050,6 +6181,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             )
             if had_ord_err:
                 partial_history = True
+                partial_reasons.append(f"{acct_label} skipped malformed order(s)")
+            if acct_completed_cleanly and not had_ord_err and canon_acct not in synced_account_keys:
+                synced_account_keys.append(canon_acct)
             all_execs.extend(parsed_execs)
             all_quarantined.extend(parsed_quar)
             all_pending_partials.extend(parsed_partials)
@@ -6104,13 +6238,20 @@ class WebullSyncAdapter(BrokerSyncAdapter):
 
         if not any_http_200:
             fail_status = "rate_limited" if rate_limited else "network_error"
-            first_warn = warnings[0] if warnings else "Webull historical-orders sync failed (no HTTP 200 responses)."
+            sync_warns = warnings[len(pre_warnings):]
+            first_warn = (
+                sync_warns[0]
+                if sync_warns
+                else (warnings[0] if warnings else "Webull historical-orders sync failed (no HTTP 200 responses).")
+            )
             return {
                 "ok": False,
                 "broker": self.broker_name,
                 "status": fail_status,
                 "enforcer_running": enforcer_open,
                 "discovered_accounts": discovered_public,
+                "synced_accounts": [],
+                "skipped_accounts": skipped_account_keys,
                 "message": first_warn,
                 "new_fills": 0,
                 "skipped_fills": 0,
@@ -6118,6 +6259,34 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "warnings": warnings,
                 "warnings_count": len(warnings),
             }
+
+        if stale_400_404_candidates:
+            for s_lbl, s_code in stale_400_404_candidates:
+                warnings.append(
+                    f"{s_lbl} returned HTTP {s_code} while other Webull account(s) succeeded — "
+                    "looks like a stale PnL Enforcer account entry; uncheck it in Settings > Webull Sync."
+                )
+                partial_reasons.append(
+                    f"{s_lbl} HTTP {s_code} (looks like a stale PnL Enforcer account entry — uncheck in Settings > Webull Sync)"
+                )
+
+        if rate_limited:
+            if rate_limited_skipped_labels:
+                shown_skips = ", ".join(rate_limited_skipped_labels[:3])
+                more_sfx = (
+                    f" (+{len(rate_limited_skipped_labels) - 3} more)"
+                    if len(rate_limited_skipped_labels) > 3
+                    else ""
+                )
+                partial_reasons.insert(0, f"HTTP 429 rate limit — skipped {shown_skips}{more_sfx}")
+            else:
+                partial_reasons.insert(0, "HTTP 429 rate limit — stopped pagination early")
+
+        clean_partial_reasons: List[str] = []
+        for pr in partial_reasons:
+            clean_pr = _redact_sensitive(pr, extra_secrets).strip()
+            if clean_pr and clean_pr not in clean_partial_reasons:
+                clean_partial_reasons.append(clean_pr)
 
         all_execs.sort(key=lambda e: e.get("_sort_key") or (0, 0, ""))
 
@@ -6145,7 +6314,16 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             if all_pending_partials
             else ""
         )
-        trunc_sfx = " [partial history — see warnings]" if partial_history else ""
+        if partial_history:
+            if clean_partial_reasons:
+                reason_joined = "; ".join(clean_partial_reasons)
+                if len(reason_joined) > 160:
+                    reason_joined = reason_joined[:157].rstrip() + "..."
+                trunc_sfx = f" [partial history: {reason_joined}]"
+            else:
+                trunc_sfx = " [partial history — see warnings]"
+        else:
+            trunc_sfx = ""
         warn_sfx = f" [{len(summary['warnings'])} warning(s)]" if summary["warnings"] else ""
         status_code = "partial_rate_limited" if rate_limited else ("partial_synced" if partial_history else "synced")
         fee_upg_parts = [f"{summary['upgraded_fills']} fee-upgraded"]
@@ -6158,7 +6336,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "enforcer_running": enforcer_open,
             "lookback_days": days_clamped,
             "discovered_accounts": discovered_public,
-            "synced_accounts": [a["account"] for a in target_accounts],
+            "synced_accounts": synced_account_keys,
+            "skipped_accounts": skipped_account_keys,
+            "partial_reasons": clean_partial_reasons,
             "message": (
                 f"Webull sync complete ({days_clamped}d window): "
                 f"{summary['new_fills']} new fills, "
