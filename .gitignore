@@ -27,6 +27,7 @@ sample_csvs/
 AGENTS.md
 GEMINI.md
 CLAUDE.md
+WIP_CHANGELOG.md
 ask_claude.py
 .agent/
 .gemini/

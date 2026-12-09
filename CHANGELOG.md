@@ -9,6 +9,20 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [Unreleased]
+
+### Friendly Summary
+- **Expandable Inline Ticker Trades in Session Review:** Click any ticker row (or the new **`▸` / `▾`** toggle and **`Expand All` / `Collapse All`** button) inside **Tickers Traded** to drop open all round-trip trades on that symbol chronologically right in place — complete with a 1-click **`Fills ↓`** jump straight to each trade's raw broker executions, notes, and fee editor below.
+- **Browser & Mouse Back/Forward Navigation:** Use your mouse **Back / Forward** buttons or browser arrows to move naturally across **Calendar**, **Session Review**, and **Detailed Stats** (with automatic scroll-position restoration, open-modal dismissal on Back, and unsaved session-note protection).
+
+### Detailed Summary
+- **Session Review `Tickers Traded` Inline Expansion & Persistent Drawer State (`journal_server.py`, `test_journal.py`):**
+  - Added client-side `O(T)` per-symbol chronological trade grouping (`tradesBySymbol`) in `loadDayDetail()` with zero extra API/SQLite queries, accessible `<button class="tk-exp-btn" aria-expanded aria-controls>` chevron toggles, `#dayTickersExpandAllBtn` (auto-hidden when `< 2` expandable tickers), recessed sticky-header `table.tk-sub-table` (`<= 1300px` `.tk-sub-col-hold` auto-hide), flex-column `.day-notes-card` height balancing, and per-ticker mixed-broker `fmtFeesCell()` status propagation.
+  - Added one-time delegated click listeners, bounded 30-date `expandedDayTickersByDate` / `openDayFillsByDate` state caches (preserving open ticker and raw-fill drawers across Net/Gross toggles, syncs, history navigation, and armed `Delete Trade` confirmations), reduced-motion-aware `jumpToDayTradeFills()`, cross-table `.tr-note-dot` note sync, and attribute-safe `findElByAttr()` DOM lookups.
+- **History API Dashboard Routing, Scroll Restoration & Strict `/api/day/*` Date Validation (`journal_server.py`, `test_journal.py`):**
+  - Added `window.history.scrollRestoration = "manual"` and validated `#calendar/YYYY-MM`, `#day/YYYY-MM-DD`, and `#stats` History API state transitions (`mintNavSessionId()`, `commitNavHistory()`, `handlePopstate()`) with top-layer modal dismissal on Back, `replaceState` for `‹ Prev Session` / `Next Session ›` stepping, and popstate rollback (`revertPopstateToRendered()`) if flushing dirty session notes fails.
+  - Hardened `/api/day/<date>` and `/api/day/<date>/notes` date parsing to validate real calendar dates (`2000..2100`), rejecting ISO week strings (`2026-W49-2`) and impossible dates (`2026-02-31`) with `400`.
+
 ## [2.4.1] - 2026-12-09
 
 ### Friendly Summary
