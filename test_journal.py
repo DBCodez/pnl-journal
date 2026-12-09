@@ -76,7 +76,9 @@ from broker_sync import (
     _decode_http_body_bounded,
     _extract_webull_error_info,
     _format_webull_auth_error,
+    _is_webull_invalid_token_401,
     _locate_schwab_token_dict,
+    _measure_http_date_skew_sec,
     _merge_refreshed_schwab_token_envelope,
     _parse_webull_token_details,
     _parse_webull_token_text,
@@ -94,6 +96,7 @@ from broker_sync import (
     build_webull_signed_headers,
     exchange_schwab_oauth_token,
     is_protected_enforcer_path,
+    is_valid_webull_credential,
     parse_schwab_redirect_input,
     resolve_broker_mode,
     resolve_enforcer_config_path,
@@ -101,6 +104,7 @@ from broker_sync import (
     resolve_journal_config_path,
     resolve_journal_schwab_token_path,
     resolve_webull_csv_target_account,
+    sanitize_webull_credential,
     update_journal_config,
     validate_schwab_callback_url,
 )
@@ -6247,7 +6251,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.4.0")
+        self.assertEqual(APP_VERSION, "2.4.1")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -9065,6 +9069,379 @@ class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
         )
         self.assertIn("EXPIRED", exp_msg)
         self.assertIn("Import CSV / Folder", exp_msg)
+
+    def test_webull_401_hardening_empty_body_clock_skew_ip_whitelist_sanitizer_and_tier1_stripping(self) -> None:
+        import email.utils
+        import io
+
+        # 1. Empty, non-JSON, and message-only 401 bodies NEVER falsely blame "OpenAPI signature"
+        empty_msg = _format_webull_auth_error(
+            401,
+            None,
+            standalone_mode=False,
+            token_info={"state": "missing", "display": "~/conf/token.txt"},
+            transport_meta={"body_shape": "empty", "clock_skew_sec": None},
+            app_key_masked="...y123",
+            config_display="~/.pnl_enforcer/enforcer_config.json",
+            app_version="2.4.0",
+        )
+        self.assertNotIn("signature", empty_msg.lower())
+        self.assertIn("HTTP 401, no error code", empty_msg)
+        self.assertIn("key ...y123", empty_msg)
+        self.assertIn("source ~/.pnl_enforcer/enforcer_config.json", empty_msg)
+        self.assertIn("2FA token: missing", empty_msg)
+        self.assertIn("v2.4.0", empty_msg)
+
+        non_json_msg = _format_webull_auth_error(
+            401,
+            None,
+            standalone_mode=False,
+            token_info={"state": "missing", "display": "~/conf/token.txt"},
+            transport_meta={"body_shape": "non_json", "clock_skew_sec": 4},
+        )
+        self.assertNotIn("signature", non_json_msg.lower())
+        self.assertIn("non-JSON response", non_json_msg)
+        # Small clock skew (<60s) drops the clock-drift guess
+        self.assertNotIn("clock", non_json_msg.lower())
+
+        msg_only_401 = _format_webull_auth_error(
+            401,
+            {"code": 401, "msg": "Invalid credentials for environment"},
+            standalone_mode=False,
+            token_info={"state": "missing", "display": "~/conf/token.txt"},
+        )
+        self.assertNotIn("signature", msg_only_401.lower())
+        self.assertNotIn("(HTTP 401 )", msg_only_401)
+        self.assertIn("Invalid credentials for environment", msg_only_401)
+
+        # 2. Code precedence & tightened classifiers (non-numeric wins over HTTP 401 mirror; nested error dict)
+        c1, m1 = _extract_webull_error_info({"code": 401, "error": "INVALID_TOKEN", "err_msg": "Token expired"})
+        self.assertEqual(c1, "INVALID_TOKEN")
+        self.assertEqual(m1, "Token expired")
+        self.assertTrue(_is_webull_invalid_token_401(401, {"code": 401, "error": "INVALID_TOKEN"}))
+
+        # Token-by-message triggers ONLY on explicit `x-access-token` / `access token` without signature keywords
+        self.assertTrue(
+            _is_webull_invalid_token_401(
+                401, {"error_code": "UNAUTHORIZED", "message": "Header x-access-token is missing or invalid."}
+            )
+        )
+        self.assertFalse(
+            _is_webull_invalid_token_401(
+                401, {"error_code": "UNAUTHORIZED", "message": "Header x-signature is invalid."}
+            )
+        )
+
+        # IP Whitelist requires word-bounded `\bIP\b` + whitelist/match keyword
+        ip_msg = _format_webull_auth_error(
+            401,
+            {
+                "error": {
+                    "code": "UNAUTHORIZED",
+                    "message": "Access denied. The request IP does not match your configured settings.",
+                }
+            },
+            standalone_mode=False,
+            token_info={"state": "missing", "display": "~/conf/token.txt"},
+        )
+        self.assertIn("IP Whitelist", ip_msg)
+        self.assertNotIn("signature", ip_msg.lower())
+
+        for non_ip_payload in (
+            {"error_code": "UNAUTHORIZED", "message": "Access denied."},
+            {"error_code": "UNAUTHORIZED", "message": "Invalid description for multiple skipped items"},
+            {"error_code": "SIGN_IN_REQUIRED", "message": "Please sign in"},
+            {"error_code": "UNASSIGNED", "message": "Account unassigned"},
+        ):
+            txt_ni = _format_webull_auth_error(
+                401,
+                non_ip_payload,
+                standalone_mode=False,
+                token_info={"state": "missing", "display": "~/conf/token.txt"},
+            )
+            self.assertNotIn("IP Whitelist", txt_ni)
+            self.assertNotIn("rejected OpenAPI signature", txt_ni)
+
+        # Explicit signature message still classifies as signature and respects small vs large clock skew
+        sig_synced = _format_webull_auth_error(
+            401,
+            {"error_code": "UNAUTHORIZED", "message": "Header x-signature is invalid."},
+            standalone_mode=False,
+            token_info={"state": "missing", "display": "~/conf/token.txt"},
+            transport_meta={"clock_skew_sec": 3},
+        )
+        self.assertIn("rejected OpenAPI signature", sig_synced)
+        self.assertNotIn("clock", sig_synced.lower())
+
+        sig_skewed = _format_webull_auth_error(
+            401,
+            {"error_code": "INVALID_SIGNATURE", "message": "Header x-signature is invalid."},
+            standalone_mode=False,
+            token_info={"state": "missing", "display": "~/conf/token.txt"},
+            transport_meta={"clock_skew_sec": 600},
+        )
+        self.assertIn("~10.0 min ahead of Webull's server", sig_skewed)
+
+        # 3. `_measure_http_date_skew_sec` handles malformed and naive dates safely
+        ref_dt = dt.datetime(2026, 12, 9, 10, 10, 0, tzinfo=dt.timezone.utc)
+        self.assertIsNone(_measure_http_date_skew_sec("", ref_dt))
+        self.assertIsNone(_measure_http_date_skew_sec("not-an-http-date", ref_dt))
+        self.assertEqual(_measure_http_date_skew_sec("Wed, 09 Dec 2026 10:00:00", ref_dt), 600)
+        self.assertEqual(_measure_http_date_skew_sec("Wed, 09 Dec 2026 10:00:00 GMT", ref_dt), 600)
+
+        # 4. Real transport `meta_out` pairing across token retry ladder (`Call 1` JSON 401 vs `Call 2` empty 401)
+        cfg_pair = self.tmp_path / "enforcer_pair.json"
+        raw_key = "us.SECRET_FULL_APP_KEY_7788"
+        raw_sec = "SECRET_FULL_APP_SEC_9900"
+        self._write_cfg(cfg_pair, raw_key, raw_sec, [{"id": "WB_PAIR_1", "label": "Webull Pair"}])
+        tok_pair_file = self.tmp_path / "pair_token.txt"
+        raw_tok = "abcdef0123456789abcdef0123456789"
+        tok_pair_file.write_text(f"{raw_tok}\n1765432100\nNORMAL\n", encoding="utf-8")
+
+        now_hdr = email.utils.format_datetime(dt.datetime.now(dt.timezone.utc), usegmt=True)
+        wire_calls = {"n": 0}
+
+        class _FakeResp:
+            def __init__(self, status: int, body_b: bytes, headers_map: dict[str, str]):
+                self.status = status
+                self._buf = io.BytesIO(body_b)
+                self._hdrs = {k.lower(): v for k, v in headers_map.items()}
+
+            def getheader(self, name: str, default: Any = None) -> Any:
+                return self._hdrs.get(name.lower(), default)
+
+            def read(self, amt: Optional[int] = None) -> bytes:
+                return self._buf.read() if amt is None else self._buf.read(amt)
+
+        class _FakePairConn:
+            def __init__(self):
+                self._resp: Optional[_FakeResp] = None
+
+            def request(self, method: str, path: str, headers: Optional[dict[str, str]] = None) -> None:
+                wire_calls["n"] += 1
+                hdrs = headers or {}
+                if "x-access-token" in hdrs:
+                    body = json.dumps({"error_code": "INVALID_TOKEN", "message": "bad token"}).encode("utf-8")
+                    self._resp = _FakeResp(401, body, {"Date": now_hdr, "Content-Type": "application/json"})
+                else:
+                    # Call 2 (token-less) returns an empty 401 body -> ladder returns Call 1's (st, payload) + meta1!
+                    self._resp = _FakeResp(401, b"", {"Date": now_hdr})
+
+            def getresponse(self) -> _FakeResp:
+                assert self._resp is not None
+                return self._resp
+
+            def close(self) -> None:
+                pass
+
+        ad_pair = WebullSyncAdapter(
+            config_path=str(cfg_pair),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+            webull_token_path=str(tok_pair_file),
+            http_conn_factory=lambda *a: _FakePairConn(),
+            app_version="2.4.0",
+        )
+        res_pair = ad_pair.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_pair["ok"])
+        self.assertEqual(wire_calls["n"], 2)
+        diag_pair = res_pair["auth_diagnostics"]
+        self.assertEqual(diag_pair["body_shape"], "json_dict")
+        self.assertTrue(diag_pair["sent_access_token"])
+        self.assertEqual(diag_pair["webull_error_code"], "INVALID_TOKEN")
+        self.assertEqual(diag_pair["app_key_masked"], "...7788")
+        # Ensure zero raw secrets or tokens exist in auth_diagnostics
+        diag_dump = json.dumps(diag_pair)
+        self.assertNotIn(raw_key, diag_dump)
+        self.assertNotIn(raw_sec, diag_dump)
+        self.assertNotIn(raw_tok, diag_dump)
+
+        # 5. Unified credential sanitizer strips interleaved BOM/zero-width/bidi/NBSP paste artifacts,
+        #    rejects non-string JSON types (`dict`, `list`, `int`, `bool`) without type confusion,
+        #    and rejects internal whitespace/control/non-ASCII
+        self.assertEqual(
+            sanitize_webull_credential("\u00a0\u200b\u00a0\u200e\ufeff  us.CLEAN_KEY_42 \u200d\u00a0\u200f"),
+            "us.CLEAN_KEY_42",
+        )
+        self.assertTrue(is_valid_webull_credential("us.CLEAN_KEY_42"))
+        for non_str in (None, True, False, 0, 42, 3.14, [], ["abc"], {}, {"k": "v"}):
+            self.assertEqual(sanitize_webull_credential(non_str), "")
+            self.assertFalse(is_valid_webull_credential(non_str))  # type: ignore[arg-type]
+        for bad_cred in ("", "has space", "ctrl\x00null", "del\x7fchar", "inner\u200bzwsp", "nonascii_é"):
+            self.assertFalse(is_valid_webull_credential(bad_cred))
+
+        # Non-string `app_key` / `app_secret` in config (`[]` / `{}` / `0`) fails closed as `invalid_credentials_format`
+        cfg_nonstr = self.tmp_path / "enforcer_nonstr.json"
+        cfg_nonstr.write_text(
+            json.dumps({"brokers": {"WEBULL": {"app_key": [], "app_secret": {}}}}),
+            encoding="utf-8",
+        )
+        res_nonstr = WebullSyncAdapter(config_path=str(cfg_nonstr), sleep_fn=lambda _s: None).sync_recent(
+            self.db, lookback_days=7
+        )
+        self.assertFalse(res_nonstr["ok"])
+        self.assertEqual(res_nonstr["status"], "invalid_credentials_format")
+        self.assertEqual(
+            _parse_webull_token_details(json.dumps({"app_key": ["bad"], "token": raw_tok}), app_key="us.k"),
+            ("", ""),
+        )
+        # `extra_secrets` redacts echoed secret containing "signature" before token-by-message classification
+        secret_with_sig_word = "tok_contains_signature_substr_99"
+        self.assertTrue(
+            _is_webull_invalid_token_401(
+                401,
+                {"error_code": "UNAUTHORIZED", "message": f"Header x-access-token {secret_with_sig_word} is invalid"},
+                extra_secrets=[secret_with_sig_word],
+            )
+        )
+
+        # Sanitized keys match consistently across _standalone_can_reuse_webull_sdk_token & JSON token.txt
+        e_zw = self.tmp_path / "enforcer_zw.json"
+        self._write_cfg(e_zw, "\ufeffus.ZW_MATCH_9999\u200b", "\u200bsec_zw\ufeff", [])
+        self.assertTrue(_standalone_can_reuse_webull_sdk_token("us.ZW_MATCH_9999", str(e_zw)))
+        tok_json_zw = json.dumps({"\ufeffus.ZW_MATCH_9999\u200b": {"token": raw_tok, "status": "NORMAL"}})
+        self.assertEqual(_parse_webull_token_details(tok_json_zw, app_key="us.ZW_MATCH_9999"), (raw_tok, "NORMAL"))
+
+        # Malformed internal whitespace/non-ASCII in config fails closed with status='invalid_credentials_format'
+        cfg_bad_fmt = self.tmp_path / "enforcer_bad_fmt.json"
+        self._write_cfg(cfg_bad_fmt, "us.BAD KEY WITH SPACE", "clean_secret_123", [])
+        ad_bad_fmt = WebullSyncAdapter(config_path=str(cfg_bad_fmt), sleep_fn=lambda _s: None)
+        res_bad_fmt = ad_bad_fmt.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_bad_fmt["ok"])
+        self.assertEqual(res_bad_fmt["status"], "invalid_credentials_format")
+        self.assertIn("App Key", res_bad_fmt["message"])
+
+        # 6. Dual enforcer_config.json divergence probe + Server Tier-1 diagnostics & browser stripping
+        fake_home = self.tmp_path / "home_div_test"
+        (fake_home / ".pnl_enforcer").mkdir(parents=True, exist_ok=True)
+        (fake_home / ".pnl_journal").mkdir(parents=True, exist_ok=True)
+        new_ecfg = fake_home / ".pnl_enforcer" / "enforcer_config.json"
+        leg_ecfg = fake_home / "enforcer_config.json"
+        self._write_cfg(leg_ecfg, "us.LEGACY_KEY_OLD2", "leg_secret_222", [{"id": "WB_D1", "label": "Webull D1"}])
+        self._write_cfg(new_ecfg, "us.ACTIVE_KEY_NEW1", "new_secret_111", [{"id": "WB_D1", "label": "Webull D1"}])
+        leg_st = os.stat(leg_ecfg)
+        os.utime(new_ecfg, ns=(leg_st.st_atime_ns + 5_000_000_000, leg_st.st_mtime_ns + 5_000_000_000))
+
+        diag_jsonl = fake_home / ".pnl_journal" / "pnl_journal_diagnostics.jsonl"
+        bug_buf = fake_home / ".pnl_journal" / "pnl_journal_bug_buffer.json"
+        srv_db = fake_home / ".pnl_journal" / "srv_div.db"
+        srv_jcfg = fake_home / ".pnl_journal" / "pnl_journal_config.json"
+        srv_jtok = fake_home / ".pnl_journal" / "pnl_journal_schwab_token.json"
+
+        mode_state = {"code": 200, "used_keys": []}
+
+        def _fake_srv_wb_get(uri: str, params: dict[str, Any], headers: dict[str, str]):
+            mode_state["used_keys"].append(headers.get("x-app-key"))
+            if mode_state["code"] == 200:
+                return 200, {"data": []}
+            return 401, None  # Empty-body 401
+
+        with mock.patch.dict(os.environ, {"USERPROFILE": str(fake_home), "HOME": str(fake_home)}, clear=False):
+            server, ctx = create_journal_server(
+                db_path=str(srv_db),
+                port=0,
+                max_port_tries=1,
+                journal_config_path=str(srv_jcfg),
+                journal_token_path=str(srv_jtok),
+                diagnostics_path=str(diag_jsonl),
+                bug_buffer_path=str(bug_buf),
+                webull_http_get_fn=_fake_srv_wb_get,
+                enforcer_running_fn=lambda: False,
+                sync_cooldown_sec=0.0,
+            )
+            t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                base_u = f"http://127.0.0.1:{ctx.bound_port}"
+                hdrs_csrf = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+                def _run_sync_and_wait() -> dict[str, Any]:
+                    req_s = urllib.request.Request(
+                        f"{base_u}/api/sync-brokers",
+                        data=json.dumps({"broker": "WEBULL", "lookback_days": 7}).encode("utf-8"),
+                        method="POST",
+                        headers=hdrs_csrf,
+                    )
+                    with opener.open(req_s, timeout=3.0) as rs:
+                        self.assertEqual(rs.status, 202)
+                    for _ in range(80):
+                        req_j = urllib.request.Request(f"{base_u}/api/job-status", headers=hdrs_csrf)
+                        with opener.open(req_j, timeout=3.0) as rj:
+                            jdoc = json.loads(rj.read().decode("utf-8"))
+                        job = jdoc["job"]
+                        if not job["running"]:
+                            return job["result"]
+                        time.sleep(0.03)
+                    self.fail("Timed out waiting for sync_brokers job")
+
+                # 6a. HTTP 200 success: uses newer ~/.pnl_enforcer config, green banner stays clean, Tier-1 logs divergence
+                res_ok = _run_sync_and_wait()
+                self.assertTrue(res_ok["ok"])
+                self.assertEqual(mode_state["used_keys"], ["us.ACTIVE_KEY_NEW1"])
+                self.assertNotIn("different Webull keys", res_ok["message"])
+                self.assertNotIn("auth_diagnostics", res_ok["brokers"]["WEBULL"])
+                self.assertNotIn("dual_config_divergence", res_ok["brokers"]["WEBULL"])
+
+                # 6b. HTTP 401 empty-body failure: never falls back to legacy key, banner surfaces divergence + masked tail + version,
+                #     browser JSON strips `auth_diagnostics`, and Tier-1 JSONL records `auth_diagnostics` with zero raw secrets!
+                mode_state["code"] = 401
+                mode_state["used_keys"].clear()
+                res_401 = _run_sync_and_wait()
+                self.assertFalse(res_401["ok"])
+                self.assertEqual(mode_state["used_keys"], ["us.ACTIVE_KEY_NEW1"])
+                self.assertNotIn("signature", res_401["message"].lower())
+                self.assertIn("...NEW1", res_401["message"])
+                self.assertIn("...OLD2", res_401["message"])
+                self.assertIn(f"v{APP_VERSION}", res_401["message"])
+                self.assertNotIn("us.ACTIVE_KEY_NEW1", res_401["message"])
+                self.assertNotIn("us.LEGACY_KEY_OLD2", res_401["message"])
+                self.assertNotIn("auth_diagnostics", res_401["brokers"]["WEBULL"])
+                self.assertNotIn("dual_config_divergence", res_401["brokers"]["WEBULL"])
+
+                diag_raw_txt = diag_jsonl.read_text(encoding="utf-8")
+                self.assertIn('"auth_diagnostics"', diag_raw_txt)
+                self.assertIn('"dual_enforcer_config_diverged"', diag_raw_txt)
+                self.assertNotIn("us.ACTIVE_KEY_NEW1", diag_raw_txt)
+                self.assertNotIn("us.LEGACY_KEY_OLD2", diag_raw_txt)
+                self.assertNotIn("new_secret_111", diag_raw_txt)
+                self.assertNotIn("leg_secret_222", diag_raw_txt)
+
+                # 6c. `invalid_credentials_format` MUST NOT be recorded into Tier-2 bug_buffer
+                bug_before = bug_buf.read_text(encoding="utf-8") if bug_buf.exists() else ""
+                self._write_cfg(new_ecfg, "us.BAD SPACE KEY", "new_secret_111", [{"id": "WB_D1", "label": "Webull D1"}])
+                os.utime(new_ecfg, ns=(leg_st.st_atime_ns + 9_000_000_000, leg_st.st_mtime_ns + 9_000_000_000))
+                res_fmt = _run_sync_and_wait()
+                self.assertFalse(res_fmt["ok"])
+                self.assertNotIn("invalid_credentials_format", bug_buf.read_text(encoding="utf-8") if bug_buf.exists() else bug_before)
+
+                # 6d. Standalone `/api/settings/webull/save` rejects non-string JSON `app_key` / `app_secret` (`[]`, `{}`, `0`) with HTTP 400
+                req_mode = urllib.request.Request(
+                    f"{base_u}/api/settings/mode",
+                    data=json.dumps({"use_enforcer_credentials": False}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs_csrf,
+                )
+                with opener.open(req_mode, timeout=3.0) as rm:
+                    self.assertEqual(rm.status, 200)
+                for bad_save_body in (
+                    {"app_key": ["bad"], "app_secret": "valid_sec"},
+                    {"app_key": "us.VALID_KEY", "app_secret": {}},
+                    {"app_key": 0, "app_secret": "valid_sec"},
+                ):
+                    req_bad_wb = urllib.request.Request(
+                        f"{base_u}/api/settings/webull/save",
+                        data=json.dumps(bad_save_body).encode("utf-8"),
+                        method="POST",
+                        headers=hdrs_csrf,
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as cm_wb:
+                        opener.open(req_bad_wb, timeout=3.0)
+                    self.assertEqual(cm_wb.exception.code, 400)
+                    cm_wb.exception.close()
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 class TestDedicatedDataDirMigrationAndDualEnforcerLink(SandboxedJournalTestCase):

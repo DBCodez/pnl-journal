@@ -9,6 +9,24 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.4.1] - 2026-12-09
+
+### Friendly Summary
+- **Self-Diagnosing Webull 401/403 Auth Banners:** Stops falsely blaming `"OpenAPI signature"` when Webull returns an empty, gateway, or untagged 401 response — clearly distinguishing missing/unapproved **2FA `token.txt`**, **Webull Developer Portal IP Whitelist** blocks, **Windows system clock drift**, and **App Key / Secret** issues.
+- **Instant Screenshot Context Footer (Zero Secrets Exposed):** Auth error banners now append a safe diagnostic tag (`[key ...ABCD | source ~/.pnl_enforcer/enforcer_config.json | 2FA token: missing | v2.4.1]`) so troubleshooting from a screenshot immediately shows the version, masked key tail, active config file, and 2FA cache state.
+- **Live Server Clock-Skew & Dual-Config Divergence Checks:** Compares Webull's HTTP `Date` response header against your Windows clock to call out real clock drift (and drop clock warnings when your PC clock is already synced), and warns on auth failure if `~/.pnl_enforcer/enforcer_config.json` and legacy `~/enforcer_config.json` both exist with different Webull keys.
+- **Copy-Paste Credential Hygiene Guard:** Automatically strips invisible zero-width, BOM, bidi, and non-breaking space paste artifacts from Webull App Keys and App Secrets while failing closed cleanly if internal spaces or non-ASCII characters are present.
+
+### Detailed Summary
+- **Paired Transport Metadata, Clock-Skew Evidence & Expanded Error Extraction (`broker_sync.py`):**
+  - Added optional keyword-only `meta_out` transport sidecar on `WebullSyncAdapter._http_get_signed()` (preserving `Tuple[int, Any]`) capturing `body_shape` (`empty`, `non_json`, `json_dict`, `json_other`), `sent_access_token`, and RFC-7231 HTTP `Date` clock skew (`_measure_http_date_skew_sec()`), strictly paired per retry attempt in `_http_get_with_token_retry()`.
+  - Expanded `_extract_webull_error_info()` across `error_code`, `err_code`, `errorCode`, `errCode`, `code`, `error` (and nested `error`/`detail`/`data` dicts) with non-numeric code precedence over HTTP `401`/`403` mirrors, word-bounded `_is_webull_ip_whitelist_error()` detection, tightened `"SIGNATURE"` / `"x-signature"` matching, and `extra_secrets`-redacted `_is_webull_invalid_token_401()` classification.
+- **Unified Printable-ASCII Credential Sanitizer & Dual-Config Divergence Probe (`broker_sync.py`, `journal_server.py`):**
+  - Added `sanitize_webull_credential()` and `is_valid_webull_credential()` (`\A[\x21-\x7e]{1,512}\Z` with strict `isinstance(..., str)` JSON type-confusion guards) applied uniformly across `_load_readonly_credentials()`, `_standalone_can_reuse_webull_sdk_token()`, `_parse_webull_token_details()`, `resolve_broker_mode()`, `resolve_webull_accounts_info()`, and `POST /api/settings/webull/save`.
+  - Added strictly read-only `_probe_enforcer_webull_config_divergence()` across `~/.pnl_enforcer/enforcer_config.json` and legacy `~/enforcer_config.json` without altering `st_mtime_ns` file selection (retired keys are never resurrected).
+- **Tier-1-Only Confidential `auth_diagnostics` & Browser Scrubbing (`broker_sync.py`, `journal_server.py`, `test_journal.py`):**
+  - Added explicit allowlisted `_build_webull_auth_diagnostics()` recorded exclusively to local confidential `~/.pnl_journal/pnl_journal_diagnostics.jsonl` and stripped (`res.pop(...)`) in `POST /api/sync-brokers` before browser JSON serialization, while excluding `invalid_credentials_format` from Tier-2 `SanitizedBugBuffer`.
+
 ## [2.4.0] - 2026-12-08
 
 ### Friendly Summary

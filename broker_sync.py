@@ -35,6 +35,7 @@ import ctypes
 from ctypes import wintypes
 import datetime as dt
 from decimal import Decimal
+import email.utils
 import errno
 import hashlib
 import hmac
@@ -188,6 +189,10 @@ _WEBULL_MAX_ERROR_BYTES = 65_536
 _WEBULL_TOKEN_FILE_MAX_BYTES = 8_192
 _WEBULL_ACCESS_TOKEN_RE = re.compile(r"\A[A-Za-z0-9._~+/-]{14,2048}={0,2}\Z")
 _WEBULL_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_WEBULL_ZERO_WIDTH_STRIP_CHARS = " \t\r\n\x0b\x0c\ufeff\u200b\u200c\u200d\u200e\u200f\u2060"
+_WEBULL_PRINTABLE_ASCII_RE = re.compile(r"\A[\x21-\x7e]{1,512}\Z")
+_WEBULL_CLOCK_SKEW_LEAD_SEC = 180
+_WEBULL_CLOCK_SYNCED_MAX_SEC = 60
 
 _CONFIG_LOCK = threading.RLock()
 _TOKEN_LOCKS_GUARD = threading.Lock()
@@ -355,12 +360,36 @@ def _redact_sensitive(text: str, extra_secrets: Iterable[str] = ()) -> str:
 
 def mask_key_tail(raw_key: Any) -> str:
     """Returns a fixed-format last-4 hint (`...ABCD` or `****`) without leaking secret length."""
-    s = str(raw_key or "").strip()
+    s = sanitize_webull_credential(raw_key)
     if not s:
         return ""
     if len(s) <= 4:
         return "****"
     return f"...{s[-4:]}"
+
+
+def sanitize_webull_credential(raw: Any) -> str:
+    """Strips outer Unicode whitespace and invisible zero-width/BOM/bidi paste artifacts
+    (`\\ufeff`, `\\u200b`..`\\u200f`, `\\u2060`) from string inputs without mutating printable ASCII.
+    Non-string values (`None`, `bool`, `int`, `list`, `dict`) return `""` to prevent JSON type confusion."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw
+    while s:
+        nxt = s.strip().strip(_WEBULL_ZERO_WIDTH_STRIP_CHARS)
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def is_valid_webull_credential(clean_val: Any) -> bool:
+    """Validates a sanitized Webull App Key or App Secret as strict printable ASCII (`0x21..0x7E`, 1..512 chars)."""
+    return bool(
+        isinstance(clean_val, str)
+        and clean_val
+        and _WEBULL_PRINTABLE_ASCII_RE.fullmatch(clean_val)
+    )
 
 
 def _canonical_lock_key(path: str) -> str:
@@ -1417,8 +1446,8 @@ def resolve_broker_mode(
     j_wb = j_brokers.get("WEBULL") if isinstance(j_brokers.get("WEBULL"), dict) else {}
     j_sc = j_brokers.get("SCHWAB") if isinstance(j_brokers.get("SCHWAB"), dict) else {}
 
-    j_wb_key = str(j_wb.get("app_key") or "").strip()
-    j_wb_sec = str(j_wb.get("app_secret") or "").strip()
+    j_wb_key = sanitize_webull_credential(j_wb.get("app_key"))
+    j_wb_sec = sanitize_webull_credential(j_wb.get("app_secret"))
     j_sc_key = str(j_sc.get("app_key") or "").strip()
     j_sc_sec = str(j_sc.get("app_secret") or "").strip()
     j_sc_cb = str(j_sc.get("callback_url") or "").strip() or DEFAULT_SCHWAB_CALLBACK_URL
@@ -1450,7 +1479,10 @@ def resolve_broker_mode(
     e_wb = e_brokers.get("WEBULL") if isinstance(e_brokers.get("WEBULL"), dict) else {}
     e_sc = e_brokers.get("SCHWAB") if isinstance(e_brokers.get("SCHWAB"), dict) else {}
     enforcer_schwab_app_key = str(e_sc.get("app_key") or "").strip()
-    has_enforcer_wb = bool(str(e_wb.get("app_key") or "").strip() and str(e_wb.get("app_secret") or "").strip())
+    has_enforcer_wb = bool(
+        sanitize_webull_credential(e_wb.get("app_key"))
+        and sanitize_webull_credential(e_wb.get("app_secret"))
+    )
     has_enforcer_sc = bool(
         enforcer_tok_exists
         or enforcer_schwab_app_key
@@ -1971,8 +2003,8 @@ def resolve_webull_accounts_info(config_path: Optional[str] = None) -> Dict[str,
             cfg_doc = _read_json_one_shot(cfg_file)
             wb_cfg = ((cfg_doc.get("brokers") or {}).get("WEBULL") or {})
             if isinstance(wb_cfg, dict):
-                app_k = str(wb_cfg.get("app_key") or "").strip()
-                app_s = str(wb_cfg.get("app_secret") or "").strip()
+                app_k = sanitize_webull_credential(wb_cfg.get("app_key"))
+                app_s = sanitize_webull_credential(wb_cfg.get("app_secret"))
                 has_keys = bool(app_k and app_s)
                 sel_raw = str(wb_cfg.get("selected_account_id") or "").strip()
                 if sel_raw:
@@ -4178,23 +4210,41 @@ def _parse_webull_token_details(raw_text: str, app_key: str = "") -> Tuple[str, 
             return "", ""
         cands: List[Any] = []
         status_raw = ""
-        if app_key and app_key in doc:
-            entry = doc[app_key]
+        ak_clean = sanitize_webull_credential(app_key)
+        matched_key_entry: Any = None
+        has_matched_key = False
+        if ak_clean:
+            if ak_clean in doc:
+                matched_key_entry = doc[ak_clean]
+                has_matched_key = True
+            else:
+                for dk, dv in doc.items():
+                    if isinstance(dk, str) and sanitize_webull_credential(dk) == ak_clean:
+                        matched_key_entry = dv
+                        has_matched_key = True
+                        break
+        if has_matched_key:
+            entry = matched_key_entry
             if isinstance(entry, dict):
                 cands.extend(entry.get(k) for k in ("token", "access_token", "x-access-token", "accessToken"))
                 status_raw = str(entry.get("status") or "").strip().upper()
             else:
                 cands.append(entry)
         else:
-            doc_ak = str(doc.get("app_key") or doc.get("appKey") or "").strip()
-            if app_key and doc_ak and doc_ak != app_key:
+            raw_doc_ak = doc["app_key"] if doc.get("app_key") is not None else doc.get("appKey")
+            if raw_doc_ak is not None and not isinstance(raw_doc_ak, str):
+                return "", ""
+            doc_ak = sanitize_webull_credential(raw_doc_ak)
+            if ak_clean and doc_ak and doc_ak != ak_clean:
                 return "", ""
             cands.extend(doc.get(k) for k in ("token", "access_token", "x-access-token", "accessToken"))
             status_raw = str(doc.get("status") or "").strip().upper()
             data_sub = doc.get("data")
             if isinstance(data_sub, dict):
-                sub_ak = str(data_sub.get("app_key") or data_sub.get("appKey") or "").strip()
-                if not (app_key and sub_ak and sub_ak != app_key):
+                raw_sub_ak = data_sub["app_key"] if data_sub.get("app_key") is not None else data_sub.get("appKey")
+                sub_ak_type_ok = raw_sub_ak is None or isinstance(raw_sub_ak, str)
+                sub_ak = sanitize_webull_credential(raw_sub_ak) if sub_ak_type_ok else ""
+                if sub_ak_type_ok and not (ak_clean and sub_ak and sub_ak != ak_clean):
                     cands.extend(data_sub.get(k) for k in ("token", "access_token", "x-access-token", "accessToken"))
                     if not status_raw:
                         status_raw = str(data_sub.get("status") or "").strip().upper()
@@ -4529,35 +4579,236 @@ def _standalone_can_reuse_webull_sdk_token(
     e_wb = brokers.get("WEBULL") if isinstance(brokers, dict) else None
     if not isinstance(e_wb, dict):
         return True
-    e_key = str(e_wb.get("app_key") or "").strip()
+    e_key = sanitize_webull_credential(e_wb.get("app_key"))
     if not e_key:
         return True
-    return e_key == str(app_key or "").strip()
+    return e_key == sanitize_webull_credential(app_key)
+
+
+def _probe_enforcer_webull_config_divergence(selected_config_path: str) -> Optional[Dict[str, str]]:
+    """Checks strictly read-only whether both `~/.pnl_enforcer/enforcer_config.json` and legacy
+    `~/enforcer_config.json` exist on disk with different `brokers.WEBULL.app_key` values.
+    Never changes file selection (retired keys are never resurrected); returns masked diagnostic metadata."""
+    if not selected_config_path:
+        return None
+    abs_sel = os.path.abspath(selected_config_path)
+    new_p, leg_p = list_enforcer_candidate_paths("enforcer_config.json")
+    if _paths_point_to_same_target_hardened(new_p, leg_p):
+        return None
+    sel_is_new = _paths_point_to_same_target_hardened(abs_sel, new_p)
+    sel_is_leg = _paths_point_to_same_target_hardened(abs_sel, leg_p)
+    if not (sel_is_new or sel_is_leg):
+        return None
+    if not (os.path.isfile(new_p) and os.path.isfile(leg_p)):
+        return None
+    try:
+        doc_new = _read_json_one_shot(new_p)
+        doc_leg = _read_json_one_shot(leg_p)
+    except Exception:
+        return None
+    wb_new = ((doc_new.get("brokers") or {}).get("WEBULL") or {}) if isinstance(doc_new.get("brokers"), dict) else {}
+    wb_leg = ((doc_leg.get("brokers") or {}).get("WEBULL") or {}) if isinstance(doc_leg.get("brokers"), dict) else {}
+    k_new = sanitize_webull_credential(wb_new.get("app_key") if isinstance(wb_new, dict) else "")
+    k_leg = sanitize_webull_credential(wb_leg.get("app_key") if isinstance(wb_leg, dict) else "")
+    if k_new == k_leg:
+        return None
+
+    new_lbl = f"~/{ENFORCER_DATA_DIR_NAME}/enforcer_config.json"
+    leg_lbl = "~/enforcer_config.json"
+    if sel_is_new:
+        active_disp, active_mask = new_lbl, (mask_key_tail(k_new) or "none")
+        other_disp, other_mask = leg_lbl, (mask_key_tail(k_leg) or "none")
+    else:
+        active_disp, active_mask = leg_lbl, (mask_key_tail(k_leg) or "none")
+        other_disp, other_mask = new_lbl, (mask_key_tail(k_new) or "none")
+
+    return {
+        "active_display": active_disp,
+        "active_key_masked": active_mask,
+        "other_display": other_disp,
+        "other_key_masked": other_mask,
+        "hint": (
+            f"Both {active_disp} (key {active_mask}) and {other_disp} (key {other_mask}) exist "
+            f"with different Webull keys; using newer {active_disp}."
+        ),
+    }
+
+
+def _measure_http_date_skew_sec(date_hdr: Optional[str], local_utc: Optional[dt.datetime] = None) -> Optional[int]:
+    """Computes `int(round((local_utc - server_date_utc).total_seconds()))` from an RFC-7231 HTTP `Date`
+    header, failing safe to `None` on missing, malformed, or out-of-range values."""
+    s = str(date_hdr or "").strip()
+    if not s:
+        return None
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(s)
+        if parsed_dt is None:
+            return None
+        if parsed_dt.tzinfo is None:
+            server_utc = parsed_dt.replace(tzinfo=dt.timezone.utc)
+        else:
+            server_utc = parsed_dt.astimezone(dt.timezone.utc)
+        ref_utc = local_utc if local_utc is not None else dt.datetime.now(dt.timezone.utc)
+        diff = (ref_utc - server_utc).total_seconds()
+        if not math.isfinite(diff):
+            return None
+        return int(round(diff))
+    except Exception:
+        return None
+
+
+def _format_clock_skew_phrase(skew_sec: int) -> str:
+    abs_s = abs(int(skew_sec))
+    dir_s = "ahead of" if skew_sec > 0 else "behind"
+    if abs_s >= 120:
+        return f"~{abs_s / 60.0:.1f} min {dir_s} Webull's server"
+    return f"{abs_s}s {dir_s} Webull's server"
 
 
 def _extract_webull_error_info(payload: Any, extra_secrets: Sequence[str] = ()) -> Tuple[str, str]:
-    """Extracts sanitized `(error_code, safe_message)` from a Webull OpenAPI JSON error body."""
+    """Extracts sanitized `(error_code, safe_message)` from a Webull OpenAPI JSON error body.
+    Supports `error_code`/`err_code`/`errorCode`/`errCode`/`code`/`error` (and nested `error`/`detail`/`data`
+    dicts), preferring the first non-numeric error code so HTTP status mirrors (`code: 401`) never shadow
+    semantic codes (`INVALID_TOKEN`, `UNAUTHORIZED`)."""
     if not isinstance(payload, dict):
         return "", ""
-    raw_code = str(payload.get("error_code") or payload.get("code") or "").strip()
-    red_code = _redact_sensitive(raw_code, extra_secrets) if raw_code else ""
-    err_code = raw_code if (raw_code and red_code == raw_code and _WEBULL_ERROR_CODE_RE.fullmatch(raw_code)) else ""
-    raw_msg = str(payload.get("message") or payload.get("msg") or "").strip()
+
+    raw_codes: List[str] = []
+    for ck in ("error_code", "err_code", "errorCode", "errCode", "code", "error"):
+        cv = payload.get(ck)
+        if isinstance(cv, (str, int)) and not isinstance(cv, bool):
+            cs = str(cv).strip()
+            if cs:
+                raw_codes.append(cs)
+    for nk in ("error", "detail", "data"):
+        nested = payload.get(nk)
+        if isinstance(nested, dict):
+            for ck in ("error_code", "err_code", "errorCode", "errCode", "code", "type"):
+                cv = nested.get(ck)
+                if isinstance(cv, (str, int)) and not isinstance(cv, bool):
+                    cs = str(cv).strip()
+                    if cs:
+                        raw_codes.append(cs)
+
+    valid_codes: List[str] = []
+    for rc in raw_codes:
+        red_c = _redact_sensitive(rc, extra_secrets)
+        if red_c == rc and _WEBULL_ERROR_CODE_RE.fullmatch(rc):
+            valid_codes.append(rc)
+
+    non_numeric_codes = [c for c in valid_codes if not c.isdigit()]
+    numeric_non_http = [c for c in valid_codes if c.isdigit() and c not in ("401", "403")]
+    err_code = non_numeric_codes[0] if non_numeric_codes else (numeric_non_http[0] if numeric_non_http else "")
+
+    raw_msg = ""
+    for mk in ("message", "msg", "err_msg", "errorMsg", "error_description", "detail"):
+        mv = payload.get(mk)
+        if isinstance(mv, str) and mv.strip():
+            raw_msg = mv.strip()
+            break
+    if not raw_msg:
+        for nk in ("error", "detail", "data"):
+            nested = payload.get(nk)
+            if isinstance(nested, dict):
+                for mk in ("message", "msg", "err_msg", "errorMsg", "detail"):
+                    mv = nested.get(mk)
+                    if isinstance(mv, str) and mv.strip():
+                        raw_msg = mv.strip()
+                        break
+                if raw_msg:
+                    break
+
     if raw_msg:
         red = _redact_sensitive(raw_msg, extra_secrets)
-        safe_msg = re.sub(r"[^A-Za-z0-9 .,_:()/\[\]-]", "", red).strip()[:140]
+        safe_msg = re.sub(r"[^A-Za-z0-9 .,_:()/\[\]-]", "", red).strip()[:160]
     else:
         safe_msg = ""
     return err_code, safe_msg
 
 
-def _is_webull_invalid_token_401(status: int, payload: Any) -> bool:
-    """Matches Webull HTTP 401 token error codes (`INVALID_TOKEN`, `EXPIRED_TOKEN`,
-    `TOKEN_EXPIRED`, `MISSING_TOKEN`, etc.) strictly via sanitized `error_code` field."""
+def _is_webull_invalid_token_401(
+    status: int, payload: Any, extra_secrets: Sequence[str] = ()
+) -> bool:
+    """Matches Webull HTTP 401 token rejections via sanitized `error_code` (`INVALID_TOKEN`,
+    `EXPIRED_TOKEN`, `TOKEN_EXPIRED`, `MISSING_TOKEN`, etc.) or explicit `x-access-token` / `access token`
+    message when signature errors are absent."""
     if status != 401:
         return False
-    err_code, _ = _extract_webull_error_info(payload)
-    return bool(err_code) and ("TOKEN" in err_code.upper())
+    err_code, err_msg = _extract_webull_error_info(payload, extra_secrets)
+    if err_code and ("TOKEN" in err_code.upper()):
+        return True
+    msg_up = err_msg.upper()
+    if (
+        msg_up
+        and ("X-ACCESS-TOKEN" in msg_up or "ACCESS TOKEN" in msg_up)
+        and "SIGNATURE" not in msg_up
+        and "X-SIGNATURE" not in msg_up
+    ):
+        return True
+    return False
+
+
+def _is_webull_ip_whitelist_error(code_up: str, msg_up: str) -> bool:
+    """Word-bounded IP whitelist detector (`\\bIP\\b` + whitelist/match keyword; never matches
+    words like 'description'/'skip' or bare 'access denied')."""
+    if code_up and re.search(r"(?:^|[_.-])IP(?:[_.-]|$)", code_up):
+        return True
+    if not msg_up or not re.search(r"\bIP\b", msg_up):
+        return False
+    return any(kw in msg_up for kw in ("WHITELIST", "WHITE LIST", "ALLOWLIST", "MATCH", "CONFIGURED", "NOT ALLOWED"))
+
+
+def _build_webull_auth_diagnostics(
+    *,
+    http_code: int,
+    payload: Any,
+    transport_meta: Optional[Dict[str, Any]],
+    standalone_mode: bool,
+    app_key_masked: str,
+    config_display: str,
+    token_info: Optional[Dict[str, Any]],
+    dual_config_diverged: bool,
+    extra_secrets: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Builds a strictly allowlisted, secret-free diagnostic summary exclusively for local Tier-1
+    `pnl_journal_diagnostics.jsonl` (stripped by `journal_server.py` before browser JSON serialization).
+    Never copies raw `token`, `raw_bytes`, `alt_entries`, or raw OS paths from `token_info`."""
+    err_code, err_msg = _extract_webull_error_info(payload, extra_secrets)
+    t_meta = transport_meta if isinstance(transport_meta, dict) else {}
+    tok_meta = token_info if isinstance(token_info, dict) else {}
+
+    inferred_shape = "json_dict" if isinstance(payload, dict) else ("empty" if payload is None else "json_other")
+    body_shape = str(t_meta.get("body_shape") or inferred_shape)[:32]
+    uri_p = str(t_meta.get("uri_path") or "")
+    safe_ep = uri_p if uri_p in _WEBULL_ALLOWED_GET_PATHS else ""
+    raw_skew = t_meta.get("clock_skew_sec")
+    skew_val = int(raw_skew) if (isinstance(raw_skew, int) and not isinstance(raw_skew, bool)) else None
+    tok_state = str(tok_meta.get("state") or "missing")[:24]
+    tok_allowed = bool(tok_meta.get("allow_token", True))
+    if "sent_access_token" in t_meta:
+        sent_tok = bool(t_meta.get("sent_access_token"))
+    else:
+        sent_tok = bool(tok_state == "ok" and tok_allowed)
+
+    return {
+        "http_status": int(http_code),
+        "webull_error_code": err_code,
+        "webull_error_msg": err_msg,
+        "body_shape": body_shape,
+        "failed_endpoint": safe_ep,
+        "api_version": str(t_meta.get("api_version") or "")[:8],
+        "sent_access_token": sent_tok,
+        "clock_skew_sec": skew_val,
+        "mode": "standalone" if standalone_mode else "enforcer_readonly",
+        "app_key_masked": str(app_key_masked or "")[:16],
+        "config_display": str(config_display or "")[:120],
+        "token_state": tok_state,
+        "token_sdk_status": str(tok_meta.get("sdk_status") or "").upper()[:24],
+        "token_display": str(tok_meta.get("display") or "~/conf/token.txt")[:120],
+        "token_allowed": tok_allowed,
+        "token_retried": bool(tok_meta.get("retried", False)),
+        "dual_config_diverged": bool(dual_config_diverged),
+    }
 
 
 def _format_webull_auth_error(
@@ -4567,6 +4818,11 @@ def _format_webull_auth_error(
     standalone_mode: bool,
     token_info: Optional[Dict[str, Any]],
     extra_secrets: Sequence[str] = (),
+    transport_meta: Optional[Dict[str, Any]] = None,
+    app_key_masked: str = "",
+    config_display: str = "",
+    app_version: str = "",
+    divergence_hint: str = "",
 ) -> str:
     """Formats a clear, non-misleading, secret-safe Webull HTTP 401/403 status message."""
     err_code, err_msg = _extract_webull_error_info(payload, extra_secrets)
@@ -4575,84 +4831,177 @@ def _format_webull_auth_error(
     tok_disp = str(tok_meta.get("display") or "~/conf/token.txt")
     tok_state = str(tok_meta.get("state") or "missing")
     tok_sdk_status = str(tok_meta.get("sdk_status") or "").upper()
+    tok_allowed = bool(tok_meta.get("allow_token", True))
     code_up = err_code.upper()
+    msg_up = err_msg.upper()
+    code_sfx = f" {err_code}" if err_code else ""
+    code_lbl = f"HTTP {http_code}{code_sfx}"
 
-    if "TOKEN" in code_up:
+    t_meta = transport_meta if isinstance(transport_meta, dict) else {}
+    raw_skew = t_meta.get("clock_skew_sec")
+    skew_sec: Optional[int] = int(raw_skew) if (isinstance(raw_skew, int) and not isinstance(raw_skew, bool)) else None
+    large_clock_skew = skew_sec is not None and abs(skew_sec) >= _WEBULL_CLOCK_SKEW_LEAD_SEC
+    clock_looks_synced = skew_sec is not None and abs(skew_sec) < _WEBULL_CLOCK_SYNCED_MAX_SEC
+
+    ctx_parts: List[str] = []
+    if app_key_masked:
+        ctx_parts.append(f"key {app_key_masked}")
+    if config_display:
+        ctx_parts.append(f"source {config_display}")
+    if app_key_masked or config_display or app_version:
+        if not tok_allowed:
+            ctx_parts.append("2FA token: skipped")
+        elif tok_state == "ok":
+            st_sfx = f" ({tok_sdk_status})" if tok_sdk_status else ""
+            ctx_parts.append(f"2FA token: cached{st_sfx}")
+        else:
+            ctx_parts.append(f"2FA token: {tok_state}")
+    if app_version:
+        clean_ver = str(app_version).strip().lstrip("vV")
+        if clean_ver:
+            ctx_parts.append(f"v{clean_ver}")
+
+    def _finalize(base_msg: str, *, led_with_clock: bool = False) -> str:
+        out = base_msg
+        if large_clock_skew and not led_with_clock and skew_sec is not None:
+            out += f" Note: Local Windows clock is {_format_clock_skew_phrase(skew_sec)} — sync your system clock."
+        if divergence_hint:
+            out += f" Note: {divergence_hint}"
+        if ctx_parts:
+            out += f" [{' | '.join(ctx_parts)}]"
+        return out
+
+    if ("TOKEN" in code_up) or _is_webull_invalid_token_401(http_code, payload, extra_secrets):
+        searched_lbls = [
+            str(c[1])
+            for c in (tok_meta.get("candidates") or [])
+            if isinstance(c, (list, tuple)) and len(c) >= 2 and c[1]
+        ]
+        where_searched = " or ".join(searched_lbls) if len(searched_lbls) > 1 else tok_disp
+        env_hint = " (or WEBULL_OPENAPI_TOKEN_DIR/token.txt)" if "WEBULL_OPENAPI_TOKEN_DIR" not in where_searched else ""
         if not standalone_mode:
             if tok_state == "ok":
                 if tok_sdk_status == "PENDING":
-                    return (
-                        f"Webull 2FA token in {tok_disp} is still PENDING approval (HTTP {http_code} {err_code}). "
+                    return _finalize(
+                        f"Webull 2FA token in {tok_disp} is still PENDING approval ({code_lbl}). "
                         "Approve the 2FA prompt in the Webull app and reopen PnL Enforcer, or use Import CSV."
                     )
                 if tok_sdk_status in ("EXPIRED", "INVALID"):
-                    return (
-                        f"Webull cached 2FA token in {tok_disp} is marked {tok_sdk_status} (HTTP {http_code} {err_code}). "
+                    return _finalize(
+                        f"Webull cached 2FA token in {tok_disp} is marked {tok_sdk_status} ({code_lbl}). "
                         "Open PnL Enforcer to re-authenticate, or use Import CSV."
                     )
-                return (
-                    f"Webull rejected the cached 2FA access token in {tok_disp} (HTTP {http_code} {err_code}). "
+                return _finalize(
+                    f"Webull rejected the cached 2FA access token in {tok_disp} ({code_lbl}). "
                     "Open PnL Enforcer to refresh it, or use Import CSV."
                 )
             if tok_state == "bad_format":
-                return (
-                    f"Webull requires a 2FA access token (HTTP {http_code} {err_code}), and {tok_disp} could not be parsed. "
+                return _finalize(
+                    f"Webull requires a 2FA access token ({code_lbl}), and {tok_disp} could not be parsed. "
                     "Open PnL Enforcer to refresh it, or use Import CSV."
                 )
             if tok_state == "unreadable":
-                return (
-                    f"Webull requires a 2FA access token (HTTP {http_code} {err_code}), and {tok_disp} was unreadable. "
+                return _finalize(
+                    f"Webull requires a 2FA access token ({code_lbl}), and {tok_disp} was unreadable. "
                     "Open PnL Enforcer to refresh it, or use Import CSV."
                 )
-            return (
-                f"Webull requires a 2FA access token (HTTP {http_code} {err_code}), and {tok_disp} was not found. "
+            return _finalize(
+                f"Webull requires a 2FA access token ({code_lbl}), and none was found in {where_searched}{env_hint}. "
                 "Open PnL Enforcer once to refresh it, or use Import CSV."
             )
         if tok_state == "ok":
             if tok_sdk_status == "PENDING":
-                return (
-                    f"Webull 2FA token in {tok_disp} is still PENDING approval (HTTP {http_code} {err_code}). "
+                return _finalize(
+                    f"Webull 2FA token in {tok_disp} is still PENDING approval ({code_lbl}). "
                     "Approve the 2FA prompt in the Webull app via PnL Enforcer or the Webull OpenAPI SDK, or use Import CSV / Folder right away (no API token needed)."
                 )
             if tok_sdk_status in ("EXPIRED", "INVALID"):
-                return (
-                    f"Webull cached 2FA token in {tok_disp} is marked {tok_sdk_status} (HTTP {http_code} {err_code}). "
+                return _finalize(
+                    f"Webull cached 2FA token in {tok_disp} is marked {tok_sdk_status} ({code_lbl}). "
                     "Re-authenticate via PnL Enforcer or the Webull OpenAPI SDK if you use them, or use Import CSV / Folder right away (no API token needed)."
                 )
-            return (
-                f"Webull rejected the cached 2FA access token in {tok_disp} (HTTP {http_code} {err_code}). "
+            return _finalize(
+                f"Webull rejected the cached 2FA access token in {tok_disp} ({code_lbl}). "
                 "Refresh it via PnL Enforcer or the Webull OpenAPI SDK if you use them, or use Import CSV / Folder right away (no API token needed)."
             )
         if tok_state == "bad_format":
-            return (
-                f"Webull requires a 2FA access token (HTTP {http_code} {err_code}), and {tok_disp} could not be parsed. "
+            return _finalize(
+                f"Webull requires a 2FA access token ({code_lbl}), and {tok_disp} could not be parsed. "
                 "Refresh it via PnL Enforcer or the Webull OpenAPI SDK if you use them, or use Import CSV / Folder right away (no API token needed)."
             )
         if tok_state == "unreadable":
-            return (
-                f"Webull requires a 2FA access token (HTTP {http_code} {err_code}), and {tok_disp} was unreadable. "
+            return _finalize(
+                f"Webull requires a 2FA access token ({code_lbl}), and {tok_disp} was unreadable. "
                 "Refresh it via PnL Enforcer or the Webull OpenAPI SDK if you use them, or use Import CSV / Folder right away (no API token needed)."
             )
-        return (
-            f"Webull requires a 2FA access token (HTTP {http_code} {err_code}) not yet cached in {tok_disp}. "
+        return _finalize(
+            f"Webull requires a 2FA access token ({code_lbl}) not yet cached in {where_searched}{env_hint}. "
             "Refresh it via PnL Enforcer or the Webull OpenAPI SDK if you use them, or use Import CSV / Folder right away (no API token needed)."
         )
 
     if "TIMESTAMP" in code_up or "CLOCK" in code_up:
-        return (
-            f"Webull rejected request timestamp (HTTP {http_code} {err_code}). "
-            "Sync your Windows system clock and retry."
+        skew_detail = (
+            f" (local clock is {_format_clock_skew_phrase(skew_sec)})"
+            if (skew_sec is not None and abs(skew_sec) >= 30)
+            else ""
+        )
+        return _finalize(
+            f"Webull rejected request timestamp ({code_lbl}){skew_detail}. "
+            "Sync your Windows system clock and retry.",
+            led_with_clock=True,
         )
 
-    if not err_code or "SIGN" in code_up:
-        code_sfx = f" {err_code}" if err_code else ""
-        return (
-            f"Webull rejected OpenAPI signature (HTTP {http_code}{code_sfx}). "
-            f"Verify Webull App Key & App Secret in {where_hint} and check system clock sync."
+    if _is_webull_ip_whitelist_error(code_up, msg_up):
+        detail = f" ({err_code}: {err_msg})" if (err_code and err_msg) else (f" ({err_msg})" if err_msg else (f" ({err_code})" if err_code else ""))
+        return _finalize(
+            f"Webull rejected your current public IP address (HTTP {http_code}){detail}. "
+            "Check the IP Whitelist setting on your API key in the Webull Developer Portal."
+        )
+
+    if "SIGNATURE" in code_up or "X-SIGNATURE" in msg_up or "SIGNATURE" in msg_up:
+        if large_clock_skew and skew_sec is not None:
+            return _finalize(
+                f"Webull rejected OpenAPI signature ({code_lbl}) — your Windows system clock is "
+                f"{_format_clock_skew_phrase(skew_sec)}. Sync your Windows system clock and retry.",
+                led_with_clock=True,
+            )
+        clock_clause = "" if clock_looks_synced else " and check system clock sync"
+        return _finalize(
+            f"Webull rejected OpenAPI signature ({code_lbl}). "
+            f"Verify Webull App Key & App Secret in {where_hint}{clock_clause}."
+        )
+
+    if not err_code:
+        if err_msg:
+            if large_clock_skew and skew_sec is not None:
+                return _finalize(
+                    f"Webull rejected OpenAPI request (HTTP {http_code}: {err_msg}) — your Windows system clock is "
+                    f"{_format_clock_skew_phrase(skew_sec)}. Sync your Windows system clock and verify credentials in {where_hint}.",
+                    led_with_clock=True,
+                )
+            return _finalize(
+                f"Webull rejected OpenAPI request (HTTP {http_code}: {err_msg}). "
+                f"Verify your Webull credentials in {where_hint}."
+            )
+        body_shape = str(t_meta.get("body_shape") or "empty")
+        shape_lbl = "non-JSON response" if body_shape == "non_json" else "no error code"
+        if large_clock_skew and skew_sec is not None:
+            return _finalize(
+                f"Webull returned HTTP {http_code} ({shape_lbl}) and your Windows system clock is "
+                f"{_format_clock_skew_phrase(skew_sec)}. Sync your Windows system clock and retry.",
+                led_with_clock=True,
+            )
+        clock_hint = "" if clock_looks_synced else ", or Windows system clock drift"
+        return _finalize(
+            f"Webull rejected OpenAPI authentication (HTTP {http_code}, {shape_lbl}). "
+            f"Check Webull App Key & App Secret in {where_hint}, 2FA token cache ({tok_disp}), "
+            f"Webull Developer Portal IP Whitelist{clock_hint}."
         )
 
     detail = f" ({err_code}: {err_msg})" if err_msg else f" ({err_code})"
-    return f"Webull rejected OpenAPI request (HTTP {http_code}){detail}. Verify your Webull credentials in {where_hint}."
+    return _finalize(
+        f"Webull rejected OpenAPI request (HTTP {http_code}){detail}. Verify your Webull credentials in {where_hint}."
+    )
 
 
 def build_webull_signed_headers(
@@ -4772,6 +5121,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         webull_token_path: Optional[str] = None,
         enforcer_config_path: Optional[str] = None,
         http_conn_factory: Optional[Callable[[str, int, float, ssl.SSLContext], http.client.HTTPConnection]] = None,
+        app_version: str = "",
     ):
         self.standalone_mode = bool(standalone_mode)
         default_cfg = resolve_journal_config_path() if self.standalone_mode else resolve_enforcer_config_path()
@@ -4782,6 +5132,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         self._sleep_fn = sleep_fn or time.sleep
         self._webull_token_path = os.path.abspath(webull_token_path) if webull_token_path else None
         self._enforcer_config_path = os.path.abspath(enforcer_config_path) if enforcer_config_path else None
+        self._app_version = str(app_version or "").strip()
 
     def _is_enforcer_open(self) -> bool:
         try:
@@ -4789,11 +5140,14 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         except Exception:
             return False
 
+    def _config_display_label(self) -> str:
+        return format_home_relative_display_path(self.config_path) or "custom config path"
+
     def _load_readonly_credentials(self) -> Dict[str, Any]:
         """Reads `brokers.WEBULL` (`app_key`, `app_secret`, `selected_account_id`, `cached_accounts`)
         strictly read-only from `self.config_path`. Never writes to any file."""
         enforcer_open = self._is_enforcer_open()
-        cfg_disp = format_home_relative_display_path(self.config_path) or "~/.pnl_enforcer/enforcer_config.json"
+        cfg_disp = self._config_display_label()
         if not os.path.isfile(self.config_path):
             msg = (
                 "Webull sync is not configured. Open Settings > Webull Sync or use Import CSV / Folder."
@@ -4804,6 +5158,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "ready": False,
                 "status": "not_configured" if self.standalone_mode else "missing_config",
                 "enforcer_running": enforcer_open,
+                "config_display": cfg_disp,
                 "message": msg,
             }
 
@@ -4815,6 +5170,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "ready": False,
                 "status": "config_unreadable",
                 "enforcer_running": enforcer_open,
+                "config_display": cfg_disp,
                 "message": f"Could not read {cfg_lbl} ({_redact_sensitive(str(exc))}).",
             }
 
@@ -4822,9 +5178,13 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         if not isinstance(wb_cfg, dict):
             wb_cfg = {}
 
-        app_key = str(wb_cfg.get("app_key") or "").strip()
-        app_secret = str(wb_cfg.get("app_secret") or "").strip()
-        if not app_key or not app_secret:
+        raw_ak = wb_cfg.get("app_key")
+        raw_as = wb_cfg.get("app_secret")
+        ak_bad_type = raw_ak is not None and not isinstance(raw_ak, str)
+        as_bad_type = raw_as is not None and not isinstance(raw_as, str)
+        app_key = sanitize_webull_credential(raw_ak)
+        app_secret = sanitize_webull_credential(raw_as)
+        if not ak_bad_type and not as_bad_type and (not app_key or not app_secret):
             msg = (
                 "Webull sync is not configured. Open Settings > Webull Sync or use Import CSV / Folder."
                 if self.standalone_mode
@@ -4834,7 +5194,28 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "ready": False,
                 "status": "not_configured",
                 "enforcer_running": enforcer_open,
+                "config_display": cfg_disp,
                 "message": msg,
+            }
+
+        key_ok = (not ak_bad_type) and is_valid_webull_credential(app_key)
+        sec_ok = (not as_bad_type) and is_valid_webull_credential(app_secret)
+        if not key_ok or not sec_ok:
+            bad_lbl = (
+                "App Key and App Secret"
+                if (not key_ok and not sec_ok)
+                else ("App Key" if not key_ok else "App Secret")
+            )
+            where_lbl = "Settings > Webull Sync" if self.standalone_mode else cfg_disp
+            return {
+                "ready": False,
+                "status": "invalid_credentials_format",
+                "enforcer_running": enforcer_open,
+                "config_display": cfg_disp,
+                "message": (
+                    f"Webull {bad_lbl} in {where_lbl} contains invalid whitespace, control, or non-ASCII characters. "
+                    "Re-paste clean ASCII credentials without spaces."
+                ),
             }
 
         selected_id = str(wb_cfg.get("selected_account_id") or "").strip()
@@ -4866,6 +5247,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "ready": True,
             "status": "ready",
             "enforcer_running": enforcer_open,
+            "config_display": cfg_disp,
             "app_key": app_key,
             "app_secret": app_secret,
             "selected_id": selected_id,
@@ -4937,7 +5319,10 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         api_version: str = "v2",
         *,
         access_token: Optional[str] = None,
+        meta_out: Optional[Dict[str, Any]] = None,
     ) -> Tuple[int, Any]:
+        if meta_out is not None:
+            meta_out.clear()
         if not uri_path.startswith("/"):
             raise ValueError("Webull URI path must start with '/'")
         if uri_path not in _WEBULL_ALLOWED_GET_PATHS:
@@ -4957,8 +5342,25 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         if parsed.scheme != "https" or parsed.hostname != WEBULL_API_HOST:
             raise ValueError("Refusing non-Webull OpenAPI host")
 
+        sent_has_tok = bool(headers.get("x-access-token"))
         if self._http_get_fn is not None:
-            return self._http_get_fn(uri_path, clean_params, headers)
+            st_m, pay_m = self._http_get_fn(uri_path, clean_params, headers)
+            if meta_out is not None:
+                meta_out.update(
+                    {
+                        "transport": "mock",
+                        "uri_path": uri_path,
+                        "api_version": api_version,
+                        "sent_access_token": sent_has_tok,
+                        "body_shape": (
+                            "empty"
+                            if pay_m is None
+                            else ("json_dict" if isinstance(pay_m, dict) else "json_other")
+                        ),
+                        "clock_skew_sec": None,
+                    }
+                )
+            return st_m, pay_m
 
         target_path = f"{uri_path}?{qs}" if qs else uri_path
         req_headers = dict(headers)
@@ -4976,8 +5378,10 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             # with zero env-proxy routing and zero automatic redirects.
             conn.request("GET", target_path, headers=req_headers)
             resp = conn.getresponse()
+            resp_local_utc = dt.datetime.now(dt.timezone.utc)
             status = int(resp.status)
             content_enc = str(resp.getheader("Content-Encoding") or "")
+            skew_sec = _measure_http_date_skew_sec(resp.getheader("Date"), resp_local_utc)
             if 200 <= status < 300:
                 raw_bytes = resp.read(_WEBULL_MAX_SUCCESS_BYTES + 1)
                 dec_bytes = _decode_http_body_bounded(
@@ -4988,13 +5392,37 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 )
                 body = dec_bytes.decode("utf-8", errors="replace")
                 if not body.strip():
+                    if meta_out is not None:
+                        meta_out.update(
+                            {
+                                "transport": "https",
+                                "uri_path": uri_path,
+                                "api_version": api_version,
+                                "sent_access_token": sent_has_tok,
+                                "body_shape": "empty",
+                                "clock_skew_sec": skew_sec,
+                            }
+                        )
                     return status, None
                 try:
-                    return status, json.loads(body)
+                    parsed_body = json.loads(body)
+                    if meta_out is not None:
+                        meta_out.update(
+                            {
+                                "transport": "https",
+                                "uri_path": uri_path,
+                                "api_version": api_version,
+                                "sent_access_token": sent_has_tok,
+                                "body_shape": "json_dict" if isinstance(parsed_body, dict) else "json_other",
+                                "clock_skew_sec": skew_sec,
+                            }
+                        )
+                    return status, parsed_body
                 except json.JSONDecodeError as je:
                     raise ValueError(f"Webull API returned non-JSON response (HTTP {status}).") from je
 
             err_payload = None
+            body_shape = "empty"
             try:
                 raw_err = resp.read(_WEBULL_MAX_ERROR_BYTES)
                 dec_err = _decode_http_body_bounded(
@@ -5005,9 +5433,24 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 )
                 err_txt = dec_err.decode("utf-8", errors="replace")
                 if err_txt.strip():
-                    err_payload = json.loads(err_txt)
+                    try:
+                        err_payload = json.loads(err_txt)
+                        body_shape = "json_dict" if isinstance(err_payload, dict) else "json_other"
+                    except json.JSONDecodeError:
+                        body_shape = "non_json"
             except Exception:
                 pass
+            if meta_out is not None:
+                meta_out.update(
+                    {
+                        "transport": "https",
+                        "uri_path": uri_path,
+                        "api_version": api_version,
+                        "sent_access_token": sent_has_tok,
+                        "body_shape": body_shape,
+                        "clock_skew_sec": skew_sec,
+                    }
+                )
             return status, err_payload
         finally:
             try:
@@ -5025,6 +5468,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         token_ctx: Dict[str, Any],
         pace_sec: float,
         extra_secrets: List[str],
+        *,
+        meta_out: Optional[Dict[str, Any]] = None,
     ) -> Tuple[int, Any]:
         """Executes a signed Webull GET with optional `x-access-token` and performs a strictly
         bounded paced recovery once per sync/discovery call on HTTP 401 token errors:
@@ -5033,8 +5478,15 @@ class WebullSyncAdapter(BrokerSyncAdapter):
           2. Otherwise, if a distinct alternate candidate file (`~/.pnl_enforcer/conf/token.txt`
              vs `~/conf/token.txt`) exists, tries that single alternate token once.
           3. Otherwise retries once without `x-access-token` so non-2FA keys with a stale cache
-             file keep succeeding cleanly (latching the outcome only on 2xx or 404)."""
+             file keep succeeding cleanly (latching the outcome only on 2xx or 404).
+        Always keeps `meta_out` paired with the exact `(status, payload)` returned."""
+        def _commit_meta(chosen: Dict[str, Any]) -> None:
+            if meta_out is not None:
+                meta_out.clear()
+                meta_out.update(chosen)
+
         sent_tok = str(token_ctx.get("token") or "")
+        meta1: Dict[str, Any] = {}
         st, payload = self._http_get_signed(
             uri_path,
             query_params,
@@ -5042,8 +5494,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             app_secret,
             api_version=api_version,
             access_token=sent_tok or None,
+            meta_out=meta1,
         )
-        if sent_tok and not token_ctx.get("retried") and _is_webull_invalid_token_401(st, payload):
+        if sent_tok and not token_ctx.get("retried") and _is_webull_invalid_token_401(st, payload, extra_secrets):
             token_ctx["retried"] = True
             if self._http_get_fn is None or self._sleep_fn is not time.sleep:
                 self._sleep_fn(pace_sec)
@@ -5075,20 +5528,25 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 token_ctx["state"] = "ok"
                 token_ctx["display"] = re_info.get("display") or token_ctx.get("display")
                 extra_secrets.append(re_tok)
-                return self._http_get_signed(
+                meta_rot: Dict[str, Any] = {}
+                st_rot, pay_rot = self._http_get_signed(
                     uri_path,
                     query_params,
                     app_key,
                     app_secret,
                     api_version=api_version,
                     access_token=re_tok,
+                    meta_out=meta_rot,
                 )
+                _commit_meta(meta_rot)
+                return st_rot, pay_rot
 
             alt_pool = list(re_info.get("alt_entries") or []) or list(token_ctx.get("alt_entries") or [])
             alt_cand = next((a for a in alt_pool if a.get("token") and str(a["token"]) != sent_tok), None)
             if alt_cand is not None:
                 alt_tok = str(alt_cand["token"])
                 extra_secrets.append(alt_tok)
+                meta_alt: Dict[str, Any] = {}
                 st_alt, payload_alt = self._http_get_signed(
                     uri_path,
                     query_params,
@@ -5096,6 +5554,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     app_secret,
                     api_version=api_version,
                     access_token=alt_tok,
+                    meta_out=meta_alt,
                 )
                 if (200 <= st_alt < 300) or st_alt == 404:
                     token_ctx["token"] = alt_tok
@@ -5103,14 +5562,18 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     token_ctx["raw_bytes"] = alt_cand.get("raw_bytes")
                     token_ctx["state"] = "ok"
                     token_ctx["display"] = alt_cand.get("display") or token_ctx.get("display")
+                    _commit_meta(meta_alt)
                     return st_alt, payload_alt
-                if not _is_webull_invalid_token_401(st_alt, payload_alt):
+                if not _is_webull_invalid_token_401(st_alt, payload_alt, extra_secrets):
                     if st_alt in (401, 403):
+                        _commit_meta(meta1)
                         return st, payload
+                    _commit_meta(meta_alt)
                     return st_alt, payload_alt
                 if self._http_get_fn is None or self._sleep_fn is not time.sleep:
                     self._sleep_fn(pace_sec)
 
+            meta2: Dict[str, Any] = {}
             st2, payload2 = self._http_get_signed(
                 uri_path,
                 query_params,
@@ -5118,17 +5581,22 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 app_secret,
                 api_version=api_version,
                 access_token=None,
+                meta_out=meta2,
             )
             if (200 <= st2 < 300) or st2 == 404:
                 token_ctx["token"] = ""
                 token_ctx["stale_ignored"] = True
                 if "Ignored stale Webull SDK token cache." not in token_ctx["warnings"]:
                     token_ctx["warnings"].append("Ignored stale Webull SDK token cache.")
+                _commit_meta(meta2)
                 return st2, payload2
             if st2 in (401, 403):
+                _commit_meta(meta1)
                 return st, payload
+            _commit_meta(meta2)
             return st2, payload2
 
+        _commit_meta(meta1)
         return st, payload
 
     def _discover_accounts_readonly(
@@ -5138,19 +5606,41 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         pace_sec: float,
         extra_secrets: List[str],
         token_ctx: Optional[Dict[str, Any]] = None,
+        *,
+        config_display: str = "",
+        divergence_info: Optional[Dict[str, str]] = None,
+        auth_diag_out: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[Dict[str, str]], Optional[Tuple[int, str]]]:
         """Discovers Webull account IDs read-only using pure-stdlib HMAC-SHA256."""
         tok_ctx = token_ctx if token_ctx is not None else self._init_token_context(app_key, extra_secrets)
+        key_masked = mask_key_tail(app_key)
+        div_hint = str((divergence_info or {}).get("hint") or "")
         last_err_status: Optional[int] = None
         for uri, ver in (("/trading/accounts/list", "v3"), ("/app/subscriptions/list", "v2")):
             if self._http_get_fn is None:
                 self._sleep_fn(pace_sec)
+            req_meta: Dict[str, Any] = {}
             st, payload = self._http_get_with_token_retry(
-                uri, {}, app_key, app_secret, ver, tok_ctx, pace_sec, extra_secrets
+                uri, {}, app_key, app_secret, ver, tok_ctx, pace_sec, extra_secrets, meta_out=req_meta
             )
             if st == 429:
                 return [], (429, "Webull rate limit reached (HTTP 429); sync paused briefly.")
             if st in (401, 403):
+                if auth_diag_out is not None:
+                    auth_diag_out.clear()
+                    auth_diag_out.update(
+                        _build_webull_auth_diagnostics(
+                            http_code=st,
+                            payload=payload,
+                            transport_meta=req_meta,
+                            standalone_mode=self.standalone_mode,
+                            app_key_masked=key_masked,
+                            config_display=config_display,
+                            token_info=tok_ctx,
+                            dual_config_diverged=bool(divergence_info),
+                            extra_secrets=extra_secrets,
+                        )
+                    )
                 return [], (
                     st,
                     _format_webull_auth_error(
@@ -5159,6 +5649,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         standalone_mode=self.standalone_mode,
                         token_info=tok_ctx,
                         extra_secrets=extra_secrets,
+                        transport_meta=req_meta,
+                        app_key_masked=key_masked,
+                        config_display=config_display,
+                        app_version=self._app_version,
+                        divergence_hint=div_hint,
                     ),
                 )
             if st == 200 and payload:
@@ -5194,17 +5689,26 @@ class WebullSyncAdapter(BrokerSyncAdapter):
 
     def discover_accounts(self, app_key: str, app_secret: str) -> Tuple[bool, List[Dict[str, str]], str, int]:
         """Discovers Webull accounts for standalone Settings (`(ok, entries, message, http_status)`)."""
-        key_s = str(app_key or "").strip()
-        sec_s = str(app_secret or "").strip()
+        key_s = sanitize_webull_credential(app_key)
+        sec_s = sanitize_webull_credential(app_secret)
         if not key_s or not sec_s:
             return False, [], "Webull App Key and App Secret are required.", 400
+        if not is_valid_webull_credential(key_s):
+            return False, [], "Valid ASCII Webull App Key is required.", 400
+        if not is_valid_webull_credential(sec_s):
+            return False, [], "Valid ASCII Webull App Secret is required.", 400
         enforcer_open = self._is_enforcer_open()
         pace_sec = 1.65 if enforcer_open else 0.35
         extra_secrets = [key_s, sec_s]
         token_ctx = self._init_token_context(key_s, extra_secrets)
         try:
             found, err_tup = self._discover_accounts_readonly(
-                key_s, sec_s, pace_sec, extra_secrets, token_ctx=token_ctx
+                key_s,
+                sec_s,
+                pace_sec,
+                extra_secrets,
+                token_ctx=token_ctx,
+                config_display="Settings > Webull Sync" if self.standalone_mode else self._config_display_label(),
             )
         except Exception as exc:
             return (
@@ -5246,6 +5750,12 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         app_secret: str = creds["app_secret"]
         selected_id: str = creds["selected_id"]
         enforcer_open: bool = creds["enforcer_running"]
+        cfg_disp: str = str(creds.get("config_display") or self._config_display_label())
+        key_masked: str = mask_key_tail(app_key)
+        divergence_info = (
+            None if self.standalone_mode else _probe_enforcer_webull_config_divergence(self.config_path)
+        )
+        div_hint = str((divergence_info or {}).get("hint") or "")
         pace_sec = 1.65 if enforcer_open else 1.55
         extra_secrets: List[str] = [app_key, app_secret]
         if selected_id:
@@ -5258,9 +5768,17 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         token_ctx = self._init_token_context(app_key, extra_secrets)
 
         if not configured_accounts:
+            disc_auth_diag: Dict[str, Any] = {}
             try:
                 discovered, disc_err = self._discover_accounts_readonly(
-                    app_key, app_secret, pace_sec, extra_secrets, token_ctx=token_ctx
+                    app_key,
+                    app_secret,
+                    pace_sec,
+                    extra_secrets,
+                    token_ctx=token_ctx,
+                    config_display=cfg_disp,
+                    divergence_info=divergence_info,
+                    auth_diag_out=disc_auth_diag,
                 )
             except Exception as exc:
                 return {
@@ -5280,7 +5798,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     if code == 429
                     else ("auth_failed" if code in (401, 403) else f"http_{code}")
                 )
-                return {
+                fail_res: Dict[str, Any] = {
                     "ok": False,
                     "broker": self.broker_name,
                     "status": disc_status,
@@ -5290,6 +5808,16 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     "skipped_fills": 0,
                     "upgraded_fills": 0,
                 }
+                if disc_auth_diag:
+                    fail_res["auth_diagnostics"] = disc_auth_diag
+                if divergence_info:
+                    fail_res["dual_config_divergence"] = {
+                        "active_display": divergence_info["active_display"],
+                        "active_key_masked": divergence_info["active_key_masked"],
+                        "other_display": divergence_info["other_display"],
+                        "other_key_masked": divergence_info["other_key_masked"],
+                    }
+                return fail_res
             configured_accounts = discovered
 
         discovered_public: List[Dict[str, str]] = []
@@ -5366,6 +5894,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         auth_failed_accounts = 0
         last_auth_code = 401
         last_auth_payload: Any = None
+        last_auth_meta: Dict[str, Any] = {}
         abort_all_accounts = False
 
         for acct_entry in target_accounts:
@@ -5409,6 +5938,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         if cursor:
                             q_params["pagination_key"] = cursor
 
+                    req_meta: Dict[str, Any] = {}
                     try:
                         st_code, payload = self._http_get_with_token_retry(
                             "/trading/orders/historical-orders/list",
@@ -5419,6 +5949,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             token_ctx,
                             pace_sec,
                             extra_secrets,
+                            meta_out=req_meta,
                         )
                     except Exception as exc:
                         warnings.append(
@@ -5446,7 +5977,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         auth_failed_accounts += 1
                         last_auth_code = st_code
                         last_auth_payload = payload
-                        if _is_webull_invalid_token_401(st_code, payload):
+                        last_auth_meta = dict(req_meta)
+                        if _is_webull_invalid_token_401(st_code, payload, extra_secrets):
                             # Key-level 2FA token failure: abort immediately rather than firing redundant 401s per account
                             abort_all_accounts = True
                             if succeeded_accounts > 0:
@@ -5458,6 +5990,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                         standalone_mode=self.standalone_mode,
                                         token_info=token_ctx,
                                         extra_secrets=extra_secrets,
+                                        transport_meta=last_auth_meta,
+                                        app_key_masked=key_masked,
+                                        config_display=cfg_disp,
+                                        app_version=self._app_version,
+                                        divergence_hint=div_hint,
                                     )
                                 )
                         elif len(target_accounts) > 1:
@@ -5524,7 +6061,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     warnings.append(tw)
 
         if succeeded_accounts == 0 and auth_failed_accounts > 0:
-            return {
+            auth_res: Dict[str, Any] = {
                 "ok": False,
                 "broker": self.broker_name,
                 "status": "auth_failed",
@@ -5535,11 +6072,35 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     standalone_mode=self.standalone_mode,
                     token_info=token_ctx,
                     extra_secrets=extra_secrets,
+                    transport_meta=last_auth_meta,
+                    app_key_masked=key_masked,
+                    config_display=cfg_disp,
+                    app_version=self._app_version,
+                    divergence_hint=div_hint,
+                ),
+                "auth_diagnostics": _build_webull_auth_diagnostics(
+                    http_code=last_auth_code,
+                    payload=last_auth_payload,
+                    transport_meta=last_auth_meta,
+                    standalone_mode=self.standalone_mode,
+                    app_key_masked=key_masked,
+                    config_display=cfg_disp,
+                    token_info=token_ctx,
+                    dual_config_diverged=bool(divergence_info),
+                    extra_secrets=extra_secrets,
                 ),
                 "new_fills": 0,
                 "skipped_fills": 0,
                 "upgraded_fills": 0,
             }
+            if divergence_info:
+                auth_res["dual_config_divergence"] = {
+                    "active_display": divergence_info["active_display"],
+                    "active_key_masked": divergence_info["active_key_masked"],
+                    "other_display": divergence_info["other_display"],
+                    "other_key_masked": divergence_info["other_key_masked"],
+                }
+            return auth_res
 
         if not any_http_200:
             fail_status = "rate_limited" if rate_limited else "network_error"
@@ -5590,7 +6151,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         fee_upg_parts = [f"{summary['upgraded_fills']} fee-upgraded"]
         if summary.get("price_upgraded_fills"):
             fee_upg_parts.append(f"{summary['price_upgraded_fills']} price-upgraded")
-        return {
+        ok_res: Dict[str, Any] = {
             "ok": not (rate_limited and summary["new_fills"] == 0 and not all_execs),
             "broker": self.broker_name,
             "status": status_code,
@@ -5606,6 +6167,14 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             ),
             **summary,
         }
+        if divergence_info:
+            ok_res["dual_config_divergence"] = {
+                "active_display": divergence_info["active_display"],
+                "active_key_masked": divergence_info["active_key_masked"],
+                "other_display": divergence_info["other_display"],
+                "other_key_masked": divergence_info["other_key_masked"],
+            }
+        return ok_res
 
 
 def _extract_webull_container_key_or_cursor(ord_obj: Dict[str, Any], for_cursor: bool = False) -> str:

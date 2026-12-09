@@ -270,17 +270,19 @@ try:
         _write_json_atomic,
         build_schwab_authorize_url,
         exchange_schwab_oauth_token,
+        is_valid_webull_credential,
         list_enforcer_candidate_paths,
         mask_key_tail,
+        normalize_disabled_sync_accounts,
         parse_schwab_redirect_input,
         read_journal_config_strict,
         resolve_broker_mode,
         resolve_enforcer_config_path,
         resolve_enforcer_schwab_token_path,
-        normalize_disabled_sync_accounts,
         resolve_journal_config_path,
         resolve_journal_schwab_token_path,
         resolve_webull_accounts_info,
+        sanitize_webull_credential,
         update_journal_config,
         validate_disabled_sync_account_key,
         validate_schwab_callback_url,
@@ -325,7 +327,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -4943,6 +4945,7 @@ class JournalAppContext:
                     enforcer_running_fn=self._enforcer_running_fn,
                     standalone_mode=not bool(mode_info["use_enforcer_credentials"]),
                     enforcer_config_path=e_cfg,
+                    app_version=APP_VERSION,
                 )
             return mode_info
 
@@ -7011,11 +7014,15 @@ def make_request_handler(ctx: JournalAppContext):
                                         "upgraded_fills": 0,
                                     }
                                 else:
-                                    res = adapter.sync_recent(
-                                        ctx.db, lookback_days=lookback, disabled_accounts=cur_disabled_set
+                                    res = dict(
+                                        adapter.sync_recent(
+                                            ctx.db, lookback_days=lookback, disabled_accounts=cur_disabled_set
+                                        )
                                     )
                                     if isinstance(res.get("discovered_accounts"), list) and res["discovered_accounts"]:
                                         ctx.persist_discovered_broker_accounts(b_name, res["discovered_accounts"])
+                                auth_diag = res.pop("auth_diagnostics", None)
+                                dual_cfg_div = res.pop("dual_config_divergence", None)
                                 results[b_name] = res
                                 total_new += int(res.get("new_fills") or 0)
                                 total_up += int(res.get("upgraded_fills") or 0) + int(res.get("price_upgraded_fills") or 0)
@@ -7023,6 +7030,13 @@ def make_request_handler(ctx: JournalAppContext):
                                 if res.get("ok"):
                                     any_ok = True
                                     msgs.append(str(res.get("message") or f"{b_name} synced."))
+                                    if isinstance(dual_cfg_div, dict):
+                                        ctx.diagnostics.record(
+                                            "WARN",
+                                            "broker_sync",
+                                            "dual_enforcer_config_diverged",
+                                            {"broker": b_name, **dual_cfg_div},
+                                        )
                                     if res.get("write_error_code") == "token_write_error":
                                         any_failed = True
                                         for w_line in (res.get("warnings") or []):
@@ -7063,13 +7077,23 @@ def make_request_handler(ctx: JournalAppContext):
                                             "oauth_client_error",
                                             "all_accounts_disabled",
                                             "account_suffix_collision",
+                                            "invalid_credentials_format",
                                         ):
                                             safe_st = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{b_name.lower()}_{st_tag}")[:64]
+                                            diag_meta: Dict[str, Any] = {
+                                                "broker": b_name,
+                                                "status": st_tag,
+                                                "message": str(res.get("message") or ""),
+                                            }
+                                            if isinstance(auth_diag, dict):
+                                                diag_meta["auth_diagnostics"] = auth_diag
+                                            if isinstance(dual_cfg_div, dict):
+                                                diag_meta["dual_config_divergence"] = dual_cfg_div
                                             ctx.diagnostics.record(
                                                 "WARN",
                                                 "broker_sync",
                                                 "adapter_sync_issue",
-                                                {"broker": b_name, "status": st_tag, "message": str(res.get("message") or "")},
+                                                diag_meta,
                                             )
                                             ctx.bug_buffer.record_bug_signature(
                                                 "broker_sync_error",
@@ -7887,18 +7911,26 @@ def make_request_handler(ctx: JournalAppContext):
                         return
                     existing_doc = read_journal_config_strict(ctx.journal_config_path)
                     ex_wb = ((existing_doc.get("brokers") or {}).get("WEBULL") or {})
-                    saved_key = str(ex_wb.get("app_key") or "").strip() if isinstance(ex_wb, dict) else ""
-                    saved_sec = str(ex_wb.get("app_secret") or "").strip() if isinstance(ex_wb, dict) else ""
+                    saved_key = sanitize_webull_credential(ex_wb.get("app_key")) if isinstance(ex_wb, dict) else ""
+                    saved_sec = sanitize_webull_credential(ex_wb.get("app_secret")) if isinstance(ex_wb, dict) else ""
                     prev_sel = str(ex_wb.get("selected_account_id") or "").strip() if isinstance(ex_wb, dict) else ""
 
-                in_key = str(body.get("app_key") or "").strip()
-                in_sec = str(body.get("app_secret") or "").strip()
-                eff_key = in_key or saved_key
-                eff_sec = in_sec or saved_sec
-                if not eff_key or not eff_key.isascii() or re.search(r"\s", eff_key):
+                raw_in_key = body.get("app_key")
+                raw_in_sec = body.get("app_secret")
+                if raw_in_key is not None and not isinstance(raw_in_key, str):
                     self._send_json(400, {"ok": False, "error": "Valid ASCII Webull App Key is required."})
                     return
-                if not eff_sec or not eff_sec.isascii() or re.search(r"\s", eff_sec):
+                if raw_in_sec is not None and not isinstance(raw_in_sec, str):
+                    self._send_json(400, {"ok": False, "error": "Valid ASCII Webull App Secret is required."})
+                    return
+                in_key = sanitize_webull_credential(raw_in_key)
+                in_sec = sanitize_webull_credential(raw_in_sec)
+                eff_key = in_key or saved_key
+                eff_sec = in_sec or saved_sec
+                if not is_valid_webull_credential(eff_key):
+                    self._send_json(400, {"ok": False, "error": "Valid ASCII Webull App Key is required."})
+                    return
+                if not is_valid_webull_credential(eff_sec):
                     self._send_json(400, {"ok": False, "error": "Valid ASCII Webull App Secret is required."})
                     return
 
@@ -7908,6 +7940,7 @@ def make_request_handler(ctx: JournalAppContext):
                     enforcer_running_fn=ctx._enforcer_running_fn,
                     standalone_mode=True,
                     enforcer_config_path=ctx.enforcer_config_path,
+                    app_version=APP_VERSION,
                 )
                 disc_ok, cached_entries, disc_msg, disc_http = probe_wb.discover_accounts(eff_key, eff_sec)
                 if not disc_ok:
