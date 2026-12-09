@@ -120,14 +120,15 @@ python test_journal.py
 
 ## Support Free Development
 
-PnL Journal is 100% free, local-first, and open source — with zero telemetry, ads, or remote tracking badges. If it saves you a monthly trading-journal subscription and you'd like to support continued development:
+PnL Journal is 100% free, local-first, and open source — with zero subscriptions, telemetry, ads, or remote tracking badges. If it saves you a monthly trading-journal subscription and you'd like to support continued development:
 
 - **Buy Me a Coffee:** [https://buymeacoffee.com/dbcodez](https://buymeacoffee.com/dbcodez)
+- **Also Check Out PnL Enforcer:** If you enjoy PnL Journal, check out my other free, local-first trading project — **PnL Enforcer:** [https://github.com/DBCodez/pnl-enforcer-beta](https://github.com/DBCodez/pnl-enforcer-beta)
 
 ---
 
 ## License, Disclaimer & Trademark Notice
 
-- **License:** Source code is licensed under the **[GNU General Public License v3.0](LICENSE)** (`SPDX-License-Identifier: GPL-3.0-only`).
-- **Disclaimer:** Please review **[DISCLAIMER.md](DISCLAIMER.md)** regarding non-financial/non-tax advice, local FIFO calculation limitations, and independent non-affiliation with Charles Schwab, Thinkorswim, or Webull.
+- **License:** Source code is licensed under the [GNU General Public License v3.0](LICENSE) (`SPDX-License-Identifier: GPL-3.0-only`).
+- **Disclaimer:** Please review [DISCLAIMER.md](DISCLAIMER.md) regarding non-financial/non-tax advice, local FIFO calculation limitations, and independent non-affiliation with Charles Schwab, Thinkorswim, or Webull.
 - **Trademark Notice (GPLv3 §7(e)):** This license does not grant permission to use the **PnL Journal™** or **PnL Enforcer™** project names, logos, or branding for endorsement or redistribution of modified versions. Public forks or redistributed modified builds should use a distinct name and update `GITHUB_REPO_OWNER` in `journal_server.py` so their users do not receive upstream OTA updates; factual attribution to this repository is always welcome.
