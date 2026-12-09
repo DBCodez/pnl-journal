@@ -2034,6 +2034,34 @@ def resolve_webull_csv_target_account(
     return info["default_csv_account"]
 
 
+_DISABLED_SYNC_ACCT_RE = re.compile(r"^(?:SCHWAB|WEBULL)_(?:DEFAULT|[A-Z0-9]{3,8})$")
+
+
+def validate_disabled_sync_account_key(raw_key: Any) -> str:
+    """Strictly validates a canonical Schwab/Webull account key for sync toggle mutations."""
+    if not isinstance(raw_key, str):
+        raise ValueError("Account key must be a string.")
+    s = raw_key.strip().upper()
+    if not _DISABLED_SYNC_ACCT_RE.match(s):
+        raise ValueError(f"Invalid canonical broker account key: {raw_key!r}")
+    return s
+
+
+def normalize_disabled_sync_accounts(raw_items: Any) -> List[str]:
+    """Sanitizes a sequence of disabled sync account keys on read/filter (deduped, sorted, max 64)."""
+    if not isinstance(raw_items, (list, tuple, set, frozenset)):
+        return []
+    out: set[str] = set()
+    for it in raw_items:
+        if isinstance(it, str):
+            s = it.strip().upper()
+            if _DISABLED_SYNC_ACCT_RE.match(s):
+                out.add(s)
+                if len(out) >= 64:
+                    break
+    return sorted(out)
+
+
 # ==============================================================================
 # Clean Adapter Interface (`BrokerSyncAdapter`)
 # ==============================================================================
@@ -2046,7 +2074,12 @@ class BrokerSyncAdapter(abc.ABC):
         """Returns current read-only readiness/token status without mutating any state."""
 
     @abc.abstractmethod
-    def sync_recent(self, db: JournalDB, lookback_days: int = 7) -> Dict[str, Any]:
+    def sync_recent(
+        self,
+        db: JournalDB,
+        lookback_days: int = 7,
+        disabled_accounts: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
         """Pulls recent executions read-only and ingests them into `db`."""
 
 
@@ -2164,15 +2197,17 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                         if self.owns_token:
                             callback_url = str(sc_cfg.get("callback_url") or "").strip() or DEFAULT_SCHWAB_CALLBACK_URL
                     selected_hash = str(sc_cfg.get("selected_account_id") or "").strip()
+                    seen_sc_public: set[str] = set()
                     for item in (sc_cfg.get("cached_accounts") or []):
                         if isinstance(item, dict) and item.get("id"):
                             hid = str(item["id"]).strip()
                             lbl = str(item.get("label") or "").strip()
-                            acct_c = str(item.get("account") or "").strip()
+                            acct_c = str(item.get("account") or "").strip().upper()
                             cached_label_map[hid] = lbl
                             if not acct_c and lbl:
                                 acct_c = canonicalize_account(lbl, "SCHWAB")
-                            if acct_c:
+                            if acct_c and acct_c not in seen_sc_public:
+                                seen_sc_public.add(acct_c)
                                 cached_accounts_public.append(
                                     {"account": acct_c, "label": _mask_account_label(lbl, "", "Schwab")}
                                 )
@@ -3316,7 +3351,13 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 return code, None
         return 500, None
 
-    def sync_recent(self, db: JournalDB, lookback_days: int = 7) -> Dict[str, Any]:
+    def sync_recent(
+        self,
+        db: JournalDB,
+        lookback_days: int = 7,
+        disabled_accounts: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        disabled_set = set(normalize_disabled_sync_accounts(disabled_accounts))
         can_auto_refresh = bool(
             self.owns_token or (self.allow_shared_token_refresh and not self._shared_refresh_disabled_reason)
         )
@@ -3439,18 +3480,103 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             }
 
         hash_to_canon: Dict[str, str] = {}
+        hash_to_cached_canon: Dict[str, str] = {}
+        discovered_public: List[Dict[str, str]] = []
+        seen_disc_canons: set[str] = set()
+        seen_live_hashes: set[str] = set()
+
         for entry in acc_list:
             if isinstance(entry, dict) and entry.get("hashValue"):
                 hv = str(entry["hashValue"]).strip()
+                if not hv or hv in seen_live_hashes:
+                    continue
+                seen_live_hashes.add(hv)
                 extra_secrets.append(hv)
                 acct_num = str(entry.get("accountNumber") or "").strip()
                 if acct_num:
                     extra_secrets.append(acct_num)
-                hash_to_canon[hv] = canonicalize_account(acct_num or cached_label_map.get(hv, "DEFAULT"), "SCHWAB")
+                cached_lbl = cached_label_map.get(hv, "")
+                live_canon = canonicalize_account(acct_num or cached_lbl or "DEFAULT", "SCHWAB")
+                cached_canon = canonicalize_account(cached_lbl, "SCHWAB") if cached_lbl else ""
+                hash_to_canon[hv] = live_canon
+                if cached_canon:
+                    hash_to_cached_canon[hv] = cached_canon
+                pub_lbl = _mask_account_label(cached_lbl, acct_num, "Schwab") if (acct_num or cached_lbl) else "Schwab Account"
+                if live_canon not in seen_disc_canons:
+                    seen_disc_canons.add(live_canon)
+                    discovered_public.append({"account": live_canon, "label": pub_lbl})
 
-        target_hashes: List[str] = (
-            [selected_hash] if (selected_hash and selected_hash in hash_to_canon) else list(hash_to_canon.keys())
-        )
+        if not hash_to_canon:
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": "no_accounts",
+                "enforcer_running": creds["enforcer_running"],
+                "discovered_accounts": [],
+                "message": "No active Schwab brokerage accounts found on this login.",
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
+
+        # Group ALL discovered hashes by `live_canon` first so duplicate last-3-digit suffixes (`B1`)
+        # are ALWAYS detected before per-account filtering (and treat disabled if either live or cached key is unchecked)
+        all_hashes_by_canon: Dict[str, List[str]] = collections.defaultdict(list)
+        enabled_hashes_by_canon: Dict[str, List[str]] = collections.defaultdict(list)
+        disabled_count = 0
+        for hv, live_c in hash_to_canon.items():
+            all_hashes_by_canon[live_c].append(hv)
+            cached_c = hash_to_cached_canon.get(hv, "")
+            if (live_c in disabled_set) or (cached_c and cached_c in disabled_set):
+                disabled_count += 1
+                continue
+            enabled_hashes_by_canon[live_c].append(hv)
+
+        if disabled_count == len(hash_to_canon):
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": "all_accounts_disabled",
+                "enforcer_running": creds["enforcer_running"],
+                "discovered_accounts": discovered_public,
+                "message": "All Schwab accounts are unchecked for sync — enable at least one account in Accounts or Settings.",
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
+
+        target_hashes: List[str] = []
+        for live_c, h_group in enabled_hashes_by_canon.items():
+            total_sharing_suffix = len(all_hashes_by_canon.get(live_c) or h_group)
+            if total_sharing_suffix == 1 and len(h_group) == 1:
+                target_hashes.append(h_group[0])
+            else:
+                # B1 guard: >1 Schwab account shares identical last-3-digit canonical bucket `SCHWAB_xxx`.
+                # Never merge two distinct account hashes into one FIFO bucket; allow ONLY `selected_hash` if enabled.
+                if selected_hash and selected_hash in h_group:
+                    target_hashes.append(selected_hash)
+                    warnings.append(
+                        f"Multiple Schwab accounts share suffix {live_c}; synced only the active Enforcer account for {live_c} to prevent cross-account fill mixing."
+                    )
+                else:
+                    warnings.append(
+                        f"Skipped {total_sharing_suffix} Schwab accounts sharing suffix {live_c} to prevent cross-account fill mixing."
+                    )
+
+        if not target_hashes:
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": "account_suffix_collision",
+                "enforcer_running": creds["enforcer_running"],
+                "discovered_accounts": discovered_public,
+                "warnings": warnings,
+                "warnings_count": len(warnings),
+                "message": warnings[0] if warnings else "No non-colliding Schwab accounts available to sync.",
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
 
         # Anchor lookback window strictly to ET midnight (`00:00:00 ET` -> UTC) so the oldest day is NEVER partial
         now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
@@ -3635,6 +3761,8 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             "status": "synced",
             "enforcer_running": creds["enforcer_running"],
             "lookback_days": days_clamped,
+            "discovered_accounts": discovered_public,
+            "synced_accounts": [hash_to_canon[h] for h in target_hashes if h in hash_to_canon],
             "message": (
                 f"Schwab sync complete ({days_clamped}d window): "
                 f"{summary['new_fills']} new fills, {summary['upgraded_fills']} fee-upgraded, "
@@ -5094,7 +5222,13 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         ]
         return True, cached_entries, f"Discovered {len(cached_entries)} Webull account(s).", 200
 
-    def sync_recent(self, db: JournalDB, lookback_days: int = 7) -> Dict[str, Any]:
+    def sync_recent(
+        self,
+        db: JournalDB,
+        lookback_days: int = 7,
+        disabled_accounts: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        disabled_set = set(normalize_disabled_sync_accounts(disabled_accounts))
         creds = self._load_readonly_credentials()
         if not creds["ready"]:
             return {
@@ -5158,12 +5292,34 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 }
             configured_accounts = discovered
 
-        # Sync ALL configured Webull accounts (e.g. Margin + Cash) so the Journal captures every
-        # account's fills; the UI Account dropdown handles viewing All vs. individual accounts.
-        target_accounts = list(configured_accounts)
+        discovered_public: List[Dict[str, str]] = []
+        seen_wb_canons: set[str] = set()
+        for a in configured_accounts:
+            c_key = str(a["account"]).strip().upper()
+            if c_key and c_key not in seen_wb_canons:
+                seen_wb_canons.add(c_key)
+                discovered_public.append({"account": c_key, "label": a.get("label") or c_key})
+
+        # Sync all configured Webull accounts EXCEPT any unchecked in `disabled_sync_accounts`
+        target_accounts = [
+            a for a in configured_accounts if str(a["account"]).strip().upper() not in disabled_set
+        ]
+        if configured_accounts and not target_accounts:
+            return {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": "all_accounts_disabled",
+                "enforcer_running": enforcer_open,
+                "discovered_accounts": discovered_public,
+                "message": "All Webull accounts are unchecked for sync — enable at least one account in Accounts or Settings.",
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
 
         # Automatic atomic unification if user previously imported Webull CSVs under `WEBULL_DEFAULT`
-        # before configuring their single Webull account (guarded so disjoint existing `WEBULL_<8hex>` buckets are never merged)
+        # before configuring their single Webull account (guarded on `len(configured_accounts) == 1`
+        # AFTER `all_accounts_disabled` so a disabled account never triggers a DB backup/rekey)
         rekeyed_info: Optional[Dict[str, Any]] = None
         pre_warnings: List[str] = []
         if len(configured_accounts) == 1:
@@ -5393,6 +5549,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "broker": self.broker_name,
                 "status": fail_status,
                 "enforcer_running": enforcer_open,
+                "discovered_accounts": discovered_public,
                 "message": first_warn,
                 "new_fills": 0,
                 "skipped_fills": 0,
@@ -5439,6 +5596,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "status": status_code,
             "enforcer_running": enforcer_open,
             "lookback_days": days_clamped,
+            "discovered_accounts": discovered_public,
+            "synced_accounts": [a["account"] for a in target_accounts],
             "message": (
                 f"Webull sync complete ({days_clamped}d window): "
                 f"{summary['new_fills']} new fills, "

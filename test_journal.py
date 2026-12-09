@@ -149,6 +149,7 @@ from journal_db import (
     et_str_to_utc_iso,
     format_home_relative_display_path,
     is_migration_lock_held,
+    now_et_date_str,
     parse_iso_to_utc_and_et,
     parse_trade_csv_bytes,
     prepare_legacy_migration,
@@ -6246,7 +6247,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.3.0")
+        self.assertEqual(APP_VERSION, "2.4.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -11005,6 +11006,737 @@ class TestSharedEnforcerSchwabTokenAutoRefresh(SandboxedJournalTestCase):
         self.assertFalse(res_m2["ok"])
         self.assertEqual(res_m2["status"], "token_write_error")
         self.assertNotIn(str(self.tmp_path), res_m2["message"])
+
+
+class TestMultiAccountSyncSwingExclusionsManualFeesAndAiPaste(SandboxedJournalTestCase):
+    """End-to-end verification of:
+    1. Multi-account Schwab & Webull sync filtering, catalog union, cached-vs-live key matching,
+       B1 3-digit Schwab collision guard, and pre-rekey Webull `all_accounts_disabled` short-circuit.
+    2. Sync-proof trade ignore, ticker ignore (`VOO`), wall-clock-free `ignore_swing_trades`,
+       sync-proof trade delete tombstones, B3 strict 3-tier `OPEN`+`CLOSED` re-anchoring,
+       `.prev` v2.3.0 rollback self-heal with `SCHEMA_VERSION == 2`, and AI prompt exclusion.
+    3. Manual commission & fee overrides (`CLOSED` pro-rata penny reconciliation across Calendar,
+       Day Drill-Down, and Detailed Stats; `409` on `OPEN` trades; `reset_fees` broker restore).
+    4. Handoff AI review paste dedupe, `ALL DATES` multi-account visibility, and CSRF reload stash."""
+
+    @staticmethod
+    def _mk_exec(
+        account: str,
+        utc_iso: str,
+        et_str: str,
+        symbol: str,
+        side: str,
+        qty: str,
+        price: str,
+        *,
+        underlying: Optional[str] = None,
+        asset_type: str = "EQUITY",
+        multiplier: str = "1",
+        comm: Optional[str] = "0.0000",
+        fees: Optional[str] = "0.0000",
+        fees_status: str = "final",
+        source: str = "schwab_tx",
+        source_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        sk = source_key or f"{source}|{account}|{symbol}|{side}|{utc_iso}|{qty}|{price}"
+        return {
+            "account": account,
+            "exec_time_utc": utc_iso,
+            "exec_time_et": et_str,
+            "trade_date_et": et_str[:10],
+            "symbol": symbol,
+            "underlying": underlying or symbol.split(" ")[0],
+            "asset_type": asset_type,
+            "multiplier": multiplier,
+            "side": side,
+            "pos_effect": "AUTO",
+            "qty": Decimal(qty),
+            "price": Decimal(price),
+            "commission": Decimal(comm) if comm is not None else None,
+            "fees": Decimal(fees) if fees is not None else None,
+            "fees_status": fees_status,
+            "source": source,
+            "source_key": sk,
+            "raw_ref": sk,
+        }
+
+    def test_multi_account_schwab_and_webull_sync_filtering_collision_guard_and_catalog_union(self) -> None:
+        enf_dir = self.tmp_path / ".pnl_enforcer"
+        enf_dir.mkdir(parents=True, exist_ok=True)
+        enf_cfg = enf_dir / "enforcer_config.json"
+        enf_tok = enf_dir / "schwab_token.json"
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+
+        # Enforcer has 2 Schwab accounts cached (`...101` active in Enforcer, `...202 (401k)` inactive)
+        enf_cfg_doc = {
+            "brokers": {
+                "SCHWAB": {
+                    "app_key": "ENF_SC_KEY_123456",
+                    "app_secret": "ENF_SC_SEC_654321",
+                    "selected_account_id": "HASH_ACCT_101",
+                    "cached_accounts": [
+                        {"id": "HASH_ACCT_101", "label": "Schwab (...101)"},
+                        {"id": "HASH_ACCT_202", "label": "Schwab ...202 (401k)"},
+                    ],
+                },
+                "WEBULL": {
+                    "app_key": "ENF_WB_KEY_111",
+                    "app_secret": "ENF_WB_SEC_222",
+                    "selected_account_id": "WB_RAW_ACCT_ALPHA",
+                    "cached_accounts": [
+                        {"id": "WB_RAW_ACCT_ALPHA", "label": "Webull Margin"},
+                    ],
+                },
+            }
+        }
+        enf_cfg_bytes = (json.dumps(enf_cfg_doc, indent=2) + "\n").encode("utf-8")
+        enf_cfg.write_bytes(enf_cfg_bytes)
+        now_ts = int(time.time())
+        enf_tok.write_text(
+            json.dumps(
+                {
+                    "creation_timestamp": now_ts - 60,
+                    "token": {
+                        "access_token": "valid_multi_sc_tok",
+                        "refresh_token": "valid_multi_sc_ref",
+                        "expires_at": now_ts + 1500,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        enf_cfg_mtime_before = enf_cfg.stat().st_mtime_ns
+
+        tx_today = now_et_date_str()
+
+        def _mock_sc_http(url: str, tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [
+                    {"accountNumber": "99990101", "hashValue": "HASH_ACCT_101"},
+                    {"accountNumber": "88880202", "hashValue": "HASH_ACCT_202"},
+                ]
+            if "/accounts/HASH_ACCT_101/transactions" in url:
+                return 200, [
+                    {
+                        "type": "TRADE",
+                        "activityId": "500101",
+                        "time": f"{tx_today}T14:35:00Z",
+                        "orderId": "9101",
+                        "fees": {"commission": 0.0, "regFee": 0.02},
+                        "transferItems": [
+                            {
+                                "instrument": {"assetType": "EQUITY", "symbol": "SPY"},
+                                "amount": 10,
+                                "price": 500.0,
+                            }
+                        ],
+                    }
+                ]
+            if "/accounts/HASH_ACCT_202/transactions" in url:
+                return 200, [
+                    {
+                        "type": "TRADE",
+                        "activityId": "500202",
+                        "time": f"{tx_today}T14:40:00Z",
+                        "orderId": "9202",
+                        "fees": {"commission": 0.0, "regFee": 0.02},
+                        "transferItems": [
+                            {
+                                "instrument": {"assetType": "EQUITY", "symbol": "QQQ"},
+                                "amount": 5,
+                                "price": 450.0,
+                            }
+                        ],
+                    }
+                ]
+            return 200, []
+
+        ad = SchwabSyncAdapter(
+            token_path=str(enf_tok),
+            config_path=str(enf_cfg),
+            http_get_fn=_mock_sc_http,
+            enforcer_running_fn=lambda: False,
+            owns_token=False,
+        )
+
+        # 1. Default (`disabled_accounts=None`) syncs BOTH Schwab accounts even though `selected_account_id` is HASH_ACCT_101!
+        r_both = ad.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(r_both["ok"])
+        self.assertEqual(r_both["new_fills"], 2)
+        self.assertEqual(sorted(r_both["synced_accounts"]), ["SCHWAB_101", "SCHWAB_202"])
+        self.assertEqual(sorted(self.db.list_accounts()), ["SCHWAB_101", "SCHWAB_202"])
+        # Zero writes to `enforcer_config.json`!
+        self.assertEqual(enf_cfg.read_bytes(), enf_cfg_bytes)
+        self.assertEqual(enf_cfg.stat().st_mtime_ns, enf_cfg_mtime_before)
+
+        # 2. Cached-vs-live key divergence guard (`Q3`): cached label `"Schwab ...202 (401k)"` canonicalizes
+        #    to `SCHWAB_401` whereas live `accountNumber` `"88880202"` canonicalizes to `SCHWAB_202`.
+        #    Unchecking EITHER `SCHWAB_401` or `SCHWAB_202` must skip `HASH_ACCT_202`!
+        db2 = JournalDB(str(self.tmp_path / "diverge_check.db"))
+        r_skip_cached = ad.sync_recent(db2, lookback_days=7, disabled_accounts=["SCHWAB_401"])
+        self.assertTrue(r_skip_cached["ok"])
+        self.assertEqual(r_skip_cached["synced_accounts"], ["SCHWAB_101"])
+        self.assertEqual(db2.list_accounts(), ["SCHWAB_101"])
+
+        r_skip_all_sc = ad.sync_recent(db2, lookback_days=7, disabled_accounts=["SCHWAB_101", "SCHWAB_202"])
+        self.assertFalse(r_skip_all_sc["ok"])
+        self.assertEqual(r_skip_all_sc["status"], "all_accounts_disabled")
+
+        # 3. B1 duplicate last-3-digit suffix collision guard (`11111333` vs `22222333` -> both `SCHWAB_333`):
+        queried_urls: List[str] = []
+
+        def _mock_collision_http(url: str, tok: str):
+            queried_urls.append(url)
+            if "/accounts/accountNumbers" in url:
+                return 200, [
+                    {"accountNumber": "11111333", "hashValue": "HASH_ACCT_101"},
+                    {"accountNumber": "22222333", "hashValue": "HASH_COLLIDE_B"},
+                ]
+            return 200, []
+
+        ad_col = SchwabSyncAdapter(
+            token_path=str(enf_tok),
+            config_path=str(enf_cfg),
+            http_get_fn=_mock_collision_http,
+            enforcer_running_fn=lambda: False,
+            owns_token=False,
+        )
+        r_col = ad_col.sync_recent(db2, lookback_days=7)
+        self.assertTrue(r_col["ok"])
+        self.assertTrue(any("HASH_ACCT_101/transactions" in u for u in queried_urls))
+        self.assertFalse(any("HASH_COLLIDE_B/transactions" in u for u in queried_urls))
+        self.assertTrue(any("share suffix SCHWAB_333" in w for w in r_col["warnings"]))
+
+        # When `selected_hash` is NOT in the colliding group (or disabled), returns `account_suffix_collision` cleanly
+        r_col_blocked = ad_col.sync_recent(db2, lookback_days=7, disabled_accounts=["SCHWAB_333"])
+        self.assertFalse(r_col_blocked["ok"])
+        self.assertEqual(r_col_blocked["status"], "all_accounts_disabled")
+
+        # 4. Webull `all_accounts_disabled` short-circuits BEFORE `WEBULL_DEFAULT` auto-rekey!
+        db_wb = JournalDB(str(self.tmp_path / "wb_pre_rekey.db"))
+        db_wb.ingest_executions(
+            [
+                self._mk_exec(
+                    "WEBULL_DEFAULT",
+                    "2026-12-04T15:00:00Z",
+                    "2026-12-04 10:00:00",
+                    "AMD",
+                    "BUY",
+                    "10",
+                    "140.00",
+                    comm=None,
+                    fees=None,
+                    fees_status="provisional",
+                    source="webull_csv",
+                )
+            ],
+            source_label="webull_csv",
+        )
+        wb_canon = canonicalize_webull_account("WB_RAW_ACCT_ALPHA")
+        wb_ad = broker_sync.WebullSyncAdapter(
+            config_path=str(enf_cfg),
+            http_get_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("Must not call Webull HTTP when disabled!")),
+            enforcer_running_fn=lambda: False,
+        )
+        r_wb_dis = wb_ad.sync_recent(db_wb, lookback_days=7, disabled_accounts=[wb_canon])
+        self.assertFalse(r_wb_dis["ok"])
+        self.assertEqual(r_wb_dis["status"], "all_accounts_disabled")
+        # `WEBULL_DEFAULT` was NOT rekeyed while account was disabled!
+        self.assertEqual(db_wb.list_accounts(), ["WEBULL_DEFAULT"])
+
+        # 5. `build_accounts_catalog()` unions Schwab `cached_accounts` even on an empty DB!
+        db_empty = JournalDB(str(self.tmp_path / "empty_cat.db"))
+        srv, ctx = create_journal_server(
+            db_path=db_empty.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            config_path=str(enf_cfg),
+            token_path=str(enf_tok),
+        )
+        srv.server_close()
+        cat, _ = ctx.build_accounts_catalog()
+        cat_keys = [c["account"] for c in cat]
+        self.assertIn("SCHWAB", cat_keys)
+        self.assertIn("SCHWAB_101", cat_keys)
+        self.assertIn(wb_canon, cat_keys)
+
+        # 6. Cold Audit Regressions:
+        #    (a) Pre-discovery SQLite DB second account (`SCHWAB_303`) prevents false `all_accounts_disabled`
+        #        when `enforcer_config.json` only cached a single account (`Individual` -> `SCHWAB_<8hex>`)!
+        enf_nondigit_cfg = enf_dir / "enf_nondigit_cfg.json"
+        enf_nondigit_cfg.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "SCHWAB": {
+                            "app_key": "ENF_SC_KEY_123456",
+                            "app_secret": "ENF_SC_SEC_654321",
+                            "selected_account_id": "HASH_ACCT_101",
+                            "cached_accounts": [{"id": "HASH_ACCT_101", "label": "Individual"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        db_with_csv = JournalDB(str(self.tmp_path / "with_csv_second_acct.db"))
+        db_with_csv.ingest_executions(
+            [self._mk_exec("SCHWAB_303", "2026-12-01T15:00:00Z", "2026-12-01 10:00:00", "SPY", "BUY", "10", "500.00")],
+            source_label="tos_csv",
+        )
+        j_cfg_nd = self.tmp_path / "j_cfg_nd.json"
+        srv_nd, ctx_nd = create_journal_server(
+            db_path=db_with_csv.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg_nd),
+            config_path=str(enf_nondigit_cfg),
+            token_path=str(enf_tok),
+        )
+        srv_nd.server_close()
+        nondigit_key = canonicalize_account("Individual", "SCHWAB")
+        pre_keys = ctx_nd.known_sync_account_keys_for_broker("SCHWAB", ctx_nd.schwab_adapter.get_status())
+        self.assertEqual(pre_keys, {nondigit_key, "SCHWAB_303"})
+        #    (b) Once live discovery persists `SCHWAB_101` + `SCHWAB_303`, the non-digit `SCHWAB_<8hex>`
+        #        placeholder is superseded cleanly with zero phantom duplicate checkboxes!
+        ctx_nd.persist_discovered_broker_accounts(
+            "SCHWAB",
+            [
+                {"account": "SCHWAB_101", "label": "Schwab (...101)"},
+                {"account": "SCHWAB_303", "label": "Schwab (...303)"},
+            ],
+        )
+        cat_nd, _ = ctx_nd.build_accounts_catalog()
+        sc_syncables = [c["account"] for c in cat_nd if c["broker"] == "SCHWAB" and c["sync_capable"]]
+        self.assertEqual(sc_syncables, ["SCHWAB_101", "SCHWAB_303"])
+        self.assertNotIn(nondigit_key, [c["account"] for c in cat_nd])
+        snap_nd = ctx_nd.build_settings_snapshot()
+        self.assertEqual([a["account"] for a in snap_nd["schwab"]["accounts"]], ["SCHWAB_101", "SCHWAB_303"])
+
+    def test_sync_proof_ignore_swing_ticker_rules_delete_tombstones_open_binding_and_ai_prompt_exclusion(self) -> None:
+        # Seed Day 1 (`2026-12-01`):
+        #   - SPY intraday winner (+$100 net)
+        #   - TSLA intraday loser (-$50 net)
+        #   - VOO OPEN parked swing (`BUY 50 VOO @ $540.00`, not closed yet!)
+        #   - AAPL multi-day swing (`BUY 20 AAPL @ $200.00` on 12-01, `SELL 20 AAPL @ $210.00` on 12-02 -> +$200)
+        #   - NVDA intraday loser (-$80 net) that user will DELETE
+        day1_execs = [
+            self._mk_exec("SCHWAB_101", "2026-12-01T14:35:00Z", "2026-12-01 09:35:00", "SPY", "BUY", "100", "500.00", comm="0.50", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-01T14:50:00Z", "2026-12-01 09:50:00", "SPY", "SELL", "100", "501.01", comm="0.50", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-01T15:05:00Z", "2026-12-01 10:05:00", "TSLA", "BUY", "50", "250.00", comm="0.00", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-01T15:20:00Z", "2026-12-01 10:20:00", "TSLA", "SELL", "50", "249.00", comm="0.00", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-01T15:30:00Z", "2026-12-01 10:30:00", "QCOM", "BUY", "50", "160.00", comm="0.00", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-01T15:40:00Z", "2026-12-01 10:40:00", "QCOM", "SELL", "50", "159.20", comm="0.00", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-01T16:00:00Z", "2026-12-01 11:00:00", "VOO", "BUY", "50", "540.00", comm="0.00", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-01T17:00:00Z", "2026-12-01 12:00:00", "AAPL", "BUY", "20", "200.00", comm="0.00", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-01T18:00:00Z", "2026-12-01 13:00:00", "NVDA", "BUY", "40", "130.00", comm="0.00", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-01T18:10:00Z", "2026-12-01 13:10:00", "NVDA", "SELL", "40", "128.00", comm="0.00", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-02T15:10:00Z", "2026-12-02 10:10:00", "AAPL", "SELL", "20", "210.00", comm="0.00", fees="0.00"),
+        ]
+        self.db.ingest_executions(day1_execs, source_label="schwab_api")
+
+        d1 = self.db.get_day_detail("2026-12-01")
+        open_voo = [op for op in d1["open_positions"] if op["symbol"] == "VOO"]
+        self.assertEqual(len(open_voo), 1)
+        voo_tid = open_voo[0]["trade_id"]
+        self.assertFalse(open_voo[0]["is_excluded"])
+
+        # 1. Ignore OPEN `VOO` position immediately (`Approved Note #3`):
+        ov_voo = self.db.save_trade_override(voo_tid, track_state="ignored")
+        self.assertTrue(ov_voo["is_excluded"])
+        self.assertEqual(ov_voo["exclude_reason"], "manual_ignore")
+        d1_after_voo = self.db.get_day_detail("2026-12-01")
+        self.assertTrue([op for op in d1_after_voo["open_positions"] if op["symbol"] == "VOO"][0]["is_excluded"])
+
+        # Now VOO scales in +50 shares on 12-03 and closes all 100 shares on 12-05 (+$1,000 gain), AND re-syncs all Day 1 fills:
+        voo_followup = day1_execs + [
+            self._mk_exec("SCHWAB_101", "2026-12-03T15:00:00Z", "2026-12-03 10:00:00", "VOO", "BUY", "50", "542.00", comm="0.00", fees="0.00"),
+            self._mk_exec("SCHWAB_101", "2026-12-05T16:00:00Z", "2026-12-05 11:00:00", "VOO", "SELL", "100", "551.00", comm="0.00", fees="0.00"),
+        ]
+        self.db.ingest_executions(voo_followup, source_label="schwab_api")
+
+        # VOO remains excluded on 2026-12-05: 0 active trades on 12-05, listed in `excluded_trades`, excluded from Calendar & Stats!
+        d5 = self.db.get_day_detail("2026-12-05")
+        self.assertEqual(d5["summary"]["total_trades"], 0)
+        self.assertEqual(d5["summary"]["day_pnl"], 0.0)
+        self.assertEqual(len(d5["excluded_trades"]), 1)
+        self.assertEqual(d5["excluded_trades"][0]["symbol"], "VOO")
+        self.assertNotIn("2026-12-05", self.db.list_active_dates())
+
+        # 2. Delete `NVDA` (-$80) with sync-proof tombstone -> disappears from `trades`, `excluded_trades`, Calendar, Stats, AND AI Prompts!
+        nvda_tid = [t["trade_id"] for t in d1["trades"] if t["symbol"] == "NVDA"][0]
+        self.db.save_trade_override(nvda_tid, track_state="deleted")
+        # Re-ingest identical sync batch -> NVDA MUST NOT reappear!
+        self.db.ingest_executions(voo_followup, source_label="schwab_api")
+        d1_post_del = self.db.get_day_detail("2026-12-01")
+        self.assertNotIn("NVDA", [t["symbol"] for t in d1_post_del["trades"]])
+        self.assertNotIn("NVDA", [t["symbol"] for t in d1_post_del["excluded_trades"]])
+        # Day 1 active P&L = SPY (+100.00) + TSLA (-50.00) + QCOM (-40.00) = +$10.00
+        self.assertAlmostEqual(d1_post_del["summary"]["day_pnl"], 10.00, places=2)
+
+        # 3. Enable `ignore_swing_trades` -> AAPL multi-day swing (+$200 on 12-02) is automatically excluded without wall-clock coupling!
+        self.db.set_ignore_swing_trades(True)
+        d2_sw = self.db.get_day_detail("2026-12-02")
+        self.assertEqual(d2_sw["summary"]["total_trades"], 0)
+        self.assertEqual(len(d2_sw["excluded_trades"]), 1)
+        self.assertEqual(d2_sw["excluded_trades"][0]["exclude_reason"], "swing_rule")
+
+        # Force-track override (`track_state='track'`) overrides `swing_rule` on AAPL, then restore to `'default'`
+        aapl_tid = d2_sw["excluded_trades"][0]["trade_id"]
+        self.db.save_trade_override(aapl_tid, track_state="track")
+        self.assertEqual(self.db.get_day_detail("2026-12-02")["summary"]["total_trades"], 1)
+        self.db.save_trade_override(aapl_tid, track_state="default")
+        self.assertEqual(self.db.get_day_detail("2026-12-02")["summary"]["total_trades"], 0)
+
+        # 4. Verify AI Behavioral Digest (`session`, `range`, and `1.00R` trailing loss unit) strictly excludes VOO, AAPL, and NVDA (`Approved Note #2`)!
+        dig_session = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-12-01")
+        dig_range = self.db.build_behavioral_digest(scope_type="range")
+        for dig in (dig_session, dig_range):
+            syms_in_dig = (
+                {t["symbol"] for t in dig["top_best_trades"]}
+                | {t["symbol"] for t in dig["top_worst_trades"]}
+                | {t["symbol"] for t in dig["chronological_tape"]}
+                | {str(tk.get("label") or tk.get("symbol") or "") for tk in dig["top_tickers_best"]}
+                | {str(tk.get("label") or tk.get("symbol") or "") for tk in dig["top_tickers_worst"]}
+            )
+            self.assertNotIn("VOO", syms_in_dig)
+            self.assertNotIn("NVDA", syms_in_dig)
+            self.assertNotIn("AAPL", syms_in_dig)
+            self.assertAlmostEqual(dig["headline"]["total_pnl"], 10.00, places=2)
+        # Scope 1.00R loss unit uses ONLY TSLA (-50) & QCOM (-40) -> mean 45.00 (excluded NVDA -80 did NOT pollute 1R!)
+        self.assertAlmostEqual(dig_range["unit_r"]["value"], 45.00, places=2)
+        # And 0-loss session `2026-12-02` invokes `_compute_trailing_loss_unit_r` directly -> must ALSO return 45.00!
+        dig_trail = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-12-02")
+        self.assertAlmostEqual(dig_trail["unit_r"]["value"], 45.00, places=2)
+
+        # 5. Always-Ignore Ticker rule (`VOO`) excludes a brand-new same-day `VOO` round-trip automatically on sync!
+        self.db.add_ignored_ticker("voo")
+        self.db.ingest_executions(
+            [
+                self._mk_exec("SCHWAB_101", "2026-12-06T15:00:00Z", "2026-12-06 10:00:00", "VOO", "BUY", "10", "555.00"),
+                self._mk_exec("SCHWAB_101", "2026-12-06T16:00:00Z", "2026-12-06 11:00:00", "VOO", "SELL", "10", "556.00"),
+            ],
+            source_label="schwab_api",
+        )
+        d6 = self.db.get_day_detail("2026-12-06")
+        self.assertEqual(d6["summary"]["total_trades"], 0)
+        self.assertEqual(d6["excluded_trades"][0]["exclude_reason"], "ticker_rule")
+
+        # 6. B3 Tier-3 strict 1:1 `+-15s` + `entry_qty` CSV -> API supersede re-anchoring (and scalper ambiguity refusal):
+        db_sup = JournalDB(str(self.tmp_path / "tier3_supersede.db"))
+        # Provisional By-Order CSV fill at 10:15:08 ET (50 shares MSFT) + neighboring scalper trade of DIFFERENT size (100 shares at 10:15:18 ET)
+        db_sup.ingest_executions(
+            [
+                self._mk_exec("SCHWAB_101", "2026-12-07T15:15:08Z", "2026-12-07 10:15:08", "MSFT", "BUY", "50", "420.00", fees_status="provisional", source="tos_csv"),
+                self._mk_exec("SCHWAB_101", "2026-12-07T15:16:00Z", "2026-12-07 10:16:00", "MSFT", "SELL", "50", "421.00", fees_status="provisional", source="tos_csv"),
+            ],
+            source_label="tos_csv",
+        )
+        msft_csv_tid = db_sup.get_day_detail("2026-12-07")["trades"][0]["trade_id"]
+        db_sup.save_trade_override(msft_csv_tid, track_state="deleted")
+
+        # Simulate day-supersede replacing By-Order 50-share fill at 10:15:08 with 20+30=50 individual API fills starting at 10:15:02 (6s earlier)
+        # PLUS a second scalper entry of 100 shares at 10:15:14 (6s after original 10:15:08, different `entry_qty`!)
+        conn_s = db_sup._connect()
+        try:
+            conn_s.execute("BEGIN IMMEDIATE;")
+            conn_s.execute("DELETE FROM executions;")
+            conn_s.execute("COMMIT;")
+        finally:
+            conn_s.close()
+        db_sup.ingest_executions(
+            [
+                self._mk_exec("SCHWAB_101", "2026-12-07T15:15:02Z", "2026-12-07 10:15:02", "MSFT", "BUY", "20", "420.00", source="schwab_tx"),
+                self._mk_exec("SCHWAB_101", "2026-12-07T15:15:05Z", "2026-12-07 10:15:05", "MSFT", "BUY", "30", "420.00", source="schwab_tx"),
+                self._mk_exec("SCHWAB_101", "2026-12-07T15:15:10Z", "2026-12-07 10:15:10", "MSFT", "SELL", "50", "421.00", source="schwab_tx"),
+                self._mk_exec("SCHWAB_101", "2026-12-07T15:15:14Z", "2026-12-07 10:15:14", "MSFT", "BUY", "100", "421.50", source="schwab_tx"),
+                self._mk_exec("SCHWAB_101", "2026-12-07T15:17:00Z", "2026-12-07 10:17:00", "MSFT", "SELL", "100", "422.50", source="schwab_tx"),
+            ],
+            source_label="schwab_api",
+        )
+        d7_after = db_sup.get_day_detail("2026-12-07")
+        # 50-share trade re-anchored and stayed deleted; 100-share scalper trade stayed tracked!
+        self.assertEqual(len(d7_after["trades"]), 1)
+        self.assertAlmostEqual(d7_after["trades"][0]["total_shares"], 100.0)
+
+        # 7. Pre-v2.4 upgrade backup (`<db>.pre-v2_4.bak`) & `.prev` rollback self-heal with `SCHEMA_VERSION == 2`:
+        self.assertEqual(SCHEMA_VERSION, 2)
+        v23_db_path = str(self.tmp_path / "legacy_v23_no_excl_col.db")
+        raw_c = sqlite3.connect(v23_db_path)
+        try:
+            for stmt in JournalDB._CORE_SCHEMA_DDL:
+                raw_c.execute(stmt)
+            raw_c.execute("PRAGMA user_version = 2;")
+            raw_c.commit()
+        finally:
+            raw_c.close()
+        # Note: `legacy_v23_no_excl_col.db` has `executions` & `trades` WITHOUT `is_excluded`!
+        upgraded_db = JournalDB(v23_db_path)
+        bak_24 = os.path.join(str(self.tmp_path), JOURNAL_BACKUPS_DIR_NAME, "legacy_v23_no_excl_col.db.pre-v2_4.bak")
+        self.assertTrue(os.path.isfile(bak_24))
+        del upgraded_db
+
+    def test_manual_commission_and_fee_edits_pro_rata_reconciliation_open_409_and_http_endpoints(self) -> None:
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        # Seed a 2-lot Webull CSV closed trade (`fees_status == 'unavailable'`, gross +$200.00 across 2 exit days!)
+        # plus an OPEN trade (`META` Long 25 sh)
+        self.db.ingest_executions(
+            [
+                self._mk_exec("WEBULL_A1B2C3D4", "2026-12-03T15:00:00Z", "2026-12-03 10:00:00", "META", "BUY", "100", "500.00", comm=None, fees=None, fees_status="provisional", source="webull_csv"),
+                self._mk_exec("WEBULL_A1B2C3D4", "2026-12-03T16:00:00Z", "2026-12-03 11:00:00", "META", "SELL", "60", "502.00", comm=None, fees=None, fees_status="provisional", source="webull_csv"),
+                self._mk_exec("WEBULL_A1B2C3D4", "2026-12-04T15:30:00Z", "2026-12-04 10:30:00", "META", "SELL", "40", "502.00", comm=None, fees=None, fees_status="provisional", source="webull_csv"),
+                self._mk_exec("WEBULL_A1B2C3D4", "2026-12-04T17:00:00Z", "2026-12-04 12:00:00", "AMZN", "BUY", "25", "210.00", comm=None, fees=None, fees_status="provisional", source="webull_csv"),
+            ],
+            source_label="webull_csv",
+        )
+        d4_pre = self.db.get_day_detail("2026-12-04")
+        meta_tid = d4_pre["trades"][0]["trade_id"]
+        self.assertEqual(d4_pre["trades"][0]["fees_status"], "unavailable")
+        amzn_open_tid = d4_pre["open_positions"][0]["trade_id"]
+
+        sc_calls: List[str] = []
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            schwab_http_get_fn=lambda u, t: (sc_calls.append(u) or (200, [])),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            def _post(ep: str, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+                req = urllib.request.Request(
+                    f"{base}{ep}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                try:
+                    with opener.open(req, timeout=3.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as he:
+                    raw = he.read().decode("utf-8")
+                    he.close()
+                    return he.code, json.loads(raw)
+
+            # 1. B5: Manual fee edit on OPEN trade MUST return 409 Conflict (`code == 'trade_open'`)
+            st_open, doc_open = _post(f"/api/trades/{amzn_open_tid}/override", {"custom_commissions": "1.50"})
+            self.assertEqual(st_open, 409)
+            self.assertEqual(doc_open["code"], "trade_open")
+
+            # 2. Validation rejects negative, scientific notation, and >4 decimal places
+            for bad_val in ("-1.00", "1e2", "0.12345"):
+                st_bad, _ = _post(f"/api/trades/{meta_tid}/override", {"custom_commissions": bad_val})
+                self.assertEqual(st_bad, 400)
+
+            # 3. Set manual commissions=$2.00, fees=$1.00 on 2-lot META trade (60 sh on 12-03, 40 sh on 12-04):
+            #    Pro-rata allocation: 60% ($1.80) on 12-03 -> net = 120.00 - 1.80 = 118.20;
+            #                         40% ($1.20) on 12-04 -> net = 80.00 - 1.20 = 78.80; total = 197.00!
+            st_ok, doc_ok = _post(
+                f"/api/trades/{meta_tid}/override",
+                {"custom_commissions": "2.00", "custom_fees": "1.00"},
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(doc_ok["override"]["fees_status"], "manual")
+            self.assertAlmostEqual(doc_ok["override"]["net_pnl"], 197.00, places=2)
+
+            cal = self.db.get_calendar_month(2026, 12)
+            day_pnls = {d["date"]: d["pnl"] for wk in cal["weeks"] for d in wk["days"] if d["pnl"] is not None}
+            self.assertAlmostEqual(day_pnls["2026-12-03"], 118.20, places=2)
+            self.assertAlmostEqual(day_pnls["2026-12-04"], 78.80, places=2)
+            self.assertAlmostEqual(cal["monthly_pnl"], 197.00, places=2)
+            self.assertAlmostEqual(self.db.get_day_detail("2026-12-03")["summary"]["day_pnl"], 118.20, places=2)
+            self.assertAlmostEqual(self.db.get_day_detail("2026-12-04")["summary"]["day_pnl"], 78.80, places=2)
+            stats = self.db.get_detailed_stats()
+            self.assertAlmostEqual(stats["metrics"]["total_pnl"], 197.00, places=2)
+            self.assertEqual(stats["metrics"]["unavailable_fee_trades"], 0)
+
+            # Survives full `rebuild_trades()` AND simulates `.prev` rollback self-heal on startup!
+            self.db.rebuild_trades()
+            self.assertAlmostEqual(self.db.get_detailed_stats()["metrics"]["total_pnl"], 197.00, places=2)
+
+            conn_sim_prev = self.db._connect()
+            try:
+                conn_sim_prev.execute("BEGIN IMMEDIATE;")
+                conn_sim_prev.execute("UPDATE trades SET commissions = 0, fees = 0, net_pnl = 200.0, fees_status = 'unavailable' WHERE trade_id = ?", (meta_tid,))
+                conn_sim_prev.execute("COMMIT;")
+            finally:
+                conn_sim_prev.close()
+            # Re-opening `JournalDB` detects unstamped manual fee override and heals automatically!
+            reopened_db = JournalDB(self.db_path)
+            self.assertAlmostEqual(reopened_db.get_detailed_stats()["metrics"]["total_pnl"], 197.00, places=2)
+            del reopened_db
+
+            # Reset back to broker fees (`unavailable`, $200.00)
+            st_rst, doc_rst = _post(f"/api/trades/{meta_tid}/override", {"reset_fees": True})
+            self.assertEqual(st_rst, 200)
+            self.assertEqual(doc_rst["override"]["fees_status"], "unavailable")
+            self.assertAlmostEqual(self.db.get_detailed_stats()["metrics"]["total_pnl"], 200.00, places=2)
+
+            # 3b. Cold Audit Regression: Partial override (`custom_commissions` ONLY) MUST NOT smear
+            #     an untouched multi-day broker regulatory fee (`$0.00` on 12-03, `$0.50` on 12-04)!
+            self.db.ingest_executions(
+                [
+                    self._mk_exec("SCHWAB_777", "2026-12-03T15:00:00Z", "2026-12-03 10:00:00", "GOOG", "BUY", "100", "180.00", comm="0.00", fees="0.00"),
+                    self._mk_exec("SCHWAB_777", "2026-12-03T16:00:00Z", "2026-12-03 11:00:00", "GOOG", "SELL", "60", "181.00", comm="0.00", fees="0.00"),
+                    self._mk_exec("SCHWAB_777", "2026-12-04T15:30:00Z", "2026-12-04 10:30:00", "GOOG", "SELL", "40", "181.00", comm="0.00", fees="0.50"),
+                ],
+                source_label="schwab_api",
+            )
+            goog_tid = [t["trade_id"] for t in self.db.get_day_detail("2026-12-04")["trades"] if t["symbol"] == "GOOG"][0]
+            st_part, _ = _post(f"/api/trades/{goog_tid}/override", {"custom_commissions": "2.00"})
+            self.assertEqual(st_part, 200)
+            for check_rebuild in (False, True):
+                if check_rebuild:
+                    self.db.rebuild_trades()
+                goog_d3 = [t for t in self.db.get_day_detail("2026-12-03")["trades"] if t["symbol"] == "GOOG"][0]
+                goog_d4 = [t for t in self.db.get_day_detail("2026-12-04")["trades"] if t["symbol"] == "GOOG"][0]
+                self.assertAlmostEqual(goog_d3["commissions"], 1.20, places=4)
+                self.assertAlmostEqual(goog_d3["fees"], 0.00, places=4)  # NOT smeared to 0.30!
+                self.assertAlmostEqual(goog_d4["commissions"], 0.80, places=4)
+                self.assertAlmostEqual(goog_d4["fees"], 0.50, places=4)  # Preserved on Day 2!
+
+            # 4. Atomic delta `toggle_sync_account` in `/api/settings/preferences` + token-safe adapter skip
+            #    on BOTH `/api/sync-brokers` AND `/api/sync-schwab`:
+            ctx.persist_discovered_broker_accounts("SCHWAB", [{"account": "SCHWAB_777", "label": "Schwab (...777)"}])
+            st_tog, doc_tog = _post(
+                "/api/settings/preferences",
+                {"toggle_sync_account": {"account": "SCHWAB_777", "sync_enabled": False}},
+            )
+            self.assertEqual(st_tog, 200)
+            self.assertEqual(doc_tog["preferences"]["disabled_sync_accounts"], ["SCHWAB_777"])
+            st_sync, _ = _post("/api/sync-brokers", {"broker": "SCHWAB", "lookback_days": 7})
+            self.assertEqual(st_sync, 202)
+            for _ in range(25):
+                if not ctx.jobs.get_state()["running"]:
+                    break
+                time.sleep(0.05)
+            job_res = ctx.jobs.get_state()["result"]
+            self.assertEqual(job_res["brokers"]["SCHWAB"]["status"], "all_accounts_disabled")
+            ctx.clear_sync_cooldown()
+            st_sc_only, _ = _post("/api/sync-schwab", {"lookback_days": 7})
+            self.assertEqual(st_sc_only, 202)
+            for _ in range(25):
+                if not ctx.jobs.get_state()["running"]:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(ctx.jobs.get_state()["result"]["status"], "all_accounts_disabled")
+            self.assertEqual(sc_calls, [])  # Zero Schwab HTTP/token calls made on either endpoint!
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_ai_handoff_paste_dedupe_all_dates_account_visibility_and_csrf_draft_stash(self) -> None:
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # Enable AI Review
+            opener.open(
+                urllib.request.Request(
+                    f"{base}/api/settings/ai-review",
+                    data=json.dumps({"enabled": True}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ).close()
+
+            # 1. Save a handoff range review under a specific account (`SCHWAB_101`, `ALL_DATES`) + duplicate paste retry
+            md_text = "## Behavioral Coaching Summary\n\nGreat discipline cutting TSLA quickly and avoiding post-loss tilt."
+            for _ in range(2):
+                with opener.open(
+                    urllib.request.Request(
+                        f"{base}/api/ai-reviews/save",
+                        data=json.dumps(
+                            {
+                                "scope_type": "range",
+                                "account": "SCHWAB_101",
+                                "source": "handoff",
+                                "provider": "claude",
+                                "review_md": md_text,
+                            }
+                        ).encode("utf-8"),
+                        method="POST",
+                        headers=hdrs,
+                    ),
+                    timeout=3.0,
+                ) as rs:
+                    saved_doc = json.loads(rs.read().decode("utf-8"))
+                    self.assertTrue(saved_doc["ok"])
+
+            # Also save a sub-range review (`2026-12-01`..`2026-12-05`)
+            opener.open(
+                urllib.request.Request(
+                    f"{base}/api/ai-reviews/save",
+                    data=json.dumps(
+                        {
+                            "scope_type": "range",
+                            "from": "2026-12-01",
+                            "to": "2026-12-05",
+                            "account": "SCHWAB_101",
+                            "source": "handoff",
+                            "provider": "claude",
+                            "review_md": "## Weekly Review\n\nSolid week.",
+                        }
+                    ).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ).close()
+
+            # 2. Querying `ALL DATES` + `account=ALL` MUST show the `SCHWAB_101` `ALL_DATES` review in `reviews`
+            #    (deduped to 1 row, NOT 2!) and the weekly review in `recent_other_reviews` with zero overlap!
+            with opener.open(
+                urllib.request.Request(f"{base}/api/ai-reviews?scope_type=range&account=ALL", headers=hdrs),
+                timeout=3.0,
+            ) as rl:
+                listed = json.loads(rl.read().decode("utf-8"))
+            self.assertEqual(len(listed["reviews"]), 1)
+            self.assertEqual(listed["reviews"][0]["account_filter"], "SCHWAB_101")
+            self.assertEqual(len(listed["recent_other_reviews"]), 1)
+            self.assertNotEqual(listed["reviews"][0]["review_id"], listed["recent_other_reviews"][0]["review_id"])
+
+            # Synthetic broker group `account=SCHWAB` (`All Schwab Accounts`) matches `SCHWAB_101` reviews too
+            with opener.open(
+                urllib.request.Request(f"{base}/api/ai-reviews?scope_type=range&account=SCHWAB", headers=hdrs),
+                timeout=3.0,
+            ) as rl_grp:
+                listed_grp = json.loads(rl_grp.read().decode("utf-8"))
+            self.assertEqual(len(listed_grp["reviews"]), 1)
+            self.assertEqual(listed_grp["reviews"][0]["account_filter"], "SCHWAB_101")
+            self.assertEqual(len(listed_grp["recent_other_reviews"]), 1)
+
+            # 3. Verify root HTML contains CSRF reload AI paste stash (`B2`), `insertFromPaste` auto-save, and prompt-echo guard
+            with opener.open(f"{base}/", timeout=3.0) as rh:
+                html_s = rh.read().decode("utf-8")
+            self.assertIn("AI_PASTE_DRAFT_STORAGE_KEY", html_s)
+            self.assertIn("stashDirtyAiPasteDrafts", html_s)
+            self.assertIn("restoreStashedAiPasteDraftsIfAny", html_s)
+            self.assertIn("insertFromPaste", html_s)
+            self.assertIn("wasBlankBeforePaste", html_s)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

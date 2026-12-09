@@ -73,6 +73,9 @@ _USER_DATA_TABLES: Tuple[str, ...] = (
     "trades",
     "daily_notes",
     "trade_annotations",
+    "trade_overrides",
+    "ignored_tickers",
+    "journal_meta",
     "ai_reviews",
     "import_log",
     "import_files",
@@ -1997,9 +2000,70 @@ ALLOWED_AI_SCOPE_TYPES = frozenset({"session", "range"})
 ALLOWED_AI_SOURCES = frozenset({"handoff", "api", "local"})
 ALLOWED_AI_PROVIDERS = frozenset({"manual", "gemini", "claude", "chatgpt", "local", "other", "anthropic", "openai", "ollama", "lmstudio"})
 
+ALLOWED_TRACK_STATES = frozenset({"default", "track", "ignored", "deleted"})
+MAX_MANUAL_FEE_AMOUNT = Decimal("1000000")
+_UNSET: Any = object()
+
 
 class JournalDBBusyError(RuntimeError):
     """Raised when an interactive write times out waiting for a long-running DB batch lock."""
+
+
+class TradeOverrideOpenTradeError(ValueError):
+    """Raised when attempting manual commission/fee edits on a still-OPEN position."""
+
+
+def _validate_manual_fee_decimal(raw_val: Any, field_name: str) -> Optional[str]:
+    """Validates an optional manual commission or fee override:
+    `None` / `""` clears the override; otherwise requires a finite non-negative Decimal
+    in `[0, 1_000_000]` without scientific notation and at most 4 fractional digits."""
+    if raw_val is None or raw_val == "":
+        return None
+    if isinstance(raw_val, bool) or isinstance(raw_val, (list, dict, tuple, set)):
+        raise ValueError(f"Invalid numeric value for '{field_name}'.")
+    s = str(raw_val).strip()
+    if not s:
+        return None
+    if "e" in s.lower():
+        raise ValueError(f"Scientific notation is not allowed for '{field_name}'.")
+    try:
+        d = Decimal(s)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Invalid decimal amount for '{field_name}'.") from exc
+    if not d.is_finite():
+        raise ValueError(f"'{field_name}' must be a finite number.")
+    if d < DEC_ZERO:
+        raise ValueError(f"'{field_name}' cannot be negative.")
+    if d > MAX_MANUAL_FEE_AMOUNT:
+        raise ValueError(f"'{field_name}' exceeds maximum allowed ($1,000,000).")
+    exp = d.as_tuple().exponent
+    if isinstance(exp, int) and exp < -4:
+        raise ValueError(f"'{field_name}' supports at most 4 decimal places.")
+    return str(d.quantize(FEE_QUANT, rounding=ROUND_HALF_UP))
+
+
+def _normalize_ignored_ticker_symbol(raw_sym: Any) -> str:
+    if not isinstance(raw_sym, str):
+        raise ValueError("Ticker symbol must be a string.")
+    collapsed = " ".join(raw_sym.strip().upper().split())
+    if not collapsed or len(collapsed) > 24 or not re.match(r"^[A-Z0-9./_-]+(?: [A-Z0-9./_-]+)*$", collapsed):
+        raise ValueError("Invalid ticker symbol (use letters, digits, '.', '/', '_', or '-').")
+    return collapsed
+
+
+def _normalize_ignored_account_scope(raw_scope: Any) -> str:
+    if raw_scope is None:
+        return "ALL"
+    if not isinstance(raw_scope, str):
+        raise ValueError("Account scope must be a string.")
+    s = raw_scope.strip().upper()
+    if not s or s == "ALL":
+        return "ALL"
+    if not re.match(r"^(?:SCHWAB|WEBULL)_(?:DEFAULT|[A-Z0-9]{3,8})$", s) and not re.match(r"^[A-Z0-9_]{3,32}$", s):
+        raise ValueError("Invalid account scope.")
+    if s in ("SCHWAB", "WEBULL"):
+        raise ValueError("Account scope must be 'ALL' or a specific canonical account key.")
+    return s
 
 
 def classify_behavioral_tod_bucket(et_datetime_str: str, carried_in: bool = False) -> str:
@@ -3755,13 +3819,45 @@ class JournalDB:
         """,
         "CREATE INDEX IF NOT EXISTS idx_ai_reviews_scope ON ai_reviews(scope_type, scope_key, created_at_utc DESC, review_id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_ai_reviews_recent ON ai_reviews(scope_type, created_at_utc DESC, review_id DESC)",
+        """
+        CREATE TABLE IF NOT EXISTS trade_overrides (
+            trade_id TEXT PRIMARY KEY,
+            account TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            underlying TEXT NOT NULL DEFAULT '',
+            side TEXT NOT NULL,
+            entry_time_et TEXT NOT NULL,
+            entry_qty TEXT NOT NULL DEFAULT '',
+            track_state TEXT NOT NULL DEFAULT 'default',
+            custom_commissions TEXT,
+            custom_fees TEXT,
+            updated_at_utc TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_trade_overrides_acct_sym ON trade_overrides(account, symbol, side)",
+        """
+        CREATE TABLE IF NOT EXISTS ignored_tickers (
+            account_scope TEXT NOT NULL DEFAULT 'ALL',
+            symbol TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL,
+            PRIMARY KEY (account_scope, symbol)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS journal_meta (
+            meta_key TEXT PRIMARY KEY,
+            meta_value TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        )
+        """,
     )
 
     def init_schema(self) -> None:
         """Initializes SQLite tables/indexes under a continuous `BEGIN IMMEDIATE` write lock
         (no `executescript` implicit commit) and automatically takes a verified one-time
-        pre-migration backup (`<db>.pre-v<N>.bak` for any `SCHEMA_VERSION >= 3` bump, or
-        `<db>.pre_v2.bak` for legacy v1->v2 self-heal) BEFORE executing any migration DDL."""
+        pre-migration backup (`<db>.pre-v<N>.bak` for any `SCHEMA_VERSION >= 3` bump,
+        `<db>.pre_v2.bak` for legacy v1->v2 self-heal, or `<db>.pre-v2_4.bak` before adding
+        additive v2.4 exclusion columns) BEFORE executing any migration DDL."""
         needs_v2_heal = False
         target_version = int(SCHEMA_VERSION)
         with self._write_lock:
@@ -3781,6 +3877,17 @@ class JournalDB:
                     ).fetchone()
                     is not None
                 )
+                has_trades_table = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trades'"
+                    ).fetchone()
+                    is not None
+                )
+                existing_trade_cols = (
+                    {str(r["name"]) for r in conn.execute("PRAGMA table_info(trades)").fetchall()}
+                    if has_trades_table
+                    else set()
+                )
 
                 # Universal pre-migration SQLite backup gate (runs inside BEGIN IMMEDIATE BEFORE any DDL)
                 if has_exec_table and cur_version < target_version:
@@ -3788,9 +3895,31 @@ class JournalDB:
                         self._create_verified_backup(conn, "pre_v2.bak")
                     else:
                         self._create_verified_backup(conn, f"pre-v{target_version}.bak")
+                elif has_exec_table and has_trades_table and "is_excluded" not in existing_trade_cols:
+                    # One-time verified backup before adding additive v2-compatible exclusion columns
+                    self._create_verified_backup(conn, "pre-v2_4.bak")
 
                 for ddl_stmt in self._CORE_SCHEMA_DDL:
                     conn.execute(ddl_stmt)
+
+                # Add `is_excluded` / `exclude_reason` strictly via ALTER TABLE so fresh and upgraded DBs
+                # share identical trailing column order (preserving v2.3.0 `.prev` explicit 30-col INSERT compatibility)
+                trade_cols_now = {str(r["name"]) for r in conn.execute("PRAGMA table_info(trades)").fetchall()}
+                if "is_excluded" not in trade_cols_now:
+                    conn.execute("ALTER TABLE trades ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0")
+                if "exclude_reason" not in trade_cols_now:
+                    conn.execute("ALTER TABLE trades ADD COLUMN exclude_reason TEXT NOT NULL DEFAULT ''")
+
+                lot_cols_now = {str(r["name"]) for r in conn.execute("PRAGMA table_info(lot_matches)").fetchall()}
+                if "is_excluded" not in lot_cols_now:
+                    conn.execute("ALTER TABLE lot_matches ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0")
+
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_trades_excl_date ON trades(is_excluded, trade_date_et, status)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lot_matches_excl_close_date ON lot_matches(is_excluded, close_date_et, close_time_et)"
+                )
 
                 if not has_exec_table:
                     conn.execute(f"PRAGMA user_version = {target_version};")
@@ -3812,6 +3941,8 @@ class JournalDB:
 
             if needs_v2_heal:
                 self._migrate_v1_to_v2()
+
+            self._heal_overrides_on_startup()
 
     def _migrate_v1_to_v2(self) -> Dict[str, Any]:
         """Idempotent, self-verifying v1 -> v2 live DB heal:
@@ -4006,6 +4137,17 @@ class JournalDB:
                 )
                 conn.execute(
                     "UPDATE trade_annotations SET account = ? WHERE account = ?", (new_a, old_a)
+                )
+                conn.execute(
+                    "UPDATE trade_overrides SET account = ? WHERE account = ?", (new_a, old_a)
+                )
+                conn.execute(
+                    "UPDATE OR IGNORE ignored_tickers SET account_scope = ? WHERE UPPER(account_scope) = ?",
+                    (new_a, old_a),
+                )
+                conn.execute(
+                    "DELETE FROM ignored_tickers WHERE UPPER(account_scope) = ?",
+                    (old_a,),
                 )
                 conn.execute(
                     "UPDATE ai_reviews SET account_filter = ? WHERE UPPER(account_filter) = ?",
@@ -4504,8 +4646,12 @@ class JournalDB:
             else:
                 conn2 = self._connect()
                 try:
-                    r_cnt = conn2.execute("SELECT COUNT(*) AS c FROM trades WHERE status = 'CLOSED'").fetchone()
-                    r_open = conn2.execute("SELECT COUNT(*) AS c FROM trades WHERE status = 'OPEN'").fetchone()
+                    r_cnt = conn2.execute(
+                        "SELECT COUNT(*) AS c FROM trades WHERE status = 'CLOSED' AND is_excluded = 0"
+                    ).fetchone()
+                    r_open = conn2.execute(
+                        "SELECT COUNT(*) AS c FROM trades WHERE status = 'OPEN' AND is_excluded = 0"
+                    ).fetchone()
                     trades_built = int(r_cnt["c"] if r_cnt else 0)
                     open_trades = int(r_open["c"] if r_open else 0)
                     orphan_closes = 0
@@ -5228,13 +5374,385 @@ class JournalDB:
         )
 
     # --------------------------------------------------------------------------
+    # Trade Exclusions, Swing Rules & Manual Fee Overrides Helpers
+    # --------------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_et_naive_safe(et_str: Any) -> Optional[dt.datetime]:
+        s = str(et_str or "").strip()
+        if not s:
+            return None
+        try:
+            return dt.datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return None
+
+    @staticmethod
+    def _bind_records_3tier(
+        finalized_rts: Sequence[Dict[str, Any]],
+        records: Sequence[sqlite3.Row],
+        *,
+        use_entry_qty: bool,
+    ) -> Tuple[Dict[int, sqlite3.Row], List[Tuple[str, Dict[str, Any], sqlite3.Row]]]:
+        """Global 3-tier post-pass binder across ALL finalized round-trips (`CLOSED` + `OPEN`):
+          - Tier 1: Exact `trade_id` match globally.
+          - Tier 2: Exact `(account, symbol, side, entry_time_et)` globally (with `entry_qty` tie-break if needed).
+          - Tier 3: Strict unique 1:1 `+-15s` on `(account, symbol, side)` requiring exact `entry_qty`
+            match (`entry_qty` or `day1_entry_qty`) for `trade_overrides` (or unique isolated day match
+            with no other same-symbol/side trade within `+-60s` for `trade_annotations`).
+        Ambiguous candidates stay unbound so scalpers re-entering within seconds never cross-bind."""
+        bound_by_rt: Dict[int, sqlite3.Row] = {}
+        reanchors: List[Tuple[str, Dict[str, Any], sqlite3.Row]] = []
+        if not finalized_rts or not records:
+            return bound_by_rt, reanchors
+
+        claimed_rts: set[int] = set()
+        claimed_recs: set[int] = set()
+        tid_to_rt: Dict[str, int] = {str(rt["trade_id"]): idx for idx, rt in enumerate(finalized_rts)}
+
+        # Tier 1: Exact `trade_id`
+        for r_idx, rec in enumerate(records):
+            rec_tid = str(rec["trade_id"] or "")
+            rt_i = tid_to_rt.get(rec_tid)
+            if rt_i is not None and rt_i not in claimed_rts:
+                claimed_rts.add(rt_i)
+                claimed_recs.add(r_idx)
+                bound_by_rt[rt_i] = rec
+
+        # Tier 2: Exact `(account, symbol, side, entry_time_et)`
+        rts_by_sig: Dict[Tuple[str, str, str, str], List[int]] = collections.defaultdict(list)
+        for rt_i, rt in enumerate(finalized_rts):
+            if rt_i not in claimed_rts:
+                sig = (str(rt["account"]), str(rt["symbol"]), str(rt["side"]), str(rt["entry_time_et"]))
+                rts_by_sig[sig].append(rt_i)
+
+        recs_by_sig: Dict[Tuple[str, str, str, str], List[int]] = collections.defaultdict(list)
+        for r_idx, rec in enumerate(records):
+            if r_idx in claimed_recs:
+                continue
+            r_acct = str(rec["account"] or "")
+            r_sym = str(rec["symbol"] or "")
+            r_side = str(rec["side"] or "")
+            r_et = str(rec["entry_time_et"] or "")
+            if r_acct and r_sym and r_side and r_et:
+                recs_by_sig[(r_acct, r_sym, r_side, r_et)].append(r_idx)
+
+        for sig, rec_list in recs_by_sig.items():
+            rt_list = rts_by_sig.get(sig) or []
+            if not rt_list:
+                continue
+            if len(rec_list) == 1 and len(rt_list) == 1:
+                rt_i = rt_list[0]
+                r_idx = rec_list[0]
+                rec = records[r_idx]
+                claimed_rts.add(rt_i)
+                claimed_recs.add(r_idx)
+                bound_by_rt[rt_i] = rec
+                if str(rec["trade_id"] or "") != str(finalized_rts[rt_i]["trade_id"]):
+                    reanchors.append((str(rec["trade_id"]), finalized_rts[rt_i], rec))
+            elif use_entry_qty:
+                # Disambiguate rare same-second entries strictly when `entry_qty` yields a unique 1:1 pair
+                for r_idx in rec_list:
+                    rec = records[r_idx]
+                    rq = to_decimal(rec["entry_qty"])
+                    if rq is None or rq <= DEC_ZERO:
+                        continue
+                    cands = [
+                        rt_i
+                        for rt_i in rt_list
+                        if rt_i not in claimed_rts
+                        and rq in (finalized_rts[rt_i]["entry_qty"], finalized_rts[rt_i]["day1_entry_qty"])
+                    ]
+                    if len(cands) == 1:
+                        other_same_q = [
+                            ri2
+                            for ri2 in rec_list
+                            if ri2 != r_idx and ri2 not in claimed_recs and to_decimal(records[ri2]["entry_qty"]) == rq
+                        ]
+                        if not other_same_q:
+                            rt_i = cands[0]
+                            claimed_rts.add(rt_i)
+                            claimed_recs.add(r_idx)
+                            bound_by_rt[rt_i] = rec
+                            if str(rec["trade_id"] or "") != str(finalized_rts[rt_i]["trade_id"]):
+                                reanchors.append((str(rec["trade_id"]), finalized_rts[rt_i], rec))
+
+        # Tier 3: Strict Unique 1:1 `+-15s` Supersede Fallback (By-Order CSV -> Individual-Fills API)
+        unclaimed_rt_indices = [i for i in range(len(finalized_rts)) if i not in claimed_rts]
+        unclaimed_rec_indices = [i for i in range(len(records)) if i not in claimed_recs]
+        if not unclaimed_rt_indices or not unclaimed_rec_indices:
+            return bound_by_rt, reanchors
+
+        rt_dts: Dict[int, Optional[dt.datetime]] = {
+            i: JournalDB._parse_et_naive_safe(finalized_rts[i]["entry_time_et"]) for i in range(len(finalized_rts))
+        }
+        rts_by_group: Dict[Tuple[str, str, str], List[int]] = collections.defaultdict(list)
+        all_rts_by_group: Dict[Tuple[str, str, str], List[int]] = collections.defaultdict(list)
+        for i, rt in enumerate(finalized_rts):
+            grp = (str(rt["account"]), str(rt["symbol"]), str(rt["side"]))
+            all_rts_by_group[grp].append(i)
+            if i not in claimed_rts:
+                rts_by_group[grp].append(i)
+
+        edges_from_rec: Dict[int, List[int]] = collections.defaultdict(list)
+        edges_to_rt: Dict[int, List[int]] = collections.defaultdict(list)
+
+        for r_idx in unclaimed_rec_indices:
+            rec = records[r_idx]
+            r_acct = str(rec["account"] or "")
+            r_sym = str(rec["symbol"] or "")
+            r_side = str(rec["side"] or "")
+            rec_dt = JournalDB._parse_et_naive_safe(rec["entry_time_et"])
+            if not (r_acct and r_sym and r_side and rec_dt):
+                continue
+            grp = (r_acct, r_sym, r_side)
+            cand_rts = rts_by_group.get(grp) or []
+            if not cand_rts:
+                continue
+
+            if use_entry_qty:
+                rq = to_decimal(rec["entry_qty"])
+                if rq is None or rq <= DEC_ZERO:
+                    continue
+                for rt_i in cand_rts:
+                    dt_rt = rt_dts.get(rt_i)
+                    if dt_rt is None:
+                        continue
+                    if abs((dt_rt - rec_dt).total_seconds()) <= 15.0 and rq in (
+                        finalized_rts[rt_i]["entry_qty"],
+                        finalized_rts[rt_i]["day1_entry_qty"],
+                    ):
+                        edges_from_rec[r_idx].append(rt_i)
+                        edges_to_rt[rt_i].append(r_idx)
+            else:
+                # `trade_annotations` lacks `entry_qty`: require 0 other trades on `(acct, sym, side)` within +-60s
+                near_any = [
+                    all_i
+                    for all_i in (all_rts_by_group.get(grp) or [])
+                    if rt_dts.get(all_i) is not None and abs((rt_dts[all_i] - rec_dt).total_seconds()) <= 60.0  # type: ignore[operator]
+                ]
+                if len(near_any) == 1 and near_any[0] not in claimed_rts:
+                    rt_i = near_any[0]
+                    if abs((rt_dts[rt_i] - rec_dt).total_seconds()) <= 15.0:  # type: ignore[operator]
+                        edges_from_rec[r_idx].append(rt_i)
+                        edges_to_rt[rt_i].append(r_idx)
+
+        for r_idx, rt_matches in edges_from_rec.items():
+            if len(rt_matches) == 1:
+                rt_i = rt_matches[0]
+                if len(edges_to_rt.get(rt_i) or ()) == 1 and rt_i not in claimed_rts and r_idx not in claimed_recs:
+                    rec = records[r_idx]
+                    claimed_rts.add(rt_i)
+                    claimed_recs.add(r_idx)
+                    bound_by_rt[rt_i] = rec
+                    reanchors.append((str(rec["trade_id"]), finalized_rts[rt_i], rec))
+
+        return bound_by_rt, reanchors
+
+    @staticmethod
+    def _load_exclusion_config_conn(conn: sqlite3.Connection) -> Tuple[Dict[str, set[str]], bool]:
+        ignored_map: Dict[str, set[str]] = collections.defaultdict(set)
+        for r in conn.execute("SELECT account_scope, symbol FROM ignored_tickers").fetchall():
+            sc = str(r["account_scope"] or "ALL").strip().upper() or "ALL"
+            sy = str(r["symbol"] or "").strip().upper()
+            if sy:
+                ignored_map[sc].add(sy)
+        meta_row = conn.execute(
+            "SELECT meta_value FROM journal_meta WHERE meta_key = 'ignore_swing_trades'"
+        ).fetchone()
+        ignore_swings = bool(meta_row and str(meta_row["meta_value"]).strip() == "1")
+        return ignored_map, ignore_swings
+
+    @staticmethod
+    def _compute_trade_exclusion(
+        *,
+        account: str,
+        symbol: str,
+        underlying: str,
+        has_multiday_lot: bool,
+        track_state: str,
+        ignored_symbol_map: Dict[str, set[str]],
+        ignore_swing_trades: bool,
+    ) -> Tuple[int, str]:
+        st = (track_state or "default").strip().lower()
+        if st == "deleted":
+            return 1, "deleted"
+        if st == "ignored":
+            return 1, "manual_ignore"
+        if st == "track":
+            return 0, ""
+        acct_u = (account or "").strip().upper()
+        sym_u = (symbol or "").strip().upper()
+        und_u = (underlying or "").strip().upper()
+        global_syms = ignored_symbol_map.get("ALL", set())
+        acct_syms = ignored_symbol_map.get(acct_u, set())
+        if (
+            (sym_u and (sym_u in global_syms or sym_u in acct_syms))
+            or (und_u and (und_u in global_syms or und_u in acct_syms))
+        ):
+            return 1, "ticker_rule"
+        if ignore_swing_trades and has_multiday_lot:
+            return 1, "swing_rule"
+        return 0, ""
+
+    def _restamp_exclusions_in_tx(self, conn: sqlite3.Connection) -> Dict[str, int]:
+        """Re-evaluates `(is_excluded, exclude_reason)` across `trades` and propagates `is_excluded`
+        to `lot_matches` inside an active `BEGIN IMMEDIATE` transaction (shared fast-path)."""
+        ignored_map, ignore_swings = self._load_exclusion_config_conn(conn)
+        ov_state_by_tid: Dict[str, str] = {
+            str(r["trade_id"]): str(r["track_state"] or "default")
+            for r in conn.execute("SELECT trade_id, track_state FROM trade_overrides").fetchall()
+        }
+        multiday_tids: set[str] = {
+            str(r["trade_id"])
+            for r in conn.execute(
+                "SELECT DISTINCT trade_id FROM lot_matches WHERE entry_date_et != close_date_et"
+            ).fetchall()
+        }
+        trade_rows = conn.execute(
+            "SELECT trade_id, account, symbol, underlying, status, is_excluded, exclude_reason FROM trades"
+        ).fetchall()
+
+        updates: List[Tuple[int, str, str]] = []
+        tracked_closed = 0
+        tracked_open = 0
+        excluded_total = 0
+
+        for tr in trade_rows:
+            tid = str(tr["trade_id"])
+            excl_int, excl_reason = self._compute_trade_exclusion(
+                account=str(tr["account"] or ""),
+                symbol=str(tr["symbol"] or ""),
+                underlying=str(tr["underlying"] or ""),
+                has_multiday_lot=(tid in multiday_tids),
+                track_state=ov_state_by_tid.get(tid, "default"),
+                ignored_symbol_map=ignored_map,
+                ignore_swing_trades=ignore_swings,
+            )
+            if excl_int:
+                excluded_total += 1
+            elif tr["status"] == "CLOSED":
+                tracked_closed += 1
+            else:
+                tracked_open += 1
+
+            if int(tr["is_excluded"] or 0) != excl_int or str(tr["exclude_reason"] or "") != excl_reason:
+                updates.append((excl_int, excl_reason, tid))
+
+        if updates:
+            conn.executemany(
+                "UPDATE trades SET is_excluded = ?, exclude_reason = ? WHERE trade_id = ?",
+                updates,
+            )
+        conn.execute(
+            """
+            UPDATE lot_matches
+               SET is_excluded = COALESCE(
+                   (SELECT t.is_excluded FROM trades t WHERE t.trade_id = lot_matches.trade_id),
+                   0
+               )
+             WHERE is_excluded != COALESCE(
+                   (SELECT t2.is_excluded FROM trades t2 WHERE t2.trade_id = lot_matches.trade_id),
+                   0
+               )
+            """
+        )
+        return {
+            "closed_trades": tracked_closed,
+            "open_trades": tracked_open,
+            "excluded_trades": excluded_total,
+        }
+
+    def reapply_exclusion_rules(self, lock_timeout_sec: float = 3.0) -> Dict[str, int]:
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError(
+                "Database is busy importing or syncing trades — wait a moment and try again."
+            )
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError(
+                            "Database is busy importing or syncing trades — wait a moment and try again."
+                        ) from oe
+                    raise
+                counts = self._restamp_exclusions_in_tx(conn)
+                conn.execute("COMMIT;")
+                return counts
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+    def _heal_overrides_on_startup(self) -> None:
+        """Fast (<1ms when idle) startup integrity check: if a `.prev` rollback to v2.3.0 ran
+        `rebuild_trades()`, manual fee overrides or `is_excluded` flags are automatically restored."""
+        needs_full_rebuild = False
+        needs_restamp = False
+        conn = self._connect()
+        try:
+            has_any_ov = conn.execute("SELECT 1 FROM trade_overrides LIMIT 1").fetchone() is not None
+            has_any_ig = conn.execute("SELECT 1 FROM ignored_tickers LIMIT 1").fetchone() is not None
+            sw_row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'ignore_swing_trades'"
+            ).fetchone()
+            sw_on = bool(sw_row and str(sw_row["meta_value"]).strip() == "1")
+            if not (has_any_ov or has_any_ig or sw_on):
+                return
+            if has_any_ov:
+                unstamped_fee = conn.execute(
+                    """
+                    SELECT 1
+                      FROM trade_overrides o
+                      JOIN trades t ON t.trade_id = o.trade_id
+                     WHERE t.status = 'CLOSED'
+                       AND (o.custom_commissions IS NOT NULL OR o.custom_fees IS NOT NULL)
+                       AND t.fees_status != 'manual'
+                     LIMIT 1
+                    """
+                ).fetchone()
+                unbound_ov = conn.execute(
+                    """
+                    SELECT 1
+                      FROM trade_overrides o
+                     WHERE NOT EXISTS (SELECT 1 FROM trades t WHERE t.trade_id = o.trade_id)
+                     LIMIT 1
+                    """
+                ).fetchone()
+                if unstamped_fee is not None or unbound_ov is not None:
+                    needs_full_rebuild = True
+                else:
+                    needs_restamp = True
+            else:
+                needs_restamp = True
+        finally:
+            conn.close()
+
+        if needs_full_rebuild:
+            self.rebuild_trades()
+        elif needs_restamp:
+            self.reapply_exclusion_rules()
+
+    # --------------------------------------------------------------------------
     # Deterministic Decimal Flat-to-Flat FIFO Round-Trip Engine
     # --------------------------------------------------------------------------
 
     def rebuild_trades(self) -> Dict[str, int]:
         """Rebuilds `trades`, `trade_executions`, and `lot_matches` deterministically
         from `executions` using Decimal arithmetic and largest-remainder fee allocation,
-        while preserving user-authored `trade_annotations` (`notes`, `tags_json`, `mae`, `mfe`)."""
+        while preserving user-authored `trade_annotations`, `trade_overrides` (manual fee
+        edits + ignored/deleted tombstones), `ignored_tickers`, and `ignore_swing_trades`."""
         with self._write_lock:
             conn = self._connect()
             try:
@@ -5268,22 +5786,18 @@ class JournalDB:
                         return "unavailable"
                     return "final"
 
-                annotations_map: Dict[str, sqlite3.Row] = {}
-                annotations_by_sig: Dict[Tuple[str, str, str, str], sqlite3.Row] = {}
-                for row in conn.execute(
-                    "SELECT trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes FROM trade_annotations"
-                ).fetchall():
-                    annotations_map[row["trade_id"]] = row
-                    if row["account"] and row["symbol"] and row["side"] and row["entry_time_et"]:
-                        annotations_by_sig[(row["account"], row["symbol"], row["side"], row["entry_time_et"])] = row
+                annotation_rows = conn.execute(
+                    "SELECT trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc FROM trade_annotations"
+                ).fetchall()
+                override_rows = conn.execute(
+                    "SELECT trade_id, account, symbol, underlying, side, entry_time_et, entry_qty, track_state, custom_commissions, custom_fees, updated_at_utc FROM trade_overrides"
+                ).fetchall()
+                ignored_symbol_map, ignore_swing_trades_on = self._load_exclusion_config_conn(conn)
 
-                trades_to_insert: List[Tuple[Any, ...]] = []
+                finalized_rts: List[Dict[str, Any]] = []
                 trade_execs_agg: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-                lot_matches_to_insert: List[Tuple[Any, ...]] = []
                 orphan_quarantines: List[Tuple[Any, ...]] = []
 
-                closed_count = 0
-                open_count = 0
                 orphan_closes = 0
 
                 # Group executions by (account, symbol, asset_type)
@@ -5297,26 +5811,11 @@ class JournalDB:
                     pos_side: Optional[str] = None  # 'Long' or 'Short'
 
                     def _finalize_active_rt(rt: Dict[str, Any], is_closed: bool) -> None:
-                        nonlocal closed_count, open_count
-                        tid = rt["trade_id"]
-                        ann = annotations_map.get(tid)
-                        if ann is None:
-                            ann = annotations_by_sig.get((acct, sym, rt["side"], rt["entry_time_et"]))
-                        tags_json = ann["tags_json"] if ann else "[]"
-                        notes = ann["notes"] if ann else ""
-                        mae = ann["mae"] if ann else None
-                        mfe = ann["mfe"] if ann else None
-
                         total_entry_qty: Decimal = rt["entry_qty"]
                         total_exit_qty: Decimal = rt["exit_qty"]
                         open_rem_qty = total_entry_qty - total_exit_qty
                         avg_entry_d = (rt["entry_notional"] / total_entry_qty) if total_entry_qty > DEC_ZERO else DEC_ZERO
                         avg_exit_d = (rt["exit_notional"] / total_exit_qty) if total_exit_qty > DEC_ZERO else None
-
-                        gross_d: Decimal = rt["gross_pnl"]
-                        comm_d: Decimal = rt["commissions"]
-                        fees_d: Decimal = rt["fees"]
-                        net_d: Decimal = gross_d - comm_d - fees_d
 
                         if is_closed:
                             status_s = "CLOSED"
@@ -5326,50 +5825,45 @@ class JournalDB:
                             t0 = dt.datetime.strptime(rt["entry_time_utc"], "%Y-%m-%dT%H:%M:%SZ")
                             t1 = dt.datetime.strptime(exit_utc, "%Y-%m-%dT%H:%M:%SZ")
                             hold_sec = max(0, int((t1 - t0).total_seconds()))
-                            is_scratch_int = 1 if net_d.quantize(CENT_QUANT, rounding=ROUND_HALF_UP) == DEC_ZERO else 0
-                            closed_count += 1
                         else:
                             status_s = "OPEN"
                             exit_utc = None
                             exit_et = None
                             trade_date = None
                             hold_sec = None
-                            is_scratch_int = 0
-                            open_count += 1
 
-                        trades_to_insert.append(
-                            (
-                                tid,
-                                acct,
-                                sym,
-                                rt["underlying"],
-                                asset_t,
-                                float(rt["multiplier"]),
-                                status_s,
-                                rt["side"],
-                                rt["entry_time_utc"],
-                                exit_utc,
-                                rt["entry_time_et"],
-                                exit_et,
-                                rt["entry_time_et"][:10],
-                                trade_date,
-                                hold_sec,
-                                float(total_entry_qty),
-                                float(max(DEC_ZERO, open_rem_qty)),
-                                float(avg_entry_d.quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP)),
-                                float(avg_exit_d.quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP)) if avg_exit_d is not None else None,
-                                dec_money_float(gross_d),
-                                dec_money_float(comm_d),
-                                dec_money_float(fees_d),
-                                dec_money_float(net_d),
-                                rt["fee_mode"],
-                                is_scratch_int,
-                                mae,
-                                mfe,
-                                classify_time_bucket_custom(rt["entry_time_et"]),
-                                tags_json,
-                                notes,
-                            )
+                        lots_list: List[Dict[str, Any]] = list(rt["lots"])
+                        has_multiday_lot = any(ld["entry_date_et"] != ld["close_date_et"] for ld in lots_list)
+
+                        finalized_rts.append(
+                            {
+                                "trade_id": rt["trade_id"],
+                                "account": acct,
+                                "symbol": sym,
+                                "underlying": rt["underlying"],
+                                "asset_type": asset_t,
+                                "multiplier": rt["multiplier"],
+                                "status": status_s,
+                                "side": rt["side"],
+                                "entry_time_utc": rt["entry_time_utc"],
+                                "exit_time_utc": exit_utc,
+                                "entry_time_et": rt["entry_time_et"],
+                                "exit_time_et": exit_et,
+                                "entry_date_et": rt["entry_time_et"][:10],
+                                "trade_date_et": trade_date,
+                                "hold_seconds": hold_sec,
+                                "entry_qty": total_entry_qty,
+                                "day1_entry_qty": rt["day1_entry_qty"],
+                                "open_rem_qty": max(DEC_ZERO, open_rem_qty),
+                                "avg_entry_d": avg_entry_d,
+                                "avg_exit_d": avg_exit_d,
+                                "gross_d": rt["gross_pnl"],
+                                "broker_comm_d": rt["commissions"],
+                                "broker_fees_d": rt["fees"],
+                                "broker_fee_mode": rt["fee_mode"],
+                                "lots": lots_list,
+                                "has_multiday_lot": has_multiday_lot,
+                            }
                         )
 
                     def _record_trade_exec(
@@ -5454,6 +5948,7 @@ class JournalDB:
                                     "last_exit_utc": None,
                                     "last_exit_et": None,
                                     "entry_qty": DEC_ZERO,
+                                    "day1_entry_qty": DEC_ZERO,
                                     "exit_qty": DEC_ZERO,
                                     "entry_notional": DEC_ZERO,
                                     "exit_notional": DEC_ZERO,
@@ -5461,6 +5956,7 @@ class JournalDB:
                                     "commissions": DEC_ZERO,
                                     "fees": DEC_ZERO,
                                     "fee_mode": "final",
+                                    "lots": [],
                                 }
 
                             open_lots.append(
@@ -5477,6 +5973,8 @@ class JournalDB:
                                 }
                             )
                             active_rt["entry_qty"] += ex_qty
+                            if ex["trade_date_et"] == active_rt["entry_time_et"][:10]:
+                                active_rt["day1_entry_qty"] += ex_qty
                             active_rt["entry_notional"] += ex_qty * ex_price
                             active_rt["fee_mode"] = _merge_fee_modes(active_rt["fee_mode"], ex_fmode)
                             _record_trade_exec(active_rt["trade_id"], ex, "ENTRY", ex_qty, ex_comm, ex_fees, ex_fmode)
@@ -5550,29 +6048,29 @@ class JournalDB:
                             active_rt["last_exit_et"] = ex["exec_time_et"]
                             active_rt["fee_mode"] = _merge_fee_modes(active_rt["fee_mode"], lot_fmode)
 
-                            lot_matches_to_insert.append(
-                                (
-                                    cur_tid,
-                                    acct,
-                                    sym,
-                                    ex["underlying"],
-                                    asset_t,
-                                    pos_side,
-                                    lot["exec_id"],
-                                    ex["exec_id"],
-                                    float(take),
-                                    float(lot["price"]),
-                                    float(ex_price),
-                                    lot["time_et"],
-                                    ex["exec_time_et"],
-                                    lot["date_et"],
-                                    ex["trade_date_et"],
-                                    dec_money_float(lot_gross),
-                                    dec_money_float(lot_comm),
-                                    dec_money_float(lot_fees),
-                                    dec_money_float(lot_net),
-                                    lot_fmode,
-                                )
+                            active_rt["lots"].append(
+                                {
+                                    "trade_id": cur_tid,
+                                    "account": acct,
+                                    "symbol": sym,
+                                    "underlying": ex["underlying"],
+                                    "asset_type": asset_t,
+                                    "side": pos_side,
+                                    "open_exec_id": lot["exec_id"],
+                                    "close_exec_id": ex["exec_id"],
+                                    "matched_qty": take,
+                                    "entry_price": lot["price"],
+                                    "exit_price": ex_price,
+                                    "entry_time_et": lot["time_et"],
+                                    "close_time_et": ex["exec_time_et"],
+                                    "entry_date_et": lot["date_et"],
+                                    "close_date_et": ex["trade_date_et"],
+                                    "gross_d": lot_gross,
+                                    "comm_d": lot_comm,
+                                    "fees_d": lot_fees,
+                                    "net_d": lot_net,
+                                    "fee_mode": lot_fmode,
+                                }
                             )
 
                         _record_trade_exec(
@@ -5632,6 +6130,7 @@ class JournalDB:
                                     "last_exit_utc": None,
                                     "last_exit_et": None,
                                     "entry_qty": remainder_qty,
+                                    "day1_entry_qty": remainder_qty,
                                     "exit_qty": DEC_ZERO,
                                     "entry_notional": remainder_qty * ex_price,
                                     "exit_notional": DEC_ZERO,
@@ -5639,6 +6138,7 @@ class JournalDB:
                                     "commissions": DEC_ZERO,
                                     "fees": DEC_ZERO,
                                     "fee_mode": ex_fmode,
+                                    "lots": [],
                                 }
                                 open_lots.append(
                                     {
@@ -5664,12 +6164,203 @@ class JournalDB:
                         active_rt["fees"] += open_f
                         _finalize_active_rt(active_rt, is_closed=False)
 
-                # Write derived tables atomically
+                # Global 3-tier post-pass across ALL finalized round-trips (`OPEN` + `CLOSED`)
+                bound_anns, ann_reanchors = self._bind_records_3tier(
+                    finalized_rts, annotation_rows, use_entry_qty=False
+                )
+                bound_ovs, ov_reanchors = self._bind_records_3tier(
+                    finalized_rts, override_rows, use_entry_qty=True
+                )
+
+                trades_to_insert: List[Tuple[Any, ...]] = []
+                lot_matches_to_insert: List[Tuple[Any, ...]] = []
+                closed_count = 0
+                open_count = 0
+                excluded_count = 0
+
+                for rt_i, rt in enumerate(finalized_rts):
+                    ann = bound_anns.get(rt_i)
+                    ov = bound_ovs.get(rt_i)
+
+                    tags_json = ann["tags_json"] if ann else "[]"
+                    notes = ann["notes"] if ann else ""
+                    mae = ann["mae"] if ann else None
+                    mfe = ann["mfe"] if ann else None
+
+                    ov_state = str(ov["track_state"] or "default") if ov else "default"
+                    ov_comm_s = ov["custom_commissions"] if ov else None
+                    ov_fees_s = ov["custom_fees"] if ov else None
+
+                    gross_d: Decimal = rt["gross_d"]
+                    comm_d: Decimal = rt["broker_comm_d"]
+                    fees_d: Decimal = rt["broker_fees_d"]
+                    fee_mode: str = rt["broker_fee_mode"]
+
+                    # Manual commission/fee overrides apply strictly to CLOSED trades (`B5`).
+                    # Only re-allocate the explicitly overridden column (`custom_commissions` vs `custom_fees`)
+                    # so partial overrides never smear an untouched broker regulatory fee column across multi-day lots.
+                    if rt["status"] == "CLOSED" and (ov_comm_s is not None or ov_fees_s is not None):
+                        if ov_comm_s is not None:
+                            comm_d = Decimal(str(ov_comm_s))
+                        if ov_fees_s is not None:
+                            fees_d = Decimal(str(ov_fees_s))
+                        fee_mode = "manual"
+                        if rt["lots"]:
+                            l_weights = [ld["matched_qty"] for ld in rt["lots"]]
+                            c_allocs = allocate_pro_rata(comm_d, l_weights, FEE_QUANT) if ov_comm_s is not None else None
+                            f_allocs = allocate_pro_rata(fees_d, l_weights, FEE_QUANT) if ov_fees_s is not None else None
+                            for idx_l, ld in enumerate(rt["lots"]):
+                                if c_allocs is not None:
+                                    ld["comm_d"] = c_allocs[idx_l]
+                                if f_allocs is not None:
+                                    ld["fees_d"] = f_allocs[idx_l]
+                                ld["net_d"] = ld["gross_d"] - ld["comm_d"] - ld["fees_d"]
+                                ld["fee_mode"] = "manual"
+
+                    net_d = gross_d - comm_d - fees_d
+                    if rt["status"] == "CLOSED":
+                        is_scratch_int = 1 if net_d.quantize(CENT_QUANT, rounding=ROUND_HALF_UP) == DEC_ZERO else 0
+                    else:
+                        is_scratch_int = 0
+
+                    excl_int, excl_reason = self._compute_trade_exclusion(
+                        account=rt["account"],
+                        symbol=rt["symbol"],
+                        underlying=rt["underlying"],
+                        has_multiday_lot=rt["has_multiday_lot"],
+                        track_state=ov_state,
+                        ignored_symbol_map=ignored_symbol_map,
+                        ignore_swing_trades=ignore_swing_trades_on,
+                    )
+                    if excl_int:
+                        excluded_count += 1
+                    elif rt["status"] == "CLOSED":
+                        closed_count += 1
+                    else:
+                        open_count += 1
+
+                    trades_to_insert.append(
+                        (
+                            rt["trade_id"],
+                            rt["account"],
+                            rt["symbol"],
+                            rt["underlying"],
+                            rt["asset_type"],
+                            float(rt["multiplier"]),
+                            rt["status"],
+                            rt["side"],
+                            rt["entry_time_utc"],
+                            rt["exit_time_utc"],
+                            rt["entry_time_et"],
+                            rt["exit_time_et"],
+                            rt["entry_date_et"],
+                            rt["trade_date_et"],
+                            rt["hold_seconds"],
+                            float(rt["entry_qty"]),
+                            float(rt["open_rem_qty"]),
+                            float(rt["avg_entry_d"].quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP)),
+                            float(rt["avg_exit_d"].quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP))
+                            if rt["avg_exit_d"] is not None
+                            else None,
+                            dec_money_float(gross_d),
+                            dec_money_float(comm_d),
+                            dec_money_float(fees_d),
+                            dec_money_float(net_d),
+                            fee_mode,
+                            is_scratch_int,
+                            mae,
+                            mfe,
+                            classify_time_bucket_custom(rt["entry_time_et"]),
+                            tags_json,
+                            notes,
+                            excl_int,
+                            excl_reason,
+                        )
+                    )
+
+                    for ld in rt["lots"]:
+                        lot_matches_to_insert.append(
+                            (
+                                ld["trade_id"],
+                                ld["account"],
+                                ld["symbol"],
+                                ld["underlying"],
+                                ld["asset_type"],
+                                ld["side"],
+                                ld["open_exec_id"],
+                                ld["close_exec_id"],
+                                float(ld["matched_qty"]),
+                                float(ld["entry_price"]),
+                                float(ld["exit_price"]),
+                                ld["entry_time_et"],
+                                ld["close_time_et"],
+                                ld["entry_date_et"],
+                                ld["close_date_et"],
+                                dec_money_float(ld["gross_d"]),
+                                dec_money_float(ld["comm_d"]),
+                                dec_money_float(ld["fees_d"]),
+                                dec_money_float(ld["net_d"]),
+                                ld["fee_mode"],
+                                excl_int,
+                            )
+                        )
+
+                # Write derived tables + Tier-2/3 re-anchors atomically
                 conn.execute("BEGIN IMMEDIATE;")
                 conn.execute("DELETE FROM lot_matches;")
                 conn.execute("DELETE FROM trade_executions;")
                 conn.execute("DELETE FROM trades;")
                 conn.execute("DELETE FROM quarantined_fills WHERE source = 'fifo_engine';")
+
+                if ann_reanchors:
+                    for old_tid, _, _ in ann_reanchors:
+                        conn.execute("DELETE FROM trade_annotations WHERE trade_id = ?", (old_tid,))
+                    for _, rt_hit, ann_rec in ann_reanchors:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO trade_annotations (
+                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                rt_hit["trade_id"],
+                                rt_hit["account"],
+                                rt_hit["symbol"],
+                                rt_hit["side"],
+                                rt_hit["entry_time_et"],
+                                ann_rec["mae"],
+                                ann_rec["mfe"],
+                                ann_rec["tags_json"],
+                                ann_rec["notes"],
+                                ann_rec["updated_at_utc"],
+                            ),
+                        )
+
+                if ov_reanchors:
+                    for old_tid, _, _ in ov_reanchors:
+                        conn.execute("DELETE FROM trade_overrides WHERE trade_id = ?", (old_tid,))
+                    for _, rt_hit, ov_rec in ov_reanchors:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO trade_overrides (
+                                trade_id, account, symbol, underlying, side, entry_time_et, entry_qty,
+                                track_state, custom_commissions, custom_fees, updated_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                rt_hit["trade_id"],
+                                rt_hit["account"],
+                                rt_hit["symbol"],
+                                rt_hit["underlying"],
+                                rt_hit["side"],
+                                rt_hit["entry_time_et"],
+                                dec_str(rt_hit["entry_qty"], QTY_QUANT) or "0",
+                                ov_rec["track_state"],
+                                ov_rec["custom_commissions"],
+                                ov_rec["custom_fees"],
+                                ov_rec["updated_at_utc"],
+                            ),
+                        )
 
                 if trades_to_insert:
                     conn.executemany(
@@ -5679,8 +6370,8 @@ class JournalDB:
                             status, side, entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
                             entry_date_et, trade_date_et, hold_seconds, total_shares, open_shares,
                             avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl, fees_status,
-                            is_scratch, mae, mfe, entry_bucket_et, tags_json, notes
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            is_scratch, mae, mfe, entry_bucket_et, tags_json, notes, is_excluded, exclude_reason
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         trades_to_insert,
                     )
@@ -5718,8 +6409,8 @@ class JournalDB:
                             trade_id, account, symbol, underlying, asset_type, side,
                             open_exec_id, close_exec_id, matched_qty, entry_price, exit_price,
                             entry_time_et, close_time_et, entry_date_et, close_date_et,
-                            gross_pnl, commissions, fees, net_pnl, fees_status
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            gross_pnl, commissions, fees, net_pnl, fees_status, is_excluded
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         lot_matches_to_insert,
                     )
@@ -5739,6 +6430,7 @@ class JournalDB:
                 return {
                     "closed_trades": closed_count,
                     "open_trades": open_count,
+                    "excluded_trades": excluded_count,
                     "orphan_closes": orphan_closes,
                 }
             except Exception:
@@ -5749,6 +6441,513 @@ class JournalDB:
                 raise
             finally:
                 conn.close()
+
+    # --------------------------------------------------------------------------
+    # Trade Overrides (Ignore / Delete / Restore / Manual Fees) & Swing Rules
+    # --------------------------------------------------------------------------
+
+    def save_trade_override(
+        self,
+        trade_id: str,
+        *,
+        track_state: Optional[str] = None,
+        custom_commissions: Any = _UNSET,
+        custom_fees: Any = _UNSET,
+        reset_fees: bool = False,
+        lock_timeout_sec: float = 3.0,
+    ) -> Dict[str, Any]:
+        """Persists a sync-proof per-trade override (`track_state` in `default|track|ignored|deleted`
+        and/or manual `custom_commissions` / `custom_fees` on `CLOSED` trades) and updates derived
+        `trades` + `lot_matches` atomically."""
+        tid = str(trade_id or "").strip().lower()
+        if not re.match(r"^[0-9a-f]{24}$", tid):
+            raise ValueError("Invalid 24-character hex 'trade_id'.")
+
+        next_state_in: Optional[str] = None
+        if track_state is not None:
+            if not isinstance(track_state, str) or track_state.strip().lower() not in ALLOWED_TRACK_STATES:
+                raise ValueError("Invalid 'track_state' (expected 'default', 'track', 'ignored', or 'deleted').")
+            next_state_in = track_state.strip().lower()
+
+        if type(reset_fees) is not bool:
+            raise ValueError("Expected strict boolean for 'reset_fees'.")
+
+        valid_comm_in: Any = _UNSET
+        valid_fees_in: Any = _UNSET
+        if not reset_fees:
+            if custom_commissions is not _UNSET:
+                valid_comm_in = _validate_manual_fee_decimal(custom_commissions, "custom_commissions")
+            if custom_fees is not _UNSET:
+                valid_fees_in = _validate_manual_fee_decimal(custom_fees, "custom_fees")
+
+        ts = now_utc_iso()
+        needs_full_rebuild = False
+
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError(
+                "Database is busy importing or syncing trades — wait a moment and try again."
+            )
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError(
+                            "Database is busy importing or syncing trades — wait a moment and try again."
+                        ) from oe
+                    raise
+
+                tr_row = conn.execute(
+                    """
+                    SELECT trade_id, account, symbol, underlying, side, status, entry_time_et,
+                           total_shares, gross_pnl, commissions, fees, fees_status
+                      FROM trades
+                     WHERE trade_id = ?
+                    """,
+                    (tid,),
+                ).fetchone()
+                cur_ov = conn.execute(
+                    """
+                    SELECT trade_id, account, symbol, underlying, side, entry_time_et, entry_qty,
+                           track_state, custom_commissions, custom_fees
+                      FROM trade_overrides
+                     WHERE trade_id = ?
+                    """,
+                    (tid,),
+                ).fetchone()
+
+                if tr_row is None and cur_ov is None:
+                    conn.execute("ROLLBACK;")
+                    raise KeyError(f"Trade {tid} not found.")
+
+                fee_mutation_requested = bool(
+                    reset_fees or valid_comm_in is not _UNSET or valid_fees_in is not _UNSET
+                )
+                if fee_mutation_requested:
+                    if tr_row is None:
+                        conn.execute("ROLLBACK;")
+                        raise KeyError(f"Trade {tid} not found.")
+                    if str(tr_row["status"]) != "CLOSED":
+                        conn.execute("ROLLBACK;")
+                        raise TradeOverrideOpenTradeError(
+                            "Manual commission and fee edits are only available once a trade is CLOSED."
+                        )
+
+                prev_state = str(cur_ov["track_state"] or "default") if cur_ov else "default"
+                prev_comm = cur_ov["custom_commissions"] if cur_ov else None
+                prev_fees = cur_ov["custom_fees"] if cur_ov else None
+
+                eff_state = next_state_in if next_state_in is not None else prev_state
+                if reset_fees:
+                    eff_comm = None
+                    eff_fees = None
+                else:
+                    eff_comm = prev_comm if valid_comm_in is _UNSET else valid_comm_in
+                    eff_fees = prev_fees if valid_fees_in is _UNSET else valid_fees_in
+
+                had_manual_fees = bool(
+                    (prev_comm is not None or prev_fees is not None)
+                    or (tr_row is not None and str(tr_row["fees_status"]) == "manual")
+                )
+                now_has_manual_fees = bool(eff_comm is not None or eff_fees is not None)
+                if had_manual_fees and (
+                    not now_has_manual_fees
+                    or (prev_comm is not None and eff_comm is None)
+                    or (prev_fees is not None and eff_fees is None)
+                ):
+                    # Clearing one or both custom fee fields requires restoring exact broker execution allocations
+                    needs_full_rebuild = True
+
+                if eff_state == "default" and eff_comm is None and eff_fees is None:
+                    conn.execute("DELETE FROM trade_overrides WHERE trade_id = ?", (tid,))
+                else:
+                    acct_s = str(tr_row["account"]) if tr_row else str(cur_ov["account"])  # type: ignore[index]
+                    sym_s = str(tr_row["symbol"]) if tr_row else str(cur_ov["symbol"])  # type: ignore[index]
+                    und_s = str(tr_row["underlying"]) if tr_row else str(cur_ov["underlying"] or "")  # type: ignore[index]
+                    side_s = str(tr_row["side"]) if tr_row else str(cur_ov["side"])  # type: ignore[index]
+                    et_s = str(tr_row["entry_time_et"]) if tr_row else str(cur_ov["entry_time_et"])  # type: ignore[index]
+                    eq_s = (
+                        (dec_str(to_decimal(tr_row["total_shares"]), QTY_QUANT) or "0")
+                        if tr_row is not None
+                        else str(cur_ov["entry_qty"] or "0")  # type: ignore[index]
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO trade_overrides (
+                            trade_id, account, symbol, underlying, side, entry_time_et, entry_qty,
+                            track_state, custom_commissions, custom_fees, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(trade_id) DO UPDATE SET
+                            account = excluded.account,
+                            symbol = excluded.symbol,
+                            underlying = excluded.underlying,
+                            side = excluded.side,
+                            entry_time_et = excluded.entry_time_et,
+                            entry_qty = excluded.entry_qty,
+                            track_state = excluded.track_state,
+                            custom_commissions = excluded.custom_commissions,
+                            custom_fees = excluded.custom_fees,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (tid, acct_s, sym_s, und_s, side_s, et_s, eq_s, eff_state, eff_comm, eff_fees, ts),
+                    )
+
+                # Fast-path in-place pro-rata fee update when setting/updating custom fees on a CLOSED trade
+                if not needs_full_rebuild and fee_mutation_requested and now_has_manual_fees and tr_row is not None:
+                    lot_rows = conn.execute(
+                        "SELECT match_id, matched_qty, gross_pnl, commissions, fees FROM lot_matches WHERE trade_id = ? ORDER BY match_id ASC",
+                        (tid,),
+                    ).fetchall()
+                    gross_d = Decimal(str(tr_row["gross_pnl"]))
+                    c_d = Decimal(str(eff_comm)) if eff_comm is not None else Decimal(str(tr_row["commissions"]))
+                    f_d = Decimal(str(eff_fees)) if eff_fees is not None else Decimal(str(tr_row["fees"]))
+
+                    if lot_rows:
+                        weights = [Decimal(str(lr["matched_qty"])) for lr in lot_rows]
+                        c_splits = allocate_pro_rata(c_d, weights, FEE_QUANT) if eff_comm is not None else None
+                        f_splits = allocate_pro_rata(f_d, weights, FEE_QUANT) if eff_fees is not None else None
+                        c_lot_sum = DEC_ZERO
+                        f_lot_sum = DEC_ZERO
+                        for idx_l, lr in enumerate(lot_rows):
+                            lg_d = Decimal(str(lr["gross_pnl"]))
+                            lc_d = c_splits[idx_l] if c_splits is not None else Decimal(str(lr["commissions"]))
+                            lf_d = f_splits[idx_l] if f_splits is not None else Decimal(str(lr["fees"]))
+                            c_lot_sum += lc_d
+                            f_lot_sum += lf_d
+                            ln_d = lg_d - lc_d - lf_d
+                            conn.execute(
+                                """
+                                UPDATE lot_matches
+                                   SET commissions = ?, fees = ?, net_pnl = ?, fees_status = 'manual'
+                                 WHERE match_id = ?
+                                """,
+                                (dec_money_float(lc_d), dec_money_float(lf_d), dec_money_float(ln_d), int(lr["match_id"])),
+                            )
+                        if eff_comm is None:
+                            c_d = c_lot_sum
+                        if eff_fees is None:
+                            f_d = f_lot_sum
+
+                    net_d = gross_d - c_d - f_d
+                    is_sc = 1 if net_d.quantize(CENT_QUANT, rounding=ROUND_HALF_UP) == DEC_ZERO else 0
+
+                    conn.execute(
+                        """
+                        UPDATE trades
+                           SET commissions = ?, fees = ?, net_pnl = ?, fees_status = 'manual', is_scratch = ?
+                         WHERE trade_id = ?
+                        """,
+                        (dec_money_float(c_d), dec_money_float(f_d), dec_money_float(net_d), is_sc, tid),
+                    )
+
+                if not needs_full_rebuild:
+                    self._restamp_exclusions_in_tx(conn)
+
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+            if needs_full_rebuild:
+                self.rebuild_trades()
+
+            conn_r = self._connect()
+            try:
+                tr_after = conn_r.execute(
+                    """
+                    SELECT trade_id, status, commissions, fees, net_pnl, fees_status, is_excluded, exclude_reason
+                      FROM trades
+                     WHERE trade_id = ?
+                    """,
+                    (tid,),
+                ).fetchone()
+            finally:
+                conn_r.close()
+
+            return {
+                "trade_id": tid,
+                "track_state": eff_state,
+                "custom_commissions": float(Decimal(eff_comm)) if eff_comm is not None else None,
+                "custom_fees": float(Decimal(eff_fees)) if eff_fees is not None else None,
+                "commissions": round(float(tr_after["commissions"]), 4) if tr_after else None,
+                "fees": round(float(tr_after["fees"]), 4) if tr_after else None,
+                "net_pnl": round(float(tr_after["net_pnl"]), 2) if tr_after else None,
+                "fees_status": str(tr_after["fees_status"]) if tr_after else None,
+                "is_excluded": bool(int(tr_after["is_excluded"] or 0)) if tr_after else (eff_state in ("ignored", "deleted")),
+                "exclude_reason": str(tr_after["exclude_reason"] or "") if tr_after else "",
+                "updated_at_utc": ts,
+            }
+        finally:
+            self._write_lock.release()
+
+    def get_ignore_swing_trades(self) -> bool:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'ignore_swing_trades'"
+            ).fetchone()
+            return bool(row and str(row["meta_value"]).strip() == "1")
+        finally:
+            conn.close()
+
+    def set_ignore_swing_trades(self, enabled: bool, lock_timeout_sec: float = 3.0) -> Dict[str, Any]:
+        if type(enabled) is not bool:
+            raise ValueError("Expected strict boolean for 'ignore_swing_trades'.")
+        ts = now_utc_iso()
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError(
+                "Database is busy importing or syncing trades — wait a moment and try again."
+            )
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError(
+                            "Database is busy importing or syncing trades — wait a moment and try again."
+                        ) from oe
+                    raise
+                conn.execute(
+                    """
+                    INSERT INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                    VALUES ('ignore_swing_trades', ?, ?)
+                    ON CONFLICT(meta_key) DO UPDATE SET
+                        meta_value = excluded.meta_value,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    ("1" if enabled else "0", ts),
+                )
+                counts = self._restamp_exclusions_in_tx(conn)
+                conn.execute("COMMIT;")
+                return {"ignore_swing_trades": enabled, **counts}
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+    def list_ignored_tickers(self) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT account_scope, symbol, created_at_utc FROM ignored_tickers ORDER BY symbol ASC, account_scope ASC"
+            ).fetchall()
+            return [
+                {
+                    "account_scope": str(r["account_scope"]),
+                    "symbol": str(r["symbol"]),
+                    "created_at_utc": str(r["created_at_utc"]),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def add_ignored_ticker(
+        self,
+        symbol: str,
+        account_scope: str = "ALL",
+        lock_timeout_sec: float = 3.0,
+    ) -> Dict[str, Any]:
+        sym_norm = _normalize_ignored_ticker_symbol(symbol)
+        scope_norm = _normalize_ignored_account_scope(account_scope)
+        ts = now_utc_iso()
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError(
+                "Database is busy importing or syncing trades — wait a moment and try again."
+            )
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError(
+                            "Database is busy importing or syncing trades — wait a moment and try again."
+                        ) from oe
+                    raise
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO ignored_tickers (account_scope, symbol, created_at_utc)
+                    VALUES (?, ?, ?)
+                    """,
+                    (scope_norm, sym_norm, ts),
+                )
+                counts = self._restamp_exclusions_in_tx(conn)
+                conn.execute("COMMIT;")
+                return {"symbol": sym_norm, "account_scope": scope_norm, **counts}
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+    def remove_ignored_ticker(
+        self,
+        symbol: str,
+        account_scope: str = "ALL",
+        lock_timeout_sec: float = 3.0,
+    ) -> Dict[str, Any]:
+        sym_norm = _normalize_ignored_ticker_symbol(symbol)
+        scope_norm = _normalize_ignored_account_scope(account_scope)
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError(
+                "Database is busy importing or syncing trades — wait a moment and try again."
+            )
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError(
+                            "Database is busy importing or syncing trades — wait a moment and try again."
+                        ) from oe
+                    raise
+                cur = conn.execute(
+                    "DELETE FROM ignored_tickers WHERE account_scope = ? AND symbol = ?",
+                    (scope_norm, sym_norm),
+                )
+                removed = int(cur.rowcount or 0) > 0
+                counts = self._restamp_exclusions_in_tx(conn)
+                conn.execute("COMMIT;")
+                return {"removed": removed, "symbol": sym_norm, "account_scope": scope_norm, **counts}
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+    def get_swing_rules_snapshot(self, limit: int = 80) -> Dict[str, Any]:
+        """Returns active `ignore_swing_trades` flag, `ignored_tickers`, and recent excluded
+        (`ignored` + `deleted`) trades + any unbound tombstones for Settings management."""
+        cap = max(1, min(200, int(limit or 80)))
+        conn = self._connect()
+        try:
+            _, ignore_swings = self._load_exclusion_config_conn(conn)
+            tickers = [
+                {
+                    "account_scope": str(r["account_scope"]),
+                    "symbol": str(r["symbol"]),
+                    "created_at_utc": str(r["created_at_utc"]),
+                }
+                for r in conn.execute(
+                    "SELECT account_scope, symbol, created_at_utc FROM ignored_tickers ORDER BY symbol ASC, account_scope ASC"
+                ).fetchall()
+            ]
+            excl_rows = conn.execute(
+                """
+                SELECT t.trade_id, t.account, t.symbol, t.underlying, t.status, t.side,
+                       t.entry_time_et, t.exit_time_et, t.entry_date_et, t.trade_date_et,
+                       t.total_shares, t.net_pnl, t.exclude_reason,
+                       COALESCE(o.track_state, 'default') AS track_state
+                  FROM trades t
+                  LEFT JOIN trade_overrides o ON o.trade_id = t.trade_id
+                 WHERE t.is_excluded = 1
+                 ORDER BY COALESCE(t.trade_date_et, t.entry_date_et) DESC, t.entry_time_et DESC
+                 LIMIT ?
+                """,
+                (cap,),
+            ).fetchall()
+            excl_counts = conn.execute(
+                """
+                SELECT exclude_reason, COUNT(*) AS c
+                  FROM trades
+                 WHERE is_excluded = 1
+                 GROUP BY exclude_reason
+                """
+            ).fetchall()
+            orphan_ovs = conn.execute(
+                """
+                SELECT trade_id, account, symbol, side, entry_time_et, entry_qty, track_state, updated_at_utc
+                  FROM trade_overrides o
+                 WHERE track_state IN ('ignored', 'deleted')
+                   AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.trade_id = o.trade_id)
+                 ORDER BY updated_at_utc DESC
+                 LIMIT 30
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+        by_reason: Dict[str, int] = {str(r["exclude_reason"] or "other"): int(r["c"] or 0) for r in excl_counts}
+        excluded_list = [
+            {
+                "trade_id": str(r["trade_id"]),
+                "account": str(r["account"]),
+                "symbol": str(r["symbol"]),
+                "underlying": str(r["underlying"]),
+                "status": str(r["status"]),
+                "side": str(r["side"]),
+                "entry_time_et": str(r["entry_time_et"]),
+                "exit_time_et": str(r["exit_time_et"] or ""),
+                "trade_date_et": str(r["trade_date_et"] or r["entry_date_et"]),
+                "total_shares": round(float(r["total_shares"] or 0.0), 4),
+                "net_pnl": round(float(r["net_pnl"] or 0.0), 2),
+                "exclude_reason": str(r["exclude_reason"] or ""),
+                "track_state": str(r["track_state"] or "default"),
+            }
+            for r in excl_rows
+        ]
+        orphan_list = [
+            {
+                "trade_id": str(r["trade_id"]),
+                "account": str(r["account"]),
+                "symbol": str(r["symbol"]),
+                "side": str(r["side"]),
+                "entry_time_et": str(r["entry_time_et"]),
+                "entry_qty": str(r["entry_qty"] or ""),
+                "track_state": str(r["track_state"]),
+            }
+            for r in orphan_ovs
+        ]
+        return {
+            "ignore_swing_trades": ignore_swings,
+            "ignored_tickers": tickers,
+            "excluded_counts": {
+                "total": sum(by_reason.values()),
+                "deleted": by_reason.get("deleted", 0),
+                "manual_ignore": by_reason.get("manual_ignore", 0),
+                "ticker_rule": by_reason.get("ticker_rule", 0),
+                "swing_rule": by_reason.get("swing_rule", 0),
+            },
+            "excluded_trades": excluded_list,
+            "unbound_overrides": orphan_list,
+        }
 
     # --------------------------------------------------------------------------
     # Notes & Annotations Persistence
@@ -5969,7 +7168,7 @@ class JournalDB:
                 f"""
                 SELECT DISTINCT close_date_et AS d
                   FROM lot_matches
-                 WHERE 1=1
+                 WHERE is_excluded = 0
                    {extra_where}
                  ORDER BY d ASC
                 """,
@@ -6061,7 +7260,8 @@ class JournalDB:
                        SUM(CASE WHEN fees_status = 'provisional' THEN 1 ELSE 0 END) AS prov_count,
                        SUM(CASE WHEN fees_status = 'unavailable' THEN 1 ELSE 0 END) AS unavail_count
                   FROM lot_matches
-                 WHERE close_date_et >= ? AND close_date_et <= ?
+                 WHERE is_excluded = 0
+                   AND close_date_et >= ? AND close_date_et <= ?
                    {extra_where}
                  GROUP BY close_date_et
                 """,
@@ -6079,7 +7279,7 @@ class JournalDB:
 
             # Distinct available years across dataset for Year selector
             yr_rows = conn.execute(
-                "SELECT DISTINCT substr(close_date_et, 1, 4) AS y FROM lot_matches ORDER BY y ASC"
+                "SELECT DISTINCT substr(close_date_et, 1, 4) AS y FROM lot_matches WHERE is_excluded = 0 ORDER BY y ASC"
             ).fetchall()
         finally:
             conn.close()
@@ -6231,6 +7431,10 @@ class JournalDB:
         sym_where, sym_params = self._build_date_and_symbol_where(
             "close_date_et", symbol=symbol, account=account
         )
+        open_where, open_params = self._build_date_and_symbol_where(
+            "entry_date_et", symbol=symbol, date_to=trade_date_et, account=account
+        )
+        today_et_now = now_et_date_str()
         scratch_tol = abs(float(scratch_threshold or 0.0))
 
         conn = self._connect()
@@ -6242,25 +7446,63 @@ class JournalDB:
                        entry_time_et, close_time_et, entry_date_et, close_date_et,
                        gross_pnl, commissions, fees, net_pnl, fees_status
                   FROM lot_matches
-                 WHERE close_date_et = ?
+                 WHERE is_excluded = 0
+                   AND close_date_et = ?
                    {sym_where}
                  ORDER BY close_time_et ASC, match_id ASC
                 """,
                 [trade_date_et, *sym_params],
             ).fetchall()
 
+            excl_lot_rows = conn.execute(
+                f"""
+                SELECT match_id, trade_id, account, symbol, underlying, asset_type, side,
+                       matched_qty, close_time_et, gross_pnl, commissions, fees, net_pnl
+                  FROM lot_matches
+                 WHERE is_excluded = 1
+                   AND close_date_et = ?
+                   {sym_where}
+                 ORDER BY close_time_et ASC, match_id ASC
+                """,
+                [trade_date_et, *sym_params],
+            ).fetchall()
+
+            open_trade_rows = conn.execute(
+                f"""
+                SELECT *
+                  FROM trades
+                 WHERE status = 'OPEN'
+                   AND exclude_reason != 'deleted'
+                   {open_where}
+                 ORDER BY entry_time_et DESC, trade_id ASC
+                """,
+                open_params,
+            ).fetchall()
+
             tids = sorted({r["trade_id"] for r in lot_rows})
+            excl_tids = sorted({r["trade_id"] for r in excl_lot_rows})
+            open_tids = sorted({r["trade_id"] for r in open_trade_rows})
+            all_lookup_tids = sorted(set(tids) | set(excl_tids) | set(open_tids))
+
             trades_map: Dict[str, sqlite3.Row] = {}
+            overrides_map: Dict[str, sqlite3.Row] = {}
             execs_by_trade: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+
+            if all_lookup_tids:
+                all_ph = ",".join("?" for _ in all_lookup_tids)
+                for tr in conn.execute(
+                    f"SELECT * FROM trades WHERE trade_id IN ({all_ph})",
+                    all_lookup_tids,
+                ).fetchall():
+                    trades_map[tr["trade_id"]] = tr
+                for ov_r in conn.execute(
+                    f"SELECT * FROM trade_overrides WHERE trade_id IN ({all_ph})",
+                    all_lookup_tids,
+                ).fetchall():
+                    overrides_map[ov_r["trade_id"]] = ov_r
 
             if tids:
                 placeholders = ",".join("?" for _ in tids)
-                for tr in conn.execute(
-                    f"SELECT * FROM trades WHERE trade_id IN ({placeholders})",
-                    tids,
-                ).fetchall():
-                    trades_map[tr["trade_id"]] = tr
-
                 for te in conn.execute(
                     f"""
                     SELECT trade_id, exec_id, leg_role, matched_qty, price, exec_time_et,
@@ -6286,6 +7528,15 @@ class JournalDB:
                         }
                     )
 
+            ignore_swings_active = bool(
+                (
+                    conn.execute(
+                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'ignore_swing_trades'"
+                    ).fetchone()
+                    or {"meta_value": "0"}
+                )["meta_value"]
+                == "1"
+            )
             note_row = conn.execute(
                 "SELECT notes, tags_json, mood_discipline, updated_at_utc FROM daily_notes WHERE trade_date_et = ?",
                 (trade_date_et,),
@@ -6418,11 +7669,17 @@ class JournalDB:
                 or abs(float(day_r["day_closed_shares"]) - float(tr["total_shares"])) > 1e-6
             )
 
+            ov_r = overrides_map.get(tid)
+            ov_state_s = str(ov_r["track_state"] or "default") if ov_r else "default"
+            ov_comm_f = float(Decimal(str(ov_r["custom_commissions"]))) if (ov_r and ov_r["custom_commissions"] is not None) else None
+            ov_fees_f = float(Decimal(str(ov_r["custom_fees"]))) if (ov_r and ov_r["custom_fees"] is not None) else None
+
             trades_out.append(
                 {
                     "trade_id": tid,
                     "account": tr["account"],
                     "symbol": tr["symbol"],
+                    "underlying": tr["underlying"],
                     "asset_type": tr["asset_type"],
                     "status": tr["status"],
                     "side": tr["side"],
@@ -6437,6 +7694,13 @@ class JournalDB:
                     "gross_pnl": round(float(day_r["day_gross_pnl"]), 2),
                     "commissions": round(float(day_r["day_commissions"]), 4),
                     "fees": round(float(day_r["day_fees"]), 4),
+                    "trade_total_commissions": round(float(tr["commissions"]), 4),
+                    "trade_total_fees": round(float(tr["fees"]), 4),
+                    "custom_commissions": ov_comm_f,
+                    "custom_fees": ov_fees_f,
+                    "fees_manual": bool(tr["fees_status"] == "manual"),
+                    "can_edit_fees": bool(tr["status"] == "CLOSED"),
+                    "track_state": ov_state_s,
                     "net_pnl": round(float(day_r["day_net_pnl"]), 2),
                     "display_pnl": day_active_f,
                     "fees_status": tr["fees_status"],
@@ -6487,6 +7751,85 @@ class JournalDB:
 
         active_day_pnl = day_gross if pnl_col == "gross_pnl" else day_net
 
+        # Build non-deleted excluded/swing trades closing on `trade_date_et` (driven by `lot_matches.close_date_et`)
+        excl_rollup: Dict[str, Dict[str, Any]] = {}
+        for elr in excl_lot_rows:
+            etid = str(elr["trade_id"])
+            if etid not in excl_rollup:
+                excl_rollup[etid] = {
+                    "gross": DEC_ZERO,
+                    "net": DEC_ZERO,
+                    "shares": DEC_ZERO,
+                    "last_close_et": str(elr["close_time_et"]),
+                }
+            er = excl_rollup[etid]
+            er["gross"] += Decimal(str(elr["gross_pnl"]))
+            er["net"] += Decimal(str(elr["net_pnl"]))
+            er["shares"] += Decimal(str(elr["matched_qty"]))
+            er["last_close_et"] = str(elr["close_time_et"])
+
+        excluded_trades_out: List[Dict[str, Any]] = []
+        for etid, er in excl_rollup.items():
+            etr = trades_map.get(etid)
+            if not etr or str(etr["exclude_reason"] or "") == "deleted":
+                continue
+            eov = overrides_map.get(etid)
+            e_act_d = er["gross"] if pnl_col == "gross_pnl" else er["net"]
+            excluded_trades_out.append(
+                {
+                    "trade_id": etid,
+                    "account": str(etr["account"]),
+                    "symbol": str(etr["symbol"]),
+                    "underlying": str(etr["underlying"]),
+                    "asset_type": str(etr["asset_type"]),
+                    "status": str(etr["status"]),
+                    "side": str(etr["side"]),
+                    "entry_time_et": str(etr["entry_time_et"]),
+                    "exit_time_et": str(etr["exit_time_et"] or er["last_close_et"]),
+                    "day_closed_shares": round(float(er["shares"]), 4),
+                    "total_shares": round(float(etr["total_shares"]), 4),
+                    "avg_entry": round(float(etr["avg_entry"]), 6),
+                    "avg_exit": round(float(etr["avg_exit"]), 6) if etr["avg_exit"] is not None else None,
+                    "display_pnl": round(float(e_act_d), 2),
+                    "exclude_reason": str(etr["exclude_reason"] or ""),
+                    "track_state": str(eov["track_state"] or "default") if eov else "default",
+                }
+            )
+        excluded_trades_out.sort(key=lambda x: (x["entry_time_et"], x["exit_time_et"] or ""))
+
+        open_positions_out: List[Dict[str, Any]] = []
+        for otr in open_trade_rows:
+            otid = str(otr["trade_id"])
+            oov = overrides_map.get(otid)
+            o_state = str(oov["track_state"] or "default") if oov else "default"
+            o_excl = bool(int(otr["is_excluded"] or 0))
+            o_reason = str(otr["exclude_reason"] or "")
+            is_overnight = bool(str(otr["entry_date_et"]) < today_et_now)
+            # Dynamic query-time classification for unclosed overnight swings when `ignore_swing_trades` is ON (`B4`)
+            if not o_excl and o_state != "track" and ignore_swings_active and is_overnight:
+                o_excl = True
+                o_reason = "swing_rule"
+            open_positions_out.append(
+                {
+                    "trade_id": otid,
+                    "account": str(otr["account"]),
+                    "symbol": str(otr["symbol"]),
+                    "underlying": str(otr["underlying"]),
+                    "asset_type": str(otr["asset_type"]),
+                    "side": str(otr["side"]),
+                    "entry_time_et": str(otr["entry_time_et"]),
+                    "entry_date_et": str(otr["entry_date_et"]),
+                    "total_shares": round(float(otr["total_shares"]), 4),
+                    "open_shares": round(float(otr["open_shares"]), 4),
+                    "avg_entry": round(float(otr["avg_entry"]), 6),
+                    "opened_on_session": bool(str(otr["entry_date_et"]) == trade_date_et),
+                    "is_overnight_swing": is_overnight,
+                    "is_excluded": o_excl,
+                    "exclude_reason": o_reason,
+                    "track_state": o_state,
+                }
+            )
+
         return {
             "date": trade_date_et,
             "pnl_mode": "gross" if pnl_col == "gross_pnl" else "net",
@@ -6509,6 +7852,8 @@ class JournalDB:
             "intraday_curve": intraday_curve,
             "tickers": tickers_out,
             "trades": trades_out,
+            "excluded_trades": excluded_trades_out,
+            "open_positions": open_positions_out,
             "daily_note": {
                 "notes": note_row["notes"] if note_row else "",
                 "tags": json.loads(note_row["tags_json"] or "[]") if note_row else [],
@@ -6556,6 +7901,7 @@ class JournalDB:
                        (SELECT MAX(te.price) FROM trade_executions te WHERE te.trade_id = trades.trade_id) AS max_fill
                   FROM trades
                  WHERE status = 'CLOSED'
+                   AND is_excluded = 0
                    {t_where}
                  ORDER BY exit_time_utc ASC, trade_id ASC
                 """,
@@ -6568,7 +7914,7 @@ class JournalDB:
                        SUM({pnl_col}) AS day_pnl,
                        SUM(matched_qty * 2.0) AS day_vol
                   FROM lot_matches
-                 WHERE 1=1
+                 WHERE is_excluded = 0
                    {l_where}
                  GROUP BY close_date_et
                  ORDER BY close_date_et ASC
@@ -7362,39 +8708,73 @@ class JournalDB:
                     target_id = rid
                 else:
                     assert scope_info is not None
-                    cur = conn.execute(
-                        """
-                        INSERT INTO ai_reviews (
-                            scope_type, scope_key, scope_label, date_from, date_to,
-                            account_filter, symbol_filter, pnl_mode, scratch_threshold,
-                            source, provider, model, mask_dollars, prompt_version,
-                            prompt_hash, review_md, meta_json, created_at_utc, updated_at_utc
+                    dup_row: Optional[sqlite3.Row] = None
+                    if src_norm == "handoff":
+                        cutoff_utc = (
+                            dt.datetime.now(dt.timezone.utc).replace(microsecond=0) - dt.timedelta(seconds=180)
+                        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        dup_row = conn.execute(
+                            """
+                            SELECT review_id
+                              FROM ai_reviews
+                             WHERE scope_type = ?
+                               AND scope_key = ?
+                               AND UPPER(account_filter) = ?
+                               AND source = 'handoff'
+                               AND review_md = ?
+                               AND created_at_utc >= ?
+                             ORDER BY review_id DESC
+                             LIMIT 1
+                            """,
+                            (
+                                scope_info["scope_type"],
+                                scope_info["scope_key"],
+                                scope_info["account_filter"],
+                                cleaned_md,
+                                cutoff_utc,
+                            ),
+                        ).fetchone()
+
+                    if dup_row is not None:
+                        target_id = int(dup_row["review_id"])
+                        conn.execute(
+                            "UPDATE ai_reviews SET provider = ?, updated_at_utc = ? WHERE review_id = ?",
+                            (prov_norm, ts, target_id),
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            scope_info["scope_type"],
-                            scope_info["scope_key"],
-                            scope_info["scope_label"],
-                            scope_info["date_from"],
-                            scope_info["date_to"],
-                            scope_info["account_filter"],
-                            scope_info["symbol_filter"],
-                            scope_info["pnl_mode"],
-                            scope_info["scratch_threshold"],
-                            src_norm,
-                            prov_norm,
-                            model_clean,
-                            1 if mask_dollars else 0,
-                            pver_int,
-                            phash_clean,
-                            cleaned_md,
-                            meta_json_s,
-                            ts,
-                            ts,
-                        ),
-                    )
-                    target_id = int(cur.lastrowid or 0)
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO ai_reviews (
+                                scope_type, scope_key, scope_label, date_from, date_to,
+                                account_filter, symbol_filter, pnl_mode, scratch_threshold,
+                                source, provider, model, mask_dollars, prompt_version,
+                                prompt_hash, review_md, meta_json, created_at_utc, updated_at_utc
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                scope_info["scope_type"],
+                                scope_info["scope_key"],
+                                scope_info["scope_label"],
+                                scope_info["date_from"],
+                                scope_info["date_to"],
+                                scope_info["account_filter"],
+                                scope_info["symbol_filter"],
+                                scope_info["pnl_mode"],
+                                scope_info["scratch_threshold"],
+                                src_norm,
+                                prov_norm,
+                                model_clean,
+                                1 if mask_dollars else 0,
+                                pver_int,
+                                phash_clean,
+                                cleaned_md,
+                                meta_json_s,
+                                ts,
+                                ts,
+                            ),
+                        )
+                        target_id = int(cur.lastrowid or 0)
 
                 saved_row = conn.execute(
                     "SELECT * FROM ai_reviews WHERE review_id = ?",
@@ -7452,6 +8832,13 @@ class JournalDB:
             raise ValueError("Invalid integer 'limit'.") from exc
         conn = self._connect()
         try:
+            total_all_row = conn.execute("SELECT COUNT(*) AS c FROM ai_reviews").fetchone()
+            total_all_cnt = int(total_all_row["c"] if total_all_row else 0)
+            session_total_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM ai_reviews WHERE scope_type = 'session'"
+            ).fetchone()
+            session_total_cnt = int(session_total_row["c"] if session_total_row else 0)
+
             if scope_info["scope_type"] == "session":
                 base_d = scope_info["base_date"]
                 rows = conn.execute(
@@ -7469,35 +8856,89 @@ class JournalDB:
                     "scope": scope_info,
                     "reviews": [self._row_to_ai_review_dict(r) for r in rows],
                     "recent_other_reviews": [],
+                    "total_saved_all_scopes": total_all_cnt,
+                    "total_session_reviews": session_total_cnt,
                 }
 
-            exact_rows = conn.execute(
-                """
-                SELECT *
-                  FROM ai_reviews
-                 WHERE scope_type = 'range'
-                   AND scope_key = ?
-                   AND UPPER(account_filter) = ?
-                 ORDER BY created_at_utc DESC, review_id DESC
-                 LIMIT ?
-                """,
-                (scope_info["scope_key"], scope_info["account_filter"], cap),
-            ).fetchall()
-            other_rows = conn.execute(
-                """
-                SELECT *
-                  FROM ai_reviews
-                 WHERE scope_type = 'range'
-                   AND NOT (scope_key = ? AND UPPER(account_filter) = ?)
-                 ORDER BY created_at_utc DESC, review_id DESC
-                 LIMIT 15
-                """,
-                (scope_info["scope_key"], scope_info["account_filter"]),
-            ).fetchall()
+            acct_f = scope_info["account_filter"]
+            if acct_f == "ALL":
+                exact_rows = conn.execute(
+                    """
+                    SELECT *
+                      FROM ai_reviews
+                     WHERE scope_type = 'range'
+                       AND scope_key = ?
+                     ORDER BY created_at_utc DESC, review_id DESC
+                     LIMIT ?
+                    """,
+                    (scope_info["scope_key"], cap),
+                ).fetchall()
+                other_rows = conn.execute(
+                    """
+                    SELECT *
+                      FROM ai_reviews
+                     WHERE scope_type = 'range'
+                       AND NOT (scope_key = ?)
+                     ORDER BY created_at_utc DESC, review_id DESC
+                     LIMIT 15
+                    """,
+                    (scope_info["scope_key"],),
+                ).fetchall()
+            elif acct_f in ("SCHWAB", "WEBULL"):
+                pfx_like = f"{acct_f}_%"
+                exact_rows = conn.execute(
+                    """
+                    SELECT *
+                      FROM ai_reviews
+                     WHERE scope_type = 'range'
+                       AND scope_key = ?
+                       AND (UPPER(account_filter) = ? OR UPPER(account_filter) LIKE ?)
+                     ORDER BY created_at_utc DESC, review_id DESC
+                     LIMIT ?
+                    """,
+                    (scope_info["scope_key"], acct_f, pfx_like, cap),
+                ).fetchall()
+                other_rows = conn.execute(
+                    """
+                    SELECT *
+                      FROM ai_reviews
+                     WHERE scope_type = 'range'
+                       AND NOT (scope_key = ? AND (UPPER(account_filter) = ? OR UPPER(account_filter) LIKE ?))
+                     ORDER BY created_at_utc DESC, review_id DESC
+                     LIMIT 15
+                    """,
+                    (scope_info["scope_key"], acct_f, pfx_like),
+                ).fetchall()
+            else:
+                exact_rows = conn.execute(
+                    """
+                    SELECT *
+                      FROM ai_reviews
+                     WHERE scope_type = 'range'
+                       AND scope_key = ?
+                       AND UPPER(account_filter) = ?
+                     ORDER BY created_at_utc DESC, review_id DESC
+                     LIMIT ?
+                    """,
+                    (scope_info["scope_key"], acct_f, cap),
+                ).fetchall()
+                other_rows = conn.execute(
+                    """
+                    SELECT *
+                      FROM ai_reviews
+                     WHERE scope_type = 'range'
+                       AND NOT (scope_key = ? AND UPPER(account_filter) = ?)
+                     ORDER BY created_at_utc DESC, review_id DESC
+                     LIMIT 15
+                    """,
+                    (scope_info["scope_key"], acct_f),
+                ).fetchall()
             return {
                 "scope": scope_info,
                 "reviews": [self._row_to_ai_review_dict(r) for r in exact_rows],
                 "recent_other_reviews": [self._row_to_ai_review_dict(r) for r in other_rows],
+                "total_saved_all_scopes": total_all_cnt,
+                "total_session_reviews": session_total_cnt,
             }
         finally:
             conn.close()
@@ -7572,6 +9013,7 @@ class JournalDB:
                 SELECT {pnl_col} AS p
                   FROM trades
                  WHERE status = 'CLOSED'
+                   AND is_excluded = 0
                    AND {pnl_col} < ?
                    {t_where}
                  ORDER BY exit_time_utc DESC, trade_id DESC
@@ -7704,7 +9146,8 @@ class JournalDB:
                                   FROM executions ex_c
                                  WHERE ex_c.exec_id = lot_matches.close_exec_id) AS close_time_utc
                           FROM lot_matches
-                         WHERE close_date_et = ?
+                         WHERE is_excluded = 0
+                           AND close_date_et = ?
                            {sym_where}
                          ORDER BY close_time_et ASC, match_id ASC
                         """,
@@ -7857,6 +9300,7 @@ class JournalDB:
                            fees_status, tags_json, notes
                       FROM trades
                      WHERE status = 'CLOSED'
+                       AND is_excluded = 0
                        {t_where}
                      ORDER BY exit_time_utc ASC, trade_id ASC
                     """,

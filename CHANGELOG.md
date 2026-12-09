@@ -9,6 +9,27 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.4.0] - 2026-12-08
+
+### Friendly Summary
+- **Multi-Account Sync Checkboxes & Sticky Account Picker:** Syncs all of your discovered Schwab and Webull accounts out of the box (no need to switch accounts inside PnL Enforcer first). Use the new **`Sync X/Y ▾`** checkbox menu beside the topbar Account selector or checkboxes in **Settings** to uncheck 401k/IRA accounts you don't want syncing, while remembering your active Account view across restarts.
+- **Ignore Swings / Parked Tickers (`VOO`) & Sync-Proof Trade Delete:** Click **Ignore (Swing)** on any open or closed trade, click **Always Ignore `<TICKER>`**, turn on **Auto-ignore overnight / multi-day swing trades** in **Settings > General**, or **Delete Trade** (2-click confirm). Underlying fill IDs remain stored as silent dedup tombstones so hitting **Sync Now** never makes ignored or deleted trades reappear, and excluded trades stay out of Calendar P&L, Stats, and AI Coaching prompts.
+- **Inline Commission & Fee Editing on Closed Trades:** Expand any closed trade in **Session Drill-Down** to edit **Comm ($)** and **Fees ($)** (allocated proportionally to the penny across multi-day exits and locked across future syncs), with 1-click **Reset Fees** to restore broker values anytime.
+- **Instant AI Review Paste-Back Auto-Save & `ALL DATES` Visibility:** Pasting an external AI review (Claude, ChatGPT, Gemini) back into the **Thread Handoff** box now auto-saves immediately on paste, preserves drafts across background server restarts, and surfaces saved sub-account and date-range reviews cleanly under `ALL DATES`.
+
+### Detailed Summary
+- **Multi-Account Schwab & Webull Sync + Sticky View Filter (`broker_sync.py`, `journal_server.py`):**
+  - Updated `SchwabSyncAdapter.sync_recent()` to sync all enabled discovered Schwab accounts by default (`disabled_sync_accounts: []` in `~/.pnl_journal/pnl_journal_config.json`) without writing to `enforcer_config.json`, matching `disabled_accounts` against both live canonical `SCHWAB_<3digits>` keys and cached label keys while guarding against duplicate 3-digit account suffixes.
+  - Updated `WebullSyncAdapter.sync_recent()` with `disabled_accounts` filtering and pre-rekey `all_accounts_disabled` short-circuiting so disabled Webull accounts never rekey historical `WEBULL_DEFAULT` CSV fills.
+  - Added `known_sync_account_keys_for_broker()` token-safety pre-checks across `/api/sync-brokers` and `/api/sync-schwab`, `discovered_accounts_cache` lifecycle clearing across mode switches/disconnects, Topbar `#syncAccountsMenuWrap` checkbox popover, Settings sync-chip checkboxes, atomic `toggle_sync_account` delta updates on `POST /api/settings/preferences`, and sticky `localStorage` (`pj_selected_account`) view persistence.
+- **Sync-Proof Swing / Ticker Exclusions, Tombstones & 3-Tier Binder (`journal_db.py`, `journal_server.py`):**
+  - Preserved `SCHEMA_VERSION = 2` for `.prev` rollback compatibility (`<db>.pre-v2_4.bak` verified pre-DDL backup + `_heal_overrides_on_startup()`), adding `trade_overrides`, `ignored_tickers`, `journal_meta`, and trailing `is_excluded` / `exclude_reason` columns while keeping `executions`, `exec_aliases`, and `tos_day_snapshots` untouched as dedup tombstones.
+  - Implemented global 3-tier `_bind_records_3tier()` post-pass across both `OPEN` and `CLOSED` round-trips (exact `trade_id` -> exact `(account, symbol, side, entry_time_et)` -> strict unique 1:1 `±15s` + matching `entry_qty`), wall-clock-free `swing_rule` detection (`entry_date_et != close_date_et`), `GET/POST /api/swing-rules`, `POST /api/trades/<id>/override`, Day Drill-Down Open Positions & Untracked Swings drawers, and `WHERE is_excluded = 0` filtering across Calendar, Day Drill-Down, Detailed Stats, and AI Behavioral Digests (`1.00R` trailing loss benchmark, session lots, and range trades).
+- **Manual Commission & Fee Overrides (`journal_db.py`, `journal_server.py`):**
+  - Added `CLOSED`-only `custom_commissions` and `custom_fees` overrides (`409 trade_open` on `OPEN` trades) using column-isolated `allocate_pro_rata(..., FEE_QUANT)` (`fees_status = 'manual'`) so partial overrides preserve untouched multi-day broker regulatory fee lots and up to 4-decimal SEC/TAF precision (`step="0.0001"`), plus `reset_fees` restoration.
+- **Thread Handoff AI Paste Auto-Save & Scope Widening (`journal_db.py`, `journal_server.py`):**
+  - Added safe `insertFromPaste` auto-save on blank/whitespace-only or full-selection textareas (`40..100,000` chars with outgoing prompt-echo rejection), 180s server-side duplicate handoff paste dedupe, `sessionStorage` draft stashing (`pj_unsaved_ai_paste_drafts`) across stale-CSRF `403` reloads, and widened `list_ai_reviews(scope_type='range')` across `ALL`, `SCHWAB`, and `WEBULL` account filters with auto-expanding `0 for filter · N other saved` header counts.
+
 ## [2.3.0] - 2026-12-08
 
 ### Friendly Summary

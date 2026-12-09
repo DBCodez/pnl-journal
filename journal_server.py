@@ -277,21 +277,26 @@ try:
         resolve_broker_mode,
         resolve_enforcer_config_path,
         resolve_enforcer_schwab_token_path,
+        normalize_disabled_sync_accounts,
         resolve_journal_config_path,
         resolve_journal_schwab_token_path,
         resolve_webull_accounts_info,
         update_journal_config,
+        validate_disabled_sync_account_key,
         validate_schwab_callback_url,
     )
     from journal_db import (
         AI_PROMPT_SCHEMA_VERSION,
         ALLOWED_AI_PROVIDERS,
         ALLOWED_AI_SOURCES,
+        ALLOWED_TRACK_STATES,
         DEFAULT_DB_PATH,
         JournalDB,
         JournalDBBusyError,
         MAX_AI_REVIEW_CHARS,
         SCHEMA_VERSION,
+        TradeOverrideOpenTradeError,
+        _UNSET,
         _paths_point_to_same_target_hardened,
         canonicalize_account,
         commit_legacy_migration,
@@ -320,7 +325,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -1173,6 +1178,8 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/day/:date",
         "/api/day/:date/notes",
         "/api/trades/:id/notes",
+        "/api/trades/:id/override",
+        "/api/swing-rules",
         "/api/stats",
         "/api/import-csv-files",
         "/api/import-csv-folder",
@@ -2068,6 +2075,8 @@ def _normalize_api_route_for_bug_signature(raw_path: str) -> str:
         return "/api/day/:date"
     if p.startswith("/api/trades/") and p.endswith("/notes"):
         return "/api/trades/:id/notes"
+    if p.startswith("/api/trades/") and p.endswith("/override"):
+        return "/api/trades/:id/override"
     return "other"
 
 
@@ -4997,16 +5006,138 @@ class JournalAppContext:
                     allowed.append(b)
         return allowed, cooled
 
-    def build_accounts_catalog(self) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
-        """Builds friendly masked account selector items from DB + active config."""
+    @staticmethod
+    def _read_discovered_accounts_cache(doc: Dict[str, Any]) -> Dict[str, List[Dict[str, str]]]:
+        """Sanitizes `discovered_accounts_cache` read-only from `pnl_journal_config.json`
+        (strictly canonical `SCHWAB_*` / `WEBULL_*` keys and masked display labels)."""
+        raw_cache = doc.get("discovered_accounts_cache")
+        out: Dict[str, List[Dict[str, str]]] = {"SCHWAB": [], "WEBULL": []}
+        if not isinstance(raw_cache, dict):
+            return out
+        for broker_k in ("SCHWAB", "WEBULL"):
+            items = raw_cache.get(broker_k)
+            if not isinstance(items, list):
+                continue
+            seen_c: set[str] = set()
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                norm_list = normalize_disabled_sync_accounts([it.get("account")])
+                if not norm_list:
+                    continue
+                c_key = norm_list[0]
+                if not c_key.startswith(f"{broker_k}_") or c_key in seen_c:
+                    continue
+                seen_c.add(c_key)
+                lbl_s = _strip_control_and_bidi(str(it.get("label") or ""), allow_newlines=False).strip()[:48]
+                out[broker_k].append({"account": c_key, "label": lbl_s or c_key})
+                if len(out[broker_k]) >= 32:
+                    break
+        return out
+
+    def persist_discovered_broker_accounts(self, broker: str, entries: Sequence[Dict[str, str]]) -> None:
+        """Persists newly discovered public masked accounts for `broker` into
+        `~/.pnl_journal/pnl_journal_config.json` (never touching `enforcer_config.json`),
+        skipping disk I/O when unchanged."""
+        b_up = str(broker or "").strip().upper()
+        if b_up not in ("SCHWAB", "WEBULL") or not isinstance(entries, (list, tuple)):
+            return
+        cleaned: List[Dict[str, str]] = []
+        seen_c: set[str] = set()
+        for it in entries:
+            if not isinstance(it, dict):
+                continue
+            norm_list = normalize_disabled_sync_accounts([it.get("account")])
+            if not norm_list:
+                continue
+            c_key = norm_list[0]
+            if not c_key.startswith(f"{b_up}_") or c_key in seen_c:
+                continue
+            seen_c.add(c_key)
+            lbl_s = _strip_control_and_bidi(str(it.get("label") or ""), allow_newlines=False).strip()[:48]
+            cleaned.append({"account": c_key, "label": lbl_s or c_key})
+            if len(cleaned) >= 32:
+                break
+        if not cleaned:
+            return
+        try:
+            cur_doc = read_journal_config_strict(self.journal_config_path)
+            cur_cache = self._read_discovered_accounts_cache(cur_doc)
+            if cur_cache.get(b_up) == cleaned:
+                return
+
+            def _cache_mut(doc: Dict[str, Any]) -> None:
+                dc = doc.get("discovered_accounts_cache")
+                if not isinstance(dc, dict):
+                    dc = {}
+                dc[b_up] = cleaned
+                doc["discovered_accounts_cache"] = dc
+
+            update_journal_config(
+                self.journal_config_path,
+                _cache_mut,
+                extra_forbidden=self.forbidden_enforcer_paths,
+            )
+        except Exception:
+            pass
+
+    def known_sync_account_keys_for_broker(
+        self,
+        broker: str,
+        st_pre: Optional[Dict[str, Any]] = None,
+        disc_cache: Optional[Dict[str, List[Dict[str, str]]]] = None,
+    ) -> set[str]:
+        """Returns the authoritative set of sync-capable canonical account keys for `broker`:
+        - Once live discovery has populated `discovered_accounts_cache[broker]`, that list is
+          authoritative for the active credential (preventing phantom non-digit label hashes or
+          unrelated historical CSV keys from skewing the `all_accounts_disabled` check).
+        - Prior to first live discovery (`discovered_accounts_cache[broker]` empty), unions
+          config `cached_accounts` with canonical SQLite DB accounts for `broker` so unchecking
+          a single Enforcer-cached account while a second account exists in SQLite never
+          falsely short-circuits `all_accounts_disabled` before `/accounts/accountNumbers` runs."""
+        b_up = str(broker or "").strip().upper()
+        if b_up not in ("SCHWAB", "WEBULL"):
+            return set()
+        eff_cache = disc_cache if disc_cache is not None else self.read_user_preferences_and_relay()["discovered_accounts_cache"]
+        disc_items = eff_cache.get(b_up) or []
+        if disc_items:
+            return {
+                str(a["account"]).strip().upper()
+                for a in disc_items
+                if isinstance(a, dict) and a.get("account")
+            }
+        pre_accts = (st_pre.get("accounts") if isinstance(st_pre, dict) and isinstance(st_pre.get("accounts"), list) else [])
+        keys = {
+            str(a["account"]).strip().upper()
+            for a in pre_accts
+            if isinstance(a, dict) and a.get("account")
+        }
+        default_k = f"{b_up}_DEFAULT"
+        for db_k in self.db.list_accounts():
+            if db_k.startswith(f"{b_up}_") and db_k != default_k and normalize_disabled_sync_accounts([db_k]):
+                keys.add(db_k)
+        return keys
+
+    def build_accounts_catalog(self) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Builds friendly masked account selector items + sync-toggle metadata from DB + active config."""
         active_cfg = self.active_broker_config_path
+        pref_b = self.read_user_preferences_and_relay()
+        disabled_set = set(pref_b["preferences"]["disabled_sync_accounts"])
+        disc_cache = pref_b["discovered_accounts_cache"]
+
         wb_info = self.resolve_effective_webull_accounts_info()
         label_map: Dict[str, str] = {}
-        for wa in wb_info["accounts"]:
-            label_map[wa["account"]] = wa["label"]
+        sc_config_keys: set[str] = set()
+        wb_config_keys: set[str] = set()
+        has_sc_disc = bool(disc_cache.get("SCHWAB"))
+        has_wb_disc = bool(disc_cache.get("WEBULL"))
 
-        # Read Schwab cached account labels read-only if active config exists
-        if os.path.isfile(active_cfg):
+        if has_sc_disc:
+            for ca in disc_cache.get("SCHWAB", []):
+                sc_config_keys.add(ca["account"])
+                label_map[ca["account"]] = ca["label"]
+        elif os.path.isfile(active_cfg):
+            # Pre-discovery fallback: read Schwab cached account labels & keys read-only if active config exists
             try:
                 cfg_doc = _read_json_one_shot(active_cfg)
                 sc_cfg = ((cfg_doc.get("brokers") or {}).get("SCHWAB") or {})
@@ -5014,25 +5145,54 @@ class JournalAppContext:
                     for item in (sc_cfg.get("cached_accounts") or []):
                         if isinstance(item, dict) and (item.get("label") or item.get("account")):
                             raw_lbl = str(item.get("label") or "")
-                            c_key = str(item.get("account") or "").strip() or canonicalize_account(raw_lbl, "SCHWAB")
+                            c_key = (
+                                str(item.get("account") or "").strip().upper()
+                                or canonicalize_account(raw_lbl, "SCHWAB")
+                            )
                             if c_key and c_key != "SCHWAB_DEFAULT":
+                                sc_config_keys.add(c_key)
                                 label_map[c_key] = _mask_account_label(raw_lbl, "", "Schwab")
             except Exception:
                 pass
 
-        db_accounts = self.db.list_accounts()
-        all_keys = sorted(set(db_accounts) | {a["account"] for a in wb_info["accounts"]})
+        if has_wb_disc:
+            for ca in disc_cache.get("WEBULL", []):
+                wb_config_keys.add(ca["account"])
+                label_map[ca["account"]] = ca["label"]
+        else:
+            for wa in wb_info["accounts"]:
+                wb_config_keys.add(wa["account"])
+                label_map[wa["account"]] = wa["label"]
 
-        catalog: List[Dict[str, str]] = []
-        has_schwab = any(k.startswith("SCHWAB_") for k in all_keys)
-        has_webull = any(k.startswith("WEBULL_") for k in all_keys)
+        db_accounts = self.db.list_accounts()
+        all_keys = sorted(set(db_accounts) | sc_config_keys | wb_config_keys)
+
+        catalog: List[Dict[str, Any]] = []
         schwab_keys = [k for k in all_keys if k.startswith("SCHWAB_")]
         webull_keys = [k for k in all_keys if k.startswith("WEBULL_")]
+        has_real_sc = any(k != "SCHWAB_DEFAULT" for k in schwab_keys)
+        has_real_wb = any(k != "WEBULL_DEFAULT" for k in webull_keys)
 
-        if has_schwab and len(schwab_keys) > 1:
-            catalog.append({"account": "SCHWAB", "label": "All Schwab Accounts"})
-        if has_webull and len(webull_keys) > 1:
-            catalog.append({"account": "WEBULL", "label": "All Webull Accounts"})
+        if len(schwab_keys) > 1:
+            catalog.append(
+                {
+                    "account": "SCHWAB",
+                    "label": "All Schwab Accounts",
+                    "broker": "SCHWAB",
+                    "sync_capable": False,
+                    "sync_enabled": True,
+                }
+            )
+        if len(webull_keys) > 1:
+            catalog.append(
+                {
+                    "account": "WEBULL",
+                    "label": "All Webull Accounts",
+                    "broker": "WEBULL",
+                    "sync_capable": False,
+                    "sync_enabled": True,
+                }
+            )
 
         for k in all_keys:
             if k in label_map:
@@ -5049,7 +5209,38 @@ class JournalAppContext:
                 lbl = f"Webull (#{sfx})"
             else:
                 lbl = k
-            catalog.append({"account": k, "label": lbl})
+
+            if k.startswith("SCHWAB_"):
+                b_tag = "SCHWAB"
+                if has_sc_disc:
+                    sync_cap = bool(k in sc_config_keys)
+                else:
+                    sync_cap = bool(
+                        (k in sc_config_keys)
+                        or (bool(normalize_disabled_sync_accounts([k])) and not (k == "SCHWAB_DEFAULT" and has_real_sc))
+                    )
+            elif k.startswith("WEBULL_"):
+                b_tag = "WEBULL"
+                if has_wb_disc:
+                    sync_cap = bool(k in wb_config_keys)
+                else:
+                    sync_cap = bool(
+                        (k in wb_config_keys)
+                        or (bool(normalize_disabled_sync_accounts([k])) and not (k == "WEBULL_DEFAULT" and has_real_wb))
+                    )
+            else:
+                b_tag = "OTHER"
+                sync_cap = False
+
+            catalog.append(
+                {
+                    "account": k,
+                    "label": lbl,
+                    "broker": b_tag,
+                    "sync_capable": sync_cap,
+                    "sync_enabled": (k not in disabled_set),
+                }
+            )
 
         return catalog, wb_info
 
@@ -5073,6 +5264,8 @@ class JournalAppContext:
         consent_ver = doc.get("bug_report_schema_consent")
         auto_daily_raw = doc.get("auto_send_daily_bug_report") is True
         auto_daily = bool(auto_daily_raw and consent_ver == BUG_REPORT_SCHEMA_VERSION)
+        disabled_sync_accts = normalize_disabled_sync_accounts(doc.get("disabled_sync_accounts"))
+        disc_cache = self._read_discovered_accounts_cache(doc)
 
         raw_relay = str(doc.get("bug_report_url") or DEFAULT_BUG_REPORT_URL or "").strip()
         relay_url = ""
@@ -5094,7 +5287,9 @@ class JournalAppContext:
                 "hide_support_prompt": hide_support,
                 "auto_send_daily_bug_report": auto_daily,
                 "bug_report_schema_consent": int(consent_ver) if isinstance(consent_ver, int) else 0,
+                "disabled_sync_accounts": disabled_sync_accts,
             },
+            "discovered_accounts_cache": disc_cache,
             "relay_url": relay_url,
             "relay_host": relay_host,
             "relay_configured": bool(relay_url),
@@ -5857,16 +6052,66 @@ class JournalAppContext:
         conn = self.db._connect()
         try:
             ex_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM executions").fetchone() or {"c": 0})["c"] or 0)
-            tr_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM trades WHERE status = 'CLOSED'").fetchone() or {"c": 0})["c"] or 0)
+            tr_cnt = int(
+                (conn.execute("SELECT COUNT(*) AS c FROM trades WHERE status = 'CLOSED' AND is_excluded = 0").fetchone() or {"c": 0})["c"]
+                or 0
+            )
+            excl_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM trades WHERE is_excluded = 1").fetchone() or {"c": 0})["c"] or 0)
         finally:
             conn.close()
 
+        pref_bundle = self.read_user_preferences_and_relay()
+        disabled_set = set(pref_bundle["preferences"]["disabled_sync_accounts"])
+        disc_cache = pref_bundle["discovered_accounts_cache"]
+        accounts_cat, _ = self.build_accounts_catalog()
+
         sc_meta = mode_info["standalone_schwab"]
         wb_meta = mode_info["standalone_webull"]
-        sc_accounts = sc_status.get("accounts") if isinstance(sc_status.get("accounts"), list) else []
-        wb_accounts = wb_status.get("accounts") if isinstance(wb_status.get("accounts"), list) else []
+        raw_sc_accts = sc_status.get("accounts") if isinstance(sc_status.get("accounts"), list) else []
+        raw_wb_accts = wb_status.get("accounts") if isinstance(wb_status.get("accounts"), list) else []
 
-        pref_bundle = self.read_user_preferences_and_relay()
+        sc_configured = bool(
+            (mode_info["use_enforcer_credentials"] and mode_info["enforcer_detected"])
+            or sc_meta["has_app_key"]
+            or sc_meta["has_token_file"]
+            or sc_status.get("ready")
+            or raw_sc_accts
+        )
+        wb_configured = bool(
+            (mode_info["use_enforcer_credentials"] and mode_info["enforcer_detected"])
+            or wb_meta["has_app_key"]
+            or wb_status.get("ready")
+            or raw_wb_accts
+        )
+
+        def _format_broker_accts(
+            is_cfg: bool,
+            live_list: Sequence[Dict[str, Any]],
+            cached_list: Sequence[Dict[str, str]],
+        ) -> List[Dict[str, Any]]:
+            if not is_cfg:
+                return []
+            chosen_src: Sequence[Dict[str, Any]] = cached_list if cached_list else live_list
+            out_a: List[Dict[str, Any]] = []
+            seen_a: set[str] = set()
+            for item in chosen_src:
+                if isinstance(item, dict) and item.get("account"):
+                    ak = str(item["account"]).strip().upper()
+                    if ak and ak not in seen_a:
+                        seen_a.add(ak)
+                        out_a.append(
+                            {
+                                "account": ak,
+                                "label": str(item.get("label") or ak),
+                                "sync_enabled": (ak not in disabled_set),
+                            }
+                        )
+            return out_a
+
+        sc_accounts = _format_broker_accts(sc_configured, raw_sc_accts, disc_cache.get("SCHWAB", []))
+        wb_accounts = _format_broker_accts(wb_configured, raw_wb_accts, disc_cache.get("WEBULL", []))
+        swing_snap = self.db.get_swing_rules_snapshot(limit=80)
+
         upd_snap = self.get_update_status_snapshot()
         cached_chk = upd_snap["cached_check"]
         bug_summary = self.bug_buffer.get_summary_counts()
@@ -5890,6 +6135,8 @@ class JournalAppContext:
             "issues_url": GITHUB_ISSUES_NEW_URL,
             "support_url": SUPPORT_BUYMEACOFFEE_URL,
             "preferences": pref_bundle["preferences"],
+            "accounts": accounts_cat,
+            "swing_rules": swing_snap,
             "ai_review": ai_cfg,
             "updater": {
                 "git_checkout_detected": upd_snap["git_checkout_detected"],
@@ -5908,6 +6155,7 @@ class JournalAppContext:
                 "display_path": _format_display_path_privacy_safe(self.db.db_path),
                 "executions_count": ex_cnt,
                 "closed_trades_count": tr_cnt,
+                "excluded_trades_count": excl_cnt,
             },
             "schwab": {
                 "status": sc_status,
@@ -6191,6 +6439,8 @@ def make_request_handler(ctx: JournalAppContext):
                         account=_q("account") or None,
                     )
                     self._send_json(200, {"ok": True, **data})
+                elif path == "/api/swing-rules":
+                    self._send_json(200, {"ok": True, **ctx.db.get_swing_rules_snapshot(limit=80)})
                 elif path == "/api/ai-reviews":
                     ai_cfg_g = ctx.read_ai_review_config()
                     if not ai_cfg_g["enabled"]:
@@ -6627,10 +6877,32 @@ def make_request_handler(ctx: JournalAppContext):
                         )
                         return
                     ctx.ensure_adapters_current()
-                    started, snap = ctx.jobs.start_job(
-                        "sync_schwab",
-                        lambda: ctx.schwab_adapter.sync_recent(ctx.db, lookback_days=lookback),
-                    )
+                    pref_sc = ctx.read_user_preferences_and_relay()
+                    disabled_sc = set(pref_sc["preferences"]["disabled_sync_accounts"])
+                    disc_sc = pref_sc["discovered_accounts_cache"]
+
+                    def _run_sc_only() -> Dict[str, Any]:
+                        st_sc_pre = ctx.schwab_adapter.get_status()
+                        known_sc_keys = ctx.known_sync_account_keys_for_broker("SCHWAB", st_sc_pre, disc_sc)
+                        if known_sc_keys and known_sc_keys.issubset(disabled_sc):
+                            return {
+                                "ok": False,
+                                "broker": "SCHWAB",
+                                "status": "all_accounts_disabled",
+                                "enforcer_running": bool(st_sc_pre.get("enforcer_running")),
+                                "message": "All Schwab accounts are unchecked for sync — enable at least one account in Accounts or Settings.",
+                                "new_fills": 0,
+                                "skipped_fills": 0,
+                                "upgraded_fills": 0,
+                            }
+                        res_sc = ctx.schwab_adapter.sync_recent(
+                            ctx.db, lookback_days=lookback, disabled_accounts=disabled_sc
+                        )
+                        if isinstance(res_sc.get("discovered_accounts"), list) and res_sc["discovered_accounts"]:
+                            ctx.persist_discovered_broker_accounts("SCHWAB", res_sc["discovered_accounts"])
+                        return res_sc
+
+                    started, snap = ctx.jobs.start_job("sync_schwab", _run_sc_only)
                     if not started:
                         msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
                         self._send_json(409, {"ok": False, "error": msg, "job": snap})
@@ -6664,6 +6936,14 @@ def make_request_handler(ctx: JournalAppContext):
                         )
                         return
 
+                    pref_sync = ctx.read_user_preferences_and_relay()
+                    disabled_sync_set = set(pref_sync["preferences"]["disabled_sync_accounts"])
+                    disc_cache_sync = pref_sync["discovered_accounts_cache"]
+
+                    def _all_known_broker_accounts_disabled(b_tag: str, st_doc: Dict[str, Any]) -> bool:
+                        known_keys = ctx.known_sync_account_keys_for_broker(b_tag, st_doc, disc_cache_sync)
+                        return bool(known_keys and known_keys.issubset(disabled_sync_set))
+
                     # Never run unprompted auto-sync against Webull while live PnL Enforcer holds its mutex
                     auto_skipped_notes: List[str] = []
                     if is_auto and "WEBULL" in targets:
@@ -6671,12 +6951,12 @@ def make_request_handler(ctx: JournalAppContext):
                         if wb_st.get("enforcer_running"):
                             targets = [t for t in targets if t != "WEBULL"]
                             auto_skipped_notes.append("Webull auto-sync skipped while PnL Enforcer is live")
-                        elif not wb_st.get("ready"):
+                        elif not wb_st.get("ready") or _all_known_broker_accounts_disabled("WEBULL", wb_st):
                             targets = [t for t in targets if t != "WEBULL"]
 
                     if is_auto and "SCHWAB" in targets:
                         sc_st = ctx.schwab_adapter.get_status()
-                        if not sc_st.get("ready"):
+                        if not sc_st.get("ready") or _all_known_broker_accounts_disabled("SCHWAB", sc_st):
                             targets = [t for t in targets if t != "SCHWAB"]
 
                     if not targets:
@@ -6711,9 +6991,31 @@ def make_request_handler(ctx: JournalAppContext):
                         any_failed = False
                         ctx.diagnostics.begin_job_scope()
                         try:
+                            pref_cur = ctx.read_user_preferences_and_relay()
+                            cur_disabled_set = set(pref_cur["preferences"]["disabled_sync_accounts"])
+                            cur_disc_cache = pref_cur["discovered_accounts_cache"]
                             for b_name in allowed:
                                 adapter = ctx.schwab_adapter if b_name == "SCHWAB" else ctx.webull_adapter
-                                res = adapter.sync_recent(ctx.db, lookback_days=lookback)
+                                st_pre = adapter.get_status()
+                                known_b_keys = ctx.known_sync_account_keys_for_broker(b_name, st_pre, cur_disc_cache)
+                                if known_b_keys and known_b_keys.issubset(cur_disabled_set):
+                                    # Token-safety short-circuit (`Claude Q3`): skip OAuth/API calls entirely when every known account is unchecked
+                                    res = {
+                                        "ok": False,
+                                        "broker": b_name,
+                                        "status": "all_accounts_disabled",
+                                        "enforcer_running": bool(st_pre.get("enforcer_running")),
+                                        "message": f"All {b_name.title()} accounts are unchecked for sync — enable at least one account in Accounts or Settings.",
+                                        "new_fills": 0,
+                                        "skipped_fills": 0,
+                                        "upgraded_fills": 0,
+                                    }
+                                else:
+                                    res = adapter.sync_recent(
+                                        ctx.db, lookback_days=lookback, disabled_accounts=cur_disabled_set
+                                    )
+                                    if isinstance(res.get("discovered_accounts"), list) and res["discovered_accounts"]:
+                                        ctx.persist_discovered_broker_accounts(b_name, res["discovered_accounts"])
                                 results[b_name] = res
                                 total_new += int(res.get("new_fills") or 0)
                                 total_up += int(res.get("upgraded_fills") or 0) + int(res.get("price_upgraded_fills") or 0)
@@ -6741,9 +7043,11 @@ def make_request_handler(ctx: JournalAppContext):
                                         )
                                 else:
                                     st_tag = str(res.get("status") or "sync_failed")
-                                    # When `ALL` is clicked and one broker isn't configured, keep tone non-alarming if the other succeeded
+                                    # When `ALL` is clicked and one broker isn't configured or all its accounts are unchecked, keep tone non-alarming if the other succeeded
                                     if len(allowed) > 1 and st_tag in ("not_configured", "missing_config", "missing_token"):
                                         msgs.append(f"{b_name}: not configured (skipped).")
+                                    elif len(allowed) > 1 and st_tag == "all_accounts_disabled":
+                                        msgs.append(f"{b_name}: unchecked for sync (skipped).")
                                     else:
                                         any_failed = True
                                         msgs.append(str(res.get("message") or f"{b_name} unavailable."))
@@ -6757,6 +7061,8 @@ def make_request_handler(ctx: JournalAppContext):
                                             "oauth_transient_error",
                                             "oauth_network_error",
                                             "oauth_client_error",
+                                            "all_accounts_disabled",
+                                            "account_suffix_collision",
                                         ):
                                             safe_st = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{b_name.lower()}_{st_tag}")[:64]
                                             ctx.diagnostics.record(
@@ -6829,6 +7135,87 @@ def make_request_handler(ctx: JournalAppContext):
                         tags=tags_list,
                     )
                     self._send_json(200, {"ok": True, "annotation": saved})
+
+                elif path.startswith("/api/trades/") and path.endswith("/override"):
+                    tid = path[len("/api/trades/"):-len("/override")].strip("/")
+                    if not tid:
+                        self._send_json(400, {"ok": False, "error": "Missing trade_id"})
+                        return
+                    allowed_ov_keys = {"track_state", "custom_commissions", "custom_fees", "reset_fees"}
+                    extra_ov = sorted(set(body.keys()) - allowed_ov_keys)
+                    if not body or extra_ov:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": f"Unsupported override field(s): {', '.join(extra_ov) or 'empty'}"},
+                        )
+                        return
+                    try:
+                        saved_ov = ctx.db.save_trade_override(
+                            trade_id=tid,
+                            track_state=body.get("track_state") if "track_state" in body else None,
+                            custom_commissions=body["custom_commissions"] if "custom_commissions" in body else _UNSET,
+                            custom_fees=body["custom_fees"] if "custom_fees" in body else _UNSET,
+                            reset_fees=body.get("reset_fees", False),
+                        )
+                    except TradeOverrideOpenTradeError as open_err:
+                        self._send_json(409, {"ok": False, "code": "trade_open", "error": str(open_err)})
+                        return
+                    except KeyError as ke:
+                        self._send_json(404, {"ok": False, "error": str(ke.args[0]) if ke.args else "Trade not found."})
+                        return
+                    except JournalDBBusyError as busy_err:
+                        self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "override": saved_ov,
+                            "swing_rules": ctx.db.get_swing_rules_snapshot(limit=80),
+                        },
+                    )
+
+                elif path == "/api/swing-rules":
+                    act_s = body.get("action")
+                    if not isinstance(act_s, str):
+                        self._send_json(400, {"ok": False, "error": "Expected string 'action'."})
+                        return
+                    act_norm = act_s.strip().lower()
+                    try:
+                        if act_norm == "set_ignore_swings":
+                            if set(body.keys()) - {"action", "enabled"}:
+                                self._send_json(400, {"ok": False, "error": "Unexpected fields for set_ignore_swings."})
+                                return
+                            if type(body.get("enabled")) is not bool:
+                                self._send_json(400, {"ok": False, "error": "Expected strict boolean 'enabled'."})
+                                return
+                            ctx.db.set_ignore_swing_trades(body["enabled"])
+                        elif act_norm == "add_ticker":
+                            if set(body.keys()) - {"action", "symbol", "account_scope"}:
+                                self._send_json(400, {"ok": False, "error": "Unexpected fields for add_ticker."})
+                                return
+                            ctx.db.add_ignored_ticker(
+                                symbol=body.get("symbol"),  # type: ignore[arg-type]
+                                account_scope=body.get("account_scope", "ALL"),
+                            )
+                        elif act_norm == "remove_ticker":
+                            if set(body.keys()) - {"action", "symbol", "account_scope"}:
+                                self._send_json(400, {"ok": False, "error": "Unexpected fields for remove_ticker."})
+                                return
+                            ctx.db.remove_ignored_ticker(
+                                symbol=body.get("symbol"),  # type: ignore[arg-type]
+                                account_scope=body.get("account_scope", "ALL"),
+                            )
+                        else:
+                            self._send_json(
+                                400,
+                                {"ok": False, "error": "Invalid 'action' (expected 'set_ignore_swings', 'add_ticker', or 'remove_ticker')."},
+                            )
+                            return
+                    except JournalDBBusyError as busy_err:
+                        self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+                        return
+                    self._send_json(200, {"ok": True, **ctx.db.get_swing_rules_snapshot(limit=80)})
 
                 elif path == "/api/update/check":
                     raw_auto = body.get("auto", False)
@@ -6994,10 +7381,15 @@ def make_request_handler(ctx: JournalAppContext):
                 "dismissed_update_optin_hint",
                 "hide_support_prompt",
                 "auto_send_daily_bug_report",
+                "disabled_sync_accounts",
+                "toggle_sync_account",
             }
             if not body or not set(body.keys()).issubset(allowed_keys):
                 unknown = sorted(set(body.keys()) - allowed_keys)
                 self._send_json(400, {"ok": False, "error": f"Unsupported preference key(s): {', '.join(unknown) or 'empty'}"})
+                return
+            if "disabled_sync_accounts" in body and "toggle_sync_account" in body:
+                self._send_json(400, {"ok": False, "error": "Specify either 'disabled_sync_accounts' or 'toggle_sync_account', not both."})
                 return
 
             bool_keys = (
@@ -7010,6 +7402,37 @@ def make_request_handler(ctx: JournalAppContext):
                 if bk in body and type(body[bk]) is not bool:
                     self._send_json(400, {"ok": False, "error": f"Expected strict boolean for '{bk}'."})
                     return
+
+            validated_disabled_list: Optional[List[str]] = None
+            if "disabled_sync_accounts" in body:
+                raw_dsa = body["disabled_sync_accounts"]
+                if not isinstance(raw_dsa, list) or len(raw_dsa) > 64:
+                    self._send_json(400, {"ok": False, "error": "Expected list (max 64 items) for 'disabled_sync_accounts'."})
+                    return
+                try:
+                    validated_disabled_list = sorted({validate_disabled_sync_account_key(x) for x in raw_dsa})
+                except ValueError as ve:
+                    self._send_json(400, {"ok": False, "error": str(ve)})
+                    return
+
+            validated_delta: Optional[Tuple[str, bool]] = None
+            if "toggle_sync_account" in body:
+                raw_tog = body["toggle_sync_account"]
+                if not isinstance(raw_tog, dict) or set(raw_tog.keys()) != {"account", "sync_enabled"}:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "Expected {'account': '<KEY>', 'sync_enabled': bool} for 'toggle_sync_account'."},
+                    )
+                    return
+                if type(raw_tog.get("sync_enabled")) is not bool:
+                    self._send_json(400, {"ok": False, "error": "Expected strict boolean for 'sync_enabled'."})
+                    return
+                try:
+                    t_acct = validate_disabled_sync_account_key(raw_tog.get("account"))
+                except ValueError as ve:
+                    self._send_json(400, {"ok": False, "error": str(ve)})
+                    return
+                validated_delta = (t_acct, raw_tog["sync_enabled"])
 
             if "skipped_release_version" in body:
                 sv = body["skipped_release_version"]
@@ -7043,6 +7466,17 @@ def make_request_handler(ctx: JournalAppContext):
                     doc["bug_report_schema_consent"] = BUG_REPORT_SCHEMA_VERSION if body["auto_send_daily_bug_report"] else 0
                 if "skipped_release_version" in body:
                     doc["skipped_release_version"] = str(body["skipped_release_version"]).strip().lstrip("vV")
+                if validated_disabled_list is not None:
+                    doc["disabled_sync_accounts"] = validated_disabled_list
+                elif validated_delta is not None:
+                    d_acct, d_en = validated_delta
+                    cur_set = set(normalize_disabled_sync_accounts(doc.get("disabled_sync_accounts")))
+                    if d_en:
+                        cur_set.discard(d_acct)
+                    else:
+                        if len(cur_set) < 64:
+                            cur_set.add(d_acct)
+                    doc["disabled_sync_accounts"] = sorted(cur_set)
 
             update_journal_config(
                 ctx.journal_config_path,
@@ -7050,11 +7484,13 @@ def make_request_handler(ctx: JournalAppContext):
                 extra_forbidden=ctx.forbidden_enforcer_paths,
             )
             pref_after = ctx.read_user_preferences_and_relay()
+            accounts_cat, _ = ctx.build_accounts_catalog()
             self._send_json(
                 200,
                 {
                     "ok": True,
                     "preferences": pref_after["preferences"],
+                    "accounts": accounts_cat,
                     "relay_configured": pref_after["relay_configured"],
                     "relay_host": pref_after["relay_host"],
                 },
@@ -7105,9 +7541,13 @@ def make_request_handler(ctx: JournalAppContext):
                             },
                         )
                         return
+                    def _toggle_mode_mut(doc: Dict[str, Any]) -> None:
+                        doc["use_enforcer_credentials"] = raw_toggle
+                        doc.pop("discovered_accounts_cache", None)
+
                     update_journal_config(
                         ctx.journal_config_path,
-                        lambda doc: doc.__setitem__("use_enforcer_credentials", raw_toggle),
+                        _toggle_mode_mut,
                         extra_forbidden=ctx.forbidden_enforcer_paths,
                     )
                     ctx._pending_oauth = None
@@ -7185,6 +7625,8 @@ def make_request_handler(ctx: JournalAppContext):
 
                     def _save_sc_mutator(doc: Dict[str, Any]) -> None:
                         doc["use_enforcer_credentials"] = False
+                        if key_changed and isinstance(doc.get("discovered_accounts_cache"), dict):
+                            doc["discovered_accounts_cache"].pop("SCHWAB", None)
                         brokers = doc.setdefault("brokers", {})
                         sc_d = brokers.get("SCHWAB")
                         if not isinstance(sc_d, dict) or key_changed:
@@ -7348,6 +7790,18 @@ def make_request_handler(ctx: JournalAppContext):
 
                     def _cache_sc_accounts(doc: Dict[str, Any]) -> None:
                         doc["use_enforcer_credentials"] = False
+                        dc = doc.get("discovered_accounts_cache")
+                        if not isinstance(dc, dict):
+                            dc = {}
+                        if disc_ok and disc_accounts:
+                            dc["SCHWAB"] = [
+                                {"account": str(a["account"]), "label": str(a.get("label") or a["account"])}
+                                for a in disc_accounts
+                                if isinstance(a, dict) and a.get("account")
+                            ]
+                            doc["discovered_accounts_cache"] = dc
+                        else:
+                            dc.pop("SCHWAB", None)
                         brokers = doc.setdefault("brokers", {})
                         sc_d = brokers.get("SCHWAB")
                         if not isinstance(sc_d, dict):
@@ -7397,11 +7851,14 @@ def make_request_handler(ctx: JournalAppContext):
                     ctx._pending_oauth = None
                     with _get_token_lock(ctx.journal_token_path):
                         _remove_file_guarded(ctx.journal_token_path, extra_forbidden=ctx.forbidden_enforcer_paths)
-                    if clear_keys and os.path.isfile(ctx.journal_config_path):
+                    if os.path.isfile(ctx.journal_config_path):
                         def _clear_sc(doc: Dict[str, Any]) -> None:
-                            brokers = doc.get("brokers")
-                            if isinstance(brokers, dict):
-                                brokers.pop("SCHWAB", None)
+                            if isinstance(doc.get("discovered_accounts_cache"), dict):
+                                doc["discovered_accounts_cache"].pop("SCHWAB", None)
+                            if clear_keys:
+                                brokers = doc.get("brokers")
+                                if isinstance(brokers, dict):
+                                    brokers.pop("SCHWAB", None)
 
                         update_journal_config(
                             ctx.journal_config_path,
@@ -7468,6 +7925,15 @@ def make_request_handler(ctx: JournalAppContext):
                 with ctx._settings_lock:
                     def _save_wb_mutator(doc: Dict[str, Any]) -> None:
                         doc["use_enforcer_credentials"] = False
+                        dc = doc.get("discovered_accounts_cache")
+                        if not isinstance(dc, dict):
+                            dc = {}
+                        dc["WEBULL"] = [
+                            {"account": str(a["account"]), "label": str(a.get("label") or a["account"])}
+                            for a in cached_entries
+                            if isinstance(a, dict) and a.get("account")
+                        ]
+                        doc["discovered_accounts_cache"] = dc
                         brokers = doc.setdefault("brokers", {})
                         brokers["WEBULL"] = {
                             "app_key": eff_key,
@@ -7511,6 +7977,8 @@ def make_request_handler(ctx: JournalAppContext):
                         return
                     if os.path.isfile(ctx.journal_config_path):
                         def _clear_wb(doc: Dict[str, Any]) -> None:
+                            if isinstance(doc.get("discovered_accounts_cache"), dict):
+                                doc["discovered_accounts_cache"].pop("WEBULL", None)
                             brokers = doc.get("brokers")
                             if isinstance(brokers, dict):
                                 brokers.pop("WEBULL", None)
@@ -8583,9 +9051,10 @@ def make_request_handler(ctx: JournalAppContext):
             conn = ctx.db._connect()
             try:
                 yr_rows = conn.execute(
-                    "SELECT DISTINCT substr(close_date_et, 1, 4) AS y FROM lot_matches ORDER BY y ASC"
+                    "SELECT DISTINCT substr(close_date_et, 1, 4) AS y FROM lot_matches WHERE is_excluded = 0 ORDER BY y ASC"
                 ).fetchall()
-                total_cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM lot_matches").fetchone()
+                total_cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM lot_matches WHERE is_excluded = 0").fetchone()
+                any_trade_row = conn.execute("SELECT COUNT(*) AS cnt FROM trades WHERE exclude_reason != 'deleted'").fetchone()
                 last_imp = conn.execute(
                     "SELECT timestamp_utc, source, files_scanned, new_fills, upgraded_fills, skipped_fills, trades_built "
                     "FROM import_log ORDER BY import_id DESC LIMIT 1"
@@ -8616,10 +9085,16 @@ def make_request_handler(ctx: JournalAppContext):
                     "ok": True,
                     "today_et": today_et,
                     "latest_trade_date": latest_d,
-                    "has_trades": bool(total_cnt_row and int(total_cnt_row["cnt"] or 0) > 0),
+                    "has_trades": bool(
+                        (total_cnt_row and int(total_cnt_row["cnt"] or 0) > 0)
+                        or (any_trade_row and int(any_trade_row["cnt"] or 0) > 0)
+                    ),
                     "available_years": avail_years,
                     "active_dates": active_dates,
                     "accounts": accounts_catalog,
+                    "disabled_sync_accounts": pref_b["preferences"]["disabled_sync_accounts"],
+                    "ignore_swing_trades": ctx.db.get_ignore_swing_trades(),
+                    "ignored_tickers": ctx.db.list_ignored_tickers(),
                     "webull_config": {
                         "accounts": wb_info["accounts"],
                         "default_csv_account": wb_info["default_csv_account"],
@@ -9931,6 +10406,84 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-color: rgba(251, 191, 36, 0.42);
     color: var(--amber-fg);
   }
+
+  /* Multi-Account Sync Popover & Interactive Account Chips */
+  .sync-acct-popover-wrap {
+    position: relative;
+    display: none;
+    align-items: center;
+  }
+  .sync-acct-popover-wrap.visible { display: inline-flex; }
+  .sync-acct-trigger {
+    background: rgba(56, 189, 248, 0.10);
+    border: 1px solid rgba(125, 211, 252, 0.34);
+    color: var(--accent-sky);
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    margin-left: 4px;
+    white-space: nowrap;
+  }
+  .sync-acct-trigger.partial {
+    background: var(--amber-bg);
+    border-color: rgba(251, 191, 36, 0.42);
+    color: var(--amber-fg);
+  }
+  .sync-acct-popover {
+    display: none;
+    position: absolute;
+    top: calc(100% + 7px);
+    left: 0;
+    min-width: 245px;
+    background: var(--bg-elevated);
+    border: 1px solid #2d4463;
+    border-radius: 9px;
+    padding: 9px 11px;
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.52);
+    z-index: 45;
+  }
+  .sync-acct-popover.open { display: block; }
+  .sync-acct-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 4px;
+    font-size: 12px;
+    color: var(--text-primary);
+    cursor: pointer;
+    user-select: none;
+    border-radius: 5px;
+  }
+  .sync-acct-item:hover { background: rgba(56, 189, 248, 0.08); }
+  .sync-acct-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .sync-acct-chip.unchecked {
+    opacity: 0.62;
+    border-style: dashed;
+  }
+  .trade-edit-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 9px;
+    padding-top: 9px;
+    border-top: 1px solid rgba(31, 47, 69, 0.65);
+  }
+  .fee-mini-input {
+    width: 82px;
+    margin: 0;
+    padding: 4px 7px;
+    font-size: 12px;
+  }
 </style>
 </head>
 <body>
@@ -9997,6 +10550,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <select id="fAccount">
             <option value="ALL">All Accounts</option>
           </select>
+          <div class="sync-acct-popover-wrap" id="syncAccountsMenuWrap">
+            <button type="button" class="sync-acct-trigger num" id="syncAccountsMenuBtn" aria-expanded="false" aria-controls="syncAccountsPopover" title="Choose which discovered accounts are included when running Broker Sync">Sync Accts &#9662;</button>
+            <div class="sync-acct-popover" id="syncAccountsPopover" role="menu">
+              <div style="font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;color:var(--text-muted);margin-bottom:5px;">Accounts to Sync</div>
+              <div id="syncAccountsCheckList"></div>
+              <div style="font-size:10.5px;color:var(--text-muted);margin-top:6px;padding-top:5px;border-top:1px solid var(--border-subtle);">Unchecked accounts stay skipped on Sync Now &amp; Auto-Sync.</div>
+            </div>
+          </div>
         </div>
 
         <div class="ctrl-group">
@@ -10221,7 +10782,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <!-- Step 2: Paste & Save Coaching Response -->
           <div class="ai-subcard">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">2. Paste &amp; Save Review</span>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">2. Paste &amp; Save Review</span>
+                <span class="settings-badge warn" id="dayAiDraftBadge" style="display:none;font-size:10px;padding:1px 6px;">Unsaved Draft</span>
+              </div>
               <span class="num" id="dayAiTargetScopeText" style="font-size:11px;color:var(--text-muted);"></span>
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
@@ -10237,7 +10801,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               </div>
               <button class="btn" id="dayAiSaveReviewBtn" type="button" style="padding:4px 11px;font-size:11.5px;">Save Review</button>
             </div>
-            <textarea id="dayAiPasteInput" class="note-field" rows="8" style="margin-bottom:0;resize:vertical;font-size:12.5px;" placeholder="Paste the Markdown coaching response from your Claude, Gemini, ChatGPT, or Local LLM thread and click Save Review..."></textarea>
+            <textarea id="dayAiPasteInput" class="note-field" rows="8" style="margin-bottom:0;resize:vertical;font-size:12.5px;" placeholder="Paste the Markdown coaching response from your Claude, Gemini, ChatGPT, or Local LLM thread (auto-saves on paste)..."></textarea>
           </div>
         </div>
         <div id="dayAiDrawerMsg" role="status" aria-live="polite" style="display:none;font-size:12px;border-radius:7px;padding:7px 10px;margin-top:9px;"></div>
@@ -10246,7 +10810,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <div class="card">
       <div class="sec-title">
-        <span>Round-Trip Trades (Click Any Trade to Expand Raw Fills &amp; Trade Notes)</span>
+        <span>Round-Trip Trades (Click Any Trade to Expand Raw Fills, Edit Fees &amp; Manage Tracking)</span>
       </div>
       <div class="table-wrap">
         <table>
@@ -10268,6 +10832,57 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <tbody id="dayTradesBody"></tbody>
         </table>
       </div>
+    </div>
+
+    <!-- Open / Carried Swing Positions Card (auto-hidden when empty) -->
+    <div class="card" id="dayOpenPositionsCard" style="display:none;">
+      <div class="sec-title">
+        <span>Open / Carried Positions (Unclosed Holdings — Not Counted in Realized Day P&amp;L)</span>
+        <span class="num" id="dayOpenPositionsCount" style="font-size:12px;color:var(--text-muted);"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Symbol</th>
+              <th>Side</th>
+              <th>Opened (ET)</th>
+              <th class="r">Open Shares</th>
+              <th class="r">Avg Entry</th>
+              <th>Tracking</th>
+              <th class="r">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="dayOpenPositionsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Untracked / Swing Trades Realized on This Date (auto-hidden when empty) -->
+    <div class="card" id="dayExcludedTradesCard" style="display:none;">
+      <details id="dayExcludedTradesDetails">
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--text-secondary);user-select:none;display:flex;align-items:center;justify-content:space-between;">
+          <span id="dayExcludedTradesSummaryText">Untracked / Swing Trades on This Date (0)</span>
+          <span style="font-size:11px;font-weight:500;color:var(--text-muted);">Excluded from day-trading P&amp;L &amp; stats</span>
+        </summary>
+        <div class="table-wrap" style="margin-top:10px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Entry (ET)</th>
+                <th>Exit (ET)</th>
+                <th class="r">Shares</th>
+                <th class="r">Excluded P&amp;L</th>
+                <th>Reason</th>
+                <th class="r">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="dayExcludedTradesBody"></tbody>
+          </table>
+        </div>
+      </details>
     </div>
   </section>
 
@@ -10368,7 +10983,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <div class="ai-subcard">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-              <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">2. Paste &amp; Save Range Review</span>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span style="font-weight:700;font-size:12.5px;color:var(--text-primary);">2. Paste &amp; Save Range Review</span>
+                <span class="settings-badge warn" id="statsAiDraftBadge" style="display:none;font-size:10px;padding:1px 6px;">Unsaved Draft</span>
+              </div>
               <span class="num" id="statsAiTargetScopeText" style="font-size:11px;color:var(--text-muted);"></span>
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px;">
@@ -10384,7 +11002,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               </div>
               <button class="btn" id="statsAiSaveReviewBtn" type="button" style="padding:4px 11px;font-size:11.5px;">Save Review</button>
             </div>
-            <textarea id="statsAiPasteInput" class="note-field" rows="8" style="margin-bottom:0;resize:vertical;font-size:12.5px;" placeholder="Paste the Markdown coaching response for this filtered date range and click Save Review..."></textarea>
+            <textarea id="statsAiPasteInput" class="note-field" rows="8" style="margin-bottom:0;resize:vertical;font-size:12.5px;" placeholder="Paste the Markdown coaching response for this filtered date range (auto-saves on paste)..."></textarea>
           </div>
         </div>
         <div id="statsAiDrawerMsg" role="status" aria-live="polite" style="display:none;font-size:12px;border-radius:7px;padding:7px 10px;margin-top:9px;"></div>
@@ -10664,6 +11282,32 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span class="ctrl-label">Stored Records</span>
           <span class="num" id="genDbCountsText" style="color:var(--text-secondary);">0 executions &middot; 0 closed trades</span>
         </div>
+      </div>
+
+      <!-- Swing Trades, Ignored Tickers (e.g. VOO) & Sync-Proof Ignored/Deleted Trades Card -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;color:var(--text-primary);font-weight:600;">
+            <input type="checkbox" id="ignoreSwingsChk" style="margin:0;cursor:pointer;">
+            <span>Auto-ignore overnight / multi-day swing trades</span>
+          </label>
+          <span class="num" id="genExcludedCountsBadge" style="font-size:11.5px;color:var(--text-muted);">0 untracked</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:9px;">
+          Excludes multi-day swing holdings and parked ETF tickers (like <code>VOO</code>) from day-trading P&amp;L, stats, and AI reviews while keeping sync tombstones so ignored or deleted trades never reappear on Sync.
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:7px;">
+          <input type="text" id="ignoreTickerInput" class="note-field num" style="margin:0;width:150px;padding:5px 8px;font-size:12px;text-transform:uppercase;" maxlength="24" placeholder="Ticker (e.g. VOO)">
+          <select id="ignoreTickerScopeSel" class="note-field" style="margin:0;width:175px;padding:5px 8px;font-size:12px;">
+            <option value="ALL">All Accounts</option>
+          </select>
+          <button class="btn btn-subtle" id="addIgnoredTickerBtn" type="button" style="padding:5px 10px;font-size:12px;">Always Ignore Ticker</button>
+        </div>
+        <div class="file-chip-list" id="ignoredTickersChipList" style="margin-top:4px;"></div>
+        <details id="manageExcludedTradesWrap" style="display:none;margin-top:9px;padding-top:8px;border-top:1px solid rgba(31,47,69,0.6);">
+          <summary id="manageExcludedTradesSummary" style="cursor:pointer;font-size:12px;font-weight:600;color:var(--accent-sky);user-select:none;">Manage Ignored &amp; Deleted Trades (0)</summary>
+          <div id="manageExcludedTradesList" style="margin-top:8px;max-height:210px;overflow-y:auto;"></div>
+        </details>
       </div>
 
       <!-- Opt-In Auto-Updater Card (Strictly OFF by default) -->
@@ -11056,6 +11700,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   })();
 
   const DRAFT_STORAGE_KEY = "pj_unsaved_day_note_draft";
+  const AI_PASTE_DRAFT_STORAGE_KEY = "pj_unsaved_ai_paste_drafts";
+  const SELECTED_ACCOUNT_STORAGE_KEY = "pj_selected_account";
   const LAST_FOLDER_STORAGE_KEY = "pj_last_import_folder";
   const CSRF_RELOAD_TS_KEY = "pj_csrf_reload_ts";
   const importModal = document.getElementById("importModal");
@@ -11079,7 +11725,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     latestTradeDate: null,
     todayEt: null,
     pnlMode: "net",
-    accountFilter: "ALL",
+    accountFilter: safeStorageGet(SELECTED_ACCOUNT_STORAGE_KEY, "ALL") || "ALL",
+    accountsCatalog: [],
+    disabledSyncAccounts: [],
+    ignoreSwingTrades: false,
+    ignoredTickers: [],
+    confirmDeleteTradeId: null,
     symbol: "",
     yearFilter: "ALL",
     dateFrom: "",
@@ -11167,6 +11818,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       confirmPending: false,
       confirmTarget: null,
       pendingDraftMeta: null,
+      savingInFlight: false,
+      wasBlankBeforePaste: true,
+      totalSessionReviews: 0,
       reviews: [],
       editingId: null,
       confirmDeleteId: null
@@ -11181,6 +11835,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       confirmPending: false,
       confirmTarget: null,
       pendingDraftMeta: null,
+      savingInFlight: false,
+      wasBlankBeforePaste: true,
+      totalSessionReviews: 0,
       reviews: [],
       otherReviews: [],
       editingId: null,
@@ -11262,6 +11919,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     if (feeStatus === "provisional") {
       return s + ' <span style="color:var(--amber-fg);" title="Provisional unsettled fees">*</span>';
+    }
+    if (feeStatus === "manual") {
+      return s + ' <span style="color:var(--accent-sky);font-size:10.5px;" title="Manually edited commissions/fees">&#9998;</span>';
     }
     return s;
   }
@@ -11361,8 +12021,65 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
   }
 
+  function stashDirtyAiPasteDrafts() {
+    try {
+      const drafts = {};
+      let hasAny = false;
+      ["session", "range"].forEach(function(sc) {
+        const pfx = sc === "session" ? "day" : "stats";
+        const slot = sc === "session" ? state.aiDay : state.aiStats;
+        const ta = document.getElementById(pfx + "AiPasteInput");
+        const provSel = document.getElementById(pfx + "AiProviderSel");
+        const val = ta ? ta.value : "";
+        if (val && val.trim()) {
+          hasAny = true;
+          drafts[sc] = {
+            text: val,
+            provider: provSel ? provSel.value : "claude",
+            latchedSaveScope: slot.latchedSaveScope || null,
+            pendingDraftMeta: slot.pendingDraftMeta || null,
+            selectedDate: state.selectedDate || null,
+            activeView: state.activeView
+          };
+        }
+      });
+      if (!hasAny) {
+        window.sessionStorage.removeItem(AI_PASTE_DRAFT_STORAGE_KEY);
+        return false;
+      }
+      window.sessionStorage.setItem(
+        AI_PASTE_DRAFT_STORAGE_KEY,
+        JSON.stringify({ db_id: SERVER_DB_ID, ts: Date.now(), drafts: drafts })
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function clearStashedAiPasteDraft(scopeType) {
+    try {
+      if (!scopeType) {
+        window.sessionStorage.removeItem(AI_PASTE_DRAFT_STORAGE_KEY);
+        return;
+      }
+      const raw = window.sessionStorage.getItem(AI_PASTE_DRAFT_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.drafts && parsed.drafts[scopeType]) {
+        delete parsed.drafts[scopeType];
+        if (Object.keys(parsed.drafts).length === 0) {
+          window.sessionStorage.removeItem(AI_PASTE_DRAFT_STORAGE_KEY);
+        } else {
+          window.sessionStorage.setItem(AI_PASTE_DRAFT_STORAGE_KEY, JSON.stringify(parsed));
+        }
+      }
+    } catch (_) {}
+  }
+
   function stashDirtyDayNoteDraft() {
-    if (!state.loadedNoteDate || !state.dayNoteDirty) return false;
+    const hadAi = stashDirtyAiPasteDrafts();
+    if (!state.loadedNoteDate || !state.dayNoteDirty) return hadAi;
     try {
       const draft = {
         db_id: SERVER_DB_ID,
@@ -11375,7 +12092,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       window.sessionStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
       return true;
     } catch (_) {
-      return false;
+      return hadAi;
     }
   }
 
@@ -12026,16 +12743,62 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                + '</tr>';
         }).join("");
 
+        const fmtFeeEditVal = function(v) {
+          const n = Number(v || 0);
+          if (!Number.isFinite(n)) return "0.00";
+          const s4 = n.toFixed(4);
+          return /\.[0-9]{2}00$/.test(s4) ? n.toFixed(2) : s4.replace(/0+$/, "");
+        };
+        const commValStr = fmtFeeEditVal(tr.trade_total_commissions !== undefined ? tr.trade_total_commissions : (tr.commissions || 0));
+        const feesValStr = fmtFeeEditVal(tr.trade_total_fees !== undefined ? tr.trade_total_fees : (tr.fees || 0));
+        const hasCustomComm = tr.custom_commissions !== null && tr.custom_commissions !== undefined;
+        const hasCustomFees = tr.custom_fees !== null && tr.custom_fees !== undefined;
+        const isUnavailFees = tr.fees_status === "unavailable";
+        const undSym = tr.underlying || tr.symbol || "";
+        const isConfirmDel = state.confirmDeleteTradeId === tr.trade_id;
+        let feeEditorHtml = "";
+        if (tr.can_edit_fees) {
+          feeEditorHtml =
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">'
+            + '<span class="ctrl-label" style="font-size:11px;">Comm ($)</span>'
+            + '<input type="number" step="0.0001" min="0" class="note-field num fee-mini-input tr-comm-in" data-tid="' + esc(tr.trade_id) + '" data-orig="' + esc(commValStr) + '" data-custom="' + (hasCustomComm ? '1' : '0') + '" value="' + esc(commValStr) + '">'
+            + '<span class="ctrl-label" style="font-size:11px;">Fees ($)</span>'
+            + '<input type="number" step="0.0001" min="0" class="note-field num fee-mini-input tr-fees-in" data-tid="' + esc(tr.trade_id) + '" data-orig="' + esc(feesValStr) + '" data-custom="' + (hasCustomFees ? '1' : '0') + '" value="' + esc(feesValStr) + '">'
+            + '<button type="button" class="btn btn-subtle save-tr-fees-btn" data-tid="' + esc(tr.trade_id) + '" data-unavail="' + (isUnavailFees ? '1' : '0') + '" style="padding:4px 9px;font-size:11.5px;">Save Fees</button>'
+            + (tr.fees_manual
+                ? '<button type="button" class="btn btn-subtle reset-tr-fees-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 8px;font-size:11px;">Reset Fees</button>'
+                : '')
+            + (tr.is_partial_multiday
+                ? '<span style="font-size:10.5px;color:var(--text-muted);" title="Allocated pro-rata across multi-day exits">Full trade total</span>'
+                : '')
+            + '</div>';
+        } else {
+          feeEditorHtml = '<span style="font-size:11px;color:var(--text-muted);">Manual fee edit unlocks once position is closed.</span>';
+        }
+
+        const delBtnsHtml = isConfirmDel
+          ? ('<button type="button" class="btn btn-danger-subtle confirm-del-trade-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 9px;font-size:11.5px;">Confirm Delete</button>'
+             + '<button type="button" class="btn btn-subtle cancel-del-trade-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 8px;font-size:11px;">Cancel</button>')
+          : ('<button type="button" class="btn btn-danger-subtle arm-del-trade-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 9px;font-size:11.5px;" title="Permanently hide this trade (sync-proof tombstone)">Delete Trade</button>');
+
         rowsHtml += '<tr class="fills-row" id="fills-' + esc(tr.trade_id) + '">'
                   + '<td colspan="11"><div class="fills-box">'
                   + '<div style="font-size:11.5px;font-weight:700;color:var(--accent-sky);margin-bottom:6px;">Underlying Executions (' + esc((tr.executions || []).length) + ' fills — ' + esc(tr.account || "") + ')</div>'
-                  + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th><th>Exec Time (ET)</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Alloc Fees</th><th>Fee Status</th></tr></thead>'
+                  + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th><th>Exec Time (ET)</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Broker Alloc Fees</th><th>Fee Status</th></tr></thead>'
                   + '<tbody>' + fillsRows + '</tbody></table>'
                   + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
                   + '<input type="text" class="note-field tr-tags-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;width:210px;padding:6px 9px;" placeholder="Trade tags (comma-sep)" value="' + esc((tr.tags || []).join(", ")) + '">'
                   + '<input type="text" class="note-field tr-note-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;flex:1;min-width:220px;padding:6px 9px;" placeholder="Trade note..." value="' + esc(tr.notes || "") + '">'
                   + '<button type="button" class="btn btn-subtle save-tr-note-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:5px 11px;font-size:12px;">Save Trade Note</button>'
                   + '<span class="tr-save-msg" id="trmsg-' + esc(tr.trade_id) + '" style="font-size:11.5px;color:var(--green-fg);"></span>'
+                  + '</div>'
+                  + '<div class="trade-edit-toolbar">'
+                  + feeEditorHtml
+                  + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">'
+                  + '<button type="button" class="btn btn-subtle ignore-trade-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 9px;font-size:11.5px;" title="Exclude this swing/non-day-trade from P&amp;L and stats (sync-proof)">Ignore (Swing)</button>'
+                  + (undSym ? '<button type="button" class="btn btn-subtle ignore-ticker-quick-btn" data-sym="' + esc(undSym) + '" style="padding:4px 9px;font-size:11.5px;" title="Always ignore all trades on ' + esc(undSym) + '">Always Ignore ' + esc(undSym) + '</button>' : '')
+                  + delBtnsHtml
+                  + '</div>'
                   + '</div></div></td></tr>';
       });
       trBody.innerHTML = rowsHtml;
@@ -12077,11 +12840,228 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
         });
       });
+
+      wireDayTradeOverrideButtons(trBody);
     }
+
+    renderDayOpenPositionsSection(data.open_positions || [], data.date);
+    renderDayExcludedTradesSection(data.excluded_trades || [], data.date);
+
     if (state.aiReview.enabled) {
       await loadAiReviewsForScope("session");
     }
     return true;
+  }
+
+  function formatExcludeReasonLabel(reason) {
+    if (reason === "ticker_rule") return "Ignored Ticker";
+    if (reason === "swing_rule") return "Overnight Swing";
+    if (reason === "manual_ignore") return "Ignored (Swing)";
+    if (reason === "deleted") return "Deleted";
+    return "Untracked";
+  }
+
+  async function applyTradeOverrideAction(tid, payload, successMsg) {
+    try {
+      await apiCall("/api/trades/" + encodeURIComponent(tid) + "/override", "POST", payload);
+      state.confirmDeleteTradeId = null;
+      invalidateAiPromptPreviews("both");
+      if (successMsg) showStatus(successMsg, "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      if (!e || !e.isOffline) showStatus("Trade update error: " + e.message, "err");
+    }
+  }
+
+  async function addQuickIgnoredTicker(sym, scopeAcct) {
+    const s = String(sym || "").trim().toUpperCase();
+    if (!s) return;
+    try {
+      await apiCall("/api/swing-rules", "POST", {
+        action: "add_ticker",
+        symbol: s,
+        account_scope: scopeAcct || "ALL"
+      });
+      invalidateAiPromptPreviews("both");
+      showStatus("Added " + s + " to Always-Ignore Tickers (manage anytime in Settings).", "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      if (!e || !e.isOffline) showStatus("Could not ignore ticker: " + e.message, "err");
+    }
+  }
+
+  function wireDayTradeOverrideButtons(hostEl) {
+    if (!hostEl) return;
+    hostEl.querySelectorAll(".save-tr-fees-btn").forEach(function(btn) {
+      btn.addEventListener("click", async function(ev) {
+        ev.stopPropagation();
+        const tid = btn.getAttribute("data-tid");
+        const isUnavail = btn.getAttribute("data-unavail") === "1";
+        const cIn = hostEl.querySelector('.tr-comm-in[data-tid="' + tid + '"]');
+        const fIn = hostEl.querySelector('.tr-fees-in[data-tid="' + tid + '"]');
+        const cVal = cIn ? cIn.value.trim() : "0";
+        const fVal = fIn ? fIn.value.trim() : "0";
+        const cDirty = Boolean(cIn && (cVal !== cIn.getAttribute("data-orig") || cIn.getAttribute("data-custom") === "1"));
+        const fDirty = Boolean(fIn && (fVal !== fIn.getAttribute("data-orig") || fIn.getAttribute("data-custom") === "1"));
+        const feePayload = {};
+        if (cDirty || isUnavail || (!cDirty && !fDirty)) {
+          feePayload.custom_commissions = cVal;
+        }
+        if (fDirty || isUnavail) {
+          feePayload.custom_fees = fVal;
+        }
+        btn.disabled = true;
+        await applyTradeOverrideAction(
+          tid,
+          feePayload,
+          "Saved manual commissions & fees (locked across future syncs)."
+        );
+        btn.disabled = false;
+      });
+    });
+    hostEl.querySelectorAll(".reset-tr-fees-btn").forEach(function(btn) {
+      btn.addEventListener("click", async function(ev) {
+        ev.stopPropagation();
+        const tid = btn.getAttribute("data-tid");
+        btn.disabled = true;
+        await applyTradeOverrideAction(tid, { reset_fees: true }, "Reset trade commissions & fees back to broker values.");
+        btn.disabled = false;
+      });
+    });
+    hostEl.querySelectorAll(".ignore-trade-btn").forEach(function(btn) {
+      btn.addEventListener("click", async function(ev) {
+        ev.stopPropagation();
+        const tid = btn.getAttribute("data-tid");
+        btn.disabled = true;
+        await applyTradeOverrideAction(tid, { track_state: "ignored" }, "Marked trade as Untracked / Swing (sync-proof).");
+        btn.disabled = false;
+      });
+    });
+    hostEl.querySelectorAll(".track-trade-btn").forEach(function(btn) {
+      btn.addEventListener("click", async function(ev) {
+        ev.stopPropagation();
+        const tid = btn.getAttribute("data-tid");
+        const nextSt = btn.getAttribute("data-next-state") || "track";
+        btn.disabled = true;
+        await applyTradeOverrideAction(tid, { track_state: nextSt }, "Restored trade to tracked P&L & stats.");
+        btn.disabled = false;
+      });
+    });
+    hostEl.querySelectorAll(".ignore-ticker-quick-btn").forEach(function(btn) {
+      btn.addEventListener("click", async function(ev) {
+        ev.stopPropagation();
+        const sym = btn.getAttribute("data-sym");
+        btn.disabled = true;
+        await addQuickIgnoredTicker(sym, "ALL");
+        btn.disabled = false;
+      });
+    });
+    hostEl.querySelectorAll(".arm-del-trade-btn").forEach(function(btn) {
+      btn.addEventListener("click", function(ev) {
+        ev.stopPropagation();
+        state.confirmDeleteTradeId = btn.getAttribute("data-tid");
+        refreshCurrentView();
+      });
+    });
+    hostEl.querySelectorAll(".cancel-del-trade-btn").forEach(function(btn) {
+      btn.addEventListener("click", function(ev) {
+        ev.stopPropagation();
+        state.confirmDeleteTradeId = null;
+        refreshCurrentView();
+      });
+    });
+    hostEl.querySelectorAll(".confirm-del-trade-btn").forEach(function(btn) {
+      btn.addEventListener("click", async function(ev) {
+        ev.stopPropagation();
+        const tid = btn.getAttribute("data-tid");
+        btn.disabled = true;
+        await applyTradeOverrideAction(
+          tid,
+          { track_state: "deleted" },
+          "Deleted trade (sync-proof tombstone saved — restore anytime in Settings)."
+        );
+        btn.disabled = false;
+      });
+    });
+  }
+
+  function renderDayOpenPositionsSection(openList, sessionDate) {
+    const card = document.getElementById("dayOpenPositionsCard");
+    const body = document.getElementById("dayOpenPositionsBody");
+    const cntEl = document.getElementById("dayOpenPositionsCount");
+    if (!card || !body) return;
+    if (!openList || openList.length === 0) {
+      card.style.display = "none";
+      body.innerHTML = "";
+      return;
+    }
+    card.style.display = "block";
+    if (cntEl) cntEl.textContent = openList.length + (openList.length === 1 ? " open position" : " open positions");
+    body.innerHTML = openList.map(function(op) {
+      const sideCls = op.side === "Long" ? "side-long" : "side-short";
+      const undSym = op.underlying || op.symbol || "";
+      const swTag = op.is_overnight_swing
+        ? ' <span class="settings-badge warn" style="font-size:10px;padding:1px 6px;">Swing</span>'
+        : ' <span class="settings-badge" style="font-size:10px;padding:1px 6px;">Open</span>';
+      const statusBadge = op.is_excluded
+        ? ('<span class="settings-badge warn">' + esc(formatExcludeReasonLabel(op.exclude_reason)) + '</span>')
+        : '<span class="settings-badge ok">Tracked</span>';
+      const nextTrackState = op.exclude_reason === "manual_ignore" ? "default" : "track";
+      const toggleBtn = op.is_excluded
+        ? ('<button type="button" class="btn btn-subtle track-trade-btn" data-tid="' + esc(op.trade_id) + '" data-next-state="' + esc(nextTrackState) + '" style="padding:3px 8px;font-size:11px;">Track</button>')
+        : ('<button type="button" class="btn btn-subtle ignore-trade-btn" data-tid="' + esc(op.trade_id) + '" style="padding:3px 8px;font-size:11px;">Ignore (Swing)</button>');
+      const tickerBtn = (!op.is_excluded && undSym)
+        ? (' <button type="button" class="btn btn-subtle ignore-ticker-quick-btn" data-sym="' + esc(undSym) + '" style="padding:3px 8px;font-size:11px;">Always Ignore ' + esc(undSym) + '</button>')
+        : '';
+      return '<tr>'
+        + '<td style="font-weight:700;color:var(--text-primary);">' + esc(op.symbol) + swTag + '</td>'
+        + '<td><span class="side-pill ' + sideCls + '">' + esc(op.side) + '</span></td>'
+        + '<td class="num">' + esc(fmtDayTime(op.entry_time_et, sessionDate)) + '</td>'
+        + '<td class="r num">' + esc(fmtShares(op.open_shares)) + '</td>'
+        + '<td class="r num">' + esc(fmtPrice(op.avg_entry)) + '</td>'
+        + '<td>' + statusBadge + '</td>'
+        + '<td class="r">' + toggleBtn + tickerBtn + '</td>'
+        + '</tr>';
+    }).join("");
+    wireDayTradeOverrideButtons(body);
+  }
+
+  function renderDayExcludedTradesSection(exclList, sessionDate) {
+    const card = document.getElementById("dayExcludedTradesCard");
+    const sumEl = document.getElementById("dayExcludedTradesSummaryText");
+    const body = document.getElementById("dayExcludedTradesBody");
+    if (!card || !body) return;
+    if (!exclList || exclList.length === 0) {
+      card.style.display = "none";
+      body.innerHTML = "";
+      return;
+    }
+    card.style.display = "block";
+    if (sumEl) {
+      sumEl.textContent = "Untracked / Swing Trades on This Date (" + exclList.length + ")";
+    }
+    body.innerHTML = exclList.map(function(et) {
+      const sideCls = et.side === "Long" ? "side-long" : "side-short";
+      const nextTrackState = et.exclude_reason === "manual_ignore" ? "default" : "track";
+      const isConfirmDel = state.confirmDeleteTradeId === et.trade_id;
+      const delHtml = isConfirmDel
+        ? (' <button type="button" class="btn btn-danger-subtle confirm-del-trade-btn" data-tid="' + esc(et.trade_id) + '" style="padding:3px 8px;font-size:11px;">Confirm Delete</button>'
+           + ' <button type="button" class="btn btn-subtle cancel-del-trade-btn" data-tid="' + esc(et.trade_id) + '" style="padding:3px 7px;font-size:11px;">Cancel</button>')
+        : (' <button type="button" class="btn btn-danger-subtle arm-del-trade-btn" data-tid="' + esc(et.trade_id) + '" style="padding:3px 8px;font-size:11px;">Delete</button>');
+      return '<tr>'
+        + '<td style="font-weight:700;color:var(--text-secondary);">' + esc(et.symbol) + '</td>'
+        + '<td><span class="side-pill ' + sideCls + '">' + esc(et.side) + '</span></td>'
+        + '<td class="num">' + esc(fmtDayTime(et.entry_time_et, sessionDate)) + '</td>'
+        + '<td class="num">' + esc(et.exit_time_et ? fmtDayTime(et.exit_time_et, sessionDate) : "OPEN") + '</td>'
+        + '<td class="r num">' + esc(fmtShares(et.day_closed_shares)) + '</td>'
+        + '<td class="r num ' + pnlClass(et.display_pnl) + '">' + esc(fmtMoney(et.display_pnl, true)) + '</td>'
+        + '<td><span class="settings-badge warn">' + esc(formatExcludeReasonLabel(et.exclude_reason)) + '</span></td>'
+        + '<td class="r"><button type="button" class="btn btn-subtle track-trade-btn" data-tid="' + esc(et.trade_id) + '" data-next-state="' + esc(nextTrackState) + '" style="padding:3px 8px;font-size:11px;">Track Trade</button>' + delHtml + '</td>'
+        + '</tr>';
+    }).join("");
+    wireDayTradeOverrideButtons(body);
   }
 
   function renderIntradayCurve(points) {
@@ -13301,11 +14281,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const wbCfg = boot.webull_config || {};
     state.webullAccounts = wbCfg.accounts || [];
     state.defaultWebullAccount = wbCfg.default_csv_account || "WEBULL_DEFAULT";
+    state.accountsCatalog = boot.accounts || [];
+    state.disabledSyncAccounts = boot.disabled_sync_accounts || [];
+    state.ignoreSwingTrades = Boolean(boot.ignore_swing_trades);
+    state.ignoredTickers = boot.ignored_tickers || [];
 
     // Populate Account dropdown cleanly while preserving active selection
     const acctSel = document.getElementById("fAccount");
     const prevAcct = state.accountFilter;
-    const cat = boot.accounts || [];
+    const cat = state.accountsCatalog;
     acctSel.innerHTML = '<option value="ALL">All Accounts</option>' + cat.map(function(a) {
       return '<option value="' + esc(a.account) + '">' + esc(a.label) + '</option>';
     }).join("");
@@ -13315,6 +14299,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } else {
       state.accountFilter = "ALL";
       acctSel.value = "ALL";
+      safeStorageRemove(SELECTED_ACCOUNT_STORAGE_KEY);
       if (prevAcct && prevAcct !== "ALL") {
         // Re-fetch unscoped active_dates / latest_trade_date now that evicted account filter reset to ALL
         const bootAll = await apiCall("/api/bootstrap", "GET");
@@ -13322,6 +14307,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         state.activeDates = bootAll.active_dates || [];
       }
     }
+    renderTopbarSyncAccountsPopover();
 
     // Populate Webull account options ONLY (visibility is driven strictly by `updateWbSelectorVisibility()`)
     const wbSel = document.getElementById("impWebullAccountSel");
@@ -13467,7 +14453,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
   });
 
-  // Account filter
+  // Account filter (persisted in localStorage so refreshing keeps active account selected)
   document.getElementById("fAccount").addEventListener("change", function(ev) {
     runUiAction(async function(seq) {
       if (state.activeView === "day") {
@@ -13475,9 +14461,104 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!flushed) throw makeNoteFlushAbortError();
       }
       state.accountFilter = ev.target.value || "ALL";
+      if (state.accountFilter === "ALL") {
+        safeStorageRemove(SELECTED_ACCOUNT_STORAGE_KEY);
+      } else {
+        safeStorageSet(SELECTED_ACCOUNT_STORAGE_KEY, state.accountFilter);
+      }
       await reloadBootstrapMeta(false);
       await refreshCurrentView(seq);
     });
+  });
+
+  function renderTopbarSyncAccountsPopover() {
+    const wrap = document.getElementById("syncAccountsMenuWrap");
+    const btn = document.getElementById("syncAccountsMenuBtn");
+    const listEl = document.getElementById("syncAccountsCheckList");
+    if (!wrap || !btn || !listEl) return;
+    const syncables = (state.accountsCatalog || []).filter(function(a) { return Boolean(a && a.sync_capable); });
+    const showMenu = Boolean(state.brokerSyncConfigured) && syncables.length > 0;
+    wrap.classList.toggle("visible", showMenu);
+    if (!showMenu) {
+      const pop = document.getElementById("syncAccountsPopover");
+      if (pop) pop.classList.remove("open");
+      btn.setAttribute("aria-expanded", "false");
+      return;
+    }
+    const enabledCnt = syncables.filter(function(a) { return a.sync_enabled !== false; }).length;
+    btn.textContent = "Sync " + enabledCnt + "/" + syncables.length + " \u25BE";
+    btn.classList.toggle("partial", enabledCnt < syncables.length);
+
+    listEl.textContent = "";
+    syncables.forEach(function(a) {
+      const lbl = document.createElement("label");
+      lbl.className = "sync-acct-item";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.style.margin = "0";
+      chk.style.cursor = "pointer";
+      chk.checked = a.sync_enabled !== false;
+      chk.addEventListener("change", function() {
+        toggleAccountSyncEnabled(a.account, chk.checked, chk);
+      });
+      const txt = document.createElement("span");
+      txt.textContent = String(a.label || a.account);
+      lbl.appendChild(chk);
+      lbl.appendChild(txt);
+      listEl.appendChild(lbl);
+    });
+  }
+
+  async function toggleAccountSyncEnabled(accountKey, enabledBool, checkboxEl) {
+    if (checkboxEl) checkboxEl.disabled = true;
+    try {
+      const res = await apiCall("/api/settings/preferences", "POST", {
+        toggle_sync_account: { account: accountKey, sync_enabled: Boolean(enabledBool) }
+      });
+      if (res && Array.isArray(res.accounts)) {
+        state.accountsCatalog = res.accounts;
+      }
+      if (res && res.preferences && Array.isArray(res.preferences.disabled_sync_accounts)) {
+        state.disabledSyncAccounts = res.preferences.disabled_sync_accounts;
+      }
+      renderTopbarSyncAccountsPopover();
+      if (state.settingsSnap) {
+        const disSet = state.disabledSyncAccounts || [];
+        ["schwab", "webull"].forEach(function(bk) {
+          if (state.settingsSnap[bk] && Array.isArray(state.settingsSnap[bk].accounts)) {
+            state.settingsSnap[bk].accounts.forEach(function(a) {
+              a.sync_enabled = disSet.indexOf(a.account) < 0;
+            });
+          }
+        });
+        renderAccountChipNodes(document.getElementById("scAccountsList"), (state.settingsSnap.schwab || {}).accounts || []);
+        renderAccountChipNodes(document.getElementById("wbAccountsList"), (state.settingsSnap.webull || {}).accounts || []);
+      }
+    } catch (e) {
+      if (checkboxEl) checkboxEl.checked = !enabledBool;
+      if (!e || !e.isOffline) showStatus("Could not update account sync toggle: " + e.message, "err");
+    } finally {
+      if (checkboxEl) checkboxEl.disabled = false;
+    }
+  }
+
+  document.getElementById("syncAccountsMenuBtn").addEventListener("click", function(ev) {
+    ev.stopPropagation();
+    const pop = document.getElementById("syncAccountsPopover");
+    const btn = document.getElementById("syncAccountsMenuBtn");
+    if (!pop || !btn) return;
+    const isOpen = pop.classList.toggle("open");
+    btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  });
+
+  document.addEventListener("click", function(ev) {
+    const wrap = document.getElementById("syncAccountsMenuWrap");
+    const pop = document.getElementById("syncAccountsPopover");
+    const btn = document.getElementById("syncAccountsMenuBtn");
+    if (pop && pop.classList.contains("open") && wrap && !wrap.contains(ev.target)) {
+      pop.classList.remove("open");
+      if (btn) btn.setAttribute("aria-expanded", "false");
+    }
   });
 
   // Ticker filter
@@ -13588,6 +14669,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       const acctChanged = state.accountFilter !== "ALL";
       state.accountFilter = "ALL";
+      safeStorageRemove(SELECTED_ACCOUNT_STORAGE_KEY);
       state.symbol = "";
       state.yearFilter = "ALL";
       state.dateFrom = "";
@@ -14216,8 +15298,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         await reloadBootstrapMeta(false);
         await refreshCurrentView();
       } else {
-        const scRes = res && res.brokers && res.brokers.SCHWAB;
-        if (scRes && (scRes.status === "reauth_required" || scRes.status === "oauth_client_error")) {
+        const bMap = (res && res.brokers) || {};
+        const scRes = bMap.SCHWAB;
+        const wbRes = bMap.WEBULL;
+        const hasNewDiscovery = Boolean(
+          (scRes && Array.isArray(scRes.discovered_accounts) && scRes.discovered_accounts.length)
+          || (wbRes && Array.isArray(wbRes.discovered_accounts) && wbRes.discovered_accounts.length)
+        );
+        if (
+          hasNewDiscovery
+          || (scRes && (scRes.status === "reauth_required" || scRes.status === "oauth_client_error"))
+        ) {
           await reloadBootstrapMeta(false);
         }
         if (!isAuto) {
@@ -14312,11 +15403,166 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (!hostEl) return;
     hostEl.textContent = "";
     (accounts || []).forEach(function(a) {
-      const chip = document.createElement("span");
-      chip.className = "file-chip";
-      chip.textContent = String((a && a.label) || (a && a.account) || "Account");
-      hostEl.appendChild(chip);
+      const acctKey = String((a && a.account) || "").trim();
+      const canToggle = /^(?:SCHWAB|WEBULL)_(?:DEFAULT|[A-Z0-9]{3,8})$/.test(acctKey);
+      const isEnabled = !(a && a.sync_enabled === false) && (state.disabledSyncAccounts || []).indexOf(acctKey) < 0;
+      if (canToggle) {
+        const chip = document.createElement("label");
+        chip.className = "file-chip sync-acct-chip" + (isEnabled ? "" : " unchecked");
+        chip.title = "Check/uncheck to include or skip this account during Broker Sync";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.style.margin = "0";
+        chk.style.cursor = "pointer";
+        chk.checked = isEnabled;
+        chk.addEventListener("change", function() {
+          toggleAccountSyncEnabled(acctKey, chk.checked, chk);
+        });
+        const lblSpan = document.createElement("span");
+        lblSpan.textContent = String((a && a.label) || acctKey || "Account") + (isEnabled ? " (Sync ON)" : " (Sync OFF)");
+        chip.appendChild(chk);
+        chip.appendChild(lblSpan);
+        hostEl.appendChild(chip);
+      } else {
+        const chip = document.createElement("span");
+        chip.className = "file-chip";
+        chip.textContent = String((a && a.label) || acctKey || "Account");
+        hostEl.appendChild(chip);
+      }
     });
+  }
+
+  function renderSwingRulesInSettings(swingSnap, accountsCat) {
+    const sw = swingSnap || {};
+    const swChk = document.getElementById("ignoreSwingsChk");
+    if (swChk) swChk.checked = Boolean(sw.ignore_swing_trades);
+
+    const scopeSel = document.getElementById("ignoreTickerScopeSel");
+    if (scopeSel && Array.isArray(accountsCat)) {
+      const prevV = scopeSel.value || "ALL";
+      const indiv = accountsCat.filter(function(a) { return a && a.account !== "SCHWAB" && a.account !== "WEBULL"; });
+      scopeSel.innerHTML = '<option value="ALL">All Accounts</option>' + indiv.map(function(a) {
+        return '<option value="' + esc(a.account) + '">' + esc(a.label) + '</option>';
+      }).join("");
+      const validS = ["ALL"].concat(indiv.map(function(a) { return a.account; }));
+      scopeSel.value = validS.indexOf(prevV) >= 0 ? prevV : "ALL";
+    }
+
+    const cnts = sw.excluded_counts || {};
+    const totExcl = Number(cnts.total || 0);
+    const badgeEl = document.getElementById("genExcludedCountsBadge");
+    if (badgeEl) {
+      badgeEl.textContent = totExcl + (totExcl === 1 ? " untracked trade" : " untracked trades");
+    }
+
+    const chipsHost = document.getElementById("ignoredTickersChipList");
+    if (chipsHost) {
+      chipsHost.textContent = "";
+      const tickers = sw.ignored_tickers || [];
+      if (tickers.length === 0) {
+        const emptyS = document.createElement("span");
+        emptyS.style.fontSize = "11.5px";
+        emptyS.style.color = "var(--text-muted)";
+        emptyS.textContent = "No ignored tickers configured.";
+        chipsHost.appendChild(emptyS);
+      } else {
+        tickers.forEach(function(tk) {
+          const chip = document.createElement("span");
+          chip.className = "file-chip";
+          chip.style.display = "inline-flex";
+          chip.style.alignItems = "center";
+          chip.style.gap = "6px";
+          const lbl = document.createElement("span");
+          lbl.textContent = tk.symbol + (tk.account_scope && tk.account_scope !== "ALL" ? (" (" + tk.account_scope + ")") : "");
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "clear-btn";
+          rmBtn.style.fontSize = "13px";
+          rmBtn.style.padding = "0 2px";
+          rmBtn.title = "Stop ignoring " + tk.symbol;
+          rmBtn.textContent = "\u00D7";
+          rmBtn.addEventListener("click", async function() {
+            rmBtn.disabled = true;
+            try {
+              const res = await apiCall("/api/swing-rules", "POST", {
+                action: "remove_ticker",
+                symbol: tk.symbol,
+                account_scope: tk.account_scope || "ALL"
+              });
+              renderSwingRulesInSettings(res, state.accountsCatalog);
+              invalidateAiPromptPreviews("both");
+              await reloadBootstrapMeta(false);
+              await refreshCurrentView();
+            } catch (e) {
+              rmBtn.disabled = false;
+              if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+            }
+          });
+          chip.appendChild(lbl);
+          chip.appendChild(rmBtn);
+          chipsHost.appendChild(chip);
+        });
+      }
+    }
+
+    const exclWrap = document.getElementById("manageExcludedTradesWrap");
+    const exclSum = document.getElementById("manageExcludedTradesSummary");
+    const exclListEl = document.getElementById("manageExcludedTradesList");
+    const exclTrades = sw.excluded_trades || [];
+    if (exclWrap && exclListEl) {
+      exclListEl.textContent = "";
+      if (exclTrades.length === 0) {
+        exclWrap.style.display = "none";
+      } else {
+        exclWrap.style.display = "block";
+        if (exclSum) {
+          exclSum.textContent = "Manage Ignored & Deleted Trades (" + exclTrades.length + ")";
+        }
+        exclTrades.forEach(function(tr) {
+          const row = document.createElement("div");
+          row.style.display = "flex";
+          row.style.alignItems = "center";
+          row.style.justifyContent = "space-between";
+          row.style.gap = "8px";
+          row.style.padding = "5px 0";
+          row.style.borderBottom = "1px solid rgba(31,47,69,0.5)";
+          row.style.fontSize = "12px";
+
+          const left = document.createElement("div");
+          left.textContent =
+            tr.trade_date_et + " · " + tr.symbol + " (" + tr.side + " " + fmtShares(tr.total_shares) + ") · "
+            + fmtMoney(tr.net_pnl, true) + " [" + formatExcludeReasonLabel(tr.exclude_reason) + "]";
+
+          const restBtn = document.createElement("button");
+          restBtn.type = "button";
+          restBtn.className = "btn btn-subtle";
+          restBtn.style.padding = "2px 8px";
+          restBtn.style.fontSize = "11px";
+          restBtn.textContent = "Restore";
+          restBtn.addEventListener("click", async function() {
+            restBtn.disabled = true;
+            const nextSt = (tr.exclude_reason === "ticker_rule" || tr.exclude_reason === "swing_rule") ? "track" : "default";
+            try {
+              const res = await apiCall("/api/trades/" + encodeURIComponent(tr.trade_id) + "/override", "POST", {
+                track_state: nextSt
+              });
+              if (res && res.swing_rules) {
+                renderSwingRulesInSettings(res.swing_rules, state.accountsCatalog);
+              }
+              invalidateAiPromptPreviews("both");
+              await reloadBootstrapMeta(false);
+              await refreshCurrentView();
+            } catch (e) {
+              restBtn.disabled = false;
+              if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+            }
+          });
+          row.appendChild(left);
+          row.appendChild(restBtn);
+          exclListEl.appendChild(row);
+        });
+      }
+    }
   }
 
   function renderRememberedFolderInSettings() {
@@ -14471,8 +15717,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (dbPathEl) dbPathEl.textContent = dbMeta.display_path || "~/.pnl_journal/pnl_journal.db";
     const dbCntEl = document.getElementById("genDbCountsText");
     if (dbCntEl) {
-      dbCntEl.textContent = fmtInt(dbMeta.executions_count || 0) + " executions · " + fmtInt(dbMeta.closed_trades_count || 0) + " closed trades";
+      const exclN = Number(dbMeta.excluded_trades_count || 0);
+      dbCntEl.textContent =
+        fmtInt(dbMeta.executions_count || 0) +
+        " executions · " +
+        fmtInt(dbMeta.closed_trades_count || 0) +
+        " closed trades" +
+        (exclN > 0 ? (" · " + fmtInt(exclN) + " untracked") : "");
     }
+    if (snap.preferences && Array.isArray(snap.preferences.disabled_sync_accounts)) {
+      state.disabledSyncAccounts = snap.preferences.disabled_sync_accounts;
+    }
+    if (Array.isArray(snap.accounts)) {
+      state.accountsCatalog = snap.accounts;
+      renderTopbarSyncAccountsPopover();
+    }
+    renderSwingRulesInSettings(snap.swing_rules || {}, snap.accounts || state.accountsCatalog);
     renderRememberedFolderInSettings();
 
     // Preferences, Opt-In Updater, Safe Bug Reporting & Support visibility
@@ -16467,8 +17727,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const cntEl = document.getElementById(pfx + "AiSavedCountText");
 
     const exact = slot.reviews || [];
+    const others = (scopeType === "range" && slot.otherReviews) ? slot.otherReviews : [];
     if (cntEl) {
-      cntEl.textContent = exact.length + (exact.length === 1 ? " saved review" : " saved reviews");
+      if (exact.length > 0) {
+        cntEl.textContent = exact.length + (exact.length === 1 ? " saved review" : " saved reviews");
+      } else if (scopeType === "range" && others.length > 0) {
+        cntEl.textContent = "0 for filter · " + others.length + " other saved";
+      } else if (scopeType === "range" && Number(slot.totalSessionReviews || 0) > 0) {
+        cntEl.textContent = "0 range · " + slot.totalSessionReviews + " session saved";
+      } else {
+        cntEl.textContent = "0 saved reviews";
+      }
     }
     if (wrap && listEl) {
       listEl.textContent = "";
@@ -16487,11 +17756,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const otherWrap = document.getElementById("statsAiOtherSavedWrap");
       const otherSum = document.getElementById("statsAiOtherSavedSummary");
       const otherList = document.getElementById("statsAiOtherSavedList");
-      const others = slot.otherReviews || [];
       if (otherWrap && otherList) {
         otherList.textContent = "";
         if (others.length > 0) {
           otherWrap.style.display = "block";
+          if (exact.length === 0) {
+            otherWrap.open = true;
+          }
           if (otherSum) {
             otherSum.textContent = "Other Recent Range Reviews (" + others.length + ")";
           }
@@ -16532,11 +17803,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     try {
       const res = await apiCall("/api/ai-reviews?" + params.toString(), "GET");
       if (mySeq !== slot.loadSeq) return;
+      const prevEditId = slot.editingId;
       slot.reviews = res.reviews || [];
+      slot.totalSessionReviews = Number(res.total_session_reviews || 0);
       if (scopeType === "range") {
         slot.otherReviews = res.recent_other_reviews || [];
       }
-      slot.editingId = null;
+      const allLoadedIds = (slot.reviews || []).concat(slot.otherReviews || []).map(function(r) { return r.review_id; });
+      slot.editingId = (prevEditId && allLoadedIds.indexOf(prevEditId) >= 0) ? prevEditId : null;
       slot.confirmDeleteId = null;
       const scopeBadge = document.getElementById(pfx + "AiScopeBadge");
       if (scopeBadge && res.scope && res.scope.scope_label) {
@@ -16546,7 +17820,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       updateAiTargetScopeCaption(scopeType);
 
       if (!slot.userToggled) {
-        setAiDrawerOpen(scopeType, slot.reviews.length > 0, false);
+        const hasVisibleSaved = (slot.reviews.length + ((scopeType === "range" && slot.otherReviews) ? slot.otherReviews.length : 0)) > 0;
+        setAiDrawerOpen(scopeType, hasVisibleSaved, false);
       }
     } catch (e) {
       if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
@@ -16962,15 +18237,32 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
-  async function savePastedAiReview(scopeType) {
+  function syncAiPasteDraftBadge(scopeType) {
+    const pfx = aiPrefix(scopeType);
+    const ta = document.getElementById(pfx + "AiPasteInput");
+    const badge = document.getElementById(pfx + "AiDraftBadge");
+    if (!badge) return;
+    badge.style.display = (ta && ta.value.trim()) ? "inline-flex" : "none";
+  }
+
+  async function savePastedAiReview(scopeType, opts) {
     const slot = aiSlot(scopeType);
+    if (slot.savingInFlight) return;
+    const isAutoPaste = Boolean(opts && opts.isAutoPaste);
     const pfx = aiPrefix(scopeType);
     const pasteIn = document.getElementById(pfx + "AiPasteInput");
     const provSel = document.getElementById(pfx + "AiProviderSel");
     const saveBtn = document.getElementById(pfx + "AiSaveReviewBtn");
-    const rawMd = pasteIn ? pasteIn.value.trim() : "";
+    const rawSubmitted = pasteIn ? pasteIn.value : "";
+    const rawMd = rawSubmitted.trim();
     if (!rawMd) {
-      setAiDrawerMsg(scopeType, "Paste the Markdown coaching response from your AI thread first.", "warn");
+      if (!isAutoPaste) {
+        setAiDrawerMsg(scopeType, "Paste the Markdown coaching response from your AI thread first.", "warn");
+      }
+      return;
+    }
+    if (rawMd.length > 100000) {
+      setAiDrawerMsg(scopeType, "Review text exceeds 100,000 characters — trim slightly before saving.", "warn");
       return;
     }
 
@@ -16980,8 +18272,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return;
     }
 
+    slot.savingInFlight = true;
     if (saveBtn) saveBtn.disabled = true;
-    setAiDrawerMsg(scopeType, "Saving coaching review...", "");
+    setAiDrawerMsg(scopeType, isAutoPaste ? "Auto-saving pasted coaching review..." : "Saving coaching review...", "");
     const draftMeta = slot.pendingDraftMeta;
     try {
       await apiCall("/api/ai-reviews/save", "POST", {
@@ -17003,16 +18296,27 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         meta: (draftMeta && draftMeta.meta) ? draftMeta.meta : {},
         review_md: rawMd
       });
-      // Clear textarea & latched scope ONLY after HTTP 200 save succeeds
-      if (pasteIn) pasteIn.value = "";
-      slot.latchedSaveScope = null;
-      slot.pendingDraftMeta = null;
+      // Clear textarea ONLY if user did not paste/type new text while save was in flight (`Claude Q4`)
+      if (pasteIn && pasteIn.value === rawSubmitted) {
+        pasteIn.value = "";
+        slot.latchedSaveScope = null;
+        slot.pendingDraftMeta = null;
+      }
+      clearStashedAiPasteDraft(scopeType);
+      syncAiPasteDraftBadge(scopeType);
       updateAiTargetScopeCaption(scopeType);
-      setAiDrawerMsg(scopeType, "Saved AI coaching review (" + (effScope.scope_label || effScope.scope_type) + ").", "ok");
+      setAiDrawerMsg(
+        scopeType,
+        (isAutoPaste ? "Auto-saved pasted AI coaching review (" : "Saved AI coaching review (") +
+          (effScope.scope_label || effScope.scope_type) +
+          ") — use Edit or Delete on the card above anytime.",
+        "ok"
+      );
       await loadAiReviewsForScope(scopeType);
     } catch (e) {
       if (!e || !e.isOffline) setAiDrawerMsg(scopeType, e.message, "err");
     } finally {
+      slot.savingInFlight = false;
       if (saveBtn) saveBtn.disabled = false;
     }
   }
@@ -17065,8 +18369,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     });
     const pasteEl = document.getElementById(pfx + "AiPasteInput");
-    pasteEl.addEventListener("input", function() {
-      if (!pasteEl.value.trim()) {
+    const capturePrePasteBlankState = function() {
+      const curVal = pasteEl.value || "";
+      const allSelected = (
+        typeof pasteEl.selectionStart === "number" &&
+        typeof pasteEl.selectionEnd === "number" &&
+        pasteEl.selectionStart === 0 &&
+        pasteEl.selectionEnd === curVal.length &&
+        curVal.length > 0
+      );
+      slot.wasBlankBeforePaste = Boolean(curVal.trim() === "" || allSelected);
+    };
+    pasteEl.addEventListener("beforeinput", capturePrePasteBlankState);
+    pasteEl.addEventListener("paste", capturePrePasteBlankState);
+    pasteEl.addEventListener("input", function(ev) {
+      const trimmed = pasteEl.value.trim();
+      if (!trimmed) {
         slot.latchedSaveScope = null;
         slot.pendingDraftMeta = null;
       } else if (!slot.latchedSaveScope) {
@@ -17075,11 +18393,94 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           : buildFallbackAiScope(scType);
         slot.latchedSaveScope = Object.assign({}, baseSnap);
       }
+      syncAiPasteDraftBadge(scType);
       updateAiTargetScopeCaption(scType);
+
+      if (ev && ev.inputType === "insertFromPaste" && slot.wasBlankBeforePaste && trimmed) {
+        if (trimmed.length > 100000) {
+          setAiDrawerMsg(scType, "Pasted text exceeds 100,000 characters — trim slightly and click Save Review.", "warn");
+        } else if (slot.promptText && trimmed === slot.promptText.trim()) {
+          setAiDrawerMsg(
+            scType,
+            "That looks like the coaching prompt you just copied — paste your AI's reply instead (or click Save Review to save anyway).",
+            "warn"
+          );
+        } else if (trimmed.length >= 40) {
+          savePastedAiReview(scType, { isAutoPaste: true });
+        }
+      }
     });
     document.getElementById(pfx + "AiSaveReviewBtn").addEventListener("click", function() {
-      savePastedAiReview(scType);
+      savePastedAiReview(scType, { isAutoPaste: false });
     });
+  });
+
+  // Settings Swing & Ignored Tickers wiring
+  document.getElementById("ignoreSwingsChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      const res = await apiCall("/api/swing-rules", "POST", {
+        action: "set_ignore_swings",
+        enabled: desired
+      });
+      state.ignoreSwingTrades = desired;
+      renderSwingRulesInSettings(res, state.accountsCatalog);
+      invalidateAiPromptPreviews("both");
+      setSettingsModalMsg(
+        desired
+          ? "Enabled auto-ignore for overnight / multi-day swing trades."
+          : "Disabled auto-ignore for overnight / multi-day swing trades.",
+        "ok"
+      );
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  async function submitSettingsIgnoredTicker() {
+    const inp = document.getElementById("ignoreTickerInput");
+    const scopeSel = document.getElementById("ignoreTickerScopeSel");
+    const btn = document.getElementById("addIgnoredTickerBtn");
+    const sym = inp ? inp.value.trim().toUpperCase() : "";
+    if (!sym) {
+      setSettingsModalMsg("Enter a ticker symbol (e.g. VOO) to ignore.", "warn");
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiCall("/api/swing-rules", "POST", {
+        action: "add_ticker",
+        symbol: sym,
+        account_scope: scopeSel ? scopeSel.value : "ALL"
+      });
+      if (inp) inp.value = "";
+      renderSwingRulesInSettings(res, state.accountsCatalog);
+      invalidateAiPromptPreviews("both");
+      setSettingsModalMsg("Added " + sym + " to Always-Ignore Tickers.", "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  document.getElementById("addIgnoredTickerBtn").addEventListener("click", function() {
+    submitSettingsIgnoredTicker();
+  });
+  document.getElementById("ignoreTickerInput").addEventListener("keydown", function(ev) {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      submitSettingsIgnoredTicker();
+    }
   });
 
   async function saveAiTradingRulesFromModal(silentSuccess) {
@@ -17745,6 +19146,56 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
+  async function restoreStashedAiPasteDraftsIfAny() {
+    let parsed = null;
+    try {
+      const raw = window.sessionStorage.getItem(AI_PASTE_DRAFT_STORAGE_KEY);
+      if (!raw) return false;
+      parsed = JSON.parse(raw);
+    } catch (_) {
+      return false;
+    }
+    if (!parsed || !parsed.drafts || typeof parsed.drafts !== "object") return false;
+    if (parsed.db_id && SERVER_DB_ID && parsed.db_id !== SERVER_DB_ID) return false;
+    if (parsed.ts && (Date.now() - Number(parsed.ts)) > 43200000) {
+      clearStashedAiPasteDraft(null);
+      return false;
+    }
+    let restoredAny = false;
+    try {
+      for (const sc of ["range", "session"]) {
+        const d = parsed.drafts[sc];
+        if (!d || !d.text || !String(d.text).trim()) continue;
+        const pfx = sc === "session" ? "day" : "stats";
+        const slot = sc === "session" ? state.aiDay : state.aiStats;
+        if (sc === "session" && d.selectedDate) {
+          await openDayView(d.selectedDate);
+        } else if (sc === "range" && d.activeView === "stats") {
+          const ok = await loadDetailedStats();
+          if (ok) switchView("stats");
+        }
+        const ta = document.getElementById(pfx + "AiPasteInput");
+        const provSel = document.getElementById(pfx + "AiProviderSel");
+        if (ta) ta.value = d.text;
+        if (provSel && d.provider) provSel.value = d.provider;
+        slot.latchedSaveScope = d.latchedSaveScope || buildFallbackAiScope(sc);
+        slot.pendingDraftMeta = d.pendingDraftMeta || null;
+        syncAiPasteDraftBadge(sc);
+        updateAiTargetScopeCaption(sc);
+        if (state.aiReview.enabled) {
+          setAiDrawerOpen(sc, true, true);
+          const trimmedDraft = String(d.text || "").trim();
+          const isPromptEcho = Boolean(slot.promptText && trimmedDraft === slot.promptText.trim());
+          if (trimmedDraft.length >= 40 && trimmedDraft.length <= 100000 && !isPromptEcho) {
+            await savePastedAiReview(sc, { isAutoPaste: true });
+          }
+        }
+        restoredAny = true;
+      }
+    } catch (_) {}
+    return restoredAny;
+  }
+
   // Initial load
   (async function init() {
     try {
@@ -17753,7 +19204,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const boot = await reloadBootstrapMeta(true);
       syncFilterBarHighlights();
       await loadCalendar();
-      const restoredDraft = await restoreStashedDayNoteDraftIfAny();
+      const restoredNote = await restoreStashedDayNoteDraftIfAny();
+      const restoredAi = await restoreStashedAiPasteDraftsIfAny();
+      const restoredDraft = Boolean(restoredNote || restoredAi);
       if (!boot.has_trades && !restoredDraft) {
         const welcomeMsg = boot.broker_sync_configured
           ? "Welcome to PnL Journal! Click 'Import CSV / Folder' to upload Thinkorswim or Webull CSVs, or click 'Sync Now' to pull recent trades."
