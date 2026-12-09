@@ -12116,5 +12116,225 @@ class TestMultiAccountSyncSwingExclusionsManualFeesAndAiPaste(SandboxedJournalTe
             t.join(timeout=2.0)
 
 
+class TestBrowserHistoryNavigationAndStrictDateValidation(SandboxedJournalTestCase):
+    def test_day_endpoints_reject_iso_week_and_invalid_calendar_dates(self) -> None:
+        sandbox_cfg = str(self.tmp_path / "sandbox_enforcer_config.json")
+        sandbox_tok = str(self.tmp_path / "sandbox_schwab_token.json")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=sandbox_cfg,
+            token_path=sandbox_tok,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {
+                "X-Journal-Token": ctx.csrf_token,
+                "Content-Type": "application/json",
+            }
+
+            # Python 3.11+ accepts 10-char ISO week strings like "2026-W49-2" in date.fromisoformat();
+            # both GET /api/day/<date> and POST /api/day/<date>/notes MUST strictly require YYYY-MM-DD.
+            for bad_date in ("2026-W49-2", "2026-02-31", "20261120", "not-a-date"):
+                with self.assertRaises(urllib.error.HTTPError) as cm_get:
+                    opener.open(
+                        urllib.request.Request(f"{base}/api/day/{bad_date}", headers=hdrs),
+                        timeout=3.0,
+                    )
+                self.assertEqual(cm_get.exception.code, 400, f"GET /api/day/{bad_date} should return 400")
+                cm_get.exception.close()
+
+                with self.assertRaises(urllib.error.HTTPError) as cm_post:
+                    opener.open(
+                        urllib.request.Request(
+                            f"{base}/api/day/{bad_date}/notes",
+                            data=json.dumps({"notes": "bad date test"}).encode("utf-8"),
+                            method="POST",
+                            headers=hdrs,
+                        ),
+                        timeout=3.0,
+                    )
+                self.assertEqual(cm_post.exception.code, 400, f"POST /api/day/{bad_date}/notes should return 400")
+                cm_post.exception.close()
+
+            # Valid YYYY-MM-DD date continues to succeed on both GET and POST
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/day/2026-11-20/notes",
+                    data=json.dumps({"notes": "Valid ISO date", "tags": ["Ok"], "mood_discipline": "Calm"}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=3.0,
+            ) as resp_ok_post:
+                self.assertEqual(resp_ok_post.status, 200)
+                self.assertTrue(json.loads(resp_ok_post.read().decode("utf-8"))["ok"])
+
+            with opener.open(
+                urllib.request.Request(f"{base}/api/day/2026-11-20", headers=hdrs),
+                timeout=3.0,
+            ) as resp_ok_get:
+                self.assertEqual(resp_ok_get.status, 200)
+                day_doc = json.loads(resp_ok_get.read().decode("utf-8"))
+                self.assertEqual(day_doc["date"], "2026-11-20")
+                self.assertEqual(day_doc["daily_note"]["notes"], "Valid ISO date")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_dashboard_history_navigation_contract_and_js_integrity(self) -> None:
+        sandbox_cfg = str(self.tmp_path / "sandbox_enforcer_config.json")
+        sandbox_tok = str(self.tmp_path / "sandbox_schwab_token.json")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=sandbox_cfg,
+            token_path=sandbox_tok,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            with opener.open(f"{base}/", timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                html_s = resp.read().decode("utf-8")
+
+            m_script = re.search(r"<script>(.*)</script>", html_s, re.DOTALL)
+            self.assertIsNotNone(m_script, "Missing inline <script> block in dashboard HTML")
+            js_code = m_script.group(1)
+
+            # 1. Zero external URLs & no duplicate hashchange listener
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_s), [])
+            self.assertNotIn('"hashchange"', js_code)
+            self.assertNotIn("'hashchange'", js_code)
+
+            # 2. Required History API, modal-dismissal, scroll-restoration, and Option 1 Prev/Next symbols
+            for required_sym in (
+                'window.history.scrollRestoration = "manual"',
+                "function mintNavSessionId(",
+                "function isValidIsoDate(",
+                "function parseNavHash(",
+                "function readValidatedHistoryState(",
+                "function commitNavHistory(",
+                "function syncCalendarHashIfActive(",
+                "function hasOpenModalLayer(",
+                "function dismissTopLayer(",
+                "function revertPopstateToRendered(",
+                "async function handlePopstate(",
+                'window.addEventListener("popstate", handlePopstate)',
+                "err.isNoteFlushAbort = true",
+                'outcome: "note_flush_failed"',
+                "window.history.back()",
+                'commitNavHistory("replace", { view: "day", date: state.selectedDate, scrollY: 0 })',
+                "y < 2000 || y > 2100",
+                "yn >= 2000 && yn <= 2100",
+                "state.navPopstateEventSeq",
+                "state.closingSettingsInFlight",
+                "clearTimeout(symTimer);",
+            ):
+                self.assertIn(required_sym, js_code)
+
+            # 3. Verify all getElementById(...) targets still exist in static HTML
+            html_ids = set(re.findall(r'\bid="([^"]+)"', html_s))
+            js_ids = set(re.findall(r'document\.getElementById\("([^"]+)"\)', js_code))
+            self.assertEqual(js_ids - html_ids, set())
+
+            # 4. If Node.js is available, verify syntax AND run behavioral assertions on extracted nav helpers
+            node_bin = shutil.which("node")
+            if node_bin:
+                js_file = self.tmp_path / "dashboard_nav_syntax.js"
+                js_file.write_text(js_code, encoding="utf-8")
+                chk = subprocess.run(
+                    [node_bin, "--check", str(js_file)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+                self.assertEqual(chk.returncode, 0, msg=f"Embedded JS syntax error:\n{chk.stderr}")
+
+                m_helpers = re.search(
+                    r"(function mintNavSessionId\(.*?)function switchView\(viewName\)",
+                    js_code,
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(m_helpers, "Could not locate navigation helpers slice")
+                harness_js = (
+                    "const assert = require('assert');\n"
+                    "const state = { activeView: 'calendar', calYear: 2026, calMonth: 12, selectedDate: null, "
+                    "navSid: '', renderedNav: null, navScrollByKey: {}, navActionSeq: 0, navPopstateInFlightSeq: 0, "
+                    "pendingHistoryBackIdx: null, pendingHistoryBackTimer: null, serverStopped: false, "
+                    "shuttingDown: false, quitBusy: false, updatingToVersion: '', quitArmMode: '' };\n"
+                    "const stack = [{ state: null, url: '/' }];\n"
+                    "let cur = 0;\n"
+                    "const window = {\n"
+                    "  scrollY: 0,\n"
+                    "  scrollTo: (x, y) => { window.scrollY = y; },\n"
+                    "  location: { pathname: '/', search: '', hash: '' },\n"
+                    "  history: {\n"
+                    "    get state() { return stack[cur].state; },\n"
+                    "    get length() { return stack.length; },\n"
+                    "    pushState(s, _t, u) { stack.splice(cur + 1); stack.push({ state: s, url: u }); cur = stack.length - 1; window.location.hash = (u.split('#')[1] ? '#' + u.split('#')[1] : ''); },\n"
+                    "    replaceState(s, _t, u) { stack[cur] = { state: s, url: u }; window.location.hash = (u.split('#')[1] ? '#' + u.split('#')[1] : ''); },\n"
+                    "    go(d) { cur = Math.max(0, Math.min(stack.length - 1, cur + d)); const u = stack[cur].url; window.location.hash = (u.split('#')[1] ? '#' + u.split('#')[1] : ''); }\n"
+                    "  }\n"
+                    "};\n"
+                    "const bugReportModal = null, updateModal = null, settingsModal = null, importModal = null;\n"
+                    "const document = { getElementById: () => null };\n"
+                    + m_helpers.group(1)
+                    + "\n"
+                    "assert.strictEqual(isValidIsoDate('2026-12-05'), true);\n"
+                    "assert.strictEqual(isValidIsoDate('2024-02-29'), true);\n"
+                    "assert.strictEqual(isValidIsoDate('2026-02-29'), false);\n"
+                    "assert.strictEqual(isValidIsoDate('2026-02-31'), false);\n"
+                    "assert.strictEqual(isValidIsoDate('2026-W49-2'), false);\n"
+                    "assert.strictEqual(isValidIsoDate('1999-12-31'), false);\n"
+                    "assert.deepStrictEqual(parseNavHash('#day/2026-12-05'), { view: 'day', date: '2026-12-05', calYear: 2026, calMonth: 12 });\n"
+                    "assert.strictEqual(parseNavHash('#day/2026-02-31'), null);\n"
+                    "assert.strictEqual(parseNavHash('#day/2026-W49-2'), null);\n"
+                    "assert.strictEqual(parseNavHash('#day/1999-12-31'), null);\n"
+                    "assert.strictEqual(parseNavHash('#<img onerror=alert(1)>'), null);\n"
+                    "assert.deepStrictEqual(parseNavHash('#stats'), { view: 'stats', date: null, calYear: null, calMonth: null });\n"
+                    "assert.deepStrictEqual(parseNavHash('#calendar/2026-11'), { view: 'calendar', date: null, calYear: 2026, calMonth: 11 });\n"
+                    "assert.strictEqual(parseNavHash('#calendar/2026-13'), null);\n"
+                    "assert.strictEqual(parseNavHash('#calendar/1999-12'), null);\n"
+                    "state.navSid = mintNavSessionId();\n"
+                    "commitNavHistory('replace', { view: 'calendar', calYear: 2026, calMonth: 12, scrollY: 0 });\n"
+                    "assert.strictEqual(window.history.state.idx, 0);\n"
+                    "assert.strictEqual(window.location.hash, '#calendar/2026-12');\n"
+                    "state.activeView = 'day'; state.selectedDate = '2026-12-05';\n"
+                    "commitNavHistory('push', { view: 'day', date: '2026-12-05', departingScrollY: 320 });\n"
+                    "assert.strictEqual(window.history.state.idx, 1);\n"
+                    "assert.strictEqual(window.history.state.fromCal, true);\n"
+                    "assert.strictEqual(stack[0].state.scrollY, 320);\n"
+                    "state.selectedDate = '2026-12-08';\n"
+                    "commitNavHistory('replace', { view: 'day', date: '2026-12-08', scrollY: 0 });\n"
+                    "assert.strictEqual(window.history.state.idx, 1);\n"
+                    "assert.strictEqual(window.history.state.fromCal, true);\n"
+                    "assert.strictEqual(window.location.hash, '#day/2026-12-08');\n"
+                    "console.log('NAV_HARNESS_OK');\n"
+                )
+                harness_file = self.tmp_path / "nav_harness.js"
+                harness_file.write_text(harness_js, encoding="utf-8")
+                run_h = subprocess.run(
+                    [node_bin, str(harness_file)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+                self.assertEqual(run_h.returncode, 0, msg=f"Nav JS harness failed:\n{run_h.stderr}")
+                self.assertIn("NAV_HARNESS_OK", run_h.stdout)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

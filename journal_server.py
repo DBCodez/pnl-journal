@@ -6417,7 +6417,7 @@ def make_request_handler(ctx: JournalAppContext):
                     self._send_json(200, {"ok": True, **data})
                 elif path.startswith("/api/day/"):
                     date_s = path[len("/api/day/"):].strip("/")
-                    if len(date_s) != 10:
+                    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_s):
                         self._send_json(400, {"ok": False, "error": "Invalid date format (expected YYYY-MM-DD)"})
                         return
                     dt.date.fromisoformat(date_s)
@@ -7128,6 +7128,9 @@ def make_request_handler(ctx: JournalAppContext):
 
                 elif path.startswith("/api/day/") and path.endswith("/notes"):
                     date_s = path[len("/api/day/"):-len("/notes")].strip("/")
+                    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_s):
+                        self._send_json(400, {"ok": False, "error": "Invalid date format (expected YYYY-MM-DD)"})
+                        return
                     dt.date.fromisoformat(date_s)
                     notes_s = str(body.get("notes") or "")
                     tags_raw = body.get("tags") or []
@@ -11803,6 +11806,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     noteEditSeq: 0,
     noteSavePromise: null,
     navActionSeq: 0,
+    navSid: "",
+    renderedNav: null,
+    navScrollByKey: {},
+    navPopstateInFlightSeq: 0,
+    navPopstateEventSeq: 0,
+    pendingHistoryBackIdx: null,
+    pendingHistoryBackTimer: null,
+    popstateListenerBound: false,
+    closingSettingsInFlight: false,
     serverStopped: false,
     quitBusy: false,
     shuttingDown: false,
@@ -12444,6 +12456,623 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("statusBar").classList.remove("visible");
   }
 
+  try {
+    if (window.history && "scrollRestoration" in window.history) {
+      window.history.scrollRestoration = "manual";
+    }
+  } catch (_) {}
+
+  function mintNavSessionId() {
+    return "pj_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+  }
+
+  function isValidIsoDate(s) {
+    if (typeof s !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const y = Number(s.slice(0, 4));
+    const m = Number(s.slice(5, 7));
+    const d = Number(s.slice(8, 10));
+    if (!Number.isInteger(y) || y < 2000 || y > 2100) return false;
+    if (!Number.isInteger(m) || m < 1 || m > 12) return false;
+    if (!Number.isInteger(d) || d < 1 || d > 31) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return (
+      dt.getUTCFullYear() === y &&
+      (dt.getUTCMonth() + 1) === m &&
+      dt.getUTCDate() === d
+    );
+  }
+
+  function isValidYearMonth(y, m) {
+    const yn = Number(y);
+    const mn = Number(m);
+    return Number.isInteger(yn) && yn >= 2000 && yn <= 2100 && Number.isInteger(mn) && mn >= 1 && mn <= 12;
+  }
+
+  function sanitizeScrollY(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return Math.min(Math.round(n), 2000000);
+  }
+
+  function buildNavHash(entry) {
+    if (entry && entry.view === "day" && isValidIsoDate(entry.date)) {
+      return "#day/" + entry.date;
+    }
+    if (entry && entry.view === "stats") {
+      return "#stats";
+    }
+    const hasEntryYm = entry && isValidYearMonth(entry.calYear, entry.calMonth);
+    const y = hasEntryYm ? Number(entry.calYear) : state.calYear;
+    const m = hasEntryYm ? Number(entry.calMonth) : state.calMonth;
+    if (isValidYearMonth(y, m)) {
+      return "#calendar/" + String(y) + "-" + String(m).padStart(2, "0");
+    }
+    return "#calendar";
+  }
+
+  function buildNavUrl(entry) {
+    return (window.location.pathname || "/") + (window.location.search || "") + buildNavHash(entry);
+  }
+
+  function parseNavHash(hashStr) {
+    const raw = typeof hashStr === "string" ? hashStr.trim() : "";
+    if (!raw || raw === "#") return null;
+    if (raw === "#stats") {
+      return { view: "stats", date: null, calYear: null, calMonth: null };
+    }
+    const dayMatch = /^#day\/(\d{4}-\d{2}-\d{2})$/.exec(raw);
+    if (dayMatch) {
+      if (!isValidIsoDate(dayMatch[1])) return null;
+      return {
+        view: "day",
+        date: dayMatch[1],
+        calYear: Number(dayMatch[1].slice(0, 4)),
+        calMonth: Number(dayMatch[1].slice(5, 7))
+      };
+    }
+    if (raw === "#calendar") {
+      return { view: "calendar", date: null, calYear: null, calMonth: null };
+    }
+    const calMatch = /^#calendar\/(\d{4})-(\d{2})$/.exec(raw);
+    if (calMatch) {
+      const y = Number(calMatch[1]);
+      const m = Number(calMatch[2]);
+      if (!isValidYearMonth(y, m)) return null;
+      return { view: "calendar", date: null, calYear: y, calMonth: m };
+    }
+    return null;
+  }
+
+  function readValidatedHistoryState(rawState) {
+    if (!rawState || typeof rawState !== "object" || rawState.pjNav !== 1) return null;
+    const sid = (typeof rawState.sid === "string" && /^pj_[a-z0-9_]{4,40}$/i.test(rawState.sid)) ? rawState.sid : null;
+    const idx = Number.isInteger(rawState.idx) && rawState.idx >= 0 ? rawState.idx : null;
+    if (!sid || idx === null) return null;
+    const view = rawState.view;
+    if (view === "day") {
+      if (!isValidIsoDate(rawState.date)) return null;
+      const hasYm = isValidYearMonth(rawState.calYear, rawState.calMonth);
+      return {
+        pjNav: 1,
+        sid: sid,
+        idx: idx,
+        view: "day",
+        date: rawState.date,
+        calYear: hasYm ? Number(rawState.calYear) : Number(rawState.date.slice(0, 4)),
+        calMonth: hasYm ? Number(rawState.calMonth) : Number(rawState.date.slice(5, 7)),
+        fromCal: Boolean(rawState.fromCal),
+        scrollY: sanitizeScrollY(rawState.scrollY)
+      };
+    }
+    if (view === "stats" || view === "calendar") {
+      const hasYm = isValidYearMonth(rawState.calYear, rawState.calMonth);
+      return {
+        pjNav: 1,
+        sid: sid,
+        idx: idx,
+        view: view,
+        date: null,
+        calYear: hasYm ? Number(rawState.calYear) : null,
+        calMonth: hasYm ? Number(rawState.calMonth) : null,
+        fromCal: false,
+        scrollY: sanitizeScrollY(rawState.scrollY)
+      };
+    }
+    return null;
+  }
+
+  function getLiveHistoryEntry() {
+    try {
+      return readValidatedHistoryState(window.history && window.history.state);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function navEntryRouteKey(entry) {
+    if (!entry) return "";
+    if (entry.view === "day") return "day:" + String(entry.date || "");
+    if (entry.view === "stats") return "stats";
+    return "calendar";
+  }
+
+  function isSameRenderedEntry(a, b) {
+    if (!a || !b) return false;
+    return (
+      a.sid === b.sid &&
+      a.idx === b.idx &&
+      a.view === b.view &&
+      (a.view !== "day" || a.date === b.date)
+    );
+  }
+
+  function navScrollKey(sid, idx) {
+    return String(sid || "") + ":" + String(idx);
+  }
+
+  function recordScrollForEntry(entry, yOverride) {
+    if (!entry || !entry.sid || !Number.isInteger(entry.idx)) return;
+    const y = sanitizeScrollY(yOverride !== undefined ? yOverride : window.scrollY);
+    state.navScrollByKey[navScrollKey(entry.sid, entry.idx)] = y;
+  }
+
+  function pruneScrollMapAbove(sid, maxIdx) {
+    const prefix = String(sid || "") + ":";
+    Object.keys(state.navScrollByKey).forEach(function(k) {
+      if (k.indexOf(prefix) === 0) {
+        const n = Number(k.slice(prefix.length));
+        if (Number.isInteger(n) && n > maxIdx) {
+          delete state.navScrollByKey[k];
+        }
+      }
+    });
+  }
+
+  function getSavedScrollForEntry(entry) {
+    if (!entry || !entry.sid || !Number.isInteger(entry.idx)) return 0;
+    const key = navScrollKey(entry.sid, entry.idx);
+    if (Object.prototype.hasOwnProperty.call(state.navScrollByKey, key)) {
+      return sanitizeScrollY(state.navScrollByKey[key]);
+    }
+    return sanitizeScrollY(entry.scrollY);
+  }
+
+  function applyPostNavScroll(targetY) {
+    const y = sanitizeScrollY(targetY);
+    try { window.scrollTo(0, y); } catch (_) {}
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(function() {
+        try { window.scrollTo(0, y); } catch (_) {}
+      });
+    }
+  }
+
+  function safeHistoryPush(entry, url) {
+    try {
+      if (window.history && typeof window.history.pushState === "function") {
+        window.history.pushState(entry, "", url);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function safeHistoryReplace(entry, url) {
+    try {
+      if (window.history && typeof window.history.replaceState === "function") {
+        window.history.replaceState(entry, "", url);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function makeNavEntry(viewName, sid, idx, opts) {
+    const o = opts || {};
+    const v = (viewName === "day" || viewName === "stats") ? viewName : "calendar";
+    const dt = (v === "day" && isValidIsoDate(o.date || state.selectedDate))
+      ? (o.date || state.selectedDate)
+      : null;
+    const finalView = (v === "day" && !dt) ? "calendar" : v;
+    const cy = isValidYearMonth(o.calYear, o.calMonth) ? Number(o.calYear) : state.calYear;
+    const cm = isValidYearMonth(o.calYear, o.calMonth) ? Number(o.calMonth) : state.calMonth;
+    return {
+      pjNav: 1,
+      sid: sid || state.navSid,
+      idx: Number.isInteger(idx) && idx >= 0 ? idx : 0,
+      view: finalView,
+      date: finalView === "day" ? dt : null,
+      calYear: isValidYearMonth(cy, cm) ? cy : null,
+      calMonth: isValidYearMonth(cy, cm) ? cm : null,
+      fromCal: finalView === "day" ? Boolean(o.fromCal) : false,
+      scrollY: sanitizeScrollY(o.scrollY)
+    };
+  }
+
+  function commitNavHistory(mode, opts) {
+    const o = opts || {};
+    const live = getLiveHistoryEntry();
+    const liveSameSid = Boolean(live && live.sid === state.navSid);
+    const baseIdx = liveSameSid
+      ? live.idx
+      : (state.renderedNav && state.renderedNav.sid === state.navSid ? state.renderedNav.idx : 0);
+
+    const viewName = o.view || state.activeView;
+    const targetRouteKey = navEntryRouteKey({ view: viewName, date: o.date || state.selectedDate });
+    const liveRouteKey = liveSameSid ? navEntryRouteKey(live) : "";
+
+    let effectiveMode = mode === "push" ? "push" : "replace";
+    if (effectiveMode === "push" && liveSameSid && targetRouteKey === liveRouteKey) {
+      effectiveMode = "replace";
+    }
+
+    if (effectiveMode === "push") {
+      if (liveSameSid && o.departingScrollY !== undefined && isSameRenderedEntry(live, state.renderedNav)) {
+        const depY = sanitizeScrollY(o.departingScrollY);
+        recordScrollForEntry(live, depY);
+        const patchedLive = Object.assign({}, live, { scrollY: depY });
+        safeHistoryReplace(patchedLive, buildNavUrl(patchedLive));
+      }
+      const nextIdx = baseIdx + 1;
+      const cameFromCal = (viewName === "day") && (
+        o.fromCal !== undefined ? Boolean(o.fromCal) : Boolean(liveSameSid && live.view === "calendar")
+      );
+      const nextEntry = makeNavEntry(viewName, state.navSid, nextIdx, {
+        date: o.date,
+        calYear: o.calYear,
+        calMonth: o.calMonth,
+        fromCal: cameFromCal,
+        scrollY: 0
+      });
+      safeHistoryPush(nextEntry, buildNavUrl(nextEntry));
+      const readBack = getLiveHistoryEntry();
+      if (readBack && readBack.sid === state.navSid && readBack.idx === nextEntry.idx) {
+        pruneScrollMapAbove(state.navSid, readBack.idx);
+        recordScrollForEntry(readBack, 0);
+        state.renderedNav = readBack;
+        return readBack;
+      }
+      // Browser silently dropped pushState (e.g., rate limit): keep renderedNav matching the actual screen
+      const fallbackIdx = (readBack && readBack.sid === state.navSid) ? readBack.idx : nextEntry.idx;
+      state.renderedNav = Object.assign({}, nextEntry, { idx: fallbackIdx });
+      return state.renderedNav;
+    }
+
+    const keepFromCal = (viewName === "day") && (
+      o.fromCal !== undefined
+        ? Boolean(o.fromCal)
+        : Boolean(liveSameSid && live.view === "day" && live.fromCal)
+    );
+    const keepScrollY = o.scrollY !== undefined
+      ? sanitizeScrollY(o.scrollY)
+      : (liveSameSid && targetRouteKey === liveRouteKey ? getSavedScrollForEntry(live) : 0);
+    const replEntry = makeNavEntry(viewName, state.navSid, baseIdx, {
+      date: o.date,
+      calYear: o.calYear,
+      calMonth: o.calMonth,
+      fromCal: keepFromCal,
+      scrollY: keepScrollY
+    });
+    safeHistoryReplace(replEntry, buildNavUrl(replEntry));
+    const readBack = getLiveHistoryEntry();
+    if (readBack && readBack.sid === state.navSid && readBack.idx === replEntry.idx) {
+      recordScrollForEntry(readBack, readBack.scrollY);
+      state.renderedNav = readBack;
+      return readBack;
+    }
+    const fallbackIdx = (readBack && readBack.sid === state.navSid) ? readBack.idx : replEntry.idx;
+    state.renderedNav = Object.assign({}, replEntry, { idx: fallbackIdx });
+    return state.renderedNav;
+  }
+
+  function syncCalendarHashIfActive() {
+    if (state.activeView !== "calendar" || !state.renderedNav) return;
+    const live = getLiveHistoryEntry();
+    if (!live || live.sid !== state.navSid || live.view !== "calendar") return;
+    const nextHash = buildNavHash({ view: "calendar", calYear: state.calYear, calMonth: state.calMonth });
+    if (nextHash !== window.location.hash || live.calYear !== state.calYear || live.calMonth !== state.calMonth) {
+      commitNavHistory("replace", {
+        view: "calendar",
+        calYear: state.calYear,
+        calMonth: state.calMonth,
+        scrollY: sanitizeScrollY(window.scrollY)
+      });
+    }
+  }
+
+  function closeSyncAccountsPopover() {
+    const pop = document.getElementById("syncAccountsPopover");
+    const btn = document.getElementById("syncAccountsMenuBtn");
+    if (pop) pop.classList.remove("open");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+
+  function hasOpenModalLayer() {
+    return Boolean(
+      (bugReportModal && bugReportModal.classList.contains("open")) ||
+      (updateModal && updateModal.classList.contains("open")) ||
+      (settingsModal && settingsModal.classList.contains("open")) ||
+      (importModal && importModal.classList.contains("open"))
+    );
+  }
+
+  function dismissTopLayer(includeQuitDisarm) {
+    if (bugReportModal && bugReportModal.classList.contains("open")) {
+      closeBugReportModal();
+      return true;
+    }
+    if (updateModal && updateModal.classList.contains("open")) {
+      closeUpdateModal();
+      return true;
+    }
+    if (settingsModal && settingsModal.classList.contains("open")) {
+      closeSettingsModal(true);
+      return true;
+    }
+    if (importModal && importModal.classList.contains("open")) {
+      closeImportModal(true);
+      return true;
+    }
+    if (includeQuitDisarm && state.quitArmMode && !state.quitBusy && !state.shuttingDown) {
+      disarmQuitServerBtn();
+      return true;
+    }
+    return false;
+  }
+
+  function revertPopstateToRendered(rawEvState) {
+    const rendered = state.renderedNav;
+    if (!rendered) return;
+    const evEntry = readValidatedHistoryState(rawEvState);
+    if (evEntry && evEntry.sid === rendered.sid && evEntry.idx !== rendered.idx) {
+      const delta = rendered.idx - evEntry.idx;
+      try {
+        window.history.go(delta);
+        return;
+      } catch (_) {}
+    }
+    // Null state or foreign sid: mint a fresh sid at idx 0 so we never break the stack-order invariant of an existing sid
+    const freshSid = mintNavSessionId();
+    state.navSid = freshSid;
+    const restored = makeNavEntry(rendered.view, freshSid, 0, {
+      date: rendered.date,
+      calYear: state.calYear,
+      calMonth: state.calMonth,
+      fromCal: false,
+      scrollY: sanitizeScrollY(window.scrollY)
+    });
+    safeHistoryReplace(restored, buildNavUrl(restored));
+    const readBack = getLiveHistoryEntry();
+    state.renderedNav = (readBack && readBack.sid === freshSid) ? readBack : restored;
+  }
+
+  async function handlePopstate(ev) {
+    const myPopEventSeq = ++state.navPopstateEventSeq;
+    state.pendingHistoryBackIdx = null;
+    if (state.pendingHistoryBackTimer) {
+      clearTimeout(state.pendingHistoryBackTimer);
+      state.pendingHistoryBackTimer = null;
+    }
+
+    const evEntry = readValidatedHistoryState(ev.state);
+    const rendered = state.renderedNav;
+
+    if (evEntry && rendered && isSameRenderedEntry(evEntry, rendered)) {
+      if (state.navPopstateInFlightSeq && state.navPopstateInFlightSeq === state.navActionSeq) {
+        state.navActionSeq += 1;
+        state.navPopstateInFlightSeq = 0;
+      }
+      if (rendered.view === "calendar") {
+        const synced = makeNavEntry("calendar", state.navSid, rendered.idx, {
+          calYear: state.calYear,
+          calMonth: state.calMonth,
+          scrollY: getSavedScrollForEntry(rendered)
+        });
+        if (buildNavHash(synced) !== window.location.hash) {
+          safeHistoryReplace(synced, buildNavUrl(synced));
+          state.renderedNav = synced;
+        }
+      }
+      return;
+    }
+
+    if (state.serverStopped || state.shuttingDown || state.quitBusy || state.updatingToVersion) {
+      revertPopstateToRendered(ev.state);
+      return;
+    }
+
+    if (hasOpenModalLayer()) {
+      dismissTopLayer(false);
+      revertPopstateToRendered(ev.state);
+      return;
+    }
+
+    clearTimeout(symTimer);
+    closeSyncAccountsPopover();
+    if (state.quitArmMode && !state.quitBusy && !state.shuttingDown) {
+      disarmQuitServerBtn();
+    }
+
+    if (rendered) {
+      recordScrollForEntry(rendered, window.scrollY);
+    }
+
+    let target = evEntry;
+    let adoptedForeignOrNull = false;
+    let targetSidForeign = false;
+    let explicitHashMonth = false;
+    if (!target) {
+      adoptedForeignOrNull = true;
+      const parsedHash = parseNavHash(window.location.hash);
+      const freshSid = mintNavSessionId();
+      if (parsedHash) {
+        explicitHashMonth = Boolean(
+          parsedHash.view === "calendar" && isValidYearMonth(parsedHash.calYear, parsedHash.calMonth)
+        );
+        target = makeNavEntry(parsedHash.view, freshSid, 0, {
+          date: parsedHash.date,
+          calYear: parsedHash.calYear || state.calYear,
+          calMonth: parsedHash.calMonth || state.calMonth,
+          fromCal: false,
+          scrollY: 0
+        });
+      } else {
+        target = makeNavEntry("calendar", freshSid, 0, {
+          calYear: state.calYear,
+          calMonth: state.calMonth,
+          fromCal: false,
+          scrollY: 0
+        });
+      }
+    } else if (target.sid !== state.navSid) {
+      targetSidForeign = true;
+    }
+
+    const sameRenderedRoute = Boolean(
+      (adoptedForeignOrNull || targetSidForeign) &&
+      rendered &&
+      navEntryRouteKey(target) === navEntryRouteKey(rendered) &&
+      (!explicitHashMonth || (target.calYear === state.calYear && target.calMonth === state.calMonth))
+    );
+    if (sameRenderedRoute) {
+      if (state.navPopstateInFlightSeq && state.navPopstateInFlightSeq === state.navActionSeq) {
+        state.navActionSeq += 1;
+        state.navPopstateInFlightSeq = 0;
+      }
+      state.navSid = target.sid;
+      if (adoptedForeignOrNull || (target.view === "calendar" && buildNavHash(makeNavEntry("calendar", target.sid, target.idx, { calYear: state.calYear, calMonth: state.calMonth })) !== window.location.hash)) {
+        const normSame = target.view === "calendar"
+          ? makeNavEntry("calendar", target.sid, target.idx, {
+              calYear: state.calYear,
+              calMonth: state.calMonth,
+              scrollY: getSavedScrollForEntry(target)
+            })
+          : target;
+        safeHistoryReplace(normSame, buildNavUrl(normSame));
+        const rbSame = getLiveHistoryEntry();
+        state.renderedNav = (rbSame && rbSame.sid === state.navSid) ? rbSame : normSame;
+      } else {
+        state.renderedNav = target;
+      }
+      return;
+    }
+
+    let myPopSeq = 0;
+    const actionRes = await runUiAction(async function(seq) {
+      myPopSeq = seq;
+      state.navPopstateInFlightSeq = seq;
+      if (target.view === "day") {
+        const ok = await openDayView(target.date, seq);
+        if (!ok || seq !== state.navActionSeq) return false;
+        return true;
+      }
+      if (target.view === "stats") {
+        if (state.activeView === "day") {
+          const flushed = await flushDayNote();
+          if (!flushed) throw makeNoteFlushAbortError();
+        }
+        if (seq !== state.navActionSeq) return false;
+        const ok = await loadDetailedStats(seq);
+        if (!ok || seq !== state.navActionSeq) return false;
+        switchView("stats");
+        return true;
+      }
+      if (state.activeView === "day") {
+        const flushed = await flushDayNote();
+        if (!flushed) throw makeNoteFlushAbortError();
+      }
+      if (seq !== state.navActionSeq) return false;
+      if (explicitHashMonth && isValidYearMonth(target.calYear, target.calMonth)) {
+        state.calYear = Number(target.calYear);
+        state.calMonth = Number(target.calMonth);
+      }
+      const ok = await loadCalendar(seq);
+      if (!ok || seq !== state.navActionSeq) return false;
+      switchView("calendar");
+      return true;
+    });
+
+    if (state.navPopstateInFlightSeq === myPopSeq) {
+      state.navPopstateInFlightSeq = 0;
+    }
+
+    if (actionRes.outcome === "superseded") {
+      if (myPopEventSeq === state.navPopstateEventSeq && state.renderedNav === rendered) {
+        revertPopstateToRendered(ev.state);
+      }
+      return;
+    }
+
+    if (actionRes.outcome === "note_flush_failed" || actionRes.outcome === "offline") {
+      revertPopstateToRendered(ev.state);
+      return;
+    }
+
+    if (actionRes.outcome === "failed") {
+      if (target.view !== "calendar") {
+        let myDegSeq = 0;
+        const degRes = await runUiAction(async function(seq) {
+          myDegSeq = seq;
+          state.navPopstateInFlightSeq = seq;
+          if (state.activeView === "day") {
+            const flushed = await flushDayNote();
+            if (!flushed) throw makeNoteFlushAbortError();
+          }
+          if (seq !== state.navActionSeq) return false;
+          const ok = await loadCalendar(seq);
+          if (!ok || seq !== state.navActionSeq) return false;
+          switchView("calendar");
+          return true;
+        });
+        if (state.navPopstateInFlightSeq === myDegSeq) {
+          state.navPopstateInFlightSeq = 0;
+        }
+        if (degRes.outcome === "ok") {
+          if (adoptedForeignOrNull || targetSidForeign) state.navSid = target.sid;
+          const degraded = makeNavEntry("calendar", target.sid, target.idx, {
+            calYear: state.calYear,
+            calMonth: state.calMonth,
+            scrollY: 0
+          });
+          safeHistoryReplace(degraded, buildNavUrl(degraded));
+          const rbDeg = getLiveHistoryEntry();
+          state.renderedNav = (rbDeg && rbDeg.sid === state.navSid) ? rbDeg : degraded;
+          applyPostNavScroll(0);
+          return;
+        }
+        if (degRes.outcome === "superseded") {
+          if (myPopEventSeq === state.navPopstateEventSeq && state.renderedNav === rendered) {
+            revertPopstateToRendered(ev.state);
+          }
+          return;
+        }
+      }
+      revertPopstateToRendered(ev.state);
+      return;
+    }
+
+    if (adoptedForeignOrNull || targetSidForeign) {
+      state.navSid = target.sid;
+    }
+    let committed = target;
+    if (target.view === "calendar") {
+      const targetScroll = getSavedScrollForEntry(target);
+      committed = makeNavEntry("calendar", target.sid, target.idx, {
+        calYear: state.calYear,
+        calMonth: state.calMonth,
+        scrollY: targetScroll
+      });
+      if (adoptedForeignOrNull || buildNavHash(committed) !== window.location.hash || !evEntry) {
+        safeHistoryReplace(committed, buildNavUrl(committed));
+      }
+    } else if (adoptedForeignOrNull) {
+      safeHistoryReplace(committed, buildNavUrl(committed));
+    }
+    const rbFinal = getLiveHistoryEntry();
+    state.renderedNav = (rbFinal && rbFinal.sid === state.navSid) ? rbFinal : committed;
+    applyPostNavScroll(getSavedScrollForEntry(committed));
+  }
+
   function switchView(viewName) {
     state.activeView = viewName;
     document.getElementById("viewCalendar").classList.toggle("active", viewName === "calendar");
@@ -12526,25 +13155,44 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   async function runUiAction(fn) {
-    if (state.serverStopped) return;
+    if (state.serverStopped) {
+      return { outcome: "offline", seq: state.navActionSeq };
+    }
     const snap = captureNavFilterSnapshot();
     const mySeq = ++state.navActionSeq;
     try {
-      await fn(mySeq);
+      const res = await fn(mySeq);
+      if (mySeq !== state.navActionSeq || res === false) {
+        return { outcome: "superseded", seq: mySeq };
+      }
+      return { outcome: "ok", seq: mySeq };
     } catch (e) {
-      if (mySeq === state.navActionSeq && (!e || !e.isOffline)) {
+      const isOffline = Boolean(e && e.isOffline) || state.serverStopped;
+      const isSuperseded = mySeq !== state.navActionSeq;
+      if (!isSuperseded && !isOffline) {
         restoreNavFilterSnapshot(snap);
       }
       if (!e || (!e.isOffline && !e.alreadyShown)) {
         showStatus((e && e.message) || "Request failed.", "err");
       }
+      if (isOffline) {
+        return { outcome: "offline", seq: mySeq, error: e };
+      }
+      if (isSuperseded) {
+        return { outcome: "superseded", seq: mySeq, error: e };
+      }
+      if (e && e.isNoteFlushAbort) {
+        return { outcome: "note_flush_failed", seq: mySeq, error: e };
+      }
+      return { outcome: "failed", seq: mySeq, error: e };
     }
   }
 
   async function refreshCurrentView(actionSeq) {
     syncFilterBarHighlights();
     if (state.activeView === "calendar") {
-      await loadCalendar(actionSeq);
+      const ok = await loadCalendar(actionSeq);
+      if (ok) syncCalendarHashIfActive();
     } else if (state.activeView === "day" && state.selectedDate) {
       await loadDayDetail(state.selectedDate, actionSeq);
     } else if (state.activeView === "stats") {
@@ -12642,7 +13290,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const dtStr = tile.getAttribute("data-date");
         if (dtStr) {
           runUiAction(async function(seq) {
-            await openDayView(dtStr, seq);
+            const depY = sanitizeScrollY(window.scrollY);
+            const loaded = await openDayView(dtStr, seq);
+            if (loaded && seq === state.navActionSeq) {
+              commitNavHistory("push", { view: "day", date: state.selectedDate, departingScrollY: depY });
+              applyPostNavScroll(0);
+            }
           });
         }
       });
@@ -12654,13 +13307,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   function makeNoteFlushAbortError() {
     const err = new Error("Could not save unsaved session notes.");
     err.alreadyShown = true;
+    err.isNoteFlushAbort = true;
     return err;
   }
 
   async function openDayView(dateStr, actionSeq) {
+    const seq = (actionSeq !== undefined && actionSeq !== null) ? actionSeq : state.navActionSeq;
     // Fetch & render BEFORE switching view so failed/offline clicks never dump onto a blank Day skeleton
-    const loaded = await loadDayDetail(dateStr, actionSeq);
-    if (!loaded) return false;
+    const loaded = await loadDayDetail(dateStr, seq);
+    if (!loaded || seq !== state.navActionSeq) return false;
     switchView("day");
     return true;
   }
@@ -12882,6 +13537,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     if (state.aiReview.enabled) {
       await loadAiReviewsForScope("session");
+      if (seq !== state.navActionSeq) return false;
     }
     return true;
   }
@@ -14250,6 +14906,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     renderActiveReportTab();
     if (state.aiReview.enabled) {
       await loadAiReviewsForScope("range");
+      if (seq !== state.navActionSeq) return false;
     }
     return true;
   }
@@ -14399,30 +15056,89 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   /* ---------------- EVENT WIRING ---------------- */
   document.getElementById("tabCalendarBtn").addEventListener("click", function() {
     runUiAction(async function(seq) {
+      const depY = sanitizeScrollY(window.scrollY);
+      const wasView = state.activeView;
       if (state.activeView === "day") {
         const flushed = await flushDayNote();
         if (!flushed) throw makeNoteFlushAbortError();
       }
       const ok = await loadCalendar(seq);
-      if (ok) switchView("calendar");
+      if (ok && seq === state.navActionSeq) {
+        switchView("calendar");
+        commitNavHistory(wasView === "calendar" ? "replace" : "push", {
+          view: "calendar",
+          calYear: state.calYear,
+          calMonth: state.calMonth,
+          departingScrollY: depY
+        });
+        if (wasView !== "calendar") applyPostNavScroll(0);
+      }
     });
   });
   document.getElementById("tabStatsBtn").addEventListener("click", function() {
     runUiAction(async function(seq) {
+      const depY = sanitizeScrollY(window.scrollY);
+      const wasView = state.activeView;
       if (state.activeView === "day") {
         const flushed = await flushDayNote();
         if (!flushed) throw makeNoteFlushAbortError();
       }
       const ok = await loadDetailedStats(seq);
-      if (ok) switchView("stats");
+      if (ok && seq === state.navActionSeq) {
+        switchView("stats");
+        commitNavHistory(wasView === "stats" ? "replace" : "push", {
+          view: "stats",
+          departingScrollY: depY
+        });
+        if (wasView !== "stats") applyPostNavScroll(0);
+      }
     });
   });
   document.getElementById("backToCalBtn").addEventListener("click", function() {
+    if (state.serverStopped || state.shuttingDown || state.quitBusy || state.updatingToVersion) return;
+    const live = getLiveHistoryEntry();
+    if (
+      live &&
+      live.sid === state.navSid &&
+      live.view === "day" &&
+      live.fromCal === true &&
+      live.idx > 0 &&
+      window.history &&
+      window.history.length > 1
+    ) {
+      if (state.pendingHistoryBackIdx === live.idx) return;
+      state.pendingHistoryBackIdx = live.idx;
+      if (state.pendingHistoryBackTimer) clearTimeout(state.pendingHistoryBackTimer);
+      state.pendingHistoryBackTimer = setTimeout(function() {
+        state.pendingHistoryBackIdx = null;
+        state.pendingHistoryBackTimer = null;
+      }, 600);
+      try {
+        window.history.back();
+        return;
+      } catch (_) {
+        state.pendingHistoryBackIdx = null;
+        if (state.pendingHistoryBackTimer) {
+          clearTimeout(state.pendingHistoryBackTimer);
+          state.pendingHistoryBackTimer = null;
+        }
+      }
+    }
     runUiAction(async function(seq) {
+      const depY = sanitizeScrollY(window.scrollY);
       const flushed = await flushDayNote();
       if (!flushed) throw makeNoteFlushAbortError();
       const ok = await loadCalendar(seq);
-      if (ok) switchView("calendar");
+      if (ok && seq === state.navActionSeq) {
+        switchView("calendar");
+        commitNavHistory("push", {
+          view: "calendar",
+          calYear: state.calYear,
+          calMonth: state.calMonth,
+          departingScrollY: depY
+        });
+        applyPostNavScroll(0);
+      }
     });
   });
 
@@ -14430,14 +15146,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     runUiAction(async function(seq) {
       state.calMonth -= 1;
       if (state.calMonth < 1) { state.calMonth = 12; state.calYear -= 1; }
-      await loadCalendar(seq);
+      const ok = await loadCalendar(seq);
+      if (ok && seq === state.navActionSeq) syncCalendarHashIfActive();
     });
   });
   document.getElementById("calNextBtn").addEventListener("click", function() {
     runUiAction(async function(seq) {
       state.calMonth += 1;
       if (state.calMonth > 12) { state.calMonth = 1; state.calYear += 1; }
-      await loadCalendar(seq);
+      const ok = await loadCalendar(seq);
+      if (ok && seq === state.navActionSeq) syncCalendarHashIfActive();
     });
   });
   document.getElementById("calTodayBtn").addEventListener("click", function() {
@@ -14447,7 +15165,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         state.calYear = Number(anchor.slice(0, 4));
         state.calMonth = Number(anchor.slice(5, 7));
       }
-      await loadCalendar(seq);
+      const ok = await loadCalendar(seq);
+      if (ok && seq === state.navActionSeq) syncCalendarHashIfActive();
     });
   });
 
@@ -14476,13 +15195,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   document.getElementById("prevActiveDayBtn").addEventListener("click", function() {
     runUiAction(async function(seq) {
       const idx = state.activeDates.indexOf(state.selectedDate);
-      if (idx > 0) await openDayView(state.activeDates[idx - 1], seq);
+      if (idx > 0) {
+        const loaded = await openDayView(state.activeDates[idx - 1], seq);
+        if (loaded && seq === state.navActionSeq) {
+          commitNavHistory("replace", { view: "day", date: state.selectedDate, scrollY: 0 });
+          applyPostNavScroll(0);
+        }
+      }
     });
   });
   document.getElementById("nextActiveDayBtn").addEventListener("click", function() {
     runUiAction(async function(seq) {
       const idx = state.activeDates.indexOf(state.selectedDate);
-      if (idx >= 0 && idx < state.activeDates.length - 1) await openDayView(state.activeDates[idx + 1], seq);
+      if (idx >= 0 && idx < state.activeDates.length - 1) {
+        const loaded = await openDayView(state.activeDates[idx + 1], seq);
+        if (loaded && seq === state.navActionSeq) {
+          commitNavHistory("replace", { view: "day", date: state.selectedDate, scrollY: 0 });
+          applyPostNavScroll(0);
+        }
+      }
     });
   });
 
@@ -14840,6 +15571,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         persistDayNote();
       }
     });
+  });
+
+  // Persist current scrollY onto active history entry on reload/navigation away (scrollRestoration = "manual")
+  window.addEventListener("pagehide", function() {
+    const live = getLiveHistoryEntry();
+    if (!live || live.sid !== state.navSid) return;
+    const y = sanitizeScrollY(window.scrollY);
+    recordScrollForEntry(live, y);
+    const updated = Object.assign({}, live, { scrollY: y });
+    safeHistoryReplace(updated, buildNavUrl(updated));
   });
 
   // Best-effort keepalive note flush if user closes tab directly while a note is unblurred & dirty
@@ -15917,27 +16658,33 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   async function closeSettingsModal(restoreFocus) {
-    if (state.aiRulesDirty && !state.serverStopped && !state.aiReview.config_error) {
-      const savedOk = await saveAiTradingRulesFromModal(true);
-      if (!savedOk) {
-        switchSettingsTab("ai_review");
-        return;
+    if (state.closingSettingsInFlight) return;
+    state.closingSettingsInFlight = true;
+    try {
+      if (state.aiRulesDirty && !state.serverStopped && !state.aiReview.config_error) {
+        const savedOk = await saveAiTradingRulesFromModal(true);
+        if (!savedOk) {
+          switchSettingsTab("ai_review");
+          return;
+        }
       }
-    }
-    settingsModal.classList.remove("open");
-    collapseSettingsManualFolderRow(false);
-    document.getElementById("scAppSecretInput").value = "";
-    document.getElementById("scRedirectInput").value = "";
-    document.getElementById("wbAppSecretInput").value = "";
-    const aiKeyClose = document.getElementById("aiCloudApiKeyInput");
-    if (aiKeyClose) aiKeyClose.value = "";
-    resetAiCloudFetchedModelsUi();
-    syncAppInertState();
-    if (restoreFocus && !state.serverStopped) {
-      const btn = document.getElementById("openSettingsModalBtn");
-      if (btn && !btn.disabled) {
-        try { btn.focus(); } catch (_) {}
+      settingsModal.classList.remove("open");
+      collapseSettingsManualFolderRow(false);
+      document.getElementById("scAppSecretInput").value = "";
+      document.getElementById("scRedirectInput").value = "";
+      document.getElementById("wbAppSecretInput").value = "";
+      const aiKeyClose = document.getElementById("aiCloudApiKeyInput");
+      if (aiKeyClose) aiKeyClose.value = "";
+      resetAiCloudFetchedModelsUi();
+      syncAppInertState();
+      if (restoreFocus && !state.serverStopped) {
+        const btn = document.getElementById("openSettingsModalBtn");
+        if (btn && !btn.disabled) {
+          try { btn.focus(); } catch (_) {}
+        }
       }
+    } finally {
+      state.closingSettingsInFlight = false;
     }
   }
 
@@ -19118,29 +19865,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   document.addEventListener("keydown", function(ev) {
     if (ev.key !== "Escape" || state.serverStopped) return;
-    if (bugReportModal && bugReportModal.classList.contains("open")) {
+    if (dismissTopLayer(true)) {
       ev.preventDefault();
-      closeBugReportModal();
-      return;
-    }
-    if (updateModal && updateModal.classList.contains("open")) {
-      ev.preventDefault();
-      closeUpdateModal();
-      return;
-    }
-    if (settingsModal && settingsModal.classList.contains("open")) {
-      ev.preventDefault();
-      closeSettingsModal(true);
-      return;
-    }
-    if (importModal && importModal.classList.contains("open")) {
-      ev.preventDefault();
-      closeImportModal(true);
-      return;
-    }
-    if (state.quitArmMode && !state.quitBusy && !state.shuttingDown) {
-      ev.preventDefault();
-      disarmQuitServerBtn();
     }
   });
 
@@ -19231,15 +19957,131 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   // Initial load
   (async function init() {
+    const initSeq = state.navActionSeq;
+    const initialHist = getLiveHistoryEntry();
+    const initialHash = parseNavHash(window.location.hash);
+    state.navSid = initialHist ? initialHist.sid : mintNavSessionId();
     try {
       applyWeekModeButtons();
       initAiCloudStaticDatalists();
       const boot = await reloadBootstrapMeta(true);
       syncFilterBarHighlights();
-      await loadCalendar();
+
       const restoredNote = await restoreStashedDayNoteDraftIfAny();
       const restoredAi = await restoreStashedAiPasteDraftsIfAny();
       const restoredDraft = Boolean(restoredNote || restoredAi);
+
+      let restoreInitialScroll = false;
+      if (state.navActionSeq === initSeq) {
+        if (restoredDraft) {
+          if (state.activeView === "day" && isValidIsoDate(state.selectedDate)) {
+            state.calYear = Number(state.selectedDate.slice(0, 4));
+            state.calMonth = Number(state.selectedDate.slice(5, 7));
+          } else if (state.activeView === "calendar") {
+            await loadCalendar(initSeq);
+          }
+          if (state.navActionSeq === initSeq) {
+            const keepFromCal = Boolean(
+              initialHist &&
+              initialHist.view === "day" &&
+              state.activeView === "day" &&
+              initialHist.date === state.selectedDate &&
+              initialHist.fromCal
+            );
+            commitNavHistory("replace", {
+              view: state.activeView,
+              date: state.selectedDate,
+              calYear: state.calYear,
+              calMonth: state.calMonth,
+              fromCal: keepFromCal,
+              scrollY: 0
+            });
+          }
+        } else {
+          const initTarget = initialHist || initialHash;
+          let loadedInitial = false;
+          if (initTarget && initTarget.view === "day" && isValidIsoDate(initTarget.date)) {
+            if (isValidYearMonth(initTarget.calYear, initTarget.calMonth)) {
+              state.calYear = Number(initTarget.calYear);
+              state.calMonth = Number(initTarget.calMonth);
+            } else {
+              state.calYear = Number(initTarget.date.slice(0, 4));
+              state.calMonth = Number(initTarget.date.slice(5, 7));
+            }
+            try {
+              loadedInitial = await openDayView(initTarget.date, initSeq);
+            } catch (_) {
+              loadedInitial = false;
+            }
+            if (loadedInitial && state.navActionSeq === initSeq) {
+              const initScroll = initialHist ? initialHist.scrollY : 0;
+              commitNavHistory("replace", {
+                view: "day",
+                date: state.selectedDate,
+                calYear: state.calYear,
+                calMonth: state.calMonth,
+                fromCal: Boolean(initialHist && initialHist.fromCal),
+                scrollY: initScroll
+              });
+              restoreInitialScroll = Boolean(initialHist && initScroll > 0);
+            }
+          } else if (initTarget && initTarget.view === "stats") {
+            try {
+              const ok = await loadDetailedStats(initSeq);
+              if (ok && state.navActionSeq === initSeq) {
+                switchView("stats");
+                loadedInitial = true;
+              }
+            } catch (_) {
+              loadedInitial = false;
+            }
+            if (loadedInitial && state.navActionSeq === initSeq) {
+              const initScroll = initialHist ? initialHist.scrollY : 0;
+              commitNavHistory("replace", {
+                view: "stats",
+                calYear: state.calYear,
+                calMonth: state.calMonth,
+                scrollY: initScroll
+              });
+              restoreInitialScroll = Boolean(initialHist && initScroll > 0);
+            }
+          } else if (initTarget && initTarget.view === "calendar" && isValidYearMonth(initTarget.calYear, initTarget.calMonth)) {
+            state.calYear = Number(initTarget.calYear);
+            state.calMonth = Number(initTarget.calMonth);
+          }
+
+          if (!loadedInitial && state.navActionSeq === initSeq) {
+            if (!isValidYearMonth(state.calYear, state.calMonth)) {
+              const anchor = state.latestTradeDate || state.todayEt;
+              if (anchor && isValidIsoDate(anchor)) {
+                state.calYear = Number(anchor.slice(0, 4));
+                state.calMonth = Number(anchor.slice(5, 7));
+              } else {
+                const nowDt = new Date();
+                state.calYear = Math.max(2000, Math.min(2100, nowDt.getFullYear()));
+                state.calMonth = nowDt.getMonth() + 1;
+              }
+            }
+            const calOk = await loadCalendar(initSeq);
+            if (calOk && state.navActionSeq === initSeq) {
+              switchView("calendar");
+              const initScroll = (initialHist && initialHist.view === "calendar") ? initialHist.scrollY : 0;
+              commitNavHistory("replace", {
+                view: "calendar",
+                calYear: state.calYear,
+                calMonth: state.calMonth,
+                scrollY: initScroll
+              });
+              restoreInitialScroll = Boolean(initialHist && initialHist.view === "calendar" && initScroll > 0);
+            }
+          }
+        }
+      }
+
+      if (restoreInitialScroll && initialHist && state.navActionSeq === initSeq) {
+        applyPostNavScroll(initialHist.scrollY);
+      }
+
       if (!boot.has_trades && !restoredDraft) {
         const welcomeMsg = boot.broker_sync_configured
           ? "Welcome to PnL Journal! Click 'Import CSV / Folder' to upload Thinkorswim or Webull CSVs, or click 'Sync Now' to pull recent trades."
@@ -19257,6 +20099,27 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) {
         showStatus("Startup error: " + e.message, "err");
+      }
+    } finally {
+      if (!state.renderedNav) {
+        const fbHist = getLiveHistoryEntry();
+        if (!state.navSid) state.navSid = fbHist ? fbHist.sid : mintNavSessionId();
+        state.renderedNav = makeNavEntry(
+          state.activeView,
+          state.navSid,
+          fbHist ? fbHist.idx : 0,
+          {
+            date: state.selectedDate,
+            calYear: state.calYear,
+            calMonth: state.calMonth,
+            fromCal: Boolean(fbHist && fbHist.fromCal),
+            scrollY: 0
+          }
+        );
+      }
+      if (!state.popstateListenerBound) {
+        state.popstateListenerBound = true;
+        window.addEventListener("popstate", handlePopstate);
       }
     }
   })();
