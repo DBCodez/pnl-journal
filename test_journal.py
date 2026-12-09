@@ -12336,5 +12336,253 @@ class TestBrowserHistoryNavigationAndStrictDateValidation(SandboxedJournalTestCa
             t.join(timeout=2.0)
 
 
+class TestDayTickersExpandableTrades(SandboxedJournalTestCase):
+    """Verifies Session Review Tickers Traded inline expansion data parity,
+    mixed broker fee status propagation, Net/Gross consistency, and dashboard
+    markup / JS helper contracts."""
+
+    def _exec(
+        self,
+        exec_id: str,
+        et_time: str,
+        symbol: str,
+        side: str,
+        qty: str,
+        price: str,
+        *,
+        asset_type: str = "EQUITY",
+        multiplier: str = "1",
+        account: str = "SCHWAB_101",
+        comm: Optional[str] = "0",
+        fees: Optional[str] = "0",
+        fees_status: str = "final",
+        source: str = "tos_csv",
+        seq: int = 1,
+    ) -> dict:
+        return {
+            "exec_id": exec_id,
+            "account": account,
+            "exec_time_utc": et_str_to_utc_iso(et_time),
+            "exec_time_et": et_time,
+            "trade_date_et": et_time[:10],
+            "source_seq": seq,
+            "symbol": symbol,
+            "underlying": symbol.split()[0],
+            "asset_type": asset_type,
+            "multiplier": multiplier,
+            "side": side,
+            "pos_effect": "AUTO",
+            "qty": qty,
+            "price": price,
+            "commission": comm,
+            "fees": fees,
+            "fees_status": fees_status,
+            "source": source,
+            "source_key": f"test_day_tk|{exec_id}",
+            "raw_ref": f"test:{exec_id}",
+        }
+
+    def test_day_detail_multi_trade_ticker_grouping_mixed_fees_and_net_gross(self) -> None:
+        execs = [
+            # MOBX Trade 1 (Schwab final, win +$100 gross, $0.50 fees)
+            self._exec("m1e", "2026-12-09 09:31:00", "MOBX", "BUY", "1000", "2.00", fees="0.25", seq=1),
+            self._exec("m1x", "2026-12-09 09:33:00", "MOBX", "SELL", "1000", "2.10", fees="0.25", seq=2),
+            # MOBX Trade 2 (Webull CSV unavailable fees: provisional + NULL comm/fees -> trade fees_status='unavailable')
+            self._exec(
+                "m2e", "2026-12-09 09:35:00", "MOBX", "BUY", "500", "2.20",
+                account="WEBULL_202", comm=None, fees=None, fees_status="provisional", source="webull_csv", seq=1,
+            ),
+            self._exec(
+                "m2x", "2026-12-09 09:37:00", "MOBX", "SELL", "500", "2.12",
+                account="WEBULL_202", comm=None, fees=None, fees_status="provisional", source="webull_csv", seq=2,
+            ),
+            # MOBX Trade 3 (Schwab final, short win +$150 gross, $0.30 fees)
+            self._exec("m3e", "2026-12-09 09:42:00", "MOBX", "SELL", "1000", "2.30", fees="0.15", seq=3),
+            self._exec("m3x", "2026-12-09 09:46:00", "MOBX", "BUY", "1000", "2.15", fees="0.15", seq=4),
+            # CODX Trade 1 (Schwab settled, small win)
+            self._exec("c1e", "2026-12-09 09:34:00", "CODX", "BUY", "200", "1.00", fees="0.01", seq=1),
+            self._exec("c1x", "2026-12-09 09:36:00", "CODX", "SELL", "200", "1.05", fees="0.00", seq=2),
+            # Option contract with spaces in symbol
+            self._exec(
+                "o1e", "2026-12-09 09:40:00", "SPY 261211C600", "BUY", "2", "1.50",
+                asset_type="OPTION", multiplier="100", comm="1.30", fees="0.04", seq=1,
+            ),
+            self._exec(
+                "o1x", "2026-12-09 09:44:00", "SPY 261211C600", "SELL", "2", "1.80",
+                asset_type="OPTION", multiplier="100", comm="1.30", fees="0.04", seq=2,
+            ),
+        ]
+        self.db.ingest_executions(execs)
+        self.db.rebuild_trades()
+
+        net_detail = self.db.get_day_detail("2026-12-09", pnl_mode="net")
+        gross_detail = self.db.get_day_detail("2026-12-09", pnl_mode="gross")
+
+        tk_map_net = {tk["symbol"]: tk for tk in net_detail["tickers"]}
+        tk_map_gross = {tk["symbol"]: tk for tk in gross_detail["tickers"]}
+        self.assertEqual(set(tk_map_net.keys()), {"MOBX", "CODX", "SPY 261211C600"})
+
+        grouped_net: dict[str, list[dict]] = {}
+        for tr in net_detail["trades"]:
+            self.assertIn(tr["symbol"], tk_map_net)
+            grouped_net.setdefault(tr["symbol"], []).append(tr)
+
+        for sym, tk in tk_map_net.items():
+            children = grouped_net.get(sym, [])
+            self.assertEqual(len(children), tk["trades"], f"Count mismatch for {sym}")
+            sort_keys = [(c["entry_time_et"], c["exit_time_et"] or "") for c in children]
+            self.assertEqual(sort_keys, sorted(sort_keys), f"Non-chronological trades for {sym}")
+
+        # MOBX spans both SCHWAB_101 (settled) and WEBULL_202 (unavailable)
+        mobx_children = grouped_net["MOBX"]
+        self.assertEqual(len(mobx_children), 3)
+        self.assertEqual({c["account"] for c in mobx_children}, {"SCHWAB_101", "WEBULL_202"})
+        self.assertIn("unavailable", {c["fees_status"] for c in mobx_children})
+        self.assertTrue(any(c["fees_status"] != "unavailable" for c in mobx_children))
+
+        # Net vs Gross display_pnl switches consistently on both tickers and child trades
+        self.assertAlmostEqual(tk_map_gross["MOBX"]["display_pnl"] - tk_map_net["MOBX"]["display_pnl"], 0.80, places=2)
+        self.assertAlmostEqual(
+            tk_map_gross["SPY 261211C600"]["display_pnl"] - tk_map_net["SPY 261211C600"]["display_pnl"],
+            2.68,
+            places=2,
+        )
+        gross_by_tid = {tr["trade_id"]: tr for tr in gross_detail["trades"]}
+        for tr_n in net_detail["trades"]:
+            tr_g = gross_by_tid[tr_n["trade_id"]]
+            self.assertEqual(tr_g["display_pnl"], tr_g["gross_pnl"])
+            self.assertEqual(tr_n["display_pnl"], tr_n["net_pnl"])
+
+    def test_dashboard_day_tickers_expandable_markup_and_js_helpers(self) -> None:
+        sandbox_cfg = str(self.tmp_path / "sandbox_enforcer_config.json")
+        sandbox_tok = str(self.tmp_path / "sandbox_schwab_token.json")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=sandbox_cfg,
+            token_path=sandbox_tok,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            with opener.open(f"{base}/", timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                html_s = resp.read().decode("utf-8")
+
+            m_script = re.search(r"<script>(.*)</script>", html_s, re.DOTALL)
+            self.assertIsNotNone(m_script, "Missing inline <script> block")
+            js_code = m_script.group(1)
+
+            # 1. Zero external URLs & static ID parity
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_s), [])
+            html_ids = set(re.findall(r'\bid="([^"]+)"', html_s))
+            js_ids = set(re.findall(r'document\.getElementById\("([^"]+)"\)', js_code))
+            self.assertEqual(js_ids - html_ids, set())
+
+            # 2. Required HTML/CSS/JS wiring markers & safe selector hygiene
+            for marker in (
+                'id="dayTickersExpandAllBtn"',
+                'class="card day-notes-card"',
+                "tr.ticker-trades-row > td",
+                "table.tk-sub-table",
+                "tk-sub-col-hold",
+                "tk-exp-btn",
+                "tk-jump-btn",
+                "prefers-reduced-motion: reduce",
+                'colspan="7"',
+                "expandedDayTickersByDate: new Map()",
+                "openDayFillsByDate: new Map()",
+                "function getBoundedDateSet(",
+                "function findElByAttr(",
+                "function hasNonEmptyTradeNoteOrTags(",
+                "function syncTradeNoteDots(",
+                "function syncDayTickersExpandAllBtn(",
+                "function setTickerTradesOpen(",
+                "function setTradeFillsOpen(",
+                "function jumpToDayTradeFills(",
+                'document.getElementById("dayTickersExpandAllBtn").addEventListener("click"',
+                'document.getElementById("dayTickersBody").addEventListener("click"',
+            ):
+                self.assertIn(marker, html_s)
+
+            # Ensure raw data-tid CSS selector concatenation is gone on trade editors
+            self.assertNotIn('.tr-note-in[data-tid="', js_code)
+            self.assertNotIn('.tr-tags-in[data-tid="', js_code)
+            self.assertNotIn('.tr-comm-in[data-tid="', js_code)
+            self.assertNotIn('.tr-fees-in[data-tid="', js_code)
+
+            # 3. Node.js syntax check + behavioral assertions on extracted helpers
+            node_bin = shutil.which("node")
+            if node_bin:
+                js_file = self.tmp_path / "dashboard_tickers_syntax.js"
+                js_file.write_text(js_code, encoding="utf-8")
+                chk = subprocess.run(
+                    [node_bin, "--check", str(js_file)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+                self.assertEqual(chk.returncode, 0, msg=f"Embedded JS syntax error:\n{chk.stderr}")
+
+                m_slice = re.search(
+                    r"(const MAX_TRACKED_DAY_DRAWER_DATES = 30;.*?)function makeNoteFlushAbortError\(",
+                    js_code,
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(m_slice, "Could not extract day drawer helpers")
+                harness_js = (
+                    "const assert = require('assert');\n"
+                    "const state = { selectedDate: '2026-12-09', expandedDayTickersByDate: new Map(), "
+                    "openDayFillsByDate: new Map(), currentDayExpandableSymbols: [] };\n"
+                    "const document = { getElementById: () => null };\n"
+                    "const window = { matchMedia: () => ({ matches: false }) };\n"
+                    + m_slice.group(1)
+                    + "\n"
+                    # Bounded 30-date FIFO cache & non-mutating read
+                    "const m = new Map();\n"
+                    "const ro = getBoundedDateSet(m, '2026-01-01', false);\n"
+                    "assert.strictEqual(m.size, 0);\n"
+                    "assert.strictEqual(ro.size, 0);\n"
+                    "for (let i = 1; i <= 35; i += 1) {\n"
+                    "  const dt = '2026-01-' + String(i).padStart(2, '0');\n"
+                    "  getBoundedDateSet(m, dt, true).add('MOBX');\n"
+                    "}\n"
+                    "assert.strictEqual(m.size, 30);\n"
+                    "assert.strictEqual(m.has('2026-01-01'), false);\n"
+                    "assert.strictEqual(m.has('2026-01-05'), false);\n"
+                    "assert.strictEqual(m.has('2026-01-06'), true);\n"
+                    "assert.strictEqual(m.has('2026-01-35'), true);\n"
+                    # Trimmed note & tag detection
+                    "assert.strictEqual(hasNonEmptyTradeNoteOrTags('', ''), false);\n"
+                    "assert.strictEqual(hasNonEmptyTradeNoteOrTags('   ', ' ,  , '), false);\n"
+                    "assert.strictEqual(hasNonEmptyTradeNoteOrTags('   ', [' ', '']), false);\n"
+                    "assert.strictEqual(hasNonEmptyTradeNoteOrTags('clean break', ''), true);\n"
+                    "assert.strictEqual(hasNonEmptyTradeNoteOrTags('', ' , A+ Setup '), true);\n"
+                    "assert.strictEqual(hasNonEmptyTradeNoteOrTags('', [' ', 'VWAP']), true);\n"
+                    # Aria labels
+                    "assert.strictEqual(formatTickerExpAriaLabel('MOBX', 8, false), 'Expand MOBX (8 trades)');\n"
+                    "assert.strictEqual(formatTickerExpAriaLabel('CODX', 1, true), 'Collapse CODX (1 trade)');\n"
+                    "assert.strictEqual(formatTickerExpAriaLabel('SPY 261211C600', 0, false), 'Expand SPY 261211C600 trades');\n"
+                    "console.log('DAY_TICKER_HELPERS_OK');\n"
+                )
+                harness_file = self.tmp_path / "day_ticker_helpers_harness.js"
+                harness_file.write_text(harness_js, encoding="utf-8")
+                run_h = subprocess.run(
+                    [node_bin, str(harness_file)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+                self.assertEqual(run_h.returncode, 0, msg=f"Day ticker helpers JS harness failed:\n{run_h.stderr}")
+                self.assertIn("DAY_TICKER_HELPERS_OK", run_h.stdout)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

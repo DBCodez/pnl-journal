@@ -9707,6 +9707,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     grid-template-columns: 1.35fr 1fr;
     gap: 16px;
   }
+  .drill-split > .card { min-width: 0; }
+  .day-notes-card {
+    display: flex;
+    flex-direction: column;
+  }
+  .day-notes-card #dayNotesInput {
+    flex: 1 1 auto;
+    min-height: 96px;
+  }
   @media (max-width: 1050px) {
     .drill-split { grid-template-columns: 1fr; }
     .cal-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
@@ -9762,6 +9771,95 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   tr.fills-row.open { display: table-row; }
   .fills-box {
     padding: 10px 14px 12px 28px;
+  }
+  tr.ticker-row.expandable { cursor: pointer; }
+  tr.ticker-row.expandable:hover td { background: rgba(31, 46, 66, 0.45); }
+  .tk-exp-btn {
+    border: none;
+    background: transparent;
+    color: var(--accent-sky);
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 4px;
+    line-height: 1;
+  }
+  .tk-exp-btn:focus-visible {
+    outline: 1px solid var(--accent-sky);
+    outline-offset: 1px;
+  }
+  tr.ticker-trades-row { display: none; background: #0d1520; }
+  tr.ticker-trades-row.open { display: table-row; }
+  tr.ticker-trades-row > td {
+    padding: 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .ticker-trades-box {
+    background: #0d1520;
+    border-left: 2px solid rgba(125, 211, 252, 0.35);
+    padding: 0 12px 10px 24px;
+    max-height: min(380px, 55vh);
+    overflow-y: auto;
+    overflow-x: auto;
+  }
+  table.tk-sub-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  table.tk-sub-table th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: #0d1520;
+    box-shadow: inset 0 -1px 0 var(--border-subtle);
+    border-bottom: none;
+    padding: 7px 6px;
+    font-size: 10.5px;
+  }
+  table.tk-sub-table td {
+    padding: 6px 6px;
+    border-bottom: 1px solid rgba(31, 47, 69, 0.45);
+  }
+  table.tk-sub-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+  table.tk-sub-table tbody tr:hover td {
+    background: rgba(31, 46, 66, 0.32);
+  }
+  @media (max-width: 1300px) {
+    .tk-sub-col-hold { display: none; }
+  }
+  .tk-jump-btn {
+    border: 1px solid rgba(125, 211, 252, 0.25);
+    background: rgba(125, 211, 252, 0.08);
+    color: var(--accent-sky);
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.14s, border-color 0.14s;
+  }
+  .tk-jump-btn:hover {
+    background: rgba(125, 211, 252, 0.18);
+    border-color: rgba(125, 211, 252, 0.48);
+  }
+  @keyframes tkTradeFlash {
+    0% { background: rgba(125, 211, 252, 0.26); }
+    100% { background: transparent; }
+  }
+  tr.trade-row.trade-row-flash td {
+    animation: tkTradeFlash 1.2s ease-out;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    tr.trade-row.trade-row-flash td {
+      animation: none;
+      background: rgba(125, 211, 252, 0.18);
+    }
   }
   .side-pill {
     display: inline-block;
@@ -10714,11 +10812,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <div class="drill-split">
       <div class="card">
-        <div class="sec-title"><span>Tickers Traded</span></div>
+        <div class="sec-title">
+          <span>Tickers Traded</span>
+          <button class="btn btn-subtle" id="dayTickersExpandAllBtn" type="button" style="display:none;padding:2px 8px;font-size:11px;text-transform:none;letter-spacing:0;">Expand All</button>
+        </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
+                <th style="width:26px;padding-right:0;"></th>
                 <th>Symbol</th>
                 <th class="r">Trades</th>
                 <th class="r">Win Rate</th>
@@ -10732,7 +10834,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="card">
+      <div class="card day-notes-card">
         <div class="sec-title">
           <span>Daily Journal &amp; Session Notes</span>
           <span id="dayNoteSaveStatus" style="font-size:11.5px;color:var(--text-muted);text-transform:none;"></span>
@@ -11767,6 +11869,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     ignoreSwingTrades: false,
     ignoredTickers: [],
     confirmDeleteTradeId: null,
+    expandedDayTickersByDate: new Map(),
+    openDayFillsByDate: new Map(),
+    currentDayExpandableSymbols: [],
     symbol: "",
     yearFilter: "ALL",
     dateFrom: "",
@@ -13304,6 +13409,150 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   /* ---------------- DAY DRILL-DOWN VIEW ---------------- */
+  const MAX_TRACKED_DAY_DRAWER_DATES = 30;
+
+  function getBoundedDateSet(mapObj, dateStr, createIfMissing) {
+    if (!dateStr) return new Set();
+    if (mapObj.has(dateStr)) return mapObj.get(dateStr);
+    if (!createIfMissing) return new Set();
+    while (mapObj.size >= MAX_TRACKED_DAY_DRAWER_DATES) {
+      const oldestKey = mapObj.keys().next().value;
+      if (oldestKey === undefined) break;
+      mapObj.delete(oldestKey);
+    }
+    const fresh = new Set();
+    mapObj.set(dateStr, fresh);
+    return fresh;
+  }
+
+  function findElByAttr(root, selector, attrName, targetVal) {
+    if (!root) return null;
+    const nodes = root.querySelectorAll(selector);
+    for (let i = 0; i < nodes.length; i += 1) {
+      if (nodes[i].getAttribute(attrName) === targetVal) return nodes[i];
+    }
+    return null;
+  }
+
+  function findAllByAttr(root, selector, attrName, targetVal) {
+    const out = [];
+    if (!root) return out;
+    const nodes = root.querySelectorAll(selector);
+    for (let i = 0; i < nodes.length; i += 1) {
+      if (nodes[i].getAttribute(attrName) === targetVal) out.push(nodes[i]);
+    }
+    return out;
+  }
+
+  function hasNonEmptyTradeNoteOrTags(notesVal, tagsVal) {
+    if (String(notesVal || "").trim().length > 0) return true;
+    if (Array.isArray(tagsVal)) {
+      return tagsVal.some(function(x) { return String(x || "").trim().length > 0; });
+    }
+    return String(tagsVal || "").split(",").some(function(x) { return x.trim().length > 0; });
+  }
+
+  function syncTradeNoteDots(tid, hasNote) {
+    const viewDay = document.getElementById("viewDay");
+    findAllByAttr(viewDay, ".tr-note-dot", "data-tid", tid).forEach(function(dotEl) {
+      dotEl.style.display = hasNote ? "" : "none";
+    });
+  }
+
+  function formatTickerExpAriaLabel(sym, count, isOpen) {
+    const verb = isOpen ? "Collapse " : "Expand ";
+    if (count > 0) {
+      return verb + sym + " (" + count + (count === 1 ? " trade)" : " trades)");
+    }
+    return verb + sym + " trades";
+  }
+
+  function syncDayTickersExpandAllBtn() {
+    const btn = document.getElementById("dayTickersExpandAllBtn");
+    if (!btn) return;
+    const items = state.currentDayExpandableSymbols || [];
+    if (items.length < 2) {
+      btn.style.display = "none";
+      btn.setAttribute("aria-expanded", "false");
+      return;
+    }
+    const openSet = getBoundedDateSet(state.expandedDayTickersByDate, state.selectedDate, false);
+    const allOpen = items.every(function(it) { return openSet.has(it.symbol); });
+    btn.style.display = "inline-flex";
+    btn.textContent = allOpen ? "Collapse All" : "Expand All";
+    btn.setAttribute("aria-expanded", allOpen ? "true" : "false");
+  }
+
+  function setTickerTradesOpen(idx, sym, wantOpen, tradeCount) {
+    const tBody = document.getElementById("dayTickersBody");
+    const drawerEl = document.getElementById("day-tk-trades-" + idx);
+    const rowEl = findElByAttr(tBody, "tr.ticker-row", "data-tk-idx", String(idx));
+    if (!drawerEl || !rowEl) return;
+    const isOpen = Boolean(wantOpen);
+    drawerEl.classList.toggle("open", isOpen);
+    rowEl.classList.toggle("open", isOpen);
+    const expBtn = rowEl.querySelector(".tk-exp-btn");
+    if (expBtn) {
+      let cnt = Number(tradeCount || 0);
+      if (!cnt) {
+        const meta = (state.currentDayExpandableSymbols || []).find(function(x) { return x.idx === idx; });
+        if (meta) cnt = meta.count;
+      }
+      expBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      expBtn.innerHTML = isOpen ? "&#9662;" : "&#9656;";
+      expBtn.setAttribute("aria-label", formatTickerExpAriaLabel(sym, cnt, isOpen));
+    }
+    const openSet = getBoundedDateSet(state.expandedDayTickersByDate, state.selectedDate, isOpen);
+    if (isOpen) {
+      openSet.add(sym);
+    } else {
+      openSet.delete(sym);
+    }
+    syncDayTickersExpandAllBtn();
+  }
+
+  function setTradeFillsOpen(tid, wantOpen) {
+    if (!tid) return;
+    const fRow = document.getElementById("fills-" + tid);
+    if (!fRow) return;
+    const isOpen = Boolean(wantOpen);
+    fRow.classList.toggle("open", isOpen);
+    const tRow = findElByAttr(document.getElementById("dayTradesBody"), "tr.trade-row", "data-tid", tid);
+    if (tRow) {
+      const chevEl = tRow.querySelector(".chev");
+      if (chevEl) chevEl.innerHTML = isOpen ? "&#9662;" : "&#9656;";
+    }
+    const openSet = getBoundedDateSet(state.openDayFillsByDate, state.selectedDate, isOpen);
+    if (isOpen) {
+      openSet.add(tid);
+    } else {
+      openSet.delete(tid);
+    }
+  }
+
+  function jumpToDayTradeFills(tid) {
+    if (!tid) return;
+    setTradeFillsOpen(tid, true);
+    const tRow = findElByAttr(document.getElementById("dayTradesBody"), "tr.trade-row", "data-tid", tid);
+    if (!tRow) return;
+    const prefersReduced = Boolean(
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+    tRow.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "center" });
+    try { tRow.focus({ preventScroll: true }); } catch (_) {}
+    if (tRow._flashTimer) {
+      clearTimeout(tRow._flashTimer);
+      tRow._flashTimer = null;
+    }
+    tRow.classList.remove("trade-row-flash");
+    void tRow.offsetWidth;
+    tRow.classList.add("trade-row-flash");
+    tRow._flashTimer = setTimeout(function() {
+      tRow.classList.remove("trade-row-flash");
+      tRow._flashTimer = null;
+    }, 1250);
+  }
+
   function makeNoteFlushAbortError() {
     const err = new Error("Could not save unsaved session notes.");
     err.alreadyShown = true;
@@ -13358,20 +13607,111 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     renderIntradayCurve(data.intraday_curve || []);
 
+    const tradesBySymbol = new Map();
+    (data.trades || []).forEach(function(tr) {
+      if (!tradesBySymbol.has(tr.symbol)) tradesBySymbol.set(tr.symbol, []);
+      tradesBySymbol.get(tr.symbol).push(tr);
+    });
+
     const tBody = document.getElementById("dayTickersBody");
+    state.currentDayExpandableSymbols = [];
     if (!data.tickers || data.tickers.length === 0) {
-      tBody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:18px;">No realized trades on this date.</td></tr>';
+      tBody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px;">No realized trades on this date.</td></tr>';
+      syncDayTickersExpandAllBtn();
     } else {
-      tBody.innerHTML = data.tickers.map(function(tk) {
-        return '<tr>'
-             + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + '</td>'
-             + '<td class="r num">' + esc(tk.trades) + '</td>'
-             + '<td class="r num">' + esc(tk.win_rate.toFixed(1)) + '%</td>'
-             + '<td class="r num">' + esc(fmtShares(tk.volume)) + '</td>'
-             + '<td class="r num">' + (allUnavail && Number(tk.fees_total || 0) === 0 ? '<span class="flat">N/A</span>' : esc(fmtMoney(tk.fees_total, false))) + '</td>'
-             + '<td class="r num ' + pnlClass(tk.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tk.display_pnl, true)) + '</td>'
-             + '</tr>';
-      }).join("");
+      const openTickersSet = getBoundedDateSet(state.expandedDayTickersByDate, data.date, false);
+      let tickerRowsHtml = "";
+      data.tickers.forEach(function(tk, idx) {
+        const tkTrades = tradesBySymbol.get(tk.symbol) || [];
+        const hasChildren = tkTrades.length > 0;
+        let tkFeeStatus = allUnavail ? "unavailable" : "settled";
+        if (hasChildren) {
+          if (tkTrades.some(function(t) { return t.fees_status === "unavailable"; })) {
+            tkFeeStatus = "unavailable";
+          } else if (tkTrades.some(function(t) { return t.fees_status === "provisional"; })) {
+            tkFeeStatus = "provisional";
+          } else if (tkTrades.every(function(t) { return t.fees_status === "manual"; })) {
+            tkFeeStatus = "manual";
+          } else {
+            tkFeeStatus = "settled";
+          }
+        }
+        const tkFeesHtml = fmtFeesCell(tk.fees_total, tkFeeStatus);
+
+        if (!hasChildren) {
+          tickerRowsHtml += '<tr class="ticker-row">'
+            + '<td class="chev" style="padding-right:0;"></td>'
+            + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + '</td>'
+            + '<td class="r num">' + esc(tk.trades) + '</td>'
+            + '<td class="r num">' + esc(tk.win_rate.toFixed(1)) + '%</td>'
+            + '<td class="r num">' + esc(fmtShares(tk.volume)) + '</td>'
+            + '<td class="r num">' + tkFeesHtml + '</td>'
+            + '<td class="r num ' + pnlClass(tk.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tk.display_pnl, true)) + '</td>'
+            + '</tr>';
+          return;
+        }
+
+        state.currentDayExpandableSymbols.push({ symbol: tk.symbol, idx: idx, count: tkTrades.length });
+        const isOpen = openTickersSet.has(tk.symbol);
+        const expAria = formatTickerExpAriaLabel(tk.symbol, tkTrades.length, isOpen);
+
+        tickerRowsHtml += '<tr class="ticker-row expandable' + (isOpen ? ' open' : '') + '" data-tk-idx="' + idx + '" data-sym="' + esc(tk.symbol) + '">'
+          + '<td class="chev" style="padding-right:0;">'
+          + '<button type="button" class="tk-exp-btn" data-tk-idx="' + idx + '" aria-expanded="' + (isOpen ? 'true' : 'false') + '" aria-controls="day-tk-trades-' + idx + '" aria-label="' + esc(expAria) + '">' + (isOpen ? '&#9662;' : '&#9656;') + '</button>'
+          + '</td>'
+          + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + '</td>'
+          + '<td class="r num">' + esc(tk.trades) + '</td>'
+          + '<td class="r num">' + esc(tk.win_rate.toFixed(1)) + '%</td>'
+          + '<td class="r num">' + esc(fmtShares(tk.volume)) + '</td>'
+          + '<td class="r num">' + tkFeesHtml + '</td>'
+          + '<td class="r num ' + pnlClass(tk.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tk.display_pnl, true)) + '</td>'
+          + '</tr>';
+
+        const distinctAccts = new Set();
+        tkTrades.forEach(function(tr) {
+          if (tr.account) distinctAccts.add(tr.account);
+        });
+        const multiAcctCaption = distinctAccts.size > 1
+          ? '<div style="font-size:11px;color:var(--text-muted);padding:6px 6px 2px;">Traded across ' + esc(distinctAccts.size) + ' accounts &mdash; hover a trade row for account</div>'
+          : '';
+
+        const subRowsHtml = tkTrades.map(function(tr) {
+          const sideCls = tr.side === "Long" ? "side-long" : "side-short";
+          const partialBadge = tr.is_partial_multiday ? ' <span style="font-size:10.5px;color:var(--amber-fg);" title="Multi-day / partial exit realized on this date">(partial)</span>' : '';
+          const hasNote = hasNonEmptyTradeNoteOrTags(tr.notes, tr.tags);
+          const noteDot = ' <span class="tr-note-dot" data-tid="' + esc(tr.trade_id) + '" style="color:var(--accent-sky);' + (hasNote ? '' : 'display:none;') + '" title="Has trade note">&#9998;</span>';
+          const rowTitle = tr.account ? (' title="Account: ' + esc(tr.account) + '"') : '';
+          return '<tr data-tid="' + esc(tr.trade_id) + '"' + rowTitle + '>'
+            + '<td><span class="side-pill ' + sideCls + '">' + esc(tr.side) + '</span>' + partialBadge + noteDot + '</td>'
+            + '<td class="num">' + esc(fmtDayTime(tr.entry_time_et, data.date)) + '</td>'
+            + '<td class="num">' + esc(tr.exit_time_et ? fmtDayTime(tr.exit_time_et, data.date) : "OPEN") + '</td>'
+            + '<td class="r num tk-sub-col-hold">' + esc(fmtHold(tr.hold_seconds)) + '</td>'
+            + '<td class="r num">' + esc(fmtShares(tr.day_closed_shares)) + '</td>'
+            + '<td class="r num">' + esc(fmtPrice(tr.avg_entry)) + '</td>'
+            + '<td class="r num">' + esc(tr.avg_exit !== null ? fmtPrice(tr.avg_exit) : "—") + '</td>'
+            + '<td class="r num ' + pnlClass(tr.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tr.display_pnl, true)) + '</td>'
+            + '<td class="r"><button type="button" class="tk-jump-btn" data-tid="' + esc(tr.trade_id) + '" title="Open raw fills, trade notes &amp; fee overrides below">Fills &darr;</button></td>'
+            + '</tr>';
+        }).join("");
+
+        tickerRowsHtml += '<tr class="ticker-trades-row' + (isOpen ? ' open' : '') + '" id="day-tk-trades-' + idx + '">'
+          + '<td colspan="7"><div class="ticker-trades-box">'
+          + multiAcctCaption
+          + '<table class="tk-sub-table"><thead><tr>'
+          + '<th>Side</th>'
+          + '<th>Entry</th>'
+          + '<th>Exit</th>'
+          + '<th class="r tk-sub-col-hold">Hold</th>'
+          + '<th class="r">Shares</th>'
+          + '<th class="r">Avg Entry</th>'
+          + '<th class="r">Avg Exit</th>'
+          + '<th class="r">P&amp;L</th>'
+          + '<th class="r" style="width:58px;"></th>'
+          + '</tr></thead><tbody>' + subRowsHtml + '</tbody></table>'
+          + '</div></td></tr>';
+      });
+      tBody.innerHTML = tickerRowsHtml;
+      syncDayTickersExpandAllBtn();
     }
 
     const dn = data.daily_note || {};
@@ -13396,15 +13736,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (!data.trades || data.trades.length === 0) {
       trBody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--text-muted);padding:20px;">No trades recorded for this session.</td></tr>';
     } else {
+      const openFillsSet = getBoundedDateSet(state.openDayFillsByDate, data.date, false);
       let rowsHtml = "";
       data.trades.forEach(function(tr) {
         const sideCls = tr.side === "Long" ? "side-long" : "side-short";
         const feeTot = Number(tr.commissions || 0) + Number(tr.fees || 0);
         const partialBadge = tr.is_partial_multiday ? ' <span style="font-size:11px;color:var(--amber-fg);" title="Multi-day / partial exit realized on this date">(partial)</span>' : '';
-        const noteDot = (tr.notes || (tr.tags && tr.tags.length)) ? ' <span style="color:var(--accent-sky);" title="Has trade note">&#9998;</span>' : '';
+        const hasNote = hasNonEmptyTradeNoteOrTags(tr.notes, tr.tags);
+        const noteDot = ' <span class="tr-note-dot" data-tid="' + esc(tr.trade_id) + '" style="color:var(--accent-sky);' + (hasNote ? '' : 'display:none;') + '" title="Has trade note">&#9998;</span>';
+        const isConfirmDel = state.confirmDeleteTradeId === tr.trade_id;
+        if (isConfirmDel) {
+          getBoundedDateSet(state.openDayFillsByDate, data.date, true).add(tr.trade_id);
+        }
+        const isFillOpen = openFillsSet.has(tr.trade_id) || isConfirmDel;
 
-        rowsHtml += '<tr class="trade-row" data-tid="' + esc(tr.trade_id) + '">'
-                  + '<td class="chev" style="color:var(--accent-sky);font-weight:700;">&#9656;</td>'
+        rowsHtml += '<tr class="trade-row" data-tid="' + esc(tr.trade_id) + '" tabindex="-1">'
+                  + '<td class="chev" style="color:var(--accent-sky);font-weight:700;">' + (isFillOpen ? '&#9662;' : '&#9656;') + '</td>'
                   + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tr.symbol) + partialBadge + noteDot + '</td>'
                   + '<td><span class="side-pill ' + sideCls + '">' + esc(tr.side) + '</span></td>'
                   + '<td class="num">' + esc(fmtDayTime(tr.entry_time_et, data.date)) + '</td>'
@@ -13443,7 +13790,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const hasCustomFees = tr.custom_fees !== null && tr.custom_fees !== undefined;
         const isUnavailFees = tr.fees_status === "unavailable";
         const undSym = tr.underlying || tr.symbol || "";
-        const isConfirmDel = state.confirmDeleteTradeId === tr.trade_id;
         let feeEditorHtml = "";
         if (tr.can_edit_fees) {
           feeEditorHtml =
@@ -13469,7 +13815,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
              + '<button type="button" class="btn btn-subtle cancel-del-trade-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 8px;font-size:11px;">Cancel</button>')
           : ('<button type="button" class="btn btn-danger-subtle arm-del-trade-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 9px;font-size:11.5px;" title="Permanently hide this trade (sync-proof tombstone)">Delete Trade</button>');
 
-        rowsHtml += '<tr class="fills-row" id="fills-' + esc(tr.trade_id) + '">'
+        rowsHtml += '<tr class="fills-row' + (isFillOpen ? ' open' : '') + '" id="fills-' + esc(tr.trade_id) + '">'
                   + '<td colspan="11"><div class="fills-box">'
                   + '<div style="font-size:11.5px;font-weight:700;color:var(--accent-sky);margin-bottom:6px;">Underlying Executions (' + esc((tr.executions || []).length) + ' fills — ' + esc(tr.account || "") + ')</div>'
                   + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th><th>Exec Time (ET)</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Broker Alloc Fees</th><th>Fee Status</th></tr></thead>'
@@ -13496,8 +13842,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const tid = rowEl.getAttribute("data-tid");
           const fRow = document.getElementById("fills-" + tid);
           if (!fRow) return;
-          const open = fRow.classList.toggle("open");
-          rowEl.querySelector(".chev").innerHTML = open ? "&#9662;" : "&#9656;";
+          setTradeFillsOpen(tid, !fRow.classList.contains("open"));
         });
       });
 
@@ -13511,15 +13856,18 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         btn.addEventListener("click", async function(ev) {
           ev.stopPropagation();
           const tid = btn.getAttribute("data-tid");
-          const noteIn = trBody.querySelector('.tr-note-in[data-tid="' + tid + '"]');
-          const tagsIn = trBody.querySelector('.tr-tags-in[data-tid="' + tid + '"]');
+          const noteIn = findElByAttr(trBody, ".tr-note-in", "data-tid", tid);
+          const tagsIn = findElByAttr(trBody, ".tr-tags-in", "data-tid", tid);
           const msgEl = document.getElementById("trmsg-" + tid);
+          const noteVal = noteIn ? noteIn.value : "";
+          const tagsVal = tagsIn ? tagsIn.value : "";
           try {
             await apiCall("/api/trades/" + encodeURIComponent(tid) + "/notes", "POST", {
-              notes: noteIn ? noteIn.value : "",
-              tags: tagsIn ? tagsIn.value : ""
+              notes: noteVal,
+              tags: tagsVal
             });
             invalidateAiPromptPreviews("both");
+            syncTradeNoteDots(tid, hasNonEmptyTradeNoteOrTags(noteVal, tagsVal));
             if (msgEl) msgEl.textContent = "Saved";
           } catch (e) {
             if (!e || !e.isOffline) {
@@ -13588,8 +13936,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ev.stopPropagation();
         const tid = btn.getAttribute("data-tid");
         const isUnavail = btn.getAttribute("data-unavail") === "1";
-        const cIn = hostEl.querySelector('.tr-comm-in[data-tid="' + tid + '"]');
-        const fIn = hostEl.querySelector('.tr-fees-in[data-tid="' + tid + '"]');
+        const cIn = findElByAttr(hostEl, ".tr-comm-in", "data-tid", tid);
+        const fIn = findElByAttr(hostEl, ".tr-fees-in", "data-tid", tid);
         const cVal = cIn ? cIn.value.trim() : "0";
         const fVal = fIn ? fIn.value.trim() : "0";
         const cDirty = Boolean(cIn && (cVal !== cIn.getAttribute("data-orig") || cIn.getAttribute("data-custom") === "1"));
@@ -15215,6 +15563,37 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
     });
+  });
+
+  // One-time delegated listeners for Session Review Tickers Traded inline expansion & Fills jump
+  document.getElementById("dayTickersExpandAllBtn").addEventListener("click", function() {
+    const items = state.currentDayExpandableSymbols || [];
+    if (items.length < 2) return;
+    const openSet = getBoundedDateSet(state.expandedDayTickersByDate, state.selectedDate, false);
+    const allOpen = items.every(function(it) { return openSet.has(it.symbol); });
+    const nextOpen = !allOpen;
+    items.forEach(function(it) {
+      setTickerTradesOpen(it.idx, it.symbol, nextOpen, it.count);
+    });
+  });
+
+  document.getElementById("dayTickersBody").addEventListener("click", function(ev) {
+    const jumpBtn = ev.target.closest(".tk-jump-btn");
+    if (jumpBtn) {
+      ev.stopPropagation();
+      const tid = jumpBtn.getAttribute("data-tid");
+      jumpToDayTradeFills(tid);
+      return;
+    }
+    if (ev.target.closest("tr.ticker-trades-row")) return;
+    const tkRow = ev.target.closest("tr.ticker-row.expandable");
+    if (!tkRow) return;
+    const idx = Number(tkRow.getAttribute("data-tk-idx"));
+    const sym = tkRow.getAttribute("data-sym") || "";
+    const drawerEl = document.getElementById("day-tk-trades-" + idx);
+    if (!drawerEl) return;
+    const meta = (state.currentDayExpandableSymbols || []).find(function(x) { return x.idx === idx; });
+    setTickerTradesOpen(idx, sym, !drawerEl.classList.contains("open"), meta ? meta.count : 0);
   });
 
   // Account filter (persisted in localStorage so refreshing keeps active account selected)
