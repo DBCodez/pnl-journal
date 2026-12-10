@@ -358,10 +358,85 @@ def _redact_sensitive(text: str, extra_secrets: Iterable[str] = ()) -> str:
         flags=re.IGNORECASE,
     )
     s = re.sub(r"([?&]key=)[^&\s\"']+", r"\1[REDACTED]", s, flags=re.IGNORECASE)
+    s = re.sub(
+        r"\b(https?://)[^/\s:@\"'<>]+:[^/\s@\"'<>]+@",
+        r"\1[URL_USERINFO_REDACTED]@",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b", "[GH_TOKEN_REDACTED]", s)
+    s = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "[GH_TOKEN_REDACTED]", s)
+    s = re.sub(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        "[JWT_REDACTED]",
+        s,
+    )
     s = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "[API_KEY_REDACTED]", s)
     s = re.sub(r"\bAIza[A-Za-z0-9_-]{20,}\b", "[API_KEY_REDACTED]", s)
     s = re.sub(r"\b[A-Fa-f0-9]{32,128}\b", "[HASH_REDACTED]", s)
     return s
+
+
+def classify_diagnostic_path_kind(target_path: Optional[str]) -> str:
+    """Classifies a local config/token path into a strictly closed ASCII enum without leaking
+    OS paths, directory names, or usernames (`journal_default`, `enforcer_default`, `legacy_home`, `custom`)."""
+    raw = str(target_path or "").strip()
+    if not raw:
+        return "custom"
+    try:
+        norm = os.path.normcase(os.path.abspath(raw))
+        home_abs = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
+        j_dir = os.path.normcase(os.path.abspath(resolve_journal_data_dir()))
+        e_dir = os.path.normcase(os.path.abspath(resolve_enforcer_data_dir()))
+    except Exception:
+        return "custom"
+    parent = os.path.dirname(norm)
+    if norm == j_dir or parent == j_dir or norm.startswith(j_dir + os.sep):
+        return "journal_default"
+    if norm == e_dir or parent == e_dir or norm.startswith(e_dir + os.sep):
+        return "enforcer_default"
+    if parent == home_abs or parent == os.path.normcase(os.path.join(home_abs, "conf")):
+        return "legacy_home"
+    return "custom"
+
+
+def _bucket_remaining_seconds(rem: Any) -> str:
+    """Coarsely buckets token remaining/age seconds into closed ASCII tags."""
+    if not isinstance(rem, (int, float)) or isinstance(rem, bool):
+        return "unknown"
+    val = int(rem)
+    if val <= 0:
+        return "expired"
+    if val < 300:
+        return "lt_5m"
+    if val < 1800:
+        return "5m_to_30m"
+    if val < 86400:
+        return "30m_to_24h"
+    if val < 3 * 86400:
+        return "1d_to_3d"
+    if val < 7 * 86400:
+        return "3d_to_7d"
+    return "gt_7d"
+
+
+_SCHWAB_REFRESH_ERROR_CODES = frozenset(
+    {
+        "ok",
+        "reauth_required",
+        "token_expired",
+        "oauth_transient_error",
+        "oauth_network_error",
+        "oauth_client_error",
+        "oauth_request_error",
+        "token_lock_busy",
+        "token_write_error",
+        "token_path_changed",
+        "enforcer_live_cooldown",
+        "invalid_grant",
+        "other",
+    }
+)
 
 
 def mask_key_tail(raw_key: Any) -> str:
@@ -2259,6 +2334,8 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         self._oauth_post_fn = oauth_post_fn
         self._enforcer_running_fn = enforcer_running_fn or is_pnl_enforcer_running
         self._sleep_fn = sleep_fn or time.sleep
+        self._last_diag_meta: Dict[str, Any] = {}
+        self._last_refresh_outcome: Optional[Dict[str, Any]] = None
 
     @property
     def _forbidden_paths(self) -> Tuple[str, ...]:
@@ -3373,19 +3450,46 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 "message": f"Cannot open shared Schwab token lock ({type(lock_exc).__name__}).",
             }
 
+    def _record_diag_cache_from_creds(self, creds: Dict[str, Any]) -> None:
+        accts = creds.get("accounts")
+        self._last_diag_meta = {
+            "status": str(creds.get("status") or "unknown")[:48],
+            "ready": bool(creds.get("ready")),
+            "enforcer_running": bool(creds.get("enforcer_running")),
+            "access_expiry_bucket": _bucket_remaining_seconds(creds.get("seconds_remaining")),
+            "refresh_expiry_bucket": _bucket_remaining_seconds(creds.get("refresh_seconds_remaining")),
+            "account_count": len(accts) if isinstance(accts, list) else 0,
+        }
+
+    def _record_refresh_outcome(self, ref_res: Dict[str, Any]) -> None:
+        if ref_res.get("ready") and ref_res.get("access_token"):
+            raw_code = str(ref_res.get("write_warning_code") or "ok")
+        else:
+            raw_code = str(ref_res.get("status") or "other")
+        code = raw_code if raw_code in _SCHWAB_REFRESH_ERROR_CODES else "other"
+        self._last_refresh_outcome = {
+            "error_code": code,
+            "ok": bool(ref_res.get("ready") and ref_res.get("access_token")),
+            "ts_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
     def _refresh_access_token_on_401(self, failed_access_token: str) -> Dict[str, Any]:
         if self.owns_token:
-            return self._ensure_standalone_access_token(
+            res = self._ensure_standalone_access_token(
                 force_refresh=True, failed_access_token=failed_access_token
             )
-        if self.allow_shared_token_refresh and not self._shared_refresh_disabled_reason:
-            return self._ensure_shared_enforcer_access_token(
+        elif self.allow_shared_token_refresh and not self._shared_refresh_disabled_reason:
+            res = self._ensure_shared_enforcer_access_token(
                 force_refresh=True, failed_access_token=failed_access_token
             )
-        return {"ready": False, "status": "token_expired", "message": "Schwab token expired."}
+        else:
+            res = {"ready": False, "status": "token_expired", "message": "Schwab token expired."}
+        self._record_refresh_outcome(res)
+        return res
 
     def get_status(self) -> Dict[str, Any]:
         creds = self._load_readonly_credentials(allow_enforcer_wait=False)
+        self._record_diag_cache_from_creds(creds)
         out: Dict[str, Any] = {
             "broker": self.broker_name,
             "ready": creds["ready"],
@@ -3399,6 +3503,49 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         if "accounts" in creds:
             out["accounts"] = creds["accounts"]
         return out
+
+    def get_diagnostic_snapshot(self) -> Dict[str, Any]:
+        """Pure in-memory + `os.stat` diagnostic summary for Support Bundles.
+        NEVER opens/reads `schwab_token.json`, NEVER creates `<token>.lock`, NEVER triggers refresh or network."""
+        mode = (
+            "standalone"
+            if self.owns_token
+            else ("enforcer_shared_refresh" if self._is_shared_refresh_active() else "enforcer_readonly")
+        )
+        tok_exists = False
+        lock_exists = False
+        cfg_exists = False
+        try:
+            tok_exists = os.path.isfile(self.token_path)
+        except OSError:
+            tok_exists = False
+        try:
+            lock_exists = os.path.isfile(f"{self.token_path}.lock")
+        except OSError:
+            lock_exists = False
+        try:
+            cfg_exists = os.path.isfile(self.config_path)
+        except OSError:
+            cfg_exists = False
+        cached = dict(self._last_diag_meta)
+        snap: Dict[str, Any] = {
+            "mode": mode,
+            "status": str(cached.get("status") or ("not_checked" if tok_exists else "missing_token")),
+            "ready": bool(cached.get("ready", False)),
+            "enforcer_running": self._is_enforcer_open(),
+            "token_file_exists": tok_exists,
+            "lock_file_exists": lock_exists,
+            "config_file_exists": cfg_exists,
+            "token_path_kind": classify_diagnostic_path_kind(self.token_path),
+            "config_path_kind": classify_diagnostic_path_kind(self.config_path),
+            "shared_refresh_disabled": bool(self._shared_refresh_disabled_reason),
+            "access_expiry_bucket": str(cached.get("access_expiry_bucket") or "unknown"),
+            "refresh_expiry_bucket": str(cached.get("refresh_expiry_bucket") or "unknown"),
+            "account_count": int(cached.get("account_count") or 0),
+        }
+        if isinstance(self._last_refresh_outcome, dict):
+            snap["last_refresh_outcome"] = dict(self._last_refresh_outcome)
+        return snap
 
     def discover_accounts(self, access_token: str) -> Tuple[bool, List[Dict[str, str]], str]:
         """Fetches `/accounts/accountNumbers` and returns `(ok, cached_account_entries, message)`."""
@@ -3558,8 +3705,16 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         else:
             creds = self._load_readonly_credentials(allow_enforcer_wait=True)
 
+        self._record_diag_cache_from_creds(creds)
+        if can_auto_refresh and (
+            creds.get("refreshed")
+            or creds.get("write_warning_code")
+            or (not creds["ready"] and str(creds.get("status") or "") in _SCHWAB_REFRESH_ERROR_CODES)
+        ):
+            self._record_refresh_outcome(creds)
+
         if not creds["ready"]:
-            return {
+            fail_out: Dict[str, Any] = {
                 "ok": False,
                 "broker": self.broker_name,
                 "status": creds["status"],
@@ -3569,6 +3724,9 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 "skipped_fills": 0,
                 "upgraded_fills": 0,
             }
+            if isinstance(self._last_refresh_outcome, dict):
+                fail_out["refresh_outcome"] = dict(self._last_refresh_outcome)
+            return fail_out
 
         access_token: str = creds["access_token"]
         selected_hash: str = creds.get("selected_hash") or ""
@@ -3781,11 +3939,17 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
 
         all_execs: List[Dict[str, Any]] = []
         all_quarantined: List[Dict[str, Any]] = []
+        tx_fills_parsed = 0
+        order_fills_parsed = 0
+        accounts_succeeded = 0
+        tx_http_last = 0
+        ord_http_last = 0
 
         for acct_hash in target_hashes:
             canon_acct = hash_to_canon.get(acct_hash, "SCHWAB_DEFAULT")
             covered_order_ids: set[str] = set()
             acct_tx_execs: List[Dict[str, Any]] = []
+            acct_ok_any = False
 
             if self._http_get_fn is None:
                 time.sleep(0.2)
@@ -3826,9 +3990,12 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                         "upgraded_fills": 0,
                     }
 
+            tx_http_last = int(st_tx or 0)
             if st_tx == 200 and isinstance(tx_payload, list):
+                acct_ok_any = True
                 tx_execs, tx_quar, covered_order_ids, tx_warns = _parse_schwab_transactions(tx_payload, canon_acct)
                 acct_tx_execs = tx_execs
+                tx_fills_parsed += len(tx_execs)
                 all_execs.extend(tx_execs)
                 all_quarantined.extend(tx_quar)
                 warnings.extend(tx_warns)
@@ -3874,18 +4041,23 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                         "upgraded_fills": 0,
                     }
 
+            ord_http_last = int(st_ord or 0)
             if st_ord == 200 and isinstance(ord_payload, list):
+                acct_ok_any = True
                 ord_execs, ord_quar, ord_warns = _parse_schwab_orders(
                     ord_payload,
                     canon_acct,
                     skip_order_ids=covered_order_ids,
                 )
                 ord_deduped = _dedup_orders_against_transactions(ord_execs, acct_tx_execs)
+                order_fills_parsed += len(ord_deduped)
                 all_execs.extend(ord_deduped)
                 all_quarantined.extend(ord_quar)
                 warnings.extend(ord_warns)
             elif st_ord not in (0, 200):
                 warnings.append(f"Schwab orders endpoint returned HTTP {st_ord}")
+            if acct_ok_any:
+                accounts_succeeded += 1
 
         all_execs.sort(key=lambda e: e.get("_sort_key") or (0, 0, 0, 0))
 
@@ -3953,6 +4125,17 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             "lookback_days": days_clamped,
             "discovered_accounts": discovered_public,
             "synced_accounts": [hash_to_canon[h] for h in target_hashes if h in hash_to_canon],
+            "sync_stats": {
+                "accounts_attempted": len(target_hashes),
+                "accounts_succeeded": accounts_succeeded,
+                "tx_fills_parsed": tx_fills_parsed,
+                "order_fills_parsed": order_fills_parsed,
+                "tx_http_last": tx_http_last,
+                "orders_http_last": ord_http_last,
+                "did_retry_401": bool(did_retry_401),
+                "superseded_days_count": len(superseded_days),
+                "refresh_expiry_bucket": _bucket_remaining_seconds(creds.get("refresh_seconds_remaining")),
+            },
             "message": (
                 f"Schwab sync complete ({days_clamped}d window): "
                 f"{summary['new_fills']} new fills, {summary['upgraded_fills']} fee-upgraded, "
@@ -3962,6 +4145,9 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         }
         if write_error_code:
             out_res["write_error_code"] = write_error_code
+        if isinstance(self._last_refresh_outcome, dict):
+            out_res["refresh_outcome"] = dict(self._last_refresh_outcome)
+        self._record_diag_cache_from_creds(creds)
         return out_res
 
     def get_marketdata_latch_identity(self) -> str:
@@ -5731,6 +5917,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         self._webull_token_path = os.path.abspath(webull_token_path) if webull_token_path else None
         self._enforcer_config_path = os.path.abspath(enforcer_config_path) if enforcer_config_path else None
         self._app_version = str(app_version or "").strip()
+        self.last_auth_diagnostics: Optional[Dict[str, Any]] = None
+        self._diag_meta_lock = threading.Lock()
+        self._last_diag_meta: Dict[str, Any] = {}
 
     def _is_enforcer_open(self) -> bool:
         try:
@@ -5859,6 +6048,17 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             {"account": a["account"], "label": a["label"]}
             for a in (creds.get("accounts") or [])
         ]
+        with self._diag_meta_lock:
+            merged = dict(self._last_diag_meta)
+            merged.update(
+                {
+                    "status": str(creds.get("status") or "unknown")[:48],
+                    "ready": bool(creds.get("ready")),
+                    "enforcer_running": bool(creds.get("enforcer_running")),
+                    "account_count": len(public_accts),
+                }
+            )
+            self._last_diag_meta = merged
         return {
             "broker": self.broker_name,
             "ready": creds["ready"],
@@ -5867,6 +6067,33 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "accounts": public_accts,
             "message": creds["message"],
         }
+
+    def get_diagnostic_snapshot(self) -> Dict[str, Any]:
+        """Pure in-memory + `os.stat` diagnostic summary for Support Bundles.
+        NEVER triggers network calls, NEVER writes files, and never holds open handles on Enforcer files."""
+        cfg_exists = False
+        try:
+            cfg_exists = os.path.isfile(self.config_path)
+        except OSError:
+            cfg_exists = False
+        with self._diag_meta_lock:
+            cached = dict(self._last_diag_meta)
+        snap: Dict[str, Any] = {
+            "mode": "standalone" if self.standalone_mode else "enforcer_readonly",
+            "status": str(cached.get("status") or ("not_checked" if cfg_exists else "not_configured")),
+            "ready": bool(cached.get("ready", False)),
+            "enforcer_running": self._is_enforcer_open(),
+            "config_file_exists": cfg_exists,
+            "config_path_kind": classify_diagnostic_path_kind(self.config_path),
+            "account_count": int(cached.get("account_count") or 0),
+        }
+        if cached.get("token_state"):
+            snap["token_state"] = str(cached["token_state"])[:24]
+        if cached.get("token_sdk_status"):
+            snap["token_sdk_status"] = str(cached["token_sdk_status"])[:24]
+        if "dual_config_diverged" in cached:
+            snap["dual_config_diverged"] = bool(cached["dual_config_diverged"])
+        return snap
 
     def _init_token_context(self, app_key: str, extra_secrets: List[str]) -> Dict[str, Any]:
         """Builds per-call read-only Webull 2FA `x-access-token` context bound to `app_key`."""
@@ -6380,7 +6607,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         return [], (404, "No active Webull accounts discovered from OpenAPI.")
 
     def discover_accounts(self, app_key: str, app_secret: str) -> Tuple[bool, List[Dict[str, str]], str, int]:
-        """Discovers Webull accounts for standalone Settings (`(ok, entries, message, http_status)`)."""
+        """Discovers Webull accounts for standalone Settings (`(ok, entries, message, http_status)`).
+        Populates `self.last_auth_diagnostics` on HTTP 401/403 (reset at call start)."""
+        self.last_auth_diagnostics = None
         key_s = sanitize_webull_credential(app_key)
         sec_s = sanitize_webull_credential(app_secret)
         if not key_s or not sec_s:
@@ -6393,6 +6622,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         pace_sec = 1.65 if enforcer_open else 0.35
         extra_secrets = [key_s, sec_s]
         token_ctx = self._init_token_context(key_s, extra_secrets)
+        auth_diag_box: Dict[str, Any] = {}
         try:
             found, err_tup = self._discover_accounts_readonly(
                 key_s,
@@ -6401,6 +6631,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 extra_secrets,
                 token_ctx=token_ctx,
                 config_display="Settings > Webull Sync" if self.standalone_mode else self._config_display_label(),
+                auth_diag_out=auth_diag_box,
             )
         except Exception as exc:
             return (
@@ -6409,6 +6640,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 f"Webull network error: {_format_transport_exc(exc, extra_secrets)}",
                 0,
             )
+        if auth_diag_box:
+            self.last_auth_diagnostics = auth_diag_box
         if err_tup is not None:
             code, msg = err_tup
             return False, [], msg, code
@@ -6611,12 +6844,22 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         skipped_account_keys: List[str] = []
         rate_limited_skipped_labels: List[str] = []
         partial_reasons: List[str] = []
-        stale_400_404_candidates: List[Tuple[str, int]] = []
+        partial_reason_codes: List[str] = []
+        stale_400_404_candidates: List[Tuple[str, int, str]] = []
+        total_pages_fetched = 0
+        total_orders_fetched = 0
+
+        def _add_partial_code(acct_ord: str, reason_code: str) -> None:
+            tag = f"{acct_ord}:{reason_code}" if acct_ord else reason_code
+            if tag not in partial_reason_codes and len(partial_reason_codes) < 20:
+                partial_reason_codes.append(tag)
 
         for acct_idx, acct_entry in enumerate(target_accounts):
+            acct_ord = f"acct_{acct_idx + 1}"
             if abort_all_accounts or rate_limited:
                 rem_abort_labels: List[str] = []
-                for rem_a in target_accounts[acct_idx:]:
+                for rem_off, rem_a in enumerate(target_accounts[acct_idx:]):
+                    rem_ord = f"acct_{acct_idx + rem_off + 1}"
                     rem_k = rem_a["account"]
                     rem_lbl = rem_a.get("label") or rem_k
                     if rem_k not in skipped_account_keys:
@@ -6624,9 +6867,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     if rate_limited:
                         if rem_lbl not in rate_limited_skipped_labels:
                             rate_limited_skipped_labels.append(rem_lbl)
+                        _add_partial_code(rem_ord, "rate_limited_skipped")
                     elif abort_all_accounts and succeeded_accounts > 0:
                         if rem_lbl not in rem_abort_labels:
                             rem_abort_labels.append(rem_lbl)
+                        _add_partial_code(rem_ord, "aborted_remaining")
                 if rem_abort_labels:
                     shown_ab = ", ".join(rem_abort_labels[:3])
                     more_ab = f" (+{len(rem_abort_labels) - 3} more)" if len(rem_abort_labels) > 3 else ""
@@ -6693,6 +6938,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         partial_history = True
                         acct_completed_cleanly = False
                         partial_reasons.append(f"{acct_label} network error")
+                        _add_partial_code(acct_ord, "network_error")
                         break
 
                     if st_code == 404 and api_ver == "v2" and page_idx == 0 and confirmed_api_ver is None:
@@ -6720,6 +6966,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         rate_limited = True
                         partial_history = True
                         acct_completed_cleanly = False
+                        _add_partial_code(acct_ord, "rate_limited_pagination")
                         rl_sfx = " to protect live PnL Enforcer" if enforcer_open else ""
                         ra_note = (
                             f" (Retry-After {int(round(ra_val))}s)"
@@ -6744,6 +6991,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             if succeeded_accounts > 0:
                                 partial_history = True
                                 partial_reasons.append(f"{acct_label} returned HTTP {st_code}")
+                                _add_partial_code(acct_ord, f"http_{st_code}")
                                 warnings.append(
                                     _format_webull_auth_error(
                                         st_code,
@@ -6761,6 +7009,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         elif len(target_accounts) > 1:
                             partial_history = True
                             partial_reasons.append(f"{acct_label} returned HTTP {st_code}")
+                            _add_partial_code(acct_ord, f"http_{st_code}")
                             warnings.append(
                                 f"Webull returned HTTP {st_code} on {acct_label}; skipped that account."
                             )
@@ -6777,6 +7026,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
 
                     any_http_200 = True
                     acct_had_200 = True
+                    total_pages_fetched += 1
                     if confirmed_api_ver is None:
                         confirmed_api_ver = api_ver
                     orders_page, next_cursor, has_more = _extract_webull_orders_page(
@@ -6802,11 +7052,13 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     partial_history = True
                     acct_completed_cleanly = False
                     partial_reasons.append(f"{acct_label} hit {self.MAX_PAGES_PER_WINDOW}-page cap")
+                    _add_partial_code(acct_ord, "page_cap")
                     warnings.append(
                         f"Webull window {win_start}..{win_end} on {acct_label} hit {self.MAX_PAGES_PER_WINDOW}-page safety cap; "
                         "export a Webull CSV for high-frequency backfill beyond 2,500 orders per 30-day slice."
                     )
 
+            total_orders_fetched += len(raw_orders_by_key)
             if acct_failed_auth:
                 if canon_acct not in skipped_account_keys:
                     skipped_account_keys.append(canon_acct)
@@ -6818,14 +7070,16 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 if rate_limited and acct_label not in rate_limited_skipped_labels:
                     rate_limited_skipped_labels.append(acct_label)
                 elif acct_non200_code in (400, 404):
-                    stale_400_404_candidates.append((acct_label, acct_non200_code))
+                    stale_400_404_candidates.append((acct_label, acct_non200_code, acct_ord))
                 elif acct_non200_code is not None:
                     partial_reasons.append(f"{acct_label} returned HTTP {acct_non200_code}")
+                    _add_partial_code(acct_ord, f"http_{acct_non200_code}")
                 continue
 
             succeeded_accounts += 1
             if acct_non200_code is not None:
                 partial_reasons.append(f"{acct_label} returned HTTP {acct_non200_code}")
+                _add_partial_code(acct_ord, f"http_{acct_non200_code}")
 
             parsed_execs, parsed_quar, parsed_partials, parse_warns, had_ord_err = _parse_webull_api_orders(
                 list(raw_orders_by_key.values()),
@@ -6836,12 +7090,39 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             if had_ord_err:
                 partial_history = True
                 partial_reasons.append(f"{acct_label} skipped malformed order(s)")
+                _add_partial_code(acct_ord, "malformed_orders")
             if acct_completed_cleanly and not had_ord_err and canon_acct not in synced_account_keys:
                 synced_account_keys.append(canon_acct)
             all_execs.extend(parsed_execs)
             all_quarantined.extend(parsed_quar)
             all_pending_partials.extend(parsed_partials)
             warnings.extend([_redact_sensitive(w, extra_secrets) for w in parse_warns])
+
+        wb_sync_stats: Dict[str, Any] = {
+            "accounts_attempted": len(target_accounts),
+            "accounts_succeeded": succeeded_accounts,
+            "accounts_skipped": len(skipped_account_keys),
+            "orders_fetched": total_orders_fetched,
+            "pages_fetched": total_pages_fetched,
+            "windows_count": len(windows),
+            "api_version": str(confirmed_api_ver or "unknown"),
+            "rate_limited": bool(rate_limited),
+            "partial_history": bool(partial_history),
+            "pending_partials_count": len(all_pending_partials),
+            "token_state": str(token_ctx.get("state") or "missing")[:24],
+            "token_sdk_status": str(token_ctx.get("sdk_status") or "").upper()[:24],
+        }
+        with self._diag_meta_lock:
+            merged_wb = dict(self._last_diag_meta)
+            merged_wb.update(
+                {
+                    "token_state": wb_sync_stats["token_state"],
+                    "token_sdk_status": wb_sync_stats["token_sdk_status"],
+                    "dual_config_diverged": bool(divergence_info),
+                    "account_count": len(discovered_public),
+                }
+            )
+            self._last_diag_meta = merged_wb
 
         if token_ctx["warnings"]:
             for tw in token_ctx["warnings"]:
@@ -6854,6 +7135,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "broker": self.broker_name,
                 "status": "auth_failed",
                 "enforcer_running": enforcer_open,
+                "sync_stats": wb_sync_stats,
                 "message": _format_webull_auth_error(
                     last_auth_code,
                     last_auth_payload,
@@ -6906,6 +7188,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "discovered_accounts": discovered_public,
                 "synced_accounts": [],
                 "skipped_accounts": skipped_account_keys,
+                "partial_reason_codes": list(partial_reason_codes),
+                "sync_stats": wb_sync_stats,
                 "message": first_warn,
                 "new_fills": 0,
                 "skipped_fills": 0,
@@ -6915,7 +7199,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             }
 
         if stale_400_404_candidates:
-            for s_lbl, s_code in stale_400_404_candidates:
+            for s_lbl, s_code, s_ord in stale_400_404_candidates:
                 warnings.append(
                     f"{s_lbl} returned HTTP {s_code} while other Webull account(s) succeeded — "
                     "looks like a stale PnL Enforcer account entry; uncheck it in Settings > Webull Sync."
@@ -6923,6 +7207,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 partial_reasons.append(
                     f"{s_lbl} HTTP {s_code} (looks like a stale PnL Enforcer account entry — uncheck in Settings > Webull Sync)"
                 )
+                _add_partial_code(s_ord, "stale_enforcer_entry")
 
         if rate_limited:
             if rate_limited_skipped_labels:
@@ -6993,6 +7278,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "synced_accounts": synced_account_keys,
             "skipped_accounts": skipped_account_keys,
             "partial_reasons": clean_partial_reasons,
+            "partial_reason_codes": list(partial_reason_codes),
+            "sync_stats": wb_sync_stats,
             "message": (
                 f"Webull sync complete ({days_clamped}d window): "
                 f"{summary['new_fills']} new fills, "

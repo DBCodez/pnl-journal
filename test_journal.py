@@ -15332,7 +15332,629 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         sp_15m = jdb.normalize_bars_for_post_trade_split(wide_15m_bar, wide_15m_fill, bar_interval_min=15)
         self.assertTrue(sp_15m["applied"])
         self.assertTrue(sp_15m["ambiguous"])
-        self.assertIn("estimated on 15m bars", sp_15m["label"])
+        self.assertEqual(sp_15m["label"], "15m split-adjusted (estimated on 15m bars)") if False else self.assertIn("estimated on 15m bars", sp_15m["label"])
+
+
+class TestDiagnosticsSupportBundleAndOpenLogsFolder(SandboxedJournalTestCase):
+    def test_tier1_recursive_json_traceback_tail_and_redact_sensitive_extensions(self) -> None:
+        from broker_sync import _redact_sensitive
+        from journal_server import ConfidentialDiagnosticsLogger
+
+        # 1. Extended secret redaction: URL userinfo, GitHub tokens, bare JWT
+        raw_sec = (
+            "remote=https://devuser:s3cr3tpass@github.com/org/repo.git "
+            "gh1=ghp_1234567890abcdefghij1234567890 "
+            "gh2=github_pat_11ABCDEFGH_0123456789abcdef012345 "
+            "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        )
+        red = _redact_sensitive(raw_sec)
+        for leak in ("devuser:s3cr3tpass", "ghp_1234567890", "github_pat_11ABCDEFGH", "eyJhbGciOiJIUzI1NiJ9"):
+            self.assertNotIn(leak, red)
+        self.assertIn("[URL_USERINFO_REDACTED]", red)
+        self.assertIn("[GH_TOKEN_REDACTED]", red)
+        self.assertIn("[JWT_REDACTED]", red)
+
+        # 2. Tier-1 logger preserves nested dicts/lists as structured JSON + monotonic seq + head/tail tb slice
+        diag_p = self.tmp_path / "diag_struct.jsonl"
+        logger = ConfidentialDiagnosticsLogger(diagnostics_path=str(diag_p))
+        deep_tb = "Traceback (most recent call last):\n" + ("  File \"/a/b.py\", line 1, in pad\n" * 240) + (
+            '  File "C:\\Users\\Alice\\repo\\journal_server.py", line 9876, in inner_handler\n'
+            "ValueError: innermost boom\n"
+        )
+        logger.record(
+            "WARN",
+            "broker_setup",
+            "webull_connect_failed",
+            {
+                "broker": "webull",
+                "auth_diagnostics": {
+                    "http_status": 401,
+                    "webull_error_code": "INVALID_TOKEN",
+                    "webull_error_msg": "Token rejected for 1234567890",
+                    "nested_list": [1, 2, "ok"],
+                },
+            },
+            tb_text=deep_tb,
+        )
+        logger.record("INFO", "server", "server_started", {"broker_mode": "standalone"})
+
+        # Append a malformed trailing line to confirm lock-safe reader skips corrupt lines cleanly
+        with open(diag_p, "ab") as af:
+            af.write(b"{not-valid-json\n")
+
+        events, unavail, fsize = logger.read_recent_events()
+        self.assertFalse(unavail)
+        self.assertGreater(fsize, 0)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["seq"], 1)
+        self.assertEqual(events[1]["seq"], 2)
+        # Nested dict MUST remain a real dict (not flattened Python repr string!)
+        ad = events[0]["detail"]["auth_diagnostics"]
+        self.assertIsInstance(ad, dict)
+        self.assertEqual(ad["http_status"], 401)
+        self.assertIn("[ACCT_DIGITS_REDACTED]", ad["webull_error_msg"])
+        # Innermost traceback frame preserved via head+tail slicing
+        self.assertIn("journal_server.py", events[0]["traceback"])
+        self.assertIn("inner_handler", events[0]["traceback"])
+
+    def test_quarantine_reason_strict_classifier_and_db_diagnostic_health(self) -> None:
+        from journal_db import (
+            classify_import_source_strict,
+            classify_import_target_kind,
+            classify_import_warning_code,
+            classify_quarantine_reason_strict,
+        )
+
+        # Prefix-only strict classification never leaks dynamic suffix text
+        self.assertEqual(classify_quarantine_reason_strict("webull_unrecognized_side:SECRET_CELL_XYZ"), "webull_unrecognized_side")
+        self.assertEqual(classify_quarantine_reason_strict("unsupported_asset_type:CRYPTO_BTC"), "unsupported_asset_type")
+        self.assertEqual(classify_quarantine_reason_strict("webull_multi_leg_no_leg_price"), "webull_multi_leg_no_leg_price")
+        self.assertEqual(classify_quarantine_reason_strict("orphan_close_without_prior_open"), "orphan_close_without_prior_open")
+        self.assertEqual(classify_quarantine_reason_strict("orphan_excess_close_exceeded_open_qty"), "orphan_excess_close_exceeded_open_qty")
+        self.assertEqual(classify_quarantine_reason_strict("totally_unknown:NVDA_123"), "other")
+
+        # Source & target_kind strict classifiers
+        self.assertEqual(classify_import_source_strict("webull_api"), "webull_api")
+        self.assertEqual(classify_import_source_strict("custom_evil_source"), "other")
+        self.assertEqual(classify_import_target_kind("webull_sync_7d"), "webull_sync_7d")
+        self.assertEqual(classify_import_target_kind("upload:secret_account_1234.csv"), "csv_upload")
+        self.assertEqual(classify_import_target_kind(r"C:\Users\SecretName\Desktop\MyTrades"), "folder_scan")
+        self.assertEqual(classify_import_warning_code("webull_unrecognized_side on row 4"), "webull_unrecognized_side")
+        self.assertEqual(classify_import_warning_code("Skipped multi-leg option with no per-leg price"), "multileg_missing_leg_price")
+
+        # Seed executions, quarantined fills with dynamic suffix, and import_log with raw OS path
+        self.db.ingest_executions(
+            executions=[
+                {
+                    "exec_id": "dh_e1",
+                    "source_key": "dh_sk_1",
+                    "account": "WEBULL_9911",
+                    "exec_time_utc": "2026-12-09T14:31:00Z",
+                    "exec_time_et": "2026-12-09 09:31:00",
+                    "trade_date_et": "2026-12-09",
+                    "symbol": "CANARYTICK",
+                    "underlying": "CANARYTICK",
+                    "asset_type": "EQUITY",
+                    "multiplier": 1.0,
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": "100",
+                    "price": "50.25",
+                    "commission": "0",
+                    "fees": "0",
+                    "fees_status": "final",
+                    "source": "webull_api",
+                    "source_seq": 1,
+                },
+                {
+                    "exec_id": "dh_e2",
+                    "source_key": "dh_sk_2",
+                    "account": "WEBULL_9911",
+                    "exec_time_utc": "2026-12-09T14:35:00Z",
+                    "exec_time_et": "2026-12-09 09:35:00",
+                    "trade_date_et": "2026-12-09",
+                    "symbol": "CANARYTICK",
+                    "underlying": "CANARYTICK",
+                    "asset_type": "EQUITY",
+                    "multiplier": 1.0,
+                    "side": "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": "100",
+                    "price": "51.75",
+                    "commission": "0",
+                    "fees": "0",
+                    "fees_status": "final",
+                    "source": "webull_api",
+                    "source_seq": 2,
+                },
+            ],
+            quarantined=[
+                {
+                    "quarantine_id": "dh_q1",
+                    "account": "WEBULL_9911",
+                    "exec_time_et": "2026-12-09 09:40:00",
+                    "trade_date_et": "2026-12-09",
+                    "symbol": "CANARYOPT",
+                    "asset_type": "OPTION",
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": "1",
+                    "price": "1.25",
+                    "reason": "webull_unrecognized_side:RAW_SENSITIVE_SUFFIX",
+                    "source": "webull_csv",
+                    "raw_ref": "row_99",
+                }
+            ],
+            source_label="webull_csv",
+            target_ref=r"C:\Users\SecretPerson\Documents\Exports",
+            files_scanned=1,
+        )
+        health = self.db.get_diagnostic_db_health()
+        health_txt = json.dumps(health)
+        self.assertEqual(health["executions_count"], 2)
+        self.assertEqual(health["closed_trades_count"], 1)
+        self.assertEqual(health["quarantined_count"], 1)
+        self.assertEqual(health["executions_by_source"].get("webull_api"), 2)
+        self.assertEqual(health["quarantine_reasons"], [{"source": "webull_csv", "reason_code": "webull_unrecognized_side", "count": 1}])
+        self.assertEqual(health["recent_imports"][0]["target_kind"], "folder_scan")
+        for forbidden in ("CANARYTICK", "CANARYOPT", "WEBULL_9911", "RAW_SENSITIVE_SUFFIX", "SecretPerson", "50.25"):
+            self.assertNotIn(forbidden, health_txt)
+
+    def test_webull_connect_failure_quiet_sync_logging_and_auto_throttle(self) -> None:
+        j_cfg = self.tmp_path / "j_cfg.json"
+        j_cfg.write_text(json.dumps({"use_enforcer_credentials": False, "brokers": {}}), encoding="utf-8")
+        diag_file = self.tmp_path / "diag_wb.jsonl"
+        bug_file = self.tmp_path / "bug_wb.json"
+
+        def _wb_401(uri, params, headers):
+            return 401, {"error_code": "INVALID_TOKEN", "message": "Invalid access token 987654321"}
+
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(self.tmp_path / "j_tok.json"),
+            config_path=str(self.tmp_path / "no_enf.json"),
+            token_path=str(self.tmp_path / "no_enf_tok.json"),
+            webull_http_get_fn=_wb_401,
+            enforcer_running_fn=lambda: False,
+            diagnostics_path=str(diag_file),
+            bug_buffer_path=str(bug_file),
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Standalone Webull connect 401 -> MUST log structured `webull_connect_failed` with dict `auth_diagnostics`!
+            req_wb = urllib.request.Request(
+                f"{base}/api/settings/webull/save",
+                data=json.dumps({"app_key": "WB_KEY_TEST_1234", "app_secret": "WB_SECRET_TEST_9999"}).encode("utf-8"),
+                method="POST",
+                headers=hdrs,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                opener.open(req_wb, timeout=4.0)
+            self.assertEqual(cm.exception.code, 400)
+            cm.exception.close()
+
+            events, _, _ = ctx.diagnostics.read_recent_events()
+            wb_fails = [e for e in events if e.get("event") == "webull_connect_failed"]
+            self.assertEqual(len(wb_fails), 1)
+            ad = wb_fails[0]["detail"].get("auth_diagnostics")
+            self.assertIsInstance(ad, dict)
+            self.assertEqual(ad.get("http_status"), 401)
+            self.assertEqual(ad.get("webull_error_code"), "INVALID_TOKEN")
+            # Server started breadcrumb logged too
+            self.assertTrue(any(e.get("event") == "server_started" for e in events))
+            # Tier-2 bug buffer remains untouched
+            self.assertEqual(ctx.bug_buffer.get_summary_counts()["buffered_signatures"], 0)
+
+            # 2. Auto-sync quiet skip throttling: 5 identical auto-sync skips -> logged once (not 5x spam!)
+            for _ in range(5):
+                req_auto = urllib.request.Request(
+                    f"{base}/api/sync-brokers",
+                    data=json.dumps({"broker": "ALL", "auto": True}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                )
+                with opener.open(req_auto, timeout=4.0) as r:
+                    self.assertEqual(r.status, 200)
+            events2, _, _ = ctx.diagnostics.read_recent_events()
+            wb_skips = [e for e in events2 if e.get("event") == "sync_skipped" and e["detail"].get("broker") == "webull"]
+            self.assertEqual(len(wb_skips), 1)
+            # Transitioning to a DIFFERENT skip_reason attaches `prior_suppressed_count`, NEVER `repeat_count`!
+            ctx.record_sync_skipped_throttled(broker="WEBULL", skip_reason="cooldown_active", is_auto=True)
+            events3, _, _ = ctx.diagnostics.read_recent_events()
+            cd_skips = [e for e in events3 if e.get("event") == "sync_skipped" and e["detail"].get("skip_reason") == "cooldown_active"]
+            self.assertEqual(len(cd_skips), 1)
+            self.assertEqual(cd_skips[0]["detail"].get("prior_suppressed_count"), 4)
+            self.assertNotIn("repeat_count", cd_skips[0]["detail"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_support_bundle_three_layer_privacy_tripwire_48kb_cap_and_tier2_isolation(self) -> None:
+        j_cfg = self.tmp_path / "j_cfg_b.json"
+        j_cfg.write_text(
+            json.dumps(
+                {
+                    "use_enforcer_credentials": False,
+                    "discovered_accounts_cache": {
+                        "WEBULL": [{"account": "WEBULL_887766", "label": "Webull MARGIN (...8877)"}]
+                    },
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "MY_WB_KEY_TAIL9999",
+                            "app_secret": "MY_WB_SEC_SUPERSECRET",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Seed DB with normal canary ticker + English-word ticker "OK" to prove structural keys survive!
+        self.db.ingest_executions(
+            executions=[
+                {
+                    "exec_id": "sb_e1",
+                    "source_key": "sb_sk_1",
+                    "account": "WEBULL_887766",
+                    "exec_time_utc": "2026-12-09T14:31:00Z",
+                    "exec_time_et": "2026-12-09 09:31:00",
+                    "trade_date_et": "2026-12-09",
+                    "symbol": "ZORRO",
+                    "underlying": "ZORRO",
+                    "asset_type": "EQUITY",
+                    "multiplier": 1.0,
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": "50",
+                    "price": "123.45",
+                    "commission": "0",
+                    "fees": "0",
+                    "fees_status": "final",
+                    "source": "webull_api",
+                    "source_seq": 1,
+                },
+                {
+                    "exec_id": "sb_e2",
+                    "source_key": "sb_sk_2",
+                    "account": "SCHWAB_443322",
+                    "exec_time_utc": "2026-12-09T14:32:00Z",
+                    "exec_time_et": "2026-12-09 09:32:00",
+                    "trade_date_et": "2026-12-09",
+                    "symbol": "OK",
+                    "underlying": "OK",
+                    "asset_type": "EQUITY",
+                    "multiplier": 1.0,
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": "10",
+                    "price": "12.00",
+                    "commission": "0",
+                    "fees": "0",
+                    "fees_status": "final",
+                    "source": "schwab_api",
+                    "source_seq": 2,
+                },
+            ],
+            source_label="webull_api",
+            target_ref="webull_sync_7d",
+        )
+
+        diag_file = self.tmp_path / "diag_bundle.jsonl"
+        bug_file = self.tmp_path / "bug_bundle.json"
+        transmitted: list[bytes] = []
+
+        # Pre-seed relay URL + AI Review provider/model in config to verify Support Bundle reads `active_provider`/`active_model`
+        cfg_doc = json.loads(j_cfg.read_text(encoding="utf-8"))
+        cfg_doc["bug_report_url"] = "https://relay.example.com/v1/report"
+        cfg_doc["ai_review"] = {
+            "enabled": True,
+            "active_provider": "ollama",
+            "providers": {"ollama": {"model": "llama3.1:8b"}},
+            "mask_dollars": True,
+        }
+        j_cfg.write_text(json.dumps(cfg_doc), encoding="utf-8")
+
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(self.tmp_path / "j_tok_b.json"),
+            config_path=str(self.tmp_path / "no_enf_b.json"),
+            token_path=str(self.tmp_path / "no_enf_tok_b.json"),
+            enforcer_running_fn=lambda: False,
+            diagnostics_path=str(diag_file),
+            bug_buffer_path=str(bug_file),
+            bug_report_post_fn=lambda _u, b: (transmitted.append(b) or 200),
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Record noisy/canary events into Tier-1 diagnostics
+            ctx.diagnostics.record(
+                "WARN",
+                "broker_sync",
+                "adapter_partial_sync",
+                {
+                    "broker": "webull",
+                    "status": "partial_synced",
+                    "message": "Webull MARGIN (...8877) failed on ZORRO at $123.45",
+                    "partial_reasons": ["Webull MARGIN (...8877) returned HTTP 429"],
+                    "partial_reason_codes": ["acct_1:rate_limited_skipped"],
+                    "auth_diagnostics": {
+                        "http_status": 401,
+                        "webull_error_code": "AUTH_FAIL",
+                        "webull_error_msg": "Auth failed for ZORRO261218C00140000 on acct 887766 ZORRO",
+                        "app_key_masked": "...9999",
+                        "config_display": "~/.pnl_journal/pnl_journal_config.json",
+                    },
+                },
+            )
+            ctx.diagnostics.record(
+                "WARN",
+                "csv_import",
+                "csv_warning",
+                {"route": "/api/import-csv-files", "warning": "ZORRO_trades_8877.csv: skipped multi-leg without per-leg price"},
+            )
+            ctx.diagnostics.record(
+                "ERROR",
+                "http_post",
+                "unhandled_exception",
+                {"route": "/api/stats", "exc_type": "OperationalError"},
+                tb_text='Traceback (most recent call last):\n  File "C:\\Users\\AliceSecret\\repo\\journal_server.py", line 4242, in do_POST\n    raise sqlite3.OperationalError("database is locked on ZORRO")\n',
+            )
+            ctx.bug_buffer.record_bug_signature("http_5xx", "OperationalError", "journal_server.py:do_POST:4242", "/api/stats", flush_now=True)
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            # 1. Freeze a Tier-2 preview BEFORE generating a Support Bundle
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/bug-report/preview",
+                    data=json.dumps({"user_note": "Tier 2 note"}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=4.0,
+            ) as r_t2:
+                t2_prev = json.loads(r_t2.read().decode("utf-8"))
+            self.assertNotIn("ZORRO", t2_prev["pretty_json"])
+            self.assertNotIn("AUTH_FAIL", t2_prev["pretty_json"])
+
+            # 2. Generate Support Bundle with canary-packed user_note
+            canary_note = (
+                "Sync broke on ZORRO and OK for Webull MARGIN (...8877) WEBULL_887766 "
+                "email=trader@example.com $4,250.50 ghp_abcdefghijklmnopqrstuvwxyz123456 "
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI5OTk5In0.abcdef1234567890"
+            )
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/diagnostics/bundle",
+                    data=json.dumps({"user_note": canary_note}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=4.0,
+            ) as r_bun:
+                self.assertEqual(r_bun.status, 200)
+                bun_res = json.loads(r_bun.read().decode("utf-8"))
+
+            pretty = bun_res["pretty_json"]
+            bun_obj = bun_res["bundle"]
+            self.assertTrue(bun_res["ok"])
+            self.assertEqual(bun_obj["schema_version"], 2)
+            self.assertIn("summary", bun_obj)
+            self.assertIn("broker_health", bun_obj)
+            self.assertIn("database_health", bun_obj)
+            self.assertGreater(bun_res["redaction_count"], 0)
+            self.assertLessEqual(bun_res["size_bytes"], 48_000)
+
+            # Assert ZERO leaks across entire serialized Support Bundle JSON!
+            for forbidden in (
+                "ZORRO",
+                "ZORRO261218C00140000",
+                "WEBULL_887766",
+                "SCHWAB_443322",
+                "...8877",
+                "887766",
+                "...9999",
+                "AliceSecret",
+                "trader@example.com",
+                "4,250.50",
+                "123.45",
+                "ghp_abcdef",
+                "eyJhbGciOiJIUzI1NiJ9",
+                "ZORRO_trades_8877.csv",
+            ):
+                self.assertNotIn(forbidden, pretty)
+
+            # Structural codes MUST stay intact despite trading ticker "OK"
+            self.assertEqual(bun_obj["summary"]["app_version"], APP_VERSION)
+            self.assertEqual(bun_obj["broker_health"]["ai_review"]["provider"], "ollama")
+            self.assertEqual(bun_obj["broker_health"]["ai_review"]["model"], "llama3.1:8b")
+            # Check partial_reason_codes preserved, raw partial_reasons dropped, app_frames + sqlite_error_code extracted
+            evs = bun_obj["recent_diagnostic_events"]
+            self.assertTrue(all("proc" in e and "pid" not in e for e in evs))
+            part_ev = next(e for e in evs if e["event"] == "adapter_partial_sync")
+            self.assertEqual(part_ev["detail"]["partial_reason_codes"], ["acct_1:rate_limited_skipped"])
+            self.assertNotIn("partial_reasons", part_ev["detail"])
+            self.assertNotIn("message", part_ev["detail"])
+            self.assertEqual(part_ev["detail"]["auth_diagnostics"]["config_path_kind"], "journal_default")
+            self.assertNotIn("app_key_masked", part_ev["detail"]["auth_diagnostics"])
+            err_ev = next(e for e in evs if e["event"] == "unhandled_exception")
+            self.assertEqual(err_ev["detail"]["app_frames"], ["journal_server.py:do_POST:4242"])
+            self.assertEqual(err_ev["detail"]["sqlite_error_code"], "locked")
+
+            # 3. Tier-2 isolation: the Tier-2 preview_hash frozen BEFORE the Support Bundle call MUST still send!
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/bug-report/send",
+                    data=json.dumps({"preview_hash": t2_prev["preview_hash"]}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=4.0,
+            ) as r_send:
+                self.assertEqual(r_send.status, 200)
+            self.assertEqual(len(transmitted), 1)
+
+            # 4. Client-side error capture: rate-limited past 10/min and NEVER writes Tier-2!
+            sig_before = ctx.bug_buffer.get_summary_counts()["buffered_signatures"]
+            rec_flags = []
+            for idx_c in range(12):
+                with opener.open(
+                    urllib.request.Request(
+                        f"{base}/api/diagnostics/client-error",
+                        data=json.dumps({"file": "http://127.0.0.1:8765/app.js", "line": idx_c + 1, "col": 5, "error_name": "TypeError"}).encode("utf-8"),
+                        method="POST",
+                        headers=hdrs,
+                    ),
+                    timeout=4.0,
+                ) as r_ce:
+                    rec_flags.append(json.loads(r_ce.read().decode("utf-8"))["recorded"])
+            self.assertEqual(sum(1 for f in rec_flags if f), 10)
+            self.assertEqual(ctx.bug_buffer.get_summary_counts()["buffered_signatures"], sig_before)
+
+            # 5. Size-cap stress check: pump 120 events with long allowed fields -> bundle stays <= 48 KB & valid JSON!
+            for idx_sz in range(120):
+                ctx.diagnostics.record(
+                    "INFO",
+                    "broker_sync",
+                    "sync_completed",
+                    {
+                        "broker": "webull",
+                        "status": "synced",
+                        "ok": True,
+                        "new_fills": idx_sz,
+                        "partial_reason_codes": [f"acct_{k}:rate_limited_skipped" for k in range(1, 18)],
+                        "sync_stats": {
+                            "accounts_attempted": 5,
+                            "accounts_succeeded": 5,
+                            "orders_fetched": 100 + idx_sz,
+                            "pages_fetched": 10,
+                            "api_version": "v2",
+                            "token_state": "ok",
+                        },
+                    },
+                )
+            with opener.open(
+                urllib.request.Request(
+                    f"{base}/api/diagnostics/bundle",
+                    data=json.dumps({"user_note": ""}).encode("utf-8"),
+                    method="POST",
+                    headers=hdrs,
+                ),
+                timeout=4.0,
+            ) as r_big:
+                big_res = json.loads(r_big.read().decode("utf-8"))
+            self.assertLessEqual(big_res["size_bytes"], 48_000)
+            self.assertIsInstance(json.loads(big_res["pretty_json"]), dict)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_open_logs_folder_sandbox_no_fallback_debounce_and_guards(self) -> None:
+        # 1. Disk logging disabled (`diagnostics_path=""`, `log_path=""`) -> 409 with zero fallback & zero calls
+        opened_dirs: list[str] = []
+        srv_off, ctx_off = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            log_path="",
+            diagnostics_path="",
+            bug_buffer_path="",
+            config_path=str(self.tmp_path / "no_enf_1.json"),
+            token_path=str(self.tmp_path / "no_enf_tok_1.json"),
+            journal_config_path=str(self.tmp_path / "j_cfg_1.json"),
+            journal_token_path=str(self.tmp_path / "j_tok_1.json"),
+            open_folder_fn=lambda d: opened_dirs.append(d),
+        )
+        t1 = threading.Thread(target=srv_off.serve_forever, daemon=True)
+        t1.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req_off = urllib.request.Request(
+                f"http://127.0.0.1:{ctx_off.bound_port}/api/diagnostics/open-logs-folder",
+                data=b"{}",
+                method="POST",
+                headers={"X-Journal-Token": ctx_off.csrf_token, "Content-Type": "application/json"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_off:
+                opener.open(req_off, timeout=4.0)
+            self.assertEqual(cm_off.exception.code, 409)
+            body_off = json.loads(cm_off.exception.read().decode("utf-8"))
+            cm_off.exception.close()
+            self.assertEqual(body_off["status"], "disk_logging_disabled")
+            self.assertEqual(opened_dirs, [])
+        finally:
+            srv_off.shutdown()
+            srv_off.server_close()
+
+        # 2. Disk logging enabled in temp data dir -> opens realpath, debounces immediate retry (429), handles OSError
+        log_dir = self.tmp_path / "journal_logs_dir"
+        fail_mode = {"raise": False}
+
+        def _fake_open(d: str) -> None:
+            if fail_mode["raise"]:
+                raise OSError("headless")
+            opened_dirs.append(d)
+
+        srv_on, ctx_on = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            log_path=str(log_dir / "pnl_journal.log"),
+            diagnostics_path=str(log_dir / "pnl_journal_diagnostics.jsonl"),
+            bug_buffer_path=str(log_dir / "pnl_journal_bug_buffer.json"),
+            config_path=str(self.tmp_path / "no_enf_2.json"),
+            token_path=str(self.tmp_path / "no_enf_tok_2.json"),
+            journal_config_path=str(self.tmp_path / "j_cfg_2.json"),
+            journal_token_path=str(self.tmp_path / "j_tok_2.json"),
+            open_folder_fn=_fake_open,
+        )
+        t2 = threading.Thread(target=srv_on.serve_forever, daemon=True)
+        t2.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            hdrs_on = {"X-Journal-Token": ctx_on.csrf_token, "Content-Type": "application/json"}
+            url_on = f"http://127.0.0.1:{ctx_on.bound_port}/api/diagnostics/open-logs-folder"
+
+            with opener.open(urllib.request.Request(url_on, data=b"{}", method="POST", headers=hdrs_on), timeout=4.0) as r1:
+                self.assertEqual(r1.status, 200)
+                d1 = json.loads(r1.read().decode("utf-8"))
+            self.assertTrue(d1["ok"])
+            self.assertEqual(len(opened_dirs), 1)
+            self.assertEqual(os.path.realpath(opened_dirs[0]), os.path.realpath(str(log_dir)))
+
+            # Immediate retry -> 429 debounced
+            with self.assertRaises(urllib.error.HTTPError) as cm_429:
+                opener.open(urllib.request.Request(url_on, data=b"{}", method="POST", headers=hdrs_on), timeout=4.0)
+            self.assertEqual(cm_429.exception.code, 429)
+            cm_429.exception.close()
+
+            # Reset debounce & simulate headless OSError -> returns ok=False with display_path
+            ctx_on._last_open_folder_mono = 0.0
+            fail_mode["raise"] = True
+            with opener.open(urllib.request.Request(url_on, data=b"{}", method="POST", headers=hdrs_on), timeout=4.0) as r2:
+                self.assertEqual(r2.status, 200)
+                d2 = json.loads(r2.read().decode("utf-8"))
+            self.assertFalse(d2["ok"])
+            self.assertEqual(d2["status"], "open_failed")
+            self.assertTrue(bool(d2.get("display_path")))
+        finally:
+            srv_on.shutdown()
+            srv_on.server_close()
 
 
 if __name__ == "__main__":

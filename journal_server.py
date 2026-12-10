@@ -269,6 +269,7 @@ try:
         _remove_file_guarded,
         _write_json_atomic,
         build_schwab_authorize_url,
+        classify_diagnostic_path_kind,
         exchange_schwab_oauth_token,
         is_valid_webull_credential,
         list_enforcer_candidate_paths,
@@ -303,6 +304,10 @@ try:
         _count_covered_fill_buckets,
         _paths_point_to_same_target_hardened,
         canonicalize_account,
+        classify_import_source_strict,
+        classify_import_target_kind,
+        classify_import_warning_code,
+        classify_quarantine_reason_strict,
         commit_legacy_migration,
         ensure_private_dir,
         et_date_utc_bounds,
@@ -1128,6 +1133,8 @@ MAX_BUG_BUFFER_SIGNATURES = 50
 DAILY_BUG_REPORT_INTERVAL_SEC = 86_400.0
 DAILY_BUG_REPORT_ERROR_BACKOFF_SEC = 3_600.0
 BUG_REPORT_SCHEMA_VERSION = 1
+SUPPORT_BUNDLE_SCHEMA_VERSION = 2
+MAX_SUPPORT_BUNDLE_BYTES = 48_000        # Fits comfortably inside GitHub 65,536-char Issue body with fences
 
 _DIAG_JSONL_HEADER_OBJ: Dict[str, Any] = {
     "_notice": "CONFIDENTIAL_LOCAL_ONLY_DO_NOT_TRANSMIT",
@@ -1904,6 +1911,28 @@ def _redact_tier1_confidential(text: str) -> str:
     return s
 
 
+def _sanitize_tier1_value(val: Any, depth: int = 0) -> Any:
+    """Recursively sanitizes nested JSON structures for Tier-1 `pnl_journal_diagnostics.jsonl`
+    (max depth 3, max 25 keys/items per level) so nested dicts like `auth_diagnostics` and `sync_stats`
+    remain structured JSON instead of flattened Python repr strings."""
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if isinstance(val, str):
+        return _redact_tier1_confidential(val)[:1200]
+    if depth >= 3:
+        return _redact_tier1_confidential(str(val))[:300]
+    if isinstance(val, dict):
+        out_d: Dict[str, Any] = {}
+        for k, v in list(val.items())[:25]:
+            ks = _strip_control_and_bidi(str(k))[:64]
+            if ks:
+                out_d[ks] = _sanitize_tier1_value(v, depth + 1)
+        return out_d
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_tier1_value(item, depth + 1) for item in list(val)[:25]]
+    return _redact_tier1_confidential(str(val))[:1200]
+
+
 class ConfidentialDiagnosticsLogger:
     """Tier 1 — Strictly Confidential Local-Only JSONL Logger (`~/pnl_journal_diagnostics.jsonl`).
     Captures structured diagnostics for local AI bug sweeps while never holding persistent open
@@ -1913,6 +1942,7 @@ class ConfidentialDiagnosticsLogger:
     def __init__(self, diagnostics_path: str = "") -> None:
         self.diagnostics_path = str(diagnostics_path or "").strip()
         self._lock = threading.Lock()
+        self._seq: int = 0
         self._job_event_counts: Dict[str, int] = {}
         self._job_suppressed_counts: Dict[str, int] = {}
 
@@ -1960,15 +1990,14 @@ class ConfidentialDiagnosticsLogger:
 
                 clean_detail: Dict[str, Any] = {}
                 if isinstance(detail, dict):
-                    for k, v in list(detail.items())[:25]:
-                        ks = _strip_control_and_bidi(str(k))[:64]
-                        if isinstance(v, (int, float, bool)) or v is None:
-                            clean_detail[ks] = v
-                        else:
-                            clean_detail[ks] = _redact_tier1_confidential(str(v))[:1200]
+                    sanitized_d = _sanitize_tier1_value(detail, depth=0)
+                    if isinstance(sanitized_d, dict):
+                        clean_detail = sanitized_d
 
+                self._seq += 1
                 rec: Dict[str, Any] = {
                     "ts_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "seq": self._seq,
                     "pid": os.getpid(),
                     "version": APP_VERSION,
                     "level": str(level or "INFO").upper()[:12],
@@ -1978,13 +2007,17 @@ class ConfidentialDiagnosticsLogger:
                 if clean_detail:
                     rec["detail"] = clean_detail
                 if tb_text:
-                    rec["traceback"] = _redact_tier1_confidential(tb_text)[:6000]
+                    tb_red = _redact_tier1_confidential(tb_text)
+                    if len(tb_red) > 6000:
+                        tb_red = tb_red[:1500] + "\n... [truncated] ...\n" + tb_red[-4500:]
+                    rec["traceback"] = tb_red
 
                 line_str = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
                 line_bytes = line_str.encode("utf-8", errors="replace")
                 if len(line_bytes) > MAX_SINGLE_DIAG_LINE_BYTES:
                     trunc_rec = {
                         "ts_utc": rec["ts_utc"],
+                        "seq": rec["seq"],
                         "pid": rec["pid"],
                         "version": APP_VERSION,
                         "level": rec["level"],
@@ -2001,6 +2034,59 @@ class ConfidentialDiagnosticsLogger:
         except Exception:
             # Diagnostics must NEVER raise into user requests or background jobs
             pass
+
+    def read_recent_events(self, max_tail_bytes: int = 131_072) -> Tuple[List[Dict[str, Any]], bool, int]:
+        """Lock-safe reader for recent Tier-1 JSONL records (used strictly by manual on-demand
+        Support Bundles, NEVER by Tier-2 `SanitizedBugBuffer`).
+        Returns `(events, unavailable, file_size_bytes)`."""
+        if not self.diagnostics_path:
+            return [], False, 0
+        target = os.path.abspath(self.diagnostics_path)
+        with self._lock:
+            try:
+                if not os.path.isfile(target):
+                    return [], False, 0
+                fsize = int(os.path.getsize(target))
+                if fsize <= 0:
+                    return [], False, 0
+                cap = max(4096, int(max_tail_bytes or 131_072))
+                sought = fsize > cap
+                with open(target, "rb") as rf:
+                    if sought:
+                        rf.seek(fsize - cap)
+                    raw_bytes = rf.read()
+            except OSError:
+                return [], True, 0
+
+        if sought:
+            nl = raw_bytes.find(b"\n")
+            raw_bytes = raw_bytes[nl + 1:] if nl >= 0 else b""
+
+        events: List[Dict[str, Any]] = []
+        for raw_line in raw_bytes.splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(obj, dict) or "_notice" in obj:
+                continue
+            events.append(obj)
+        return events, False, fsize
+
+    def get_quick_stats(self) -> Dict[str, Any]:
+        """Lightweight metadata snapshot for Settings > General card."""
+        if not self.diagnostics_path:
+            return {"enabled": False, "exists": False, "size_bytes": 0, "event_count": 0}
+        events, unavail, fsize = self.read_recent_events(max_tail_bytes=131_072)
+        return {
+            "enabled": True,
+            "exists": bool(fsize > 0 or os.path.isfile(os.path.abspath(self.diagnostics_path))),
+            "size_bytes": fsize,
+            "event_count": len(events),
+            "unavailable": unavail,
+        }
 
     def _append_bytes_locked(self, entry_bytes: bytes) -> None:
         target = os.path.abspath(self.diagnostics_path)
@@ -4202,6 +4288,527 @@ def _is_public_global_ip(ip_str: str) -> bool:
     return True
 
 
+_SUPPORT_CODE_RE = re.compile(r"^[a-z0-9_.:/-]{1,64}$")
+_SUPPORT_CLASS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,47}$")
+_SUPPORT_WEBULL_ERR_CODE_RE = re.compile(r"^[A-Z0-9_.-]{1,48}$")
+_SUPPORT_PARTIAL_CODE_RE = re.compile(r"^(?:acct_[0-9]{1,3}:)?[a-z0-9_]{1,40}$")
+_SUPPORT_OCC_SYM_RE = re.compile(r"\b[A-Z]{1,6}[0-9]{6}[CP][0-9]{8}\b")
+_SUPPORT_FOUR_DIGITS_RE = re.compile(r"\b[0-9]{4,}\b")
+_SUPPORT_ACCT_KEY_RE = re.compile(r"\b(?:SCHWAB|WEBULL|TOS)_[A-Za-z0-9_-]{2,32}\b", re.IGNORECASE)
+_SUPPORT_TB_FRAME_RE = re.compile(r'File\s+"([^"]+)",\s+line\s+(\d+),\s+in\s+([^\r\n]+)')
+
+_SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
+    {
+        "http_status",
+        "upstream_status",
+        "interval_min",
+        "retries",
+        "transient_retries",
+        "new_fills",
+        "upgraded_fills",
+        "price_upgraded_fills",
+        "skipped_fills",
+        "quarantined_added",
+        "warnings_count",
+        "files_scanned",
+        "trades_built",
+        "lookback_days",
+        "accounts_attempted",
+        "accounts_succeeded",
+        "accounts_skipped",
+        "synced_account_count",
+        "skipped_account_count",
+        "orders_fetched",
+        "pages_fetched",
+        "windows_count",
+        "tx_fills_parsed",
+        "order_fills_parsed",
+        "tx_http_last",
+        "orders_http_last",
+        "superseded_days_count",
+        "pending_partials_count",
+        "account_count",
+        "repeat_count",
+        "prior_suppressed_count",
+        "ok",
+        "auto",
+        "partial_history",
+        "rate_limited",
+        "enforcer_running",
+        "force_rescan",
+        "did_retry_401",
+        "sent_access_token",
+        "clock_skew_sec",
+        "token_allowed",
+        "token_retried",
+        "dual_config_diverged",
+        "line",
+        "col",
+        "db_schema_version",
+        "disk_logging_enabled",
+        "has_rollback_notice",
+        "previous_exit_unclean",
+        "migrated_db",
+        "migrated_aux_count",
+        "moved_logs_count",
+        "swept_backups_count",
+        "git_checkout_detected",
+        "diverged",
+    }
+)
+
+_SUPPORT_CODE_KEYS = frozenset(
+    {
+        "broker",
+        "status",
+        "reason",
+        "skip_reason",
+        "route",
+        "provider",
+        "stage",
+        "error_code",
+        "latch_kind",
+        "api_version",
+        "mode",
+        "token_state",
+        "token_sdk_status",
+        "body_shape",
+        "failed_endpoint",
+        "origin",
+        "target_kind",
+        "refresh_expiry_bucket",
+        "wal_size_bucket",
+        "callback_parse_code",
+        "broker_mode",
+        "sqlite_error_code",
+        "file",
+        "job_kind",
+        "warning_code",
+        "from",
+        "to",
+        "target_version",
+        "config_path_kind",
+        "token_path_kind",
+    }
+)
+
+_SUPPORT_CLASS_KEYS = frozenset({"exc_type", "error_name"})
+
+_SUPPORT_HARD_PII_RESERVED_WORDS = frozenset(
+    {
+        "info", "warn", "error", "none", "true", "false", "null", "other",
+        "sync", "auto", "mode", "ready", "synced", "manual", "custom",
+        "schwab", "webull", "handoff", "local", "cloud", "server", "unknown",
+        "windows", "linux", "darwin", "amd64", "arm64", "python", "active",
+    }
+)
+
+
+def _classify_sqlite_error_code(tb_or_msg: str) -> str:
+    low = str(tb_or_msg or "").lower()
+    if "locked" in low or "busy" in low:
+        return "locked"
+    if "disk i/o" in low or "readonly" in low or "read-only" in low:
+        return "disk_io"
+    if "malformed" in low or "corrupt" in low or "not a database" in low:
+        return "corrupt"
+    if "constraint" in low or "unique" in low or "foreign key" in low:
+        return "constraint"
+    if "sqlite3" in low or "operationalerror" in low or "integrityerror" in low:
+        return "sqlite_other"
+    return ""
+
+
+def _extract_app_frames_from_tb_text(tb_text: str) -> List[str]:
+    """Extracts ONLY `basename:func:lineno` app-module frames from a stored Tier-1 traceback string,
+    never emitting OS file paths or exception message prose."""
+    frames: List[str] = []
+    for m in _SUPPORT_TB_FRAME_RE.finditer(str(tb_text or "")):
+        base = os.path.basename(m.group(1).replace("\\", "/"))
+        if base in _APP_MODULE_BASENAMES:
+            fn = re.sub(r"[^A-Za-z0-9_<>-]", "_", m.group(3).strip())[:32]
+            loc = f"{base}:{fn}:{int(m.group(2))}"
+            if _SAFE_BUG_TOKEN_RE.fullmatch(loc):
+                frames.append(loc)
+    return frames[-8:]
+
+
+def _build_tripwire_patterns(
+    *,
+    db_symbols: Sequence[str],
+    db_accounts: Sequence[str],
+    extra_labels: Sequence[str],
+    extra_key_tails: Sequence[str],
+    known_home_dir: Optional[str] = None,
+    known_username: Optional[str] = None,
+    known_hostname: Optional[str] = None,
+) -> Dict[str, List[re.Pattern[str]]]:
+    """Compiles known-value tripwire regexes split into:
+      - `free_text`: symbols, account keys/suffixes/labels, key tails, paths, user, host (for free text)
+      - `hard_pii`: account keys, key tails, home dir, OS username, hostname (for final serialized sweep)"""
+    free_pats: List[re.Pattern[str]] = []
+    hard_pats: List[re.Pattern[str]] = []
+    seen_free: set[str] = set()
+    seen_hard: set[str] = set()
+
+    def _add(target_list: List[re.Pattern[str]], seen: set[str], raw_pat: str, flags: int = 0) -> None:
+        key = f"{flags}:{raw_pat}"
+        if key in seen:
+            return
+        seen.add(key)
+        try:
+            target_list.append(re.compile(raw_pat, flags))
+        except re.error:
+            pass
+
+    home_raw = os.path.abspath(known_home_dir or os.path.expanduser("~"))
+    for hv in {home_raw, home_raw.replace("\\", "/"), home_raw.replace("/", "\\")}:
+        hv_s = hv.strip()
+        if len(hv_s) >= 4:
+            pat = re.escape(hv_s)
+            _add(free_pats, seen_free, pat, re.IGNORECASE)
+            _add(hard_pats, seen_hard, pat, re.IGNORECASE)
+
+    uname = str(known_username if known_username is not None else os.path.basename(home_raw)).strip()
+    if len(uname) >= 3:
+        pat = rf"\b{re.escape(uname)}\b"
+        _add(free_pats, seen_free, pat, re.IGNORECASE)
+        if uname.lower() not in _SUPPORT_HARD_PII_RESERVED_WORDS:
+            _add(hard_pats, seen_hard, pat, re.IGNORECASE)
+
+    hname = str(known_hostname if known_hostname is not None else socket.gethostname()).strip()
+    if len(hname) >= 3 and hname.lower() != "localhost":
+        pat = rf"\b{re.escape(hname)}\b"
+        _add(free_pats, seen_free, pat, re.IGNORECASE)
+        _add(hard_pats, seen_hard, pat, re.IGNORECASE)
+
+    for acct in db_accounts:
+        ac_s = str(acct or "").strip()
+        if not ac_s:
+            continue
+        _add(free_pats, seen_free, re.escape(ac_s), re.IGNORECASE)
+        _add(hard_pats, seen_hard, re.escape(ac_s), re.IGNORECASE)
+        if "_" in ac_s:
+            sfx = ac_s.rsplit("_", 1)[-1].strip()
+            if len(sfx) >= 3 and sfx.upper() != "DEFAULT":
+                _add(free_pats, seen_free, rf"\b{re.escape(sfx)}\b", re.IGNORECASE)
+                if sfx.isdigit() and len(sfx) >= 4:
+                    _add(free_pats, seen_free, rf"\.\.\.{re.escape(sfx)}\b", re.IGNORECASE)
+
+    for lbl in extra_labels:
+        ls = str(lbl or "").strip()
+        if len(ls) >= 4:
+            _add(free_pats, seen_free, re.escape(ls), re.IGNORECASE)
+        for m_tail in re.finditer(r"\.\.\.([A-Za-z0-9]{3,8})", ls):
+            tail_s = m_tail.group(1)
+            _add(free_pats, seen_free, rf"\.\.\.{re.escape(tail_s)}\b", re.IGNORECASE)
+            _add(free_pats, seen_free, rf"\b{re.escape(tail_s)}\b", re.IGNORECASE)
+
+    for kt in extra_key_tails:
+        ks = str(kt or "").strip()
+        if len(ks) >= 4 and ks != "****":
+            _add(free_pats, seen_free, re.escape(ks), re.IGNORECASE)
+            _add(hard_pats, seen_hard, re.escape(ks), re.IGNORECASE)
+
+    for sym in db_symbols:
+        ss = str(sym or "").strip()
+        if not ss:
+            continue
+        if len(ss) >= 3:
+            _add(free_pats, seen_free, rf"\b{re.escape(ss)}\b", re.IGNORECASE)
+        elif len(ss) == 2 and ss.isalpha():
+            # 2-letter tickers (e.g. AA, GM, MU): match exact uppercase standalone word only
+            _add(free_pats, seen_free, rf"\b{re.escape(ss.upper())}\b", 0)
+
+    return {"free_text": free_pats, "hard_pii": hard_pats}
+
+
+def _apply_tripwire_to_text(text: str, patterns: Sequence[re.Pattern[str]], repl: str = "[REDACTED]") -> Tuple[str, int]:
+    s = str(text or "")
+    hits = 0
+    for pat in patterns:
+        s, n = pat.subn(repl, s)
+        hits += n
+    return s, hits
+
+
+def _scrub_webull_error_msg_for_bundle(
+    raw_msg: Any,
+    tripwire_free_pats: Sequence[re.Pattern[str]],
+) -> Tuple[str, int]:
+    """Single deliberate free-text exception for Support Bundles: `webull_error_msg`.
+    Capped at 160 chars, masks 4+ digit runs, OCC option symbols, secrets, OS paths, and tripwire values."""
+    s = _strip_control_and_bidi(str(raw_msg or "")).strip()[:160]
+    if not s:
+        return "", 0
+    red = 0
+    before = s
+    s = _redact_sensitive(s)
+    if s != before:
+        red += 1
+    for pat, repl in (
+        (_NOTE_WIN_USER_PATH_RE, "~/[PATH]"),
+        (_NOTE_POSIX_USER_PATH_RE, "~/[PATH]"),
+        (_NOTE_UNC_PATH_RE, "[PATH]"),
+        (_NOTE_EMAIL_RE, "[EMAIL]"),
+        (_NOTE_QUERY_URL_RE, "[URL]"),
+        (_NOTE_DOLLAR_RE, "$[AMT]"),
+        (_SUPPORT_OCC_SYM_RE, "[OPT]"),
+        (_SUPPORT_ACCT_KEY_RE, "[ACCT]"),
+        (_SUPPORT_FOUR_DIGITS_RE, "[NUM]"),
+    ):
+        s, n = pat.subn(repl, s)
+        red += n
+    s, tw_hits = _apply_tripwire_to_text(s, tripwire_free_pats, "[REDACTED]")
+    red += tw_hits
+    return s[:160], red
+
+
+def _sanitize_support_auth_diagnostics(
+    raw_ad: Any,
+    tripwire_free_pats: Sequence[re.Pattern[str]],
+) -> Tuple[Optional[Dict[str, Any]], int]:
+    """Strict allowlist sanitizer for `auth_diagnostics` inside Support Bundles.
+    Drops legacy string-reprs, `app_key_masked`, and raw display paths (converting to `path_kind`)."""
+    if not isinstance(raw_ad, dict):
+        return None, (1 if raw_ad is not None else 0)
+    out: Dict[str, Any] = {}
+    red = 0
+    for k, v in raw_ad.items():
+        ks = str(k or "").strip()
+        if ks in ("http_status", "clock_skew_sec"):
+            if isinstance(v, int) and not isinstance(v, bool):
+                out[ks] = v
+        elif ks in ("sent_access_token", "token_allowed", "token_retried", "dual_config_diverged"):
+            if isinstance(v, bool):
+                out[ks] = v
+        elif ks == "webull_error_code":
+            vs = str(v or "").strip().upper()
+            if vs and _SUPPORT_WEBULL_ERR_CODE_RE.fullmatch(vs):
+                out[ks] = vs
+        elif ks == "webull_error_msg":
+            clean_m, m_red = _scrub_webull_error_msg_for_bundle(v, tripwire_free_pats)
+            if clean_m:
+                out[ks] = clean_m
+            red += m_red
+        elif ks in ("body_shape", "failed_endpoint", "api_version", "mode", "token_state", "token_sdk_status"):
+            vs = str(v or "").strip().lower()
+            if vs and _SUPPORT_CODE_RE.fullmatch(vs):
+                out[ks] = vs
+        elif ks == "config_display":
+            ds = str(v or "").strip().lower()
+            if ".pnl_journal" in ds or "settings >" in ds:
+                out["config_path_kind"] = "journal_default"
+            elif ".pnl_enforcer" in ds:
+                out["config_path_kind"] = "enforcer_default"
+            elif ds.startswith("~/"):
+                out["config_path_kind"] = "legacy_home"
+            else:
+                out["config_path_kind"] = "custom"
+        elif ks == "token_display":
+            ds = str(v or "").strip().lower()
+            if ".pnl_journal" in ds:
+                out["token_path_kind"] = "journal_default"
+            elif ".pnl_enforcer" in ds:
+                out["token_path_kind"] = "enforcer_default"
+            elif ds.startswith("~/"):
+                out["token_path_kind"] = "legacy_home"
+            else:
+                out["token_path_kind"] = "custom"
+        else:
+            # Drop `app_key_masked` and any unknown fields
+            red += 1
+    return (out if out else None), red
+
+
+def _sanitize_support_bundle_event(
+    raw_rec: Dict[str, Any],
+    proc_map: Dict[Any, str],
+    tripwire_free_pats: Sequence[re.Pattern[str]],
+) -> Tuple[Optional[Dict[str, Any]], int]:
+    """Transforms a raw Tier-1 JSONL event into a strictly allowlisted Support Bundle event.
+    Drops unknown fields, raw `message`/`partial_reasons`/`warning`/`preview` strings, and legacy
+    non-dict nested values; converts tracebacks to app-module frames + SQLite code only."""
+    if not isinstance(raw_rec, dict) or "_notice" in raw_rec:
+        return None, 0
+    red = 0
+    ts_utc = str(raw_rec.get("ts_utc") or "")[:32]
+    ver = str(raw_rec.get("version") or "")[:24]
+    lvl = str(raw_rec.get("level") or "INFO").upper()[:12]
+    if lvl not in ("INFO", "WARN", "ERROR"):
+        lvl = "INFO"
+    cat = str(raw_rec.get("category") or "general").strip().lower()[:48]
+    evt = str(raw_rec.get("event") or "diagnostic").strip().lower()[:80]
+    if not _SUPPORT_CODE_RE.fullmatch(cat):
+        cat = "other"
+        red += 1
+    if not _SUPPORT_CODE_RE.fullmatch(evt):
+        evt = "other"
+        red += 1
+
+    raw_pid = raw_rec.get("pid")
+    if raw_pid not in proc_map:
+        idx = len(proc_map)
+        proc_map[raw_pid] = chr(ord("A") + idx) if idx < 26 else f"P{idx + 1}"
+    proc_tag = proc_map[raw_pid]
+
+    out_evt: Dict[str, Any] = {
+        "ts_utc": ts_utc,
+        "proc": proc_tag,
+        "version": ver,
+        "level": lvl,
+        "category": cat,
+        "event": evt,
+    }
+    if isinstance(raw_rec.get("seq"), int) and not isinstance(raw_rec.get("seq"), bool):
+        out_evt["seq"] = int(raw_rec["seq"])
+
+    clean_det: Dict[str, Any] = {}
+    raw_det = raw_rec.get("detail")
+    if isinstance(raw_det, dict):
+        for k, v in raw_det.items():
+            ks = str(k or "").strip()
+            if ks in _SUPPORT_SCALAR_INT_BOOL_KEYS:
+                if isinstance(v, (bool, int, float)):
+                    clean_det[ks] = v
+            elif ks in _SUPPORT_CODE_KEYS:
+                vs = str(v or "").strip().lower()
+                if vs and _SUPPORT_CODE_RE.fullmatch(vs):
+                    clean_det[ks] = vs
+                elif v:
+                    red += 1
+            elif ks in _SUPPORT_CLASS_KEYS:
+                vs = str(v or "").strip()
+                if vs and _SUPPORT_CLASS_RE.fullmatch(vs):
+                    clean_det[ks] = vs
+                elif v:
+                    red += 1
+            elif ks == "auth_diagnostics":
+                ad_clean, ad_red = _sanitize_support_auth_diagnostics(v, tripwire_free_pats)
+                red += ad_red
+                if ad_clean:
+                    clean_det["auth_diagnostics"] = ad_clean
+            elif ks == "sync_stats":
+                if isinstance(v, dict):
+                    ss_out: Dict[str, Any] = {}
+                    for sk, sv in v.items():
+                        sks = str(sk or "").strip()
+                        if sks in _SUPPORT_SCALAR_INT_BOOL_KEYS and isinstance(sv, (bool, int, float)):
+                            ss_out[sks] = sv
+                        elif sks in _SUPPORT_CODE_KEYS:
+                            svs = str(sv or "").strip().lower()
+                            if svs and _SUPPORT_CODE_RE.fullmatch(svs):
+                                ss_out[sks] = svs
+                        else:
+                            red += 1
+                    if ss_out:
+                        clean_det["sync_stats"] = ss_out
+                else:
+                    red += 1
+            elif ks == "refresh_outcome":
+                if isinstance(v, dict):
+                    ro: Dict[str, Any] = {}
+                    ec = str(v.get("error_code") or "").strip().lower()
+                    if ec and _SUPPORT_CODE_RE.fullmatch(ec):
+                        ro["error_code"] = ec
+                    if isinstance(v.get("ok"), bool):
+                        ro["ok"] = v["ok"]
+                    if isinstance(v.get("ts_utc"), str) and len(v["ts_utc"]) <= 32:
+                        ro["ts_utc"] = v["ts_utc"]
+                    if ro:
+                        clean_det["refresh_outcome"] = ro
+                else:
+                    red += 1
+            elif ks == "dual_config_divergence":
+                if isinstance(v, dict):
+                    clean_det["dual_config_diverged"] = True
+                red += 1
+            elif ks == "partial_reason_codes":
+                if isinstance(v, list):
+                    safe_codes = [
+                        str(c).strip().lower()
+                        for c in v[:20]
+                        if isinstance(c, str) and _SUPPORT_PARTIAL_CODE_RE.fullmatch(c.strip().lower())
+                    ]
+                    if safe_codes:
+                        clean_det["partial_reason_codes"] = safe_codes
+                else:
+                    red += 1
+            elif ks == "warning_codes":
+                if isinstance(v, dict):
+                    wc_out: Dict[str, int] = {}
+                    for wk, wv in list(v.items())[:20]:
+                        wks = str(wk or "").strip().lower()
+                        if wks and _SUPPORT_CODE_RE.fullmatch(wks) and isinstance(wv, int) and not isinstance(wv, bool):
+                            wc_out[wks] = wv
+                    if wc_out:
+                        clean_det["warning_codes"] = wc_out
+                else:
+                    red += 1
+            elif ks == "warning" and cat == "csv_import":
+                # Replace raw CSV warning prose with strictly closed code (never leaking filename/ticker)
+                clean_det["warning_code"] = classify_import_warning_code(v)
+                red += 1
+            else:
+                # Explicitly drop `message`, `partial_reasons`, `preview`, `error`, `error_detail`, `canary`, etc.
+                red += 1
+
+    raw_tb = raw_rec.get("traceback")
+    if isinstance(raw_tb, str) and raw_tb.strip():
+        frames = _extract_app_frames_from_tb_text(raw_tb)
+        if frames:
+            clean_det["app_frames"] = frames
+        sq_code = _classify_sqlite_error_code(raw_tb)
+        if sq_code:
+            clean_det["sqlite_error_code"] = sq_code
+        red += 1  # Raw traceback text stripped to app frames only
+
+    if clean_det:
+        out_evt["detail"] = clean_det
+    return out_evt, red
+
+
+def _default_open_local_folder(target_dir: str) -> None:
+    """Opens a verified local directory in the OS file manager (wired ONLY in CLI `main()`,
+    never called during unit tests or `--self-check`)."""
+    real_dir = os.path.realpath(target_dir)
+    if not os.path.isdir(real_dir):
+        raise FileNotFoundError(f"Directory does not exist: {real_dir}")
+    if sys.platform.startswith("win"):
+        os.startfile(real_dir)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(
+            ["open", real_dir],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    else:
+        subprocess.Popen(
+            ["xdg-open", real_dir],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def _noop_open_local_folder(_target_dir: str) -> None:
+    return None
+
+
+def _classify_schwab_redirect_error_code(err_msg: str) -> str:
+    low = str(err_msg or "").lower()
+    if "state" in low:
+        return "state_mismatch"
+    if "callback" in low or "host" in low or "scheme" in low:
+        return "callback_mismatch"
+    if "code" in low:
+        return "missing_auth_code"
+    return "invalid_redirect_input"
+
+
 def validate_bug_report_relay_url(raw_url: Any) -> Optional[Tuple[str, str, str]]:
     """Validates a config-file HTTPS bug-report relay URL.
     Returns `(normalized_url, host, path_and_query)` or `None` if empty; raises `ValueError` if unsafe."""
@@ -4743,6 +5350,7 @@ class JournalAppContext:
         webull_http_get_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Tuple[int, Any]]] = None,
         enforcer_running_fn: Optional[Callable[[], bool]] = None,
         browser_open_fn: Optional[Callable[[str], Any]] = None,
+        open_folder_fn: Optional[Callable[[str], Any]] = None,
         app_dir: Optional[str] = None,
         diagnostics_path: str = "",
         bug_buffer_path: str = "",
@@ -4788,6 +5396,13 @@ class JournalAppContext:
         self._webull_http_get_fn = webull_http_get_fn
         self._enforcer_running_fn = enforcer_running_fn
         self.browser_open_fn = browser_open_fn or webbrowser.open
+        self._open_folder_fn = open_folder_fn or _noop_open_local_folder
+        self._open_folder_lock = threading.Lock()
+        self._last_open_folder_mono: float = 0.0
+        self._sync_diag_throttle_lock = threading.Lock()
+        self._sync_diag_last_state: Dict[str, Dict[str, Any]] = {}
+        self._client_err_lock = threading.Lock()
+        self._client_err_ts: List[float] = []
         self._pending_oauth: Optional[Dict[str, Any]] = None
 
         # Tier-1 (strictly local confidential JSONL) & Tier-2 (allowlisted sanitized signature buffer)
@@ -6190,6 +6805,14 @@ class JournalAppContext:
                 "relay_host": pref_bundle["relay_host"],
                 "relay_error": pref_bundle["relay_error"],
                 "schema_version": BUG_REPORT_SCHEMA_VERSION,
+                "support_bundle_schema_version": SUPPORT_BUNDLE_SCHEMA_VERSION,
+                "disk_logging_enabled": bool(self.diagnostics.diagnostics_path or self.log_path),
+                "data_dir_display": _format_display_path_privacy_safe(
+                    os.path.dirname(os.path.abspath(self.diagnostics.diagnostics_path or self.log_path))
+                )
+                if (self.diagnostics.diagnostics_path or self.log_path)
+                else "",
+                "diagnostics": self.diagnostics.get_quick_stats(),
                 **bug_summary,
             },
             "database": {
@@ -6215,6 +6838,565 @@ class JournalAppContext:
                 "has_app_secret": wb_meta["has_app_secret"],
                 "accounts": wb_accounts,
             },
+        }
+
+    def record_sync_outcome_throttled(
+        self,
+        *,
+        broker: str,
+        status: str,
+        ok: bool,
+        is_auto: bool,
+        detail: Dict[str, Any],
+    ) -> None:
+        """Records broker sync outcomes into Tier-1 diagnostics while throttling identical repeated
+        auto-sync quiet/no-op outcomes so 40-event Support Bundle windows aren't flooded."""
+        b_key = str(broker or "unknown").strip().upper()
+        st_key = str(status or "unknown").strip().lower()
+        evt_name = "sync_completed" if ok else "sync_issue"
+        lvl = "INFO" if (ok and not detail.get("partial_history")) else "WARN"
+        has_activity = bool(
+            int(detail.get("new_fills") or 0) > 0
+            or int(detail.get("upgraded_fills") or 0) > 0
+            or int(detail.get("price_upgraded_fills") or 0) > 0
+            or int(detail.get("quarantined_added") or 0) > 0
+            or bool(detail.get("partial_history"))
+        )
+        emit_detail = dict(detail)
+        with self._sync_diag_throttle_lock:
+            prev = self._sync_diag_last_state.get(b_key)
+            if (
+                is_auto
+                and not has_activity
+                and prev is not None
+                and prev.get("status") == st_key
+                and prev.get("ok") == ok
+                and int(prev.get("suppressed") or 0) < 19
+            ):
+                prev["suppressed"] = int(prev.get("suppressed") or 0) + 1
+                return
+            if prev is not None and int(prev.get("suppressed") or 0) > 0:
+                if prev.get("status") == st_key and prev.get("ok") == ok:
+                    emit_detail["repeat_count"] = int(prev["suppressed"]) + 1
+                else:
+                    emit_detail["prior_suppressed_count"] = int(prev["suppressed"])
+            self._sync_diag_last_state[b_key] = {
+                "status": st_key,
+                "ok": ok,
+                "suppressed": 0,
+            }
+        self.diagnostics.record(lvl, "broker_sync", evt_name, emit_detail)
+
+    def record_sync_skipped_throttled(
+        self,
+        *,
+        broker: str,
+        skip_reason: str,
+        is_auto: bool,
+    ) -> None:
+        b_key = str(broker or "ALL").strip().upper()
+        r_key = str(skip_reason or "unknown").strip().lower()
+        state_key = f"SKIP:{b_key}"
+        emit_detail: Dict[str, Any] = {
+            "broker": b_key.lower(),
+            "skip_reason": r_key,
+            "auto": bool(is_auto),
+        }
+        with self._sync_diag_throttle_lock:
+            prev = self._sync_diag_last_state.get(state_key)
+            if is_auto and prev is not None and prev.get("reason") == r_key and int(prev.get("suppressed") or 0) < 19:
+                prev["suppressed"] = int(prev.get("suppressed") or 0) + 1
+                return
+            if prev is not None and int(prev.get("suppressed") or 0) > 0:
+                if prev.get("reason") == r_key:
+                    emit_detail["repeat_count"] = int(prev["suppressed"]) + 1
+                else:
+                    emit_detail["prior_suppressed_count"] = int(prev["suppressed"])
+            self._sync_diag_last_state[state_key] = {"reason": r_key, "suppressed": 0}
+        self.diagnostics.record("INFO", "broker_sync", "sync_skipped", emit_detail)
+
+    def record_client_error(self, file_name: Any, line_no: Any, col_no: Any, err_name: Any) -> bool:
+        """Rate-limited (max 10/min) Tier-1-only logger for browser `window.onerror` events.
+        Stores closed file/line/col/error_name ONLY — never writes to Tier-2 `bug_buffer`."""
+        now_m = time.monotonic()
+        with self._client_err_lock:
+            self._client_err_ts = [t for t in self._client_err_ts if (now_m - t) < 60.0]
+            if len(self._client_err_ts) >= 10:
+                return False
+            self._client_err_ts.append(now_m)
+
+        raw_f = os.path.basename(str(file_name or "dashboard").split("?", 1)[0].split("#", 1)[0].replace("\\", "/"))
+        safe_f = re.sub(r"[^a-z0-9_.-]", "_", raw_f.lower())[:48] or "dashboard"
+        raw_e = str(err_name or "Error").strip()
+        safe_e = raw_e if _SUPPORT_CLASS_RE.fullmatch(raw_e) else "Error"
+        try:
+            ln = max(0, min(999_999, int(line_no or 0)))
+        except (TypeError, ValueError):
+            ln = 0
+        try:
+            col = max(0, min(999_999, int(col_no or 0)))
+        except (TypeError, ValueError):
+            col = 0
+        self.diagnostics.record(
+            "WARN",
+            "client_ui",
+            "js_runtime_error",
+            {"file": safe_f, "line": ln, "col": col, "error_name": safe_e},
+        )
+        return True
+
+    def _snapshot_md_latch_in_memory(self, broker: str) -> Optional[Dict[str, Any]]:
+        """Pure in-memory market-data latch snapshot (zero file reads on `schwab_token.json`)."""
+        b_up = str(broker or "").strip().upper()
+        now_m = time.monotonic()
+        with self._md_lock:
+            entry = self._md_circuit_breaker.get(b_up)
+            if not entry:
+                return None
+            cd_until = entry.get("cooldown_until_mono")
+            if isinstance(cd_until, (int, float)) and now_m >= cd_until:
+                return None
+            ttl_rem = int(max(0.0, cd_until - now_m)) if isinstance(cd_until, (int, float)) else None
+            out: Dict[str, Any] = {
+                "active": True,
+                "latch_kind": str(entry.get("latch_kind") or "unknown").lower()[:32],
+                "reason": str(entry.get("reason") or "unknown").lower()[:48],
+            }
+            if ttl_rem is not None:
+                out["ttl_sec_remaining"] = ttl_rem
+            return out
+
+    def open_local_data_folder(self) -> Tuple[int, Dict[str, Any]]:
+        """Opens the server-owned local data/logs directory in the OS file manager.
+        Strict safety invariants:
+          - Zero fallback to `~/` when disk logging is disabled (`409 disk_logging_disabled`)
+          - Rejects UNC paths, `~` itself, and any Enforcer directory
+          - 2-second server-side debounce (`429`)
+          - Verifies `os.path.isdir(os.path.realpath(target))` immediately before launch."""
+        raw_base = self.diagnostics.diagnostics_path or self.log_path
+        if not raw_base:
+            return 409, {
+                "ok": False,
+                "status": "disk_logging_disabled",
+                "error": "Disk logging is disabled in this session.",
+            }
+
+        target_dir = os.path.dirname(os.path.abspath(raw_base))
+        if not target_dir or _is_unc_path(target_dir):
+            return 400, {"ok": False, "status": "invalid_log_dir", "error": "Refusing to open non-local directory."}
+
+        norm_target = os.path.normcase(os.path.abspath(target_dir))
+        home_abs = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
+        home_real = os.path.normcase(os.path.realpath(os.path.expanduser("~")))
+        if norm_target in (home_abs, home_real):
+            return 403, {
+                "ok": False,
+                "status": "forbidden_log_dir",
+                "error": "Refusing to open home directory directly.",
+            }
+        try:
+            _assert_never_enforcer_path(os.path.join(target_dir, "pnl_journal.log"), self.forbidden_enforcer_paths)
+        except (PermissionError, ValueError):
+            return 403, {
+                "ok": False,
+                "status": "forbidden_log_dir",
+                "error": "Refusing to open PnL Enforcer directory.",
+            }
+
+        # Pre-mkdir symlink/junction ancestor check so `ensure_private_dir` cannot traverse into Enforcer/UNC
+        probe_anc = target_dir
+        while probe_anc and not os.path.exists(probe_anc):
+            parent_p = os.path.dirname(probe_anc)
+            if parent_p == probe_anc:
+                break
+            probe_anc = parent_p
+        if probe_anc and os.path.exists(probe_anc):
+            real_anc = os.path.realpath(probe_anc)
+            if _is_unc_path(real_anc):
+                return 400, {"ok": False, "status": "invalid_log_dir", "error": "Refusing to open non-local directory."}
+            try:
+                _assert_never_enforcer_path(
+                    os.path.join(real_anc, "pnl_journal.log"), self.forbidden_enforcer_paths
+                )
+            except (PermissionError, ValueError):
+                return 403, {
+                    "ok": False,
+                    "status": "forbidden_log_dir",
+                    "error": "Refusing to open PnL Enforcer directory.",
+                }
+
+        with self._open_folder_lock:
+            now_m = time.monotonic()
+            if self._last_open_folder_mono > 0.0 and (now_m - self._last_open_folder_mono) < 2.0:
+                return 429, {
+                    "ok": False,
+                    "status": "debounced",
+                    "error": "Folder open was just requested — please wait a couple seconds.",
+                }
+            self._last_open_folder_mono = now_m
+
+        disp = _format_display_path_privacy_safe(target_dir)
+        try:
+            if not os.path.isdir(target_dir):
+                ensure_private_dir(target_dir)
+            real_dir = os.path.realpath(target_dir)
+        except OSError as exc:
+            return 200, {
+                "ok": False,
+                "status": "open_failed",
+                "display_path": disp,
+                "error": f"Could not access data directory ({type(exc).__name__}). Open {disp} manually.",
+            }
+
+        if not os.path.isdir(real_dir) or _is_unc_path(real_dir):
+            return 400, {"ok": False, "status": "invalid_log_dir", "display_path": disp, "error": "Data directory unavailable."}
+        real_norm = os.path.normcase(os.path.abspath(real_dir))
+        if real_norm in (home_abs, home_real):
+            return 403, {"ok": False, "status": "forbidden_log_dir", "error": "Refusing to open home directory."}
+        try:
+            _assert_never_enforcer_path(os.path.join(real_dir, "pnl_journal.log"), self.forbidden_enforcer_paths)
+        except (PermissionError, ValueError):
+            return 403, {
+                "ok": False,
+                "status": "forbidden_log_dir",
+                "error": "Refusing to open PnL Enforcer directory.",
+            }
+
+        try:
+            self._open_folder_fn(real_dir)
+        except (OSError, FileNotFoundError) as exc:
+            return 200, {
+                "ok": False,
+                "status": "open_failed",
+                "display_path": disp,
+                "error": f"Could not launch file manager ({type(exc).__name__}). Open {disp} manually.",
+            }
+
+        return 200, {
+            "ok": True,
+            "status": "opened",
+            "display_path": disp,
+            "message": f"Opened local data folder ({disp}). Do not share database or config files from this folder.",
+        }
+
+    def build_sanitized_support_bundle(self, raw_user_note: str = "") -> Dict[str, Any]:
+        """Builds the manual, on-demand Redacted Support Bundle (`schema_version: 2`, capped at 48 KB).
+        - NEVER transmits automatically and NEVER mutates Tier-2 `bug_buffer._preview_slot` or calls `flush()`.
+        - Releases `_settings_lock` before SQLite / disk I/O.
+        - Uses pure in-memory / `os.stat` adapter snapshots (zero token reads/locks/network).
+        - Applies 3-layer privacy protection (strict allowlists + free-text scrubber + Known-Value Tripwire)."""
+        # 1. Capture live adapter references & OAuth pending flag under `_settings_lock`, then release BEFORE all I/O
+        with self._settings_lock:
+            sc_adapter = self.schwab_adapter
+            wb_adapter = self.webull_adapter
+            oauth_pending = self.has_active_pending_oauth()
+
+        mode_info = self.get_broker_mode()
+        pref_bundle = self.read_user_preferences_and_relay()
+        ai_cfg = self.read_ai_review_config()
+        upd_snap = self.get_update_status_snapshot()
+        sc_meta = dict(mode_info.get("standalone_schwab") or {})
+        wb_meta = dict(mode_info.get("standalone_webull") or {})
+        sc_snap_fn = getattr(sc_adapter, "get_diagnostic_snapshot", None)
+        wb_snap_fn = getattr(wb_adapter, "get_diagnostic_snapshot", None)
+        sc_diag = sc_snap_fn() if callable(sc_snap_fn) else {"mode": "unknown", "status": "unknown", "ready": False}
+        wb_diag = wb_snap_fn() if callable(wb_snap_fn) else {"mode": "unknown", "status": "unknown", "ready": False}
+
+        disabled_accts = list(pref_bundle["preferences"].get("disabled_sync_accounts") or [])
+        sc_disabled = sum(1 for a in disabled_accts if str(a).upper().startswith("SCHWAB_"))
+        wb_disabled = sum(1 for a in disabled_accts if str(a).upper().startswith("WEBULL_"))
+        sc_latch = self._snapshot_md_latch_in_memory("SCHWAB")
+        wb_latch = self._snapshot_md_latch_in_memory("WEBULL")
+
+        # Collect tripwire labels/tails from config (NEVER serialized into bundle!)
+        extra_labels: List[str] = []
+        for b_list in (pref_bundle.get("discovered_accounts_cache") or {}).values():
+            if isinstance(b_list, list):
+                for item in b_list:
+                    if isinstance(item, dict) and item.get("label"):
+                        extra_labels.append(str(item["label"]))
+        extra_key_tails = [
+            str(sc_meta.get("app_key_masked") or ""),
+            str(wb_meta.get("app_key_masked") or ""),
+        ]
+
+        # 2. Single-transaction read-only SQLite health + tripwire identifiers
+        db_health = self.db.get_diagnostic_db_health(recent_imports_limit=15)
+        tw_ids = self.db.get_tripwire_identifiers()
+        tripwire = _build_tripwire_patterns(
+            db_symbols=tw_ids.get("symbols") or [],
+            db_accounts=list(tw_ids.get("accounts") or []) + disabled_accts,
+            extra_labels=extra_labels,
+            extra_key_tails=extra_key_tails,
+        )
+
+        # 3. Scrub optional user note (base scrubber + Known-Value Tripwire)
+        clean_note, note_redactions = _sanitize_user_bug_note(raw_user_note)
+        if clean_note:
+            clean_note, tw_note_hits = _apply_tripwire_to_text(clean_note, tripwire["free_text"], "[REDACTED]")
+            note_redactions += tw_note_hits
+        total_redactions = int(note_redactions)
+
+        # 4. Read Tier-1 events lock-safely and apply stratified selection
+        raw_events, events_unavailable, diag_size = self.diagnostics.read_recent_events(max_tail_bytes=131_072)
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        cutoff_24h = now_utc - dt.timedelta(hours=24)
+
+        def _parse_iso_utc(s: Any) -> Optional[dt.datetime]:
+            try:
+                return dt.datetime.strptime(str(s or "")[:20], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+            except Exception:
+                return None
+
+        proc_map: Dict[Any, str] = {}
+        sanitized_all: List[Dict[str, Any]] = []
+        for raw_ev in raw_events:
+            sev, ev_red = _sanitize_support_bundle_event(raw_ev, proc_map, tripwire["free_text"])
+            total_redactions += ev_red
+            if sev is not None:
+                sanitized_all.append(sev)
+
+        # Stratified selection: all WARN/ERROR in last 24h (up to 30) + latest server_started + recent INFO (up to 45 total)
+        selected_indices: set[int] = set()
+        warn_err_24h_idxs: List[int] = []
+        latest_start_idx: Optional[int] = None
+        for idx, ev in enumerate(sanitized_all):
+            if ev.get("event") == "server_started":
+                latest_start_idx = idx
+            if ev.get("level") in ("WARN", "ERROR"):
+                ts_dt = _parse_iso_utc(ev.get("ts_utc"))
+                if ts_dt is None or ts_dt >= cutoff_24h:
+                    warn_err_24h_idxs.append(idx)
+
+        for idx in warn_err_24h_idxs[-30:]:
+            selected_indices.add(idx)
+        if latest_start_idx is not None:
+            selected_indices.add(latest_start_idx)
+        for idx in range(len(sanitized_all) - 1, -1, -1):
+            if len(selected_indices) >= 45:
+                break
+            if idx not in selected_indices:
+                selected_indices.add(idx)
+
+        chosen_events = [sanitized_all[i] for i in sorted(selected_indices)]
+
+        # 5. Read Tier-2 signatures strictly read-only (NEVER touching `_preview_slot` or `flush()`)
+        with self.bug_buffer._lock:
+            bug_sigs = [
+                {
+                    "sig_id": e["sig_id"],
+                    "category": e["category"],
+                    "code": e["code"],
+                    "location": e["location"],
+                    "route": e["route"],
+                    "count_bucket": _bucket_coarse_count(int(e.get("total_count") or 1)),
+                    "first_seen_date": e["first_seen_date"],
+                    "last_seen_date": e["last_seen_date"],
+                }
+                for e in sorted(
+                    self.bug_buffer._entries.values(),
+                    key=lambda x: (x["last_seen_date"], x["total_count"]),
+                    reverse=True,
+                )
+            ]
+
+        # 6. Build top-level 10-second `summary` block
+        last_sync_ev: Optional[Dict[str, Any]] = None
+        last_warn_ev: Optional[Dict[str, Any]] = None
+        for ev in reversed(sanitized_all):
+            if last_sync_ev is None and ev.get("category") == "broker_sync" and ev.get("event") in (
+                "sync_completed",
+                "sync_issue",
+                "adapter_sync_issue",
+                "adapter_partial_sync",
+            ):
+                last_sync_ev = ev
+            if last_warn_ev is None and ev.get("level") in ("WARN", "ERROR"):
+                last_warn_ev = ev
+            if last_sync_ev is not None and last_warn_ev is not None:
+                break
+
+        last_sync_det = (last_sync_ev or {}).get("detail") or {}
+        last_warn_det = (last_warn_ev or {}).get("detail") or {}
+        summary_block: Dict[str, Any] = {
+            "app_version": APP_VERSION,
+            "broker_mode": str(mode_info.get("mode") or "csv_only"),
+            "schwab_status": str(sc_diag.get("status") or "unknown"),
+            "webull_status": str(wb_diag.get("status") or "unknown"),
+            "last_sync": (
+                {
+                    "ts_utc": last_sync_ev.get("ts_utc"),
+                    "broker": last_sync_det.get("broker", "unknown"),
+                    "status": last_sync_det.get("status", last_sync_ev.get("event")),
+                    "new_fills": last_sync_det.get("new_fills", 0),
+                }
+                if last_sync_ev
+                else None
+            ),
+            "last_warn_or_error": (
+                {
+                    "ts_utc": last_warn_ev.get("ts_utc"),
+                    "level": last_warn_ev.get("level"),
+                    "category": last_warn_ev.get("category"),
+                    "event": last_warn_ev.get("event"),
+                    "status": last_warn_det.get("status") or last_warn_det.get("error_code") or last_warn_det.get("exc_type") or "",
+                }
+                if last_warn_ev
+                else None
+            ),
+            "quarantined_count": int(db_health.get("quarantined_count") or 0),
+            "buffered_signatures": len(bug_sigs),
+            "events_unavailable": bool(events_unavailable),
+        }
+
+        # 7. Log files metadata (paths formatted safely as `~/...` or `disabled`, never raw OS username)
+        log_files_meta: List[Dict[str, Any]] = []
+        for label_name, fpath in (
+            ("pnl_journal_diagnostics.jsonl", self.diagnostics.diagnostics_path),
+            ("pnl_journal.log", self.log_path),
+            ("pnl_journal_bug_buffer.json", self.bug_buffer.buffer_path),
+        ):
+            if not fpath:
+                log_files_meta.append({"name": label_name, "enabled": False, "exists": False, "size_bytes": 0})
+                continue
+            exists_f = False
+            sz_f = 0
+            try:
+                if os.path.isfile(fpath):
+                    exists_f = True
+                    sz_f = diag_size if (label_name == "pnl_journal_diagnostics.jsonl" and diag_size > 0) else int(os.path.getsize(fpath))
+            except OSError:
+                pass
+            log_files_meta.append(
+                {
+                    "name": label_name,
+                    "enabled": True,
+                    "path_kind": classify_diagnostic_path_kind(fpath),
+                    "exists": exists_f,
+                    "size_bytes": sz_f,
+                }
+            )
+
+        bundle_obj: Dict[str, Any] = {
+            "schema_version": SUPPORT_BUNDLE_SCHEMA_VERSION,
+            "bundle_type": "support_diagnostic_bundle",
+            "app": APP_SIGNATURE,
+            "app_version": APP_VERSION,
+            "generated_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "summary": summary_block,
+            "environment": {
+                "os": platform.system(),
+                "os_release": platform.release(),
+                "arch": platform.machine(),
+                "python": platform.python_version(),
+                "broker_mode": str(mode_info.get("mode") or "csv_only"),
+                "git_checkout_detected": bool(upd_snap.get("git_checkout_detected")),
+                "disk_logging_enabled": bool(self.diagnostics.diagnostics_path or self.log_path),
+            },
+            "broker_health": {
+                "schwab": {
+                    **sc_diag,
+                    "has_app_key": bool(sc_meta.get("has_app_key")),
+                    "has_app_secret": bool(sc_meta.get("has_app_secret")),
+                    "has_token_file": bool(sc_meta.get("has_token_file") or sc_diag.get("token_file_exists")),
+                    "oauth_pending": bool(oauth_pending),
+                    "disabled_account_count": sc_disabled,
+                    "marketdata_latch": sc_latch,
+                },
+                "webull": {
+                    **wb_diag,
+                    "has_app_key": bool(wb_meta.get("has_app_key")),
+                    "has_app_secret": bool(wb_meta.get("has_app_secret")),
+                    "disabled_account_count": wb_disabled,
+                    "marketdata_latch": wb_latch,
+                },
+                "ai_review": {
+                    "enabled": bool(ai_cfg.get("enabled")),
+                    "provider": str(ai_cfg.get("active_provider") or "handoff"),
+                    "model": (
+                        str(ai_cfg.get("active_model") or "")[:64]
+                        if re.fullmatch(r"[A-Za-z0-9._:/-]{1,64}", str(ai_cfg.get("active_model") or ""))
+                        else ""
+                    ),
+                    "mask_dollars": bool(ai_cfg.get("mask_dollars", True)),
+                },
+                "updater": {
+                    "git_checkout_detected": bool(upd_snap.get("git_checkout_detected")),
+                    "auto_check_updates": bool(pref_bundle["preferences"].get("auto_check_updates")),
+                    "has_rollback_notice": bool(upd_snap.get("last_rollback_notice")),
+                },
+            },
+            "database_health": db_health,
+            "recent_diagnostic_events": chosen_events,
+            "bug_signatures": bug_sigs,
+            "log_files": log_files_meta,
+            "user_note": clean_note,
+        }
+
+        # 8. Final hard-PII recursive string sweep (guarantees zero home dir / username / account keys / tokens)
+        def _final_hard_sweep(obj: Any) -> Any:
+            nonlocal total_redactions
+            if isinstance(obj, str):
+                s0 = obj
+                s1 = _redact_sensitive(s0)
+                if s1 != s0:
+                    total_redactions += 1
+                s2, n_acct = _SUPPORT_ACCT_KEY_RE.subn("[ACCT]", s1)
+                total_redactions += n_acct
+                s3, n_hard = _apply_tripwire_to_text(s2, tripwire["hard_pii"], "[REDACTED]")
+                total_redactions += n_hard
+                return s3
+            if isinstance(obj, dict):
+                return {k: _final_hard_sweep(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_final_hard_sweep(v) for v in obj]
+            return obj
+
+        bundle_obj = _final_hard_sweep(bundle_obj)
+
+        # 9. Enforce 48 KB size cap cleanly by dropping oldest INFO first (NEVER byte-truncating JSON!)
+        truncated = False
+        pretty_json = json.dumps(bundle_obj, indent=2, ensure_ascii=False)
+        while len(pretty_json.encode("utf-8")) > MAX_SUPPORT_BUNDLE_BYTES:
+            evs = bundle_obj["recent_diagnostic_events"]
+            info_idx = next((i for i, e in enumerate(evs) if e.get("level") == "INFO"), None)
+            if info_idx is not None:
+                evs.pop(info_idx)
+                truncated = True
+            elif len(bundle_obj["database_health"]["recent_imports"]) > 5:
+                bundle_obj["database_health"]["recent_imports"].pop()
+                truncated = True
+            elif len(evs) > 10:
+                evs.pop(0)
+                truncated = True
+            elif len(bundle_obj["bug_signatures"]) > 10:
+                bundle_obj["bug_signatures"].pop()
+                truncated = True
+            else:
+                break
+            pretty_json = json.dumps(bundle_obj, indent=2, ensure_ascii=False)
+
+        if truncated:
+            bundle_obj["truncated"] = True
+            pretty_json = json.dumps(bundle_obj, indent=2, ensure_ascii=False)
+
+        size_bytes = len(pretty_json.encode("utf-8"))
+        return {
+            "ok": True,
+            "bundle": bundle_obj,
+            "pretty_json": pretty_json,
+            "size_bytes": size_bytes,
+            "truncated": truncated,
+            "redaction_count": total_redactions,
+            "events_unavailable": bool(events_unavailable),
+            "log_files": log_files_meta,
+            "disk_logging_enabled": bool(self.diagnostics.diagnostics_path or self.log_path),
+            "data_dir_display": _format_display_path_privacy_safe(
+                os.path.dirname(os.path.abspath(self.diagnostics.diagnostics_path or self.log_path))
+            )
+            if (self.diagnostics.diagnostics_path or self.log_path)
+            else "",
+            "issues_url": GITHUB_ISSUES_NEW_URL,
         }
 
     # --------------------------------------------------------------------------
@@ -7763,28 +8945,70 @@ def make_request_handler(ctx: JournalAppContext):
                     disc_sc = pref_sc["discovered_accounts_cache"]
 
                     def _run_sc_only() -> Dict[str, Any]:
-                        st_sc_pre = ctx.schwab_adapter.get_status()
-                        known_sc_keys = ctx.known_sync_account_keys_for_broker("SCHWAB", st_sc_pre, disc_sc)
-                        if known_sc_keys and known_sc_keys.issubset(disabled_sc):
-                            return {
-                                "ok": False,
-                                "broker": "SCHWAB",
-                                "status": "all_accounts_disabled",
-                                "enforcer_running": bool(st_sc_pre.get("enforcer_running")),
-                                "message": "All Schwab accounts are unchecked for sync — enable at least one account in Accounts or Settings.",
-                                "new_fills": 0,
-                                "skipped_fills": 0,
-                                "upgraded_fills": 0,
+                        ctx.diagnostics.begin_job_scope()
+                        try:
+                            st_sc_pre = ctx.schwab_adapter.get_status()
+                            known_sc_keys = ctx.known_sync_account_keys_for_broker("SCHWAB", st_sc_pre, disc_sc)
+                            if known_sc_keys and known_sc_keys.issubset(disabled_sc):
+                                ctx.record_sync_skipped_throttled(
+                                    broker="SCHWAB",
+                                    skip_reason="all_accounts_disabled",
+                                    is_auto=False,
+                                )
+                                return {
+                                    "ok": False,
+                                    "broker": "SCHWAB",
+                                    "status": "all_accounts_disabled",
+                                    "enforcer_running": bool(st_sc_pre.get("enforcer_running")),
+                                    "message": "All Schwab accounts are unchecked for sync — enable at least one account in Accounts or Settings.",
+                                    "new_fills": 0,
+                                    "skipped_fills": 0,
+                                    "upgraded_fills": 0,
+                                }
+                            res_sc = dict(
+                                ctx.schwab_adapter.sync_recent(
+                                    ctx.db, lookback_days=lookback, disabled_accounts=disabled_sc
+                                )
+                            )
+                            if isinstance(res_sc.get("discovered_accounts"), list) and res_sc["discovered_accounts"]:
+                                ctx.persist_discovered_broker_accounts("SCHWAB", res_sc["discovered_accounts"])
+                            sc_stats = res_sc.pop("sync_stats", None)
+                            sc_ref_out = res_sc.pop("refresh_outcome", None)
+                            sc_st_tag = str(res_sc.get("status") or ("synced" if res_sc.get("ok") else "sync_failed"))
+                            sc_det: Dict[str, Any] = {
+                                "broker": "schwab",
+                                "status": sc_st_tag,
+                                "ok": bool(res_sc.get("ok")),
+                                "auto": False,
+                                "lookback_days": lookback,
+                                "enforcer_running": bool(res_sc.get("enforcer_running")),
+                                "new_fills": int(res_sc.get("new_fills") or 0),
+                                "upgraded_fills": int(res_sc.get("upgraded_fills") or 0),
+                                "skipped_fills": int(res_sc.get("skipped_fills") or 0),
+                                "quarantined_added": int(res_sc.get("quarantined_added") or 0),
+                                "warnings_count": int(res_sc.get("warnings_count") or len(res_sc.get("warnings") or [])),
                             }
-                        res_sc = ctx.schwab_adapter.sync_recent(
-                            ctx.db, lookback_days=lookback, disabled_accounts=disabled_sc
-                        )
-                        if isinstance(res_sc.get("discovered_accounts"), list) and res_sc["discovered_accounts"]:
-                            ctx.persist_discovered_broker_accounts("SCHWAB", res_sc["discovered_accounts"])
-                        return res_sc
+                            if isinstance(sc_stats, dict):
+                                sc_det["sync_stats"] = sc_stats
+                            if isinstance(sc_ref_out, dict):
+                                sc_det["refresh_outcome"] = sc_ref_out
+                            ctx.record_sync_outcome_throttled(
+                                broker="SCHWAB",
+                                status=sc_st_tag,
+                                ok=bool(res_sc.get("ok")),
+                                is_auto=False,
+                                detail=sc_det,
+                            )
+                            if res_sc.get("ok"):
+                                self._record_tier1_ingest_summary(res_sc, "/api/sync-schwab", "schwab_sync")
+                            return res_sc
+                        finally:
+                            ctx.diagnostics.end_job_scope("sync_schwab")
+                            ctx.bug_buffer.flush()
 
                     started, snap = ctx.jobs.start_job("sync_schwab", _run_sc_only)
                     if not started:
+                        ctx.record_sync_skipped_throttled(broker="SCHWAB", skip_reason="job_busy", is_auto=False)
                         msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
                         self._send_json(409, {"ok": False, "error": msg, "job": snap})
                         return
@@ -7799,6 +9023,7 @@ def make_request_handler(ctx: JournalAppContext):
                     lookback = 7 if is_auto else max(1, min(58, int(body.get("lookback_days") or 7)))
                     cur_job = ctx.jobs.get_state()
                     if ctx.jobs.is_closing() or cur_job["running"]:
+                        ctx.record_sync_skipped_throttled(broker=broker_req, skip_reason="job_busy", is_auto=is_auto)
                         msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
                         self._send_json(409, {"ok": False, "error": msg, "job": cur_job})
                         return
@@ -7807,6 +9032,7 @@ def make_request_handler(ctx: JournalAppContext):
 
                     # Pause auto-sync while a Schwab OAuth login flow is actively awaiting redirect paste
                     if is_auto and ctx.has_active_pending_oauth():
+                        ctx.record_sync_skipped_throttled(broker=broker_req, skip_reason="oauth_pending", is_auto=True)
                         self._send_json(
                             200,
                             {
@@ -7832,8 +9058,18 @@ def make_request_handler(ctx: JournalAppContext):
                         wb_st = ctx.webull_adapter.get_status()
                         if not wb_st.get("ready") or _all_known_broker_accounts_disabled("WEBULL", wb_st):
                             targets = [t for t in targets if t != "WEBULL"]
+                            ctx.record_sync_skipped_throttled(
+                                broker="WEBULL",
+                                skip_reason="not_ready_or_disabled",
+                                is_auto=True,
+                            )
                         elif wb_st.get("enforcer_running"):
                             targets = [t for t in targets if t != "WEBULL"]
+                            ctx.record_sync_skipped_throttled(
+                                broker="WEBULL",
+                                skip_reason="enforcer_live",
+                                is_auto=True,
+                            )
                             auto_skipped_notes.append("Webull auto-sync skipped while PnL Enforcer is live")
                             skipped_brokers.append(
                                 {
@@ -7847,6 +9083,11 @@ def make_request_handler(ctx: JournalAppContext):
                         sc_st = ctx.schwab_adapter.get_status()
                         if not sc_st.get("ready") or _all_known_broker_accounts_disabled("SCHWAB", sc_st):
                             targets = [t for t in targets if t != "SCHWAB"]
+                            ctx.record_sync_skipped_throttled(
+                                broker="SCHWAB",
+                                skip_reason="not_ready_or_disabled",
+                                is_auto=True,
+                            )
 
                     if not targets:
                         self._send_json(
@@ -7861,6 +9102,12 @@ def make_request_handler(ctx: JournalAppContext):
                         return
 
                     allowed, cooled = ctx.filter_brokers_by_cooldown(targets, is_auto=is_auto)
+                    for cooled_b in cooled:
+                        ctx.record_sync_skipped_throttled(
+                            broker=cooled_b,
+                            skip_reason="cooldown_active",
+                            is_auto=is_auto,
+                        )
                     if not allowed:
                         if is_auto:
                             self._send_json(
@@ -7919,26 +9166,69 @@ def make_request_handler(ctx: JournalAppContext):
                                         ctx.persist_discovered_broker_accounts(b_name, res["discovered_accounts"])
                                 auth_diag = res.pop("auth_diagnostics", None)
                                 dual_cfg_div = res.pop("dual_config_divergence", None)
+                                sync_stats_d = res.pop("sync_stats", None)
+                                ref_outcome_d = res.pop("refresh_outcome", None)
+                                partial_rc = res.pop("partial_reason_codes", None)
                                 results[b_name] = res
                                 total_new += int(res.get("new_fills") or 0)
                                 total_up += int(res.get("upgraded_fills") or 0) + int(res.get("price_upgraded_fills") or 0)
                                 total_skip += int(res.get("skipped_fills") or 0)
+
+                                res_st_tag = str(res.get("status") or ("synced" if res.get("ok") else "sync_failed"))
+                                sync_diag_det: Dict[str, Any] = {
+                                    "broker": b_name.lower(),
+                                    "status": res_st_tag,
+                                    "ok": bool(res.get("ok")),
+                                    "auto": bool(is_auto),
+                                    "lookback_days": int(res.get("lookback_days") or lookback),
+                                    "partial_history": bool(res.get("partial_history")),
+                                    "enforcer_running": bool(res.get("enforcer_running")),
+                                    "new_fills": int(res.get("new_fills") or 0),
+                                    "upgraded_fills": int(res.get("upgraded_fills") or 0),
+                                    "price_upgraded_fills": int(res.get("price_upgraded_fills") or 0),
+                                    "skipped_fills": int(res.get("skipped_fills") or 0),
+                                    "quarantined_added": int(res.get("quarantined_added") or 0),
+                                    "warnings_count": int(res.get("warnings_count") or len(res.get("warnings") or [])),
+                                    "synced_account_count": len(res.get("synced_accounts") or []),
+                                    "skipped_account_count": len(res.get("skipped_accounts") or []),
+                                }
+                                if isinstance(sync_stats_d, dict):
+                                    sync_diag_det["sync_stats"] = sync_stats_d
+                                if isinstance(ref_outcome_d, dict):
+                                    sync_diag_det["refresh_outcome"] = ref_outcome_d
+                                if isinstance(auth_diag, dict):
+                                    sync_diag_det["auth_diagnostics"] = auth_diag
+                                if isinstance(dual_cfg_div, dict):
+                                    sync_diag_det["dual_config_divergence"] = dual_cfg_div
+                                if isinstance(partial_rc, list) and partial_rc:
+                                    sync_diag_det["partial_reason_codes"] = list(partial_rc)[:20]
+
                                 if res.get("ok"):
                                     any_ok = True
                                     msgs.append(str(res.get("message") or f"{b_name} synced."))
-                                    res_st_tag = str(res.get("status") or "")
+                                    ctx.record_sync_outcome_throttled(
+                                        broker=b_name,
+                                        status=res_st_tag,
+                                        ok=True,
+                                        is_auto=is_auto,
+                                        detail=sync_diag_det,
+                                    )
+                                    self._record_tier1_ingest_summary(res, "/api/sync-brokers", f"{b_name.lower()}_sync")
                                     if bool(res.get("partial_history")) or res_st_tag.startswith("partial_"):
                                         any_broker_partial = True
+                                        part_det: Dict[str, Any] = {
+                                            "broker": b_name,
+                                            "status": res_st_tag or "partial_synced",
+                                            "message": str(res.get("message") or ""),
+                                            "partial_reasons": list(res.get("partial_reasons") or [])[:5],
+                                        }
+                                        if isinstance(partial_rc, list) and partial_rc:
+                                            part_det["partial_reason_codes"] = list(partial_rc)[:20]
                                         ctx.diagnostics.record(
                                             "WARN",
                                             "broker_sync",
                                             "adapter_partial_sync",
-                                            {
-                                                "broker": b_name,
-                                                "status": res_st_tag or "partial_synced",
-                                                "message": str(res.get("message") or ""),
-                                                "partial_reasons": list(res.get("partial_reasons") or [])[:5],
-                                            },
+                                            part_det,
                                         )
                                     if isinstance(dual_cfg_div, dict):
                                         ctx.diagnostics.record(
@@ -7970,11 +9260,30 @@ def make_request_handler(ctx: JournalAppContext):
                                     # When `ALL` is clicked and one broker isn't configured or all its accounts are unchecked, keep tone non-alarming if the other succeeded
                                     if len(allowed) > 1 and st_tag in ("not_configured", "missing_config", "missing_token"):
                                         msgs.append(f"{b_name}: not configured (skipped).")
+                                        ctx.record_sync_skipped_throttled(
+                                            broker=b_name,
+                                            skip_reason=st_tag,
+                                            is_auto=is_auto,
+                                        )
                                     elif len(allowed) > 1 and st_tag == "all_accounts_disabled":
                                         msgs.append(f"{b_name}: unchecked for sync (skipped).")
+                                        ctx.record_sync_skipped_throttled(
+                                            broker=b_name,
+                                            skip_reason="all_accounts_disabled",
+                                            is_auto=is_auto,
+                                        )
                                     else:
                                         any_failed = True
                                         msgs.append(str(res.get("message") or f"{b_name} unavailable."))
+                                        # ALWAYS log structured Tier-1 `sync_issue` (throttled for auto-sync),
+                                        # INCLUDING `_SYNC_QUIET_STATUS_TAGS`, while keeping Tier-2 strictly gated!
+                                        ctx.record_sync_outcome_throttled(
+                                            broker=b_name,
+                                            status=st_tag,
+                                            ok=False,
+                                            is_auto=is_auto,
+                                            detail=sync_diag_det,
+                                        )
                                         if st_tag not in _SYNC_QUIET_STATUS_TAGS:
                                             safe_st = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{b_name.lower()}_{st_tag}")[:64]
                                             diag_meta: Dict[str, Any] = {
@@ -8231,6 +9540,27 @@ def make_request_handler(ctx: JournalAppContext):
                         },
                     )
 
+                elif path == "/api/diagnostics/bundle":
+                    raw_note = body.get("user_note", "")
+                    if not isinstance(raw_note, str):
+                        self._send_json(400, {"ok": False, "error": "Expected string 'user_note'."})
+                        return
+                    bundle_res = ctx.build_sanitized_support_bundle(raw_user_note=raw_note)
+                    self._send_json(200, bundle_res)
+
+                elif path == "/api/diagnostics/open-logs-folder":
+                    st_open, res_open = ctx.open_local_data_folder()
+                    self._send_json(st_open, res_open)
+
+                elif path == "/api/diagnostics/client-error":
+                    recorded = ctx.record_client_error(
+                        file_name=body.get("file"),
+                        line_no=body.get("line"),
+                        col_no=body.get("col"),
+                        err_name=body.get("error_name"),
+                    )
+                    self._send_json(200, {"ok": True, "recorded": bool(recorded)})
+
                 elif path in (
                     "/api/ai-review/prompt",
                     "/api/ai-review/generate",
@@ -8374,15 +9704,50 @@ def make_request_handler(ctx: JournalAppContext):
                     {"ok": False, "error": _redact_sensitive(f"Server error: {type(exc).__name__}: {exc}")},
                 )
 
+        def _record_tier1_ingest_summary(self, res: Dict[str, Any], route: str, origin: str) -> None:
+            """Tier-1-only ingest/quarantine summary helper (NEVER writes to Tier-2 `bug_buffer`,
+            so broker syncs never pollute or mislabel CSV Tier-2 signatures)."""
+            q_added = int(res.get("quarantined_added") or 0)
+            w_list = res.get("warnings") if isinstance(res.get("warnings"), list) else []
+            raw_codes = res.get("warning_codes") if isinstance(res.get("warning_codes"), list) else []
+            code_hist: Dict[str, int] = {}
+            for wc in (raw_codes or [classify_import_warning_code(w) for w in w_list]):
+                wcs = str(wc or "other").strip().lower()
+                if wcs:
+                    code_hist[wcs] = code_hist.get(wcs, 0) + 1
+            if q_added > 0 or code_hist:
+                det: Dict[str, Any] = {
+                    "route": route,
+                    "origin": origin,
+                    "quarantined_added": q_added,
+                    "warnings_count": int(res.get("warnings_count") or len(w_list)),
+                }
+                if code_hist:
+                    det["warning_codes"] = code_hist
+                ctx.diagnostics.record(
+                    "WARN" if q_added > 0 else "INFO",
+                    "ingest_summary",
+                    "sync_ingest_notes",
+                    det,
+                )
+
         def _record_import_result_diagnostics(self, res: Dict[str, Any], route: str) -> None:
             warnings_list = res.get("warnings")
+            raw_codes = res.get("warning_codes") if isinstance(res.get("warning_codes"), list) else []
+            code_hist: Dict[str, int] = {}
             if isinstance(warnings_list, list):
-                for w_msg in warnings_list:
+                for idx_w, w_msg in enumerate(warnings_list):
+                    w_code = (
+                        str(raw_codes[idx_w])
+                        if idx_w < len(raw_codes) and raw_codes[idx_w]
+                        else classify_import_warning_code(w_msg)
+                    )
+                    code_hist[w_code] = code_hist.get(w_code, 0) + 1
                     ctx.diagnostics.record(
                         "WARN",
                         "csv_import",
                         "csv_warning",
-                        {"route": route, "warning": str(w_msg)},
+                        {"route": route, "warning": str(w_msg), "warning_code": w_code},
                         dedup_job_key="csv_warning",
                     )
                     ctx.bug_buffer.record_bug_signature(
@@ -8406,6 +9771,24 @@ def make_request_handler(ctx: JournalAppContext):
                     "journal_db.py:ingest_executions:0",
                     route,
                 )
+            imp_det: Dict[str, Any] = {
+                "route": route,
+                "files_scanned": int(res.get("files_scanned") or 0),
+                "new_fills": int(res.get("new_fills") or 0),
+                "upgraded_fills": int(res.get("upgraded_fills") or 0),
+                "skipped_fills": int(res.get("skipped_fills") or 0),
+                "quarantined_added": q_added,
+                "trades_built": int(res.get("trades_built") or 0),
+                "warnings_count": int(res.get("warnings_count") or (len(warnings_list) if isinstance(warnings_list, list) else 0)),
+            }
+            if code_hist:
+                imp_det["warning_codes"] = code_hist
+            ctx.diagnostics.record(
+                "WARN" if (q_added > 0 or imp_det["warnings_count"] > 0) else "INFO",
+                "csv_import",
+                "import_summary",
+                imp_det,
+            )
 
         def _handle_preferences_post(self, body: Dict[str, Any]) -> None:
             """Lightweight UI/privacy preference updater: allowed during background import/sync jobs,
@@ -8795,7 +10178,20 @@ def make_request_handler(ctx: JournalAppContext):
                         )
                         return
 
-                    code_val = parse_schwab_redirect_input(raw_redirect, eff_cb, expected_state=expected_state)
+                    try:
+                        code_val = parse_schwab_redirect_input(raw_redirect, eff_cb, expected_state=expected_state)
+                    except ValueError as p_exc:
+                        ctx.diagnostics.record(
+                            "WARN",
+                            "broker_setup",
+                            "schwab_oauth_failed",
+                            {
+                                "broker": "schwab",
+                                "stage": "parse_redirect",
+                                "callback_parse_code": _classify_schwab_redirect_error_code(str(p_exc)),
+                            },
+                        )
+                        raise
 
                 ex_res = exchange_schwab_oauth_token(
                     grant_type="authorization_code",
@@ -8806,6 +10202,17 @@ def make_request_handler(ctx: JournalAppContext):
                     oauth_post_fn=ctx._schwab_oauth_post_fn,
                 )
                 if not ex_res.get("ok"):
+                    ctx.diagnostics.record(
+                        "WARN",
+                        "broker_setup",
+                        "schwab_oauth_failed",
+                        {
+                            "broker": "schwab",
+                            "stage": "token_exchange",
+                            "status": str(ex_res.get("status") or "exchange_failed"),
+                            "http_status": int(ex_res.get("http_status") or 0),
+                        },
+                    )
                     if not ex_res.get("transient"):
                         with ctx._settings_lock:
                             ctx._pending_oauth = None
@@ -8875,6 +10282,17 @@ def make_request_handler(ctx: JournalAppContext):
                     ctx.clear_sync_cooldown("SCHWAB")
                     snap = ctx.build_settings_snapshot()
 
+                ctx.diagnostics.record(
+                    "INFO",
+                    "broker_setup",
+                    "schwab_oauth_ok",
+                    {
+                        "broker": "schwab",
+                        "mode": "standalone",
+                        "account_count": len(disc_accounts) if disc_ok else 0,
+                        "ok": bool(disc_ok),
+                    },
+                )
                 acct_note = f" ({disc_msg})" if disc_ok else (f" (Token saved; {disc_msg})" if disc_msg else "")
                 self._send_json(
                     200,
@@ -8971,6 +10389,20 @@ def make_request_handler(ctx: JournalAppContext):
                 )
                 disc_ok, cached_entries, disc_msg, disc_http = probe_wb.discover_accounts(eff_key, eff_sec)
                 if not disc_ok:
+                    wb_fail_det: Dict[str, Any] = {
+                        "broker": "webull",
+                        "mode": "standalone",
+                        "stage": "account_discovery",
+                        "http_status": int(disc_http or 0),
+                        "status": (
+                            "rate_limited"
+                            if disc_http == 429
+                            else ("auth_failed" if disc_http in (401, 403) else ("network_error" if disc_http == 0 else f"http_{disc_http}"))
+                        ),
+                    }
+                    if isinstance(probe_wb.last_auth_diagnostics, dict):
+                        wb_fail_det["auth_diagnostics"] = probe_wb.last_auth_diagnostics
+                    ctx.diagnostics.record("WARN", "broker_setup", "webull_connect_failed", wb_fail_det)
                     st_out = 429 if disc_http == 429 else (502 if disc_http == 0 or disc_http >= 500 else 400)
                     self._send_json(st_out, {"ok": False, "error": disc_msg})
                     return
@@ -9013,6 +10445,16 @@ def make_request_handler(ctx: JournalAppContext):
                         self._maybe_rekey_single_webull_default(cached_entries[0]["account"])
                     snap = ctx.build_settings_snapshot()
 
+                ctx.diagnostics.record(
+                    "INFO",
+                    "broker_setup",
+                    "webull_connect_ok",
+                    {
+                        "broker": "webull",
+                        "mode": "standalone",
+                        "account_count": len(cached_entries),
+                    },
+                )
                 self._send_json(
                     200,
                     {
@@ -12798,20 +14240,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- Two-Tier Diagnostics & Safe/Sanitized Bug Reporting Card -->
+      <!-- Two-Tier Diagnostics, Logs & Safe Bug Reporting Card -->
       <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-          <div>
-            <div style="font-size:12.5px;font-weight:600;color:var(--text-primary);">Safe / Sanitized Bug Reporting</div>
+          <div style="flex:1;min-width:220px;">
+            <div style="font-size:12.5px;font-weight:600;color:var(--text-primary);">Diagnostics, Logs &amp; Bug Reporting</div>
             <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
-              Detailed logs stay strictly local (<code>~/.pnl_journal/pnl_journal_diagnostics.jsonl</code>). Outbound reports contain allowlisted error codes only &mdash; never trades, tickers, P&amp;L, notes, or raw logs.
+              Detailed logs stay local in <code id="genDataDirCode">~/.pnl_journal/</code>. Use <strong>Support Bundle</strong> to copy or download a redacted troubleshooting report (zero tickers, P&amp;L, notes, account numbers, or keys).
             </div>
+            <div class="num" id="genBugSigCountText" style="font-size:11px;color:var(--text-muted);margin-top:4px;">0 diagnostic events &middot; 0 signatures</div>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span class="num" id="genBugSigCountText" style="font-size:11.5px;color:var(--text-muted);">0 buffered</span>
-            <button class="btn btn-subtle" id="openBugReportModalBtn" type="button" style="padding:4px 10px;font-size:12px;">Preview / Report Issue</button>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button class="btn" id="openBugReportModalBtn" type="button" style="padding:5px 11px;font-size:12px;">Diagnostics &amp; Support Bundle</button>
+            <button class="btn btn-subtle" id="openLocalDataFolderBtn" type="button" style="padding:5px 10px;font-size:12px;" title="Opens your private local data folder (contains your database &amp; config — do not share raw files from this folder)">Open Data Folder (Private)</button>
           </div>
         </div>
+        <div id="genOpenFolderHint" style="display:none;font-size:11px;color:var(--amber-fg);margin-top:6px;"></div>
         <div id="genAutoDailyBugWrap" style="display:none;margin-top:9px;padding-top:9px;border-top:1px solid rgba(31,47,69,0.6);">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12px;color:var(--text-secondary);flex:1;">
@@ -13070,35 +14514,45 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Preview-Locked Sanitized Bug Report Modal -->
+<!-- Diagnostics Support Bundle & Preview-Locked Sanitized Bug Report Modal -->
 <div class="modal-backdrop" id="bugReportModal" role="dialog" aria-modal="true" aria-labelledby="bugModalTitle">
   <div class="modal modal-settings">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;">
-      <h3 id="bugModalTitle" style="margin:0;">Sanitized Bug Report Preview</h3>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+      <h3 id="bugModalTitle" style="margin:0;">Diagnostics &amp; Bug Reporting</h3>
       <button class="clear-btn" id="closeBugModalTopBtn" type="button" title="Close">&times;</button>
     </div>
-    <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;line-height:1.5;">
-      Contains allowlisted error type codes and module line numbers only &mdash; <strong>zero</strong> tickers, P&amp;L, notes, account IDs, or confidential <code>~/.pnl_journal/pnl_journal_diagnostics.jsonl</code> logs.
+
+    <div class="subtabs" id="bugModalTabs" role="tablist" style="margin-bottom:10px;">
+      <button type="button" class="subtab active" role="tab" aria-selected="true" id="bugTabSupportBtn" data-btab="support">Support Bundle (Troubleshooting)</button>
+      <button type="button" class="subtab" role="tab" aria-selected="false" id="bugTabMinimalBtn" data-btab="minimal">Minimal Public Report (Tier-2)</button>
+    </div>
+
+    <p id="bugModalDesc" style="color:var(--text-muted);font-size:12px;margin:0 0 10px;line-height:1.5;">
+      Redacted troubleshooting bundle &mdash; includes fill/trade counts, broker status, quarantine reason codes, and sync times; <strong>zero</strong> tickers, prices, P&amp;L, notes, account numbers, API keys, or usernames.
     </p>
 
     <div id="bugNoteWrap" style="margin-bottom:8px;">
-      <label class="ctrl-label" style="display:block;margin-bottom:4px;">Optional Context Note (Sent as shown in preview below &mdash; do not include tickers, P&amp;L amounts, or account details)</label>
-      <textarea id="bugUserNoteInput" class="note-field" rows="2" maxlength="500" style="margin-bottom:0;resize:vertical;" placeholder="Optional: briefly describe what button or CSV format triggered the issue..."></textarea>
+      <label class="ctrl-label" style="display:block;margin-bottom:4px;">Optional Context Note (Auto-scrubbed in preview below &mdash; do not include tickers, P&amp;L amounts, or account details)</label>
+      <textarea id="bugUserNoteInput" class="note-field" rows="2" maxlength="500" style="margin-bottom:0;resize:vertical;" placeholder="Optional: briefly describe what happened (e.g., Webull sync 401, missing fills, CSV import warning)..."></textarea>
     </div>
 
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-      <span class="ctrl-label">Exact Outbound JSON Payload (Preview-Locked)</span>
-      <span class="num" id="bugRedactionBadge" style="font-size:11px;color:var(--accent-sky);">0 items auto-redacted</span>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <span class="ctrl-label" id="bugPreviewLabel">Redacted Support Bundle JSON (Safe to Share)</span>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span class="num" id="bugSizeBadge" style="font-size:11px;color:var(--text-muted);">0.0 KB</span>
+        <span class="num" id="bugRedactionBadge" style="font-size:11px;color:var(--accent-sky);">0 items auto-redacted</span>
+      </div>
     </div>
     <pre class="json-preview-pre num" id="bugJsonPreviewPre">{}</pre>
 
     <div id="bugModalMsg" style="display:none;font-size:12px;border-radius:7px;padding:8px 10px;margin-bottom:10px;"></div>
 
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-      <button class="btn btn-danger-subtle" id="clearBugBufferBtn" type="button" style="padding:5px 10px;font-size:12px;">Clear Buffer</button>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <button class="btn" id="copyBugJsonBtn" type="button">Copy Sanitized JSON</button>
-        <a class="btn btn-subtle" id="openGithubIssuesLink" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open GitHub Issues (Public)</a>
+      <button class="btn btn-danger-subtle" id="clearBugBufferBtn" type="button" style="display:none;padding:5px 10px;font-size:12px;">Clear Buffer</button>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto;">
+        <button class="btn" id="copyBugJsonBtn" type="button">Copy Support Bundle</button>
+        <button class="btn btn-subtle" id="downloadSupportBundleBtn" type="button">Download .json</button>
+        <a class="btn btn-subtle" id="openGithubIssuesLink" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open GitHub Issues</a>
         <button class="btn" id="sendBugReportNowBtn" type="button" style="display:none;">Send Report Now</button>
         <button class="btn btn-subtle" id="closeBugModalBtn" type="button">Done</button>
       </div>
@@ -21827,7 +23281,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const bugCntEl = document.getElementById("genBugSigCountText");
     if (bugCntEl) {
       const bCnt = Number(bugMeta.buffered_signatures || 0);
-      bugCntEl.textContent = bCnt + (bCnt === 1 ? " signature buffered" : " signatures buffered");
+      const dMeta = bugMeta.diagnostics || {};
+      const dCnt = Number(dMeta.event_count || 0);
+      const sigTxt = bCnt + (bCnt === 1 ? " signature" : " signatures");
+      const diagTxt = dCnt + (dCnt === 1 ? " diagnostic event" : " diagnostic events");
+      bugCntEl.textContent = diagTxt + " · " + sigTxt;
+    }
+    const dirCodeEl = document.getElementById("genDataDirCode");
+    if (dirCodeEl && bugMeta.data_dir_display) {
+      dirCodeEl.textContent = bugMeta.data_dir_display;
+    }
+    const openDirBtn = document.getElementById("openLocalDataFolderBtn");
+    if (openDirBtn) {
+      openDirBtn.disabled = !bugMeta.disk_logging_enabled;
+      openDirBtn.style.display = bugMeta.disk_logging_enabled ? "inline-flex" : "none";
+    }
+    const openHintEl = document.getElementById("genOpenFolderHint");
+    if (openHintEl) {
+      openHintEl.style.display = "none";
+      openHintEl.textContent = "";
     }
     const autoDailyWrap = document.getElementById("genAutoDailyBugWrap");
     if (autoDailyWrap) {
@@ -22713,12 +24185,133 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
+  let activeBugModalTab = "support";
+  let bugPreviewSeq = 0;
+  let bugPreviewDirty = false;
+  let lastClientErrSentMs = 0;
+
+  window.addEventListener("error", function(ev) {
+    try {
+      const now = Date.now();
+      if (now - lastClientErrSentMs < 5000) return;
+      lastClientErrSentMs = now;
+      const errName = (ev && ev.error && ev.error.name) ? String(ev.error.name) : "Error";
+      apiCall("/api/diagnostics/client-error", "POST", {
+        file: String((ev && ev.filename) || "dashboard"),
+        line: Number((ev && ev.lineno) || 0),
+        col: Number((ev && ev.colno) || 0),
+        error_name: errName,
+      }).catch(function() {});
+    } catch (_) {}
+  });
+
+  function setBugPreviewActionState(disabled) {
+    const isOff = Boolean(disabled);
+    const copyBtn = document.getElementById("copyBugJsonBtn");
+    const dlBtn = document.getElementById("downloadSupportBundleBtn");
+    const sendBtn = document.getElementById("sendBugReportNowBtn");
+    if (copyBtn) copyBtn.disabled = isOff || !state.activePreviewJson;
+    if (dlBtn) dlBtn.disabled = isOff || !state.activePreviewJson;
+    if (sendBtn && activeBugModalTab === "minimal" && sendBtn.style.display !== "none") {
+      sendBtn.disabled = isOff || !state.activePreviewHash;
+    }
+  }
+
+  function applyBugModalTabChrome(tabName, isLastSentView) {
+    activeBugModalTab = tabName === "minimal" ? "minimal" : "support";
+    const tabsEl = document.getElementById("bugModalTabs");
+    const supTab = document.getElementById("bugTabSupportBtn");
+    const minTab = document.getElementById("bugTabMinimalBtn");
+    const descEl = document.getElementById("bugModalDesc");
+    const lblEl = document.getElementById("bugPreviewLabel");
+    const copyBtn = document.getElementById("copyBugJsonBtn");
+    const dlBtn = document.getElementById("downloadSupportBundleBtn");
+    const clrBtn = document.getElementById("clearBugBufferBtn");
+    const sendBtn = document.getElementById("sendBugReportNowBtn");
+    const noteWrap = document.getElementById("bugNoteWrap");
+
+    if (tabsEl) tabsEl.style.display = isLastSentView ? "none" : "flex";
+    if (supTab) {
+      supTab.classList.toggle("active", activeBugModalTab === "support");
+      supTab.setAttribute("aria-selected", activeBugModalTab === "support" ? "true" : "false");
+    }
+    if (minTab) {
+      minTab.classList.toggle("active", activeBugModalTab === "minimal");
+      minTab.setAttribute("aria-selected", activeBugModalTab === "minimal" ? "true" : "false");
+    }
+
+    if (isLastSentView) {
+      if (noteWrap) noteWrap.style.display = "none";
+      if (clrBtn) clrBtn.style.display = "none";
+      if (sendBtn) sendBtn.style.display = "none";
+      if (dlBtn) dlBtn.style.display = "none";
+      if (copyBtn) copyBtn.textContent = "Copy Sanitized JSON";
+      if (lblEl) lblEl.textContent = "Historical Auto-Sent JSON Payload";
+      return;
+    }
+
+    if (noteWrap) noteWrap.style.display = "block";
+    if (activeBugModalTab === "support") {
+      if (descEl) {
+        descEl.innerHTML = "Redacted troubleshooting bundle &mdash; includes fill/trade counts, broker status, quarantine reason codes, and sync times; <strong>zero</strong> tickers, prices, P&amp;L, notes, account numbers, API keys, or usernames.";
+      }
+      if (lblEl) lblEl.textContent = "Redacted Support Bundle JSON (Safe to Share)";
+      if (copyBtn) copyBtn.textContent = "Copy Support Bundle";
+      if (dlBtn) dlBtn.style.display = "inline-flex";
+      if (clrBtn) clrBtn.style.display = "none";
+      if (sendBtn) sendBtn.style.display = "none";
+    } else {
+      if (descEl) {
+        descEl.innerHTML = "Contains allowlisted error type codes and module line numbers only &mdash; <strong>zero</strong> tickers, P&amp;L, notes, account IDs, or confidential <code>~/.pnl_journal/pnl_journal_diagnostics.jsonl</code> logs.";
+      }
+      if (lblEl) lblEl.textContent = "Exact Outbound JSON Payload (Preview-Locked)";
+      if (copyBtn) copyBtn.textContent = "Copy Sanitized JSON";
+      if (dlBtn) dlBtn.style.display = "none";
+      if (clrBtn) clrBtn.style.display = "inline-flex";
+    }
+  }
+
+  async function refreshSupportBundlePreview() {
+    const seq = ++bugPreviewSeq;
+    setBugPreviewActionState(true);
+    const noteVal = document.getElementById("bugUserNoteInput").value || "";
+    const res = await apiCall("/api/diagnostics/bundle", "POST", { user_note: noteVal });
+    if (seq !== bugPreviewSeq || activeBugModalTab !== "support") return res;
+    bugPreviewDirty = false;
+    state.activePreviewHash = "";
+    state.activePreviewJson = res.pretty_json || "{}";
+    document.getElementById("bugJsonPreviewPre").textContent = state.activePreviewJson;
+    const szKb = (Number(res.size_bytes || state.activePreviewJson.length) / 1024).toFixed(1);
+    const szBadge = document.getElementById("bugSizeBadge");
+    if (szBadge) szBadge.textContent = szKb + " KB" + (res.truncated ? " (trimmed)" : "");
+    const redCount = Number(res.redaction_count || 0);
+    const badge = document.getElementById("bugRedactionBadge");
+    if (badge) {
+      badge.textContent = redCount + (redCount === 1 ? " item auto-redacted" : " items auto-redacted");
+    }
+    if (res.issues_url) {
+      bindSafeExternalAnchor(document.getElementById("openGithubIssuesLink"), res.issues_url, "github.com");
+    }
+    setBugPreviewActionState(false);
+    return res;
+  }
+
   async function refreshBugReportPreview() {
+    if (activeBugModalTab === "support") {
+      return await refreshSupportBundlePreview();
+    }
+    const seq = ++bugPreviewSeq;
+    setBugPreviewActionState(true);
     const noteVal = document.getElementById("bugUserNoteInput").value || "";
     const res = await apiCall("/api/bug-report/preview", "POST", { user_note: noteVal });
+    if (seq !== bugPreviewSeq || activeBugModalTab !== "minimal") return res;
+    bugPreviewDirty = false;
     state.activePreviewHash = res.preview_hash || "";
     state.activePreviewJson = res.pretty_json || "{}";
     document.getElementById("bugJsonPreviewPre").textContent = state.activePreviewJson;
+    const szKb = (state.activePreviewJson.length / 1024).toFixed(1);
+    const szBadge = document.getElementById("bugSizeBadge");
+    if (szBadge) szBadge.textContent = szKb + " KB";
     const redCount = Number(res.redaction_count || 0);
     const badge = document.getElementById("bugRedactionBadge");
     if (badge) {
@@ -22732,6 +24325,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (res.issues_url) {
       bindSafeExternalAnchor(document.getElementById("openGithubIssuesLink"), res.issues_url, "github.com");
     }
+    setBugPreviewActionState(false);
     return res;
   }
 
@@ -22739,46 +24333,102 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     disarmQuitServerBtn();
     setBugModalMsg("", "");
     const titleEl = document.getElementById("bugModalTitle");
-    const noteWrap = document.getElementById("bugNoteWrap");
-    const sendBtn = document.getElementById("sendBugReportNowBtn");
-    const clrBtn = document.getElementById("clearBugBufferBtn");
     const badge = document.getElementById("bugRedactionBadge");
+    const szBadge = document.getElementById("bugSizeBadge");
 
     bugReportModal.classList.add("open");
     syncAppInertState();
 
     if (viewLastSentOnly && state.settingsSnap && state.settingsSnap.bug_reporting && state.settingsSnap.bug_reporting.last_sent_report) {
+      ++bugPreviewSeq;
+      clearTimeout(bugNotePreviewTimer);
+      bugPreviewDirty = false;
       if (titleEl) titleEl.textContent = "Last Auto-Sent Sanitized Report";
-      if (noteWrap) noteWrap.style.display = "none";
-      if (sendBtn) sendBtn.style.display = "none";
-      if (clrBtn) clrBtn.style.display = "none";
+      applyBugModalTabChrome("minimal", true);
       if (badge) badge.textContent = "Historical auto-sent snapshot";
       const pretty = JSON.stringify(state.settingsSnap.bug_reporting.last_sent_report, null, 2);
       state.activePreviewJson = pretty;
       state.activePreviewHash = "";
+      if (szBadge) szBadge.textContent = (pretty.length / 1024).toFixed(1) + " KB";
       document.getElementById("bugJsonPreviewPre").textContent = pretty;
+      setBugPreviewActionState(false);
       return;
     }
 
-    if (titleEl) titleEl.textContent = "Sanitized Bug Report Preview";
-    if (noteWrap) noteWrap.style.display = "block";
-    if (clrBtn) clrBtn.style.display = "inline-flex";
+    if (titleEl) titleEl.textContent = "Diagnostics & Bug Reporting";
+    applyBugModalTabChrome("support", false);
+    state.activePreviewJson = "";
+    state.activePreviewHash = "";
     document.getElementById("bugUserNoteInput").value = "";
     try {
       await refreshBugReportPreview();
     } catch (e) {
+      setBugPreviewActionState(false);
       if (!e || !e.isOffline) setBugModalMsg(e.message, "err");
     }
   }
 
   function closeBugReportModal() {
+    ++bugPreviewSeq;
     clearTimeout(bugNotePreviewTimer);
+    bugPreviewDirty = false;
     bugReportModal.classList.remove("open");
     syncAppInertState();
   }
 
   document.getElementById("openBugReportModalBtn").addEventListener("click", function() {
     openBugReportModal(false);
+  });
+  document.getElementById("openLocalDataFolderBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("openLocalDataFolderBtn");
+    const hint = document.getElementById("genOpenFolderHint");
+    btn.disabled = true;
+    try {
+      const res = await apiCall("/api/diagnostics/open-logs-folder", "POST", {});
+      if (hint) {
+        hint.style.display = "block";
+        hint.style.color = res.ok ? "var(--accent-sky)" : "var(--amber-fg)";
+        hint.textContent = res.ok
+          ? (res.message || "Opened local data folder (private — do not share database or config files).")
+          : (res.error || ("Open manually: " + (res.display_path || "~/.pnl_journal/")));
+      }
+    } catch (e) {
+      if (hint && (!e || !e.isOffline)) {
+        hint.style.display = "block";
+        hint.style.color = "var(--amber-fg)";
+        hint.textContent = e.message || "Could not open local data folder.";
+      }
+    } finally {
+      setTimeout(function() { btn.disabled = false; }, 1200);
+    }
+  });
+  document.getElementById("bugTabSupportBtn").addEventListener("click", function() {
+    if (activeBugModalTab === "support") return;
+    clearTimeout(bugNotePreviewTimer);
+    bugPreviewDirty = false;
+    state.activePreviewJson = "";
+    state.activePreviewHash = "";
+    setBugModalMsg("", "");
+    applyBugModalTabChrome("support", false);
+    document.getElementById("bugJsonPreviewPre").textContent = "Loading Support Bundle...";
+    refreshBugReportPreview().catch(function(e) {
+      setBugPreviewActionState(true);
+      if (!e || !e.isOffline) setBugModalMsg(e.message, "err");
+    });
+  });
+  document.getElementById("bugTabMinimalBtn").addEventListener("click", function() {
+    if (activeBugModalTab === "minimal") return;
+    clearTimeout(bugNotePreviewTimer);
+    bugPreviewDirty = false;
+    state.activePreviewJson = "";
+    state.activePreviewHash = "";
+    setBugModalMsg("", "");
+    applyBugModalTabChrome("minimal", false);
+    document.getElementById("bugJsonPreviewPre").textContent = "Loading Minimal Public Report...";
+    refreshBugReportPreview().catch(function(e) {
+      setBugPreviewActionState(true);
+      if (!e || !e.isOffline) setBugModalMsg(e.message, "err");
+    });
   });
   document.getElementById("viewLastSentBugBtn").addEventListener("click", function() {
     openBugReportModal(true);
@@ -22790,13 +24440,20 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   document.getElementById("bugUserNoteInput").addEventListener("input", function() {
+    bugPreviewDirty = true;
+    setBugPreviewActionState(true);
     clearTimeout(bugNotePreviewTimer);
     bugNotePreviewTimer = setTimeout(function() {
-      refreshBugReportPreview().catch(function() {});
-    }, 220);
+      refreshBugReportPreview().catch(function() {
+        setBugPreviewActionState(false);
+      });
+    }, 280);
   });
 
   document.getElementById("copyBugJsonBtn").addEventListener("click", async function() {
+    if (bugPreviewDirty) {
+      await refreshBugReportPreview().catch(function() {});
+    }
     const txt = state.activePreviewJson || document.getElementById("bugJsonPreviewPre").textContent || "{}";
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -22811,9 +24468,36 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.execCommand("copy");
         document.body.removeChild(ta);
       }
-      setBugModalMsg("Copied sanitized JSON to clipboard — safe to paste into a GitHub Issue.", "ok");
+      setBugModalMsg(
+        activeBugModalTab === "support"
+          ? "Copied redacted Support Bundle JSON to clipboard — safe to share in Discord or GitHub."
+          : "Copied sanitized JSON to clipboard — safe to paste into a GitHub Issue.",
+        "ok"
+      );
     } catch (_) {
       setBugModalMsg("Select the JSON preview box above and press Ctrl+C to copy.", "warn");
+    }
+  });
+
+  document.getElementById("downloadSupportBundleBtn").addEventListener("click", async function() {
+    if (bugPreviewDirty) {
+      await refreshBugReportPreview().catch(function() {});
+    }
+    const txt = state.activePreviewJson || "{}";
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const blob = new Blob([txt + "\n"], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "pnl-journal-support-" + today + ".json";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+      setBugModalMsg("Downloaded redacted Support Bundle (.json) — safe to attach to Discord or a GitHub Issue.", "ok");
+    } catch (_) {
+      setBugModalMsg("Could not trigger file download — use 'Copy Support Bundle' instead.", "warn");
     }
   });
 
@@ -22822,7 +24506,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     btn.disabled = true;
     setBugModalMsg("Sending preview-locked sanitized report...", "");
     try {
-      if (!state.activePreviewHash) {
+      if (bugPreviewDirty || !state.activePreviewHash) {
         await refreshBugReportPreview();
       }
       await apiCall("/api/bug-report/send", "POST", { preview_hash: state.activePreviewHash });
@@ -22844,7 +24528,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       await apiCall("/api/bug-report/clear", "POST", {});
       await refreshBugReportPreview();
       const cntEl = document.getElementById("genBugSigCountText");
-      if (cntEl) cntEl.textContent = "0 signatures buffered";
+      if (cntEl) {
+        const dCnt = Number(
+          (state.settingsSnap && state.settingsSnap.bug_reporting && state.settingsSnap.bug_reporting.diagnostics && state.settingsSnap.bug_reporting.diagnostics.event_count) || 0
+        );
+        cntEl.textContent = dCnt + (dCnt === 1 ? " diagnostic event" : " diagnostic events") + " · 0 signatures";
+      }
       setBugModalMsg("Cleared buffered error signatures.", "ok");
     } catch (e) {
       if (!e || !e.isOffline) setBugModalMsg(e.message, "err");
@@ -26171,6 +27860,7 @@ def create_journal_server(
     webull_http_get_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Tuple[int, Any]]] = None,
     enforcer_running_fn: Optional[Callable[[], bool]] = None,
     browser_open_fn: Optional[Callable[[str], Any]] = None,
+    open_folder_fn: Optional[Callable[[str], Any]] = None,
     app_dir: Optional[str] = None,
     diagnostics_path: str = "",
     bug_buffer_path: str = "",
@@ -26273,6 +27963,7 @@ def create_journal_server(
                 webull_http_get_fn=webull_http_get_fn,
                 enforcer_running_fn=enforcer_running_fn,
                 browser_open_fn=browser_open_fn,
+                open_folder_fn=open_folder_fn,
                 app_dir=eff_app_dir,
                 diagnostics_path=diagnostics_path,
                 bug_buffer_path=bug_buffer_path,
@@ -26326,6 +28017,17 @@ def create_journal_server(
                                 "Completed ~/.pnl_journal/ migration (" + "; ".join(moved_bits) + ").",
                                 log_path=log_path,
                             )
+                            ctx.diagnostics.record(
+                                "INFO",
+                                "migration",
+                                "legacy_migration_completed",
+                                {
+                                    "migrated_db": bool(commit_res.get("retired_db")),
+                                    "migrated_aux_count": len(commit_res.get("retired_aux") or []),
+                                    "moved_logs_count": len(commit_res.get("moved_logs") or []),
+                                    "swept_backups_count": len(commit_res.get("swept_backups") or []),
+                                },
+                            )
                 dedup_notices: List[str] = []
                 for n in notices:
                     ns = str(n or "").strip()
@@ -26335,6 +28037,36 @@ def create_journal_server(
                 if log_path:
                     for w in warnings_log:
                         _append_journal_log(f"Migration notice: {w}", log_path=log_path)
+
+        if diagnostics_path:
+            try:
+                boot_mode = str(ctx.get_broker_mode().get("mode") or "csv_only")
+                boot_wal = "0"
+                wal_fp = f"{ctx.db.db_path}-wal"
+                if ctx.db.db_path != ":memory:" and os.path.isfile(wal_fp):
+                    wsz = int(os.path.getsize(wal_fp))
+                    boot_wal = (
+                        "0" if wsz <= 0 else (
+                            "lt_1mb" if wsz < 1_048_576 else (
+                                "1mb_to_10mb" if wsz < 10_485_760 else (
+                                    "10mb_to_50mb" if wsz < 52_428_800 else "gt_50mb"
+                                )
+                            )
+                        )
+                    )
+                ctx.diagnostics.record(
+                    "INFO",
+                    "server",
+                    "server_started",
+                    {
+                        "broker_mode": boot_mode,
+                        "db_schema_version": SCHEMA_VERSION,
+                        "wal_size_bucket": boot_wal,
+                        "disk_logging_enabled": bool(log_path or diagnostics_path),
+                    },
+                )
+            except Exception:
+                pass
 
         return bound_srv, ctx
     except Exception:
@@ -26545,6 +28277,7 @@ def main(
                 log_path=log_path,
                 diagnostics_path=diag_path,
                 bug_buffer_path=bug_buf_path,
+                open_folder_fn=_default_open_local_folder,
                 migrate_legacy_db=bool(args.migrate_legacy_db),
                 migrate_legacy_aux=bool(args.migrate_legacy_aux),
             )
@@ -26714,6 +28447,7 @@ def main(
             log_path=log_path,
             diagnostics_path=diag_path,
             bug_buffer_path=bug_buf_path,
+            open_folder_fn=_default_open_local_folder,
             migrate_legacy_db=is_default_db_mode,
             migrate_legacy_aux=True,
         )

@@ -6624,6 +6624,9 @@ class JournalDB:
             result["superseded_days"] = superseded_days
             result["pending_partials"] = pending_partials[:25]
             result["pending_partials_count"] = len(pending_partials)
+            result["warning_codes"] = [
+                classify_import_warning_code(w) for w in (result.get("warnings") or [])
+            ]
 
             self.record_import_log(result, target_ref=target_ref)
             return result
@@ -6657,6 +6660,9 @@ class JournalDB:
             res["files_scanned"] += len(read_warnings)
             res["warnings"] = (read_warnings + res["warnings"])[:50]
             res["warnings_count"] += len(read_warnings)
+            res["warning_codes"] = (
+                (["file_read_error"] * len(read_warnings)) + list(res.get("warning_codes") or [])
+            )[:50]
         return res
 
     def import_tos_folder(
@@ -11748,3 +11754,245 @@ class JournalDB:
             "top_tickers_worst": top_tickers_worst,
             "session_notes": session_notes_list,
         }
+
+    # --------------------------------------------------------------------------
+    # Strictly Read-Only Diagnostic Health & Tripwire Helpers (Support Bundles)
+    # --------------------------------------------------------------------------
+
+    def get_diagnostic_db_health(self, recent_imports_limit: int = 15) -> Dict[str, Any]:
+        """Single-transaction `PRAGMA query_only=ON` aggregate health snapshot for Support Bundles.
+        Returns exact non-financial counts, closed-enum source histograms, strict prefix-classified
+        quarantine reasons, and sanitized recent `import_log` rows (zero tickers, dates of trades,
+        P&L, account numbers, notes, `summary_json`, or raw file paths)."""
+        lim = max(1, min(30, int(recent_imports_limit or 15)))
+        wal_bucket = "0"
+        try:
+            wal_p = f"{self.db_path}-wal"
+            if os.path.isfile(wal_p):
+                wal_sz = int(os.path.getsize(wal_p))
+                if wal_sz <= 0:
+                    wal_bucket = "0"
+                elif wal_sz < 1_048_576:
+                    wal_bucket = "lt_1mb"
+                elif wal_sz < 10_485_760:
+                    wal_bucket = "1mb_to_10mb"
+                elif wal_sz < 52_428_800:
+                    wal_bucket = "10mb_to_50mb"
+                else:
+                    wal_bucket = "gt_50mb"
+        except OSError:
+            wal_bucket = "unknown"
+
+        conn = self._connect()
+        try:
+            conn.execute("PRAGMA query_only = ON;")
+            conn.execute("BEGIN;")
+            ver_row = conn.execute("PRAGMA user_version;").fetchone()
+            db_ver = int(ver_row[0] if ver_row else SCHEMA_VERSION)
+
+            ex_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM executions").fetchone() or {"c": 0})["c"] or 0)
+            closed_cnt = int(
+                (conn.execute("SELECT COUNT(*) AS c FROM trades WHERE status = 'CLOSED' AND is_excluded = 0").fetchone() or {"c": 0})["c"]
+                or 0
+            )
+            open_cnt = int(
+                (conn.execute("SELECT COUNT(*) AS c FROM trades WHERE status = 'OPEN' AND is_excluded = 0").fetchone() or {"c": 0})["c"]
+                or 0
+            )
+            excl_cnt = int(
+                (conn.execute("SELECT COUNT(*) AS c FROM trades WHERE is_excluded = 1").fetchone() or {"c": 0})["c"]
+                or 0
+            )
+            q_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM quarantined_fills").fetchone() or {"c": 0})["c"] or 0)
+            ohlcv_days_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM ohlcv_days").fetchone() or {"c": 0})["c"] or 0)
+
+            src_counts: Dict[str, int] = {}
+            for r in conn.execute("SELECT source, COUNT(*) AS c FROM executions GROUP BY source").fetchall():
+                k = classify_import_source_strict(r["source"])
+                src_counts[k] = src_counts.get(k, 0) + int(r["c"] or 0)
+
+            q_grouped: Dict[Tuple[str, str], int] = {}
+            for r in conn.execute(
+                "SELECT source, reason, COUNT(*) AS c FROM quarantined_fills GROUP BY source, reason"
+            ).fetchall():
+                s_code = classify_import_source_strict(r["source"])
+                r_code = classify_quarantine_reason_strict(r["reason"])
+                q_grouped[(s_code, r_code)] = q_grouped.get((s_code, r_code), 0) + int(r["c"] or 0)
+            quarantine_reasons = [
+                {"source": sk, "reason_code": rk, "count": cnt}
+                for (sk, rk), cnt in sorted(q_grouped.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1]))
+            ]
+
+            recent_imports: List[Dict[str, Any]] = []
+            for r in conn.execute(
+                """
+                SELECT timestamp_utc, source, target_ref, files_scanned,
+                       new_fills, skipped_fills, upgraded_fills, warnings_count, trades_built
+                FROM import_log
+                ORDER BY import_id DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall():
+                recent_imports.append(
+                    {
+                        "ts_utc": str(r["timestamp_utc"] or "")[:32],
+                        "source": classify_import_source_strict(r["source"]),
+                        "target_kind": classify_import_target_kind(r["target_ref"]),
+                        "files_scanned": int(r["files_scanned"] or 0),
+                        "new_fills": int(r["new_fills"] or 0),
+                        "skipped_fills": int(r["skipped_fills"] or 0),
+                        "upgraded_fills": int(r["upgraded_fills"] or 0),
+                        "warnings_count": int(r["warnings_count"] or 0),
+                        "trades_built": int(r["trades_built"] or 0),
+                    }
+                )
+            conn.execute("ROLLBACK;")
+        finally:
+            conn.close()
+
+        return {
+            "db_schema_version": db_ver,
+            "wal_size_bucket": wal_bucket,
+            "executions_count": ex_cnt,
+            "closed_trades_count": closed_cnt,
+            "open_trades_count": open_cnt,
+            "excluded_trades_count": excl_cnt,
+            "quarantined_count": q_cnt,
+            "ohlcv_days_count": ohlcv_days_cnt,
+            "executions_by_source": src_counts,
+            "quarantine_reasons": quarantine_reasons,
+            "recent_imports": recent_imports,
+        }
+
+    def get_tripwire_identifiers(self) -> Dict[str, List[str]]:
+        """Read-only `PRAGMA query_only=ON` helper returning distinct symbols and accounts from
+        local SQLite for server-side redaction verification (NEVER serialized into any bundle)."""
+        syms: set[str] = set()
+        accts: set[str] = set()
+        conn = self._connect()
+        try:
+            conn.execute("PRAGMA query_only = ON;")
+            conn.execute("BEGIN;")
+            for sql_q in (
+                "SELECT DISTINCT symbol, underlying, account FROM executions",
+                "SELECT DISTINCT symbol, '' AS underlying, account FROM quarantined_fills",
+            ):
+                for r in conn.execute(sql_q).fetchall():
+                    for col in ("symbol", "underlying"):
+                        val = str(r[col] or "").strip()
+                        if val:
+                            syms.add(val)
+                    ac = str(r["account"] or "").strip()
+                    if ac:
+                        accts.add(ac)
+            conn.execute("ROLLBACK;")
+        finally:
+            conn.close()
+        return {
+            "symbols": sorted(syms),
+            "accounts": sorted(accts),
+        }
+
+
+DIAG_ALLOWED_SOURCES = frozenset(
+    {
+        "tos_csv",
+        "webull_csv",
+        "mixed_csv",
+        "schwab_api",
+        "schwab_tx",
+        "schwab_orders",
+        "webull_api",
+        "fifo_engine",
+    }
+)
+
+DIAG_ALLOWED_QUARANTINE_REASONS = frozenset(
+    {
+        "orphan_close_without_prior_open",
+        "orphan_excess_close_exceeded_open_qty",
+        "unsupported_asset_type",
+        "webull_unrecognized_side",
+        "webull_unrecognized_symbol",
+        "webull_multi_leg_no_leg_price",
+        "webull_invalid_qty",
+        "webull_invalid_price",
+        "webull_unparseable_time",
+        "webull_missing_symbol",
+        "unsupported_option_symbol",
+        "unrecognized_symbol",
+        "invalid_qty",
+        "invalid_price",
+    }
+)
+
+_SYNC_TARGET_REF_RE = re.compile(r"^(schwab|webull)_sync_(\d{1,4})d$")
+
+
+def classify_import_source_strict(raw_source: Any) -> str:
+    s = str(raw_source or "").strip().lower()
+    return s if s in DIAG_ALLOWED_SOURCES else "other"
+
+
+def classify_quarantine_reason_strict(raw_reason: Any) -> str:
+    """Strictly classifies `quarantined_fills.reason` by matching ONLY the prefix before the first `:`
+    against a closed set — NEVER emits dynamic suffixes (raw CSV cell text, tickers, etc.)."""
+    s = str(raw_reason or "").strip()
+    if not s:
+        return "other"
+    prefix = s.split(":", 1)[0].strip().lower()
+    return prefix if prefix in DIAG_ALLOWED_QUARANTINE_REASONS else "other"
+
+
+def classify_import_target_kind(raw_target_ref: Any) -> str:
+    """Reduces `import_log.target_ref` to a strictly closed ASCII tag (never leaking OS folder paths
+    or user CSV filenames)."""
+    s = str(raw_target_ref or "").strip()
+    if not s:
+        return "other"
+    m = _SYNC_TARGET_REF_RE.fullmatch(s)
+    if m:
+        return f"{m.group(1)}_sync_{m.group(2)}d"
+    if s.startswith("upload:"):
+        return "csv_upload"
+    if s.startswith("folder:") or os.path.isabs(s) or ("\\" in s) or ("/" in s):
+        return "folder_scan"
+    return "other"
+
+
+def classify_import_warning_code(raw_warning: Any) -> str:
+    """Classifies parser/FIFO/import warning prose into a closed ASCII code without leaking
+    filenames, tickers, prices, or raw cell text."""
+    low = str(raw_warning or "").strip().lower()
+    if not low:
+        return "other"
+    if "could not read file" in low:
+        return "file_read_error"
+    if "utf-16" in low or "utf16" in low:
+        return "excel_utf16_encoding"
+    if "stripped" in low and ("second" in low or "time" in low):
+        return "excel_stripped_timestamps"
+    if "webull_unrecognized_side" in low or "unrecognized side" in low:
+        return "webull_unrecognized_side"
+    if "multi-leg" in low or "multileg" in low or "per-leg" in low or "no_leg_price" in low:
+        return "multileg_missing_leg_price"
+    if "cross-account" in low or "different webull" in low:
+        return "webull_cross_account_twin"
+    if "orphan" in low and "close" in low:
+        return "orphan_to_close"
+    if "future" in low:
+        return "unsupported_instrument_future"
+    if "forex" in low:
+        return "unsupported_instrument_forex"
+    if "combo" in low or ("unrecognized" in low and ("symbol" in low or "option" in low)):
+        return "unrecognized_option_or_combo_symbol"
+    if "header" in low or "unrecognized" in low or "unknown format" in low:
+        return "unrecognized_csv_header"
+    if "avg price" in low or "price" in low:
+        return "invalid_fill_price"
+    if "qty" in low or "quantity" in low:
+        return "invalid_fill_quantity"
+    if "supersede" in low or "total qty" in low or "reconcil" in low:
+        return "day_reconciliation_notice"
+    return "csv_parse_warning"

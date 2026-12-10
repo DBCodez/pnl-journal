@@ -9,6 +9,22 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [Unreleased]
+
+### Friendly Summary
+- **One-Click Redacted Support Bundle (Copy or Download `.json`):** Open **Settings > General** and click **`Diagnostics & Support Bundle`** to inspect, copy, or download a rich, privacy-scrubbed troubleshooting report — complete with a 10-second summary at the top, Schwab/Webull connection health, recent sync & CSV import counts, quarantine reason codes, and recent diagnostic events while guaranteeing **zero** tickers, prices, P&L, notes, account numbers, API keys, or OS usernames.
+- **Much Deeper Local Diagnostics for Webull, Schwab & CSV Troubleshooting:** Failed standalone Webull connects, Schwab OAuth callback errors, quiet/skipped/0-fill broker syncs (with auto-sync de-flood throttling), CSV import summaries, quarantine reasons, and browser runtime errors are now cleanly recorded to `~/.pnl_journal/pnl_journal_diagnostics.jsonl` as structured JSON instead of leaving empty logs.
+- **Quick Local Data Folder Access & Preserved Minimal Public Report:** Added a clearly labeled **`Open Data Folder (Private)`** button right on the Settings card to jump straight to `~/.pnl_journal/` locally (with a reminder not to share raw DB/config files), while keeping the existing preview-locked **Minimal Public Report (Tier-2)** workflow untouched on Tab 2 of the modal.
+
+### Detailed Summary
+- **3-Layer Privacy-Scrubbed Support Bundle & `PRAGMA query_only=ON` DB Health (`broker_sync.py`, `journal_db.py`, `journal_server.py`, `test_journal.py`):**
+  - Added `POST /api/diagnostics/bundle` returning a 48 KB-capped `schema_version: 2` Support Bundle (manual on-demand only, never auto-sent, never touching `SanitizedBugBuffer._preview_slot` or `flush()`), featuring a top-level `summary`, pure read-only/in-memory `broker_health` (`SchwabSyncAdapter.get_diagnostic_snapshot()` / `WebullSyncAdapter.get_diagnostic_snapshot()`, zero `schwab_token.json` opens or `<token>.lock` creation, active in-memory market-data latches, `active_provider`/`active_model`), `JournalDB.get_diagnostic_db_health()` (`executions_by_source`, prefix-only `classify_quarantine_reason_strict()`, closed `classify_import_target_kind()`), stratified `recent_diagnostic_events` (ordinal `proc`, app-only stack frames, closed `partial_reason_codes`, scrubbed `webull_error_msg`), Tier-2 `bug_signatures`, and `log_files` metadata — backed by a Known-Value Tripwire against real DB symbols/accounts, configured labels/key tails, home dir, OS username, and hostname.
+  - Extended `_redact_sensitive()` to scrub URL userinfo (`https://user:pass@host`), GitHub tokens (`ghp_`/`github_pat_`), and bare JWTs.
+- **Structured Tier-1 Diagnostics Instrumentation & Hardened `Open Data Folder` (`broker_sync.py`, `journal_db.py`, `journal_server.py`):**
+  - Upgraded `ConfidentialDiagnosticsLogger` with recursive JSON-safe sanitization (depth ≤ 3), monotonic `seq`, head+tail traceback slicing (1,500 + 4,500 chars), and lock-safe `read_recent_events()` / `get_quick_stats()`.
+  - Instrumented `WebullSyncAdapter.discover_accounts()` (`last_auth_diagnostics`), `/api/settings/webull/save`, `/api/settings/schwab/exchange`, `/api/sync-schwab`, `/api/sync-brokers` (all outcomes + server-side skip branches with transition throttling via `repeat_count`/`prior_suppressed_count`, preserving existing `adapter_partial_sync`/`adapter_sync_issue`/`dual_enforcer_config_diverged` events and Tier-2 gating), Tier-1-only `_record_tier1_ingest_summary()`, CSV `import_summary` with closed `warning_codes`, `server_started` / `legacy_migration_completed`, and rate-limited `POST /api/diagnostics/client-error`.
+  - Added `POST /api/diagnostics/open-logs-folder` (zero fallback to `~/` when disk logging is disabled, pre/post-`realpath` UNC/`~`/Enforcer guards returning `403 forbidden_log_dir`, 2s debounce, CLI-only real opener) and upgraded the Settings card + 2-tab Diagnostics & Bug Reporting modal (`Support Bundle` + `Minimal Public Report`, debounced dirty-state guards, client-side Blob `.json` download), verified by `TestDiagnosticsSupportBundleAndOpenLogsFolder`.
+
 ## [2.5.1] - 2026-12-10
 
 ### Friendly Summary
