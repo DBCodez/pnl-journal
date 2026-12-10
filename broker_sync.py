@@ -260,6 +260,7 @@ _WEBULL_FILL_TIME_KEYS = (
     "filled_at",
     "last_fill_time",
     "update_time",
+    "updated_time",
 )
 _WEBULL_PLACE_TIME_KEYS = (
     "place_time",
@@ -267,6 +268,7 @@ _WEBULL_PLACE_TIME_KEYS = (
     "placed_time",
     "create_time",
     "created_at",
+    "created_time",
 )
 
 
@@ -6437,7 +6439,10 @@ class WebullSyncAdapter(BrokerSyncAdapter):
     MAX_TOTAL_PAGES_IDLE = 60
     MAX_TOTAL_PAGES_ENFORCER = 30
     WINDOW_DAYS = 7
+    OLDER_WINDOW_DAYS = 6
     SINGLE_WINDOW_MAX_DAYS = 8
+    W0_OMITTED_FLOOR_DAYS = 14
+    FRONTIER_TTL_SEC = 86400
 
     def __init__(
         self,
@@ -7352,28 +7357,76 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         days_clamped = max(1, min(58, int(lookback_days or 7)))
         today_et_str = now_et_date_str()
         today_et_d = dt.date.fromisoformat(today_et_str)
-        now_utc_d = dt.datetime.now(dt.timezone.utc).date()
+        now_utc_dt = dt.datetime.now(dt.timezone.utc)
+        now_utc_d = now_utc_dt.date()
+        now_epoch = int(now_utc_dt.timestamp())
         end_query_d = max(today_et_d, now_utc_d)
         start_et_d = today_et_d - dt.timedelta(days=days_clamped - 1)
+        start_et_str = start_et_d.isoformat()
+        settled_cutoff_str = (today_et_d - dt.timedelta(days=2)).isoformat()
+        w0_floor_et_str = (today_et_d - dt.timedelta(days=max(7, int(self.W0_OMITTED_FLOOR_DAYS)))).isoformat()
 
-        # Build newest-first <= 7-day inclusive windows from end_query_d back to start_et_d,
-        # while keeping routine <= 8-day spans (e.g. 7d auto-sync + post-7pm EST UTC rollover) as 1 window,
-        # and expanding any single-day `w_start == w_end` slice back 1 day so Webull v2 never returns HTTP 417.
+        # Build newest-first logical inclusive ET windows:
+        #   - Window 0 covers the trailing live week (queried on v2 with omitted start_date/end_date
+        #     so Webull returns live intraday fills right up to `now()` without exclusive-midnight cutoff).
+        #   - Older windows (`win_idx >= 1`) use 6-day logical slices so a +2d UTC-exclusive end_date pad
+        #     never exceeds the proven 7-day `end_date - start_date` span while leaving zero seam gaps.
         windows: List[Tuple[str, str]] = []
         span_utc_days = (end_query_d - start_et_d).days + 1
         if span_utc_days <= int(self.SINGLE_WINDOW_MAX_DAYS):
             w_start = (end_query_d - dt.timedelta(days=1)) if start_et_d == end_query_d else start_et_d
             windows.append((w_start.strftime("%Y-%m-%d"), end_query_d.strftime("%Y-%m-%d")))
         else:
-            w_end = end_query_d
+            w0_start = max(start_et_d, today_et_d - dt.timedelta(days=max(2, int(self.WINDOW_DAYS)) - 1))
+            windows.append((w0_start.strftime("%Y-%m-%d"), end_query_d.strftime("%Y-%m-%d")))
+            older_span = max(2, int(self.OLDER_WINDOW_DAYS))
+            w_end = w0_start - dt.timedelta(days=1)
             while w_end >= start_et_d:
-                w_start = max(start_et_d, w_end - dt.timedelta(days=max(2, int(self.WINDOW_DAYS)) - 1))
-                if w_start == w_end:
-                    w_start = w_end - dt.timedelta(days=1)
+                w_start = max(start_et_d, w_end - dt.timedelta(days=older_span - 1))
                 windows.append((w_start.strftime("%Y-%m-%d"), w_end.strftime("%Y-%m-%d")))
                 if w_start <= start_et_d:
                     break
                 w_end = w_start - dt.timedelta(days=1)
+
+        # Load per-account settled-window resume frontier from `journal_meta` (24h TTL) so multi-week
+        # backfills interrupted by HTTP 429 or page_cap resume from the first un-synced older window.
+        frontier_ttl = max(60, int(self.FRONTIER_TTL_SEC))
+        frontier_cache: Dict[str, List[List[Any]]] = {}
+        try:
+            f_conn = db._connect()
+            try:
+                f_row = f_conn.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_synced_windows_v1'"
+                ).fetchone()
+                if f_row and f_row["meta_value"]:
+                    raw_f = json.loads(str(f_row["meta_value"]))
+                    if isinstance(raw_f, dict):
+                        for fa_k, fa_list in raw_f.items():
+                            if not isinstance(fa_k, str) or not isinstance(fa_list, list):
+                                continue
+                            kept_entries: List[List[Any]] = []
+                            for ent in fa_list:
+                                if (
+                                    isinstance(ent, list)
+                                    and len(ent) == 3
+                                    and isinstance(ent[0], str)
+                                    and isinstance(ent[1], str)
+                                    and isinstance(ent[2], (int, float))
+                                    and not isinstance(ent[2], bool)
+                                ):
+                                    ts_i = int(ent[2])
+                                    if 0 <= (now_epoch - ts_i) <= frontier_ttl:
+                                        kept_entries.append([ent[0], ent[1], ts_i])
+                            if kept_entries:
+                                frontier_cache[fa_k] = kept_entries[-40:]
+            finally:
+                f_conn.close()
+        except Exception:
+            frontier_cache = {}
+        newly_completed_frontier: Dict[str, List[Tuple[str, str]]] = collections.defaultdict(list)
+        resumed_skipped_windows = 0
+        any_w0_floor_stopped = False
+        w0_last_mode = "omitted_dates"
 
         all_execs: List[Dict[str, Any]] = []
         all_quarantined: List[Dict[str, Any]] = []
@@ -7447,10 +7500,28 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             acct_pages_used = 0
             acct_budget_exhausted = False
             incomplete_win_ranges: List[Tuple[str, str]] = []
+            acct_completed_settled: List[Tuple[str, str]] = []
+            acct_completed_frontier = {
+                (ent[0], ent[1]) for ent in frontier_cache.get(canon_acct, [])
+            }
 
             for win_idx, (win_start, win_end) in enumerate(windows):
+                if (
+                    win_idx >= 1
+                    and win_end <= settled_cutoff_str
+                    and (win_start, win_end) in acct_completed_frontier
+                ):
+                    resumed_skipped_windows += 1
+                    continue
+
                 if rate_limited or acct_failed_auth or abort_all_accounts or acct_budget_exhausted:
                     for rem_ws, rem_we in windows[win_idx:]:
+                        if (
+                            rem_we <= settled_cutoff_str
+                            and (rem_ws, rem_we) in acct_completed_frontier
+                        ):
+                            resumed_skipped_windows += 1
+                            continue
                         incomplete_win_ranges.append((rem_ws, rem_we))
                         skipped_incomplete_windows += 1
                     break
@@ -7460,6 +7531,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 cursor: Optional[str] = None
                 seen_cursors: set[str] = set()
                 page_idx = 0
+                w0_fallback_stage = 0
 
                 while True:
                     if abort_check_fn is not None:
@@ -7490,20 +7562,57 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         self._sleep_fn(next_wait)
                     next_wait = pace_sec
 
+                    req_w0_mode: Optional[str] = None
                     if api_ver == "v2":
-                        q_params: Dict[str, Any] = {
-                            "account_id": raw_aid,
-                            "page_size": 100,
-                            "start_date": win_start,
-                            "end_date": win_end,
-                        }
+                        if win_idx == 0:
+                            if w0_fallback_stage == 0:
+                                q_params: Dict[str, Any] = {
+                                    "account_id": raw_aid,
+                                    "page_size": 100,
+                                }
+                                req_w0_mode = "omitted_dates"
+                            elif w0_fallback_stage == 1:
+                                pad1_s = (dt.date.fromisoformat(win_end) + dt.timedelta(days=1)).isoformat()
+                                q_params = {
+                                    "account_id": raw_aid,
+                                    "page_size": 100,
+                                    "start_date": win_start,
+                                    "end_date": pad1_s,
+                                }
+                                req_w0_mode = "fallback_explicit"
+                            else:
+                                q_params = {
+                                    "account_id": raw_aid,
+                                    "page_size": 100,
+                                    "start_date": win_start,
+                                    "end_date": win_end,
+                                }
+                                req_w0_mode = "fallback_explicit"
+                        else:
+                            ws_d = dt.date.fromisoformat(win_start)
+                            we_d = dt.date.fromisoformat(win_end)
+                            pad_end_d = min(today_et_d, we_d + dt.timedelta(days=2))
+                            if pad_end_d <= ws_d:
+                                pad_end_d = ws_d + dt.timedelta(days=1)
+                            q_params = {
+                                "account_id": raw_aid,
+                                "page_size": 100,
+                                "start_date": ws_d.isoformat(),
+                                "end_date": pad_end_d.isoformat(),
+                            }
                         if cursor:
                             q_params["last_client_order_id"] = cursor
                     else:
+                        if win_idx >= 1:
+                            v3_pad_end = f"{(dt.date.fromisoformat(win_end) + dt.timedelta(days=1)).isoformat()}T05:59:59Z"
+                            v3_end_s = min(v3_pad_end, now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                        else:
+                            v3_end_s = f"{win_end}T23:59:59Z"
+                            req_w0_mode = "v3_iso"
                         q_params = {
                             "account_id": raw_aid,
                             "start_time": f"{win_start}T00:00:00Z",
-                            "end_time": f"{win_end}T23:59:59Z",
+                            "end_time": v3_end_s,
                         }
                         if cursor:
                             q_params["pagination_key"] = cursor
@@ -7534,6 +7643,17 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     if st_code == 404 and api_ver == "v2" and page_idx == 0 and confirmed_api_ver is None:
                         # Automatic one-time fallback to Webull OpenAPI v3 historical orders contract (paced via next_wait)
                         api_ver = "v3"
+                        continue
+
+                    if (
+                        api_ver == "v2"
+                        and win_idx == 0
+                        and page_idx == 0
+                        and st_code in (400, 417)
+                        and w0_fallback_stage < 2
+                    ):
+                        # Automatic paced fallback if a gateway rejects omitted dates (or tomorrow end_date)
+                        w0_fallback_stage += 1
                         continue
 
                     if st_code == 429:
@@ -7620,6 +7740,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     total_pages_fetched += 1
                     if confirmed_api_ver is None:
                         confirmed_api_ver = api_ver
+                    if win_idx == 0 and req_w0_mode:
+                        w0_last_mode = req_w0_mode
                     orders_page, next_cursor, has_more = _extract_webull_orders_page(
                         payload, api_version=api_ver, page_size=100
                     )
@@ -7637,6 +7759,30 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     if not has_more:
                         win_complete = True
                         break
+                    if (
+                        win_idx == 0
+                        and api_ver == "v2"
+                        and w0_fallback_stage == 0
+                        and orders_page
+                    ):
+                        # Safeguard #1: If Webull v2 omitted-date default returns > 7d of newest-first
+                        # history with more pages remaining, stop cleanly once an entire page has
+                        # max(place_time, fill_time) older than `today_et_d - 14 days` so we commit
+                        # today's fills without paging into HTTP 429 or page_cap.
+                        unwrapped_pg = _unwrap_webull_orders([x for x in orders_page if isinstance(x, dict)])
+                        if unwrapped_pg:
+                            all_below_floor = True
+                            for uo in unwrapped_pg:
+                                p_ts = _first_parseable_webull_timestamp(uo, _WEBULL_PLACE_TIME_KEYS)
+                                f_ts = _first_parseable_webull_timestamp(uo, _WEBULL_FILL_TIME_KEYS)
+                                c_dates = [t[2] for t in (p_ts, f_ts) if t is not None]
+                                if not c_dates or max(c_dates) >= w0_floor_et_str:
+                                    all_below_floor = False
+                                    break
+                            if all_below_floor:
+                                any_w0_floor_stopped = True
+                                win_complete = True
+                                break
                     if not next_cursor:
                         partial_history = True
                         acct_completed_cleanly = False
@@ -7661,6 +7807,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 if win_complete:
                     for wk, wv in win_orders.items():
                         raw_orders_by_key[wk] = wv
+                    if win_idx >= 1 and win_end <= settled_cutoff_str:
+                        acct_completed_settled.append((win_start, win_end))
                 else:
                     # Never ingest half-paginated orders from an incomplete/capped/errored window
                     skipped_incomplete_windows += 1
@@ -7692,9 +7840,10 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             parsed_execs, parsed_quar, parsed_partials, parse_warns, had_ord_err = _parse_webull_api_orders(
                 list(raw_orders_by_key.values()),
                 canon_acct=canon_acct,
-                min_trade_date_et=None,
+                min_trade_date_et=start_et_str,
                 today_et_str=today_et_str,
             )
+            parsed_quar = [q for q in parsed_quar if str(q.get("trade_date_et") or "") >= start_et_str]
 
             # Exclude ET dates overlapping any incomplete UTC window `[ws - 1d .. we]` so 00:00Z prior-evening
             # fills split across a failed window boundary never ingest a half-sliced day.
@@ -7734,6 +7883,24 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 partial_history = True
                 partial_reasons.append(f"{acct_label} skipped malformed order(s)")
                 _add_partial_code(acct_ord, "malformed_orders")
+            else:
+                for sw_s, sw_e in acct_completed_settled:
+                    # Only advance frontier for settled windows whose entire UTC-inclusive ET footprint
+                    # `[sw_s - 1d .. sw_e]` survived `wb_incomplete_et_days` with zero boundary withholding!
+                    overlap_incomp = False
+                    if wb_incomplete_et_days:
+                        try:
+                            sd_cur = dt.date.fromisoformat(sw_s) - dt.timedelta(days=1)
+                            sd_end = dt.date.fromisoformat(sw_e)
+                            while sd_cur <= sd_end:
+                                if sd_cur.isoformat() in wb_incomplete_et_days:
+                                    overlap_incomp = True
+                                    break
+                                sd_cur += dt.timedelta(days=1)
+                        except ValueError:
+                            overlap_incomp = True
+                    if not overlap_incomp:
+                        newly_completed_frontier[canon_acct].append((sw_s, sw_e))
             if acct_completed_cleanly and not had_ord_err and canon_acct not in synced_account_keys:
                 synced_account_keys.append(canon_acct)
             all_execs.extend(parsed_execs)
@@ -7750,7 +7917,13 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "windows_count": len(windows),
             "skipped_incomplete_windows": skipped_incomplete_windows,
             "skipped_incomplete_days": skipped_incomplete_days_wb,
+            "resumed_skipped_windows": resumed_skipped_windows,
             "api_version": str(confirmed_api_ver or "unknown"),
+            "w0_mode": "v3_iso" if confirmed_api_ver == "v3" else w0_last_mode,
+            "w0_floor_stopped": bool(any_w0_floor_stopped),
+            "w0_includes_today_et": bool(
+                any(str(e.get("trade_date_et") or "") == today_et_str for e in all_execs)
+            ),
             "rate_limited": bool(rate_limited),
             "partial_history": bool(partial_history),
             "pending_partials_count": len(all_pending_partials),
@@ -7887,6 +8060,72 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             files_scanned=0,
             warnings=warnings,
         )
+        if newly_completed_frontier:
+            try:
+                with db._write_lock:
+                    fw_conn = db._connect()
+                    try:
+                        fw_conn.execute("BEGIN IMMEDIATE;")
+                        fresh_frontier: Dict[str, List[List[Any]]] = {}
+                        cur_f_row = fw_conn.execute(
+                            "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_synced_windows_v1'"
+                        ).fetchone()
+                        if cur_f_row and cur_f_row["meta_value"]:
+                            try:
+                                raw_cur_f = json.loads(str(cur_f_row["meta_value"]))
+                                if isinstance(raw_cur_f, dict):
+                                    for fa_k, fa_list in raw_cur_f.items():
+                                        if not isinstance(fa_k, str) or not isinstance(fa_list, list):
+                                            continue
+                                        kept_cur: List[List[Any]] = []
+                                        for ent in fa_list:
+                                            if (
+                                                isinstance(ent, list)
+                                                and len(ent) == 3
+                                                and isinstance(ent[0], str)
+                                                and isinstance(ent[1], str)
+                                                and isinstance(ent[2], (int, float))
+                                                and not isinstance(ent[2], bool)
+                                            ):
+                                                ts_i = int(ent[2])
+                                                if 0 <= (now_epoch - ts_i) <= frontier_ttl:
+                                                    kept_cur.append([ent[0], ent[1], ts_i])
+                                        if kept_cur:
+                                            fresh_frontier[fa_k] = kept_cur[-40:]
+                            except Exception:
+                                fresh_frontier = {}
+                        for fa_k, win_pairs in newly_completed_frontier.items():
+                            existing_map = {
+                                (ent[0], ent[1]): int(ent[2])
+                                for ent in fresh_frontier.get(fa_k, [])
+                            }
+                            for f_ws, f_we in win_pairs:
+                                existing_map[(f_ws, f_we)] = now_epoch
+                            fresh_frontier[fa_k] = [
+                                [k[0], k[1], ts_v]
+                                for k, ts_v in sorted(existing_map.items(), key=lambda kv: (kv[1], kv[0]))[-40:]
+                            ]
+                        fw_conn.execute(
+                            """
+                            INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                            VALUES ('webull_synced_windows_v1', ?, ?)
+                            """,
+                            (
+                                json.dumps(fresh_frontier, separators=(",", ":")),
+                                now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            ),
+                        )
+                        fw_conn.execute("COMMIT;")
+                    except Exception:
+                        try:
+                            if fw_conn.in_transaction:
+                                fw_conn.execute("ROLLBACK;")
+                        except Exception:
+                            pass
+                    finally:
+                        fw_conn.close()
+            except Exception:
+                pass
         summary["partial_history"] = partial_history
         summary["pending_partials"] = all_pending_partials[:25]
         summary["pending_partials_count"] = len(all_pending_partials)
@@ -8955,14 +9194,21 @@ def _parse_webull_api_orders(
             # Terminal-only ingestion rule: working partials are surfaced in `pending_partials`, never frozen early
             if status_u not in _WEBULL_TERMINAL_STATUSES:
                 if top_filled_q is not None and top_filled_q > DEC_ZERO:
-                    sym_preview = str(order.get("symbol") or "MULTI").strip().upper()
-                    pending_partials.append(
-                        {
-                            "symbol": sym_preview,
-                            "status": status_u or "WORKING",
-                            "filled_qty": dec_str(top_filled_q, QTY_QUANT) or "0",
-                        }
+                    p_ts = _first_parseable_webull_timestamp(order, _WEBULL_FILL_TIME_KEYS) or _first_parseable_webull_timestamp(
+                        order, _WEBULL_PLACE_TIME_KEYS
                     )
+                    p_date_et = p_ts[2] if p_ts is not None else ""
+                    if min_trade_date_et and p_date_et and p_date_et < min_trade_date_et:
+                        continue
+                    sym_preview = str(order.get("symbol") or "MULTI").strip().upper()
+                    partial_entry: Dict[str, Any] = {
+                        "symbol": sym_preview,
+                        "status": status_u or "WORKING",
+                        "filled_qty": dec_str(top_filled_q, QTY_QUANT) or "0",
+                    }
+                    if p_date_et:
+                        partial_entry["trade_date_et"] = p_date_et
+                    pending_partials.append(partial_entry)
                 continue
 
             if top_filled_q is None or top_filled_q <= DEC_ZERO:

@@ -1910,6 +1910,44 @@ def _prices_match_ulp(p1_str: str, p2_str: str, min_scale: int = 4) -> bool:
     return abs(finer_q - coarser_q) <= ulp
 
 
+def _webull_prices_match_placed_tier(
+    p1_str: str,
+    p2_str: str,
+    p1_is_csv_only: bool,
+    p2_is_csv_only: bool,
+) -> bool:
+    """Directional Webull cross-source price matcher for `placed_utc ± 2s` anchored Tier-0 candidates.
+    Accepts exact/4-dp ULP matches, plus finer sub-penny CSV `Avg Price` (`scale >= 3`) vs rounded/truncated
+    coarser Webull API `filled_price` (`k = max(2, scale_api)`, `|d_csv - d_api| < 10^-k`), while never
+    matching two whole-cent prices (`$5.01` vs `$5.02`) or relaxing without directional CSV-vs-API roles."""
+    if p1_str == p2_str:
+        return True
+    try:
+        d1 = Decimal(str(p1_str))
+        d2 = Decimal(str(p2_str))
+    except Exception:
+        return False
+    if d1 == d2:
+        return True
+    if (d1 <= DEC_ZERO) != (d2 <= DEC_ZERO):
+        return False
+    if _prices_match_ulp(p1_str, p2_str, min_scale=4):
+        return True
+    if p1_is_csv_only and not p2_is_csv_only:
+        d_csv, s_csv = d1, _decimal_frac_scale(p1_str)
+        d_api, s_api = d2, _decimal_frac_scale(p2_str)
+    elif p2_is_csv_only and not p1_is_csv_only:
+        d_csv, s_csv = d2, _decimal_frac_scale(p2_str)
+        d_api, s_api = d1, _decimal_frac_scale(p1_str)
+    else:
+        return False
+    if s_csv < 3 or s_csv <= s_api:
+        return False
+    k = max(2, s_api)
+    tol = Decimal(10) ** (-k)
+    return abs(d_csv - d_api) < tol
+
+
 def canonicalize_webull_account(raw_account_id: str) -> str:
     """Canonicalizes a Webull account identifier deterministically and idempotently
     to 'WEBULL_<8hex_sha256>' (or 'WEBULL_DEFAULT' when empty), avoiding 3-digit collisions
@@ -4283,6 +4321,14 @@ class JournalDB:
                     )
             self.db_path = target
         self._write_lock = threading.RLock()
+        self.last_webull_dedup_heal: Dict[str, Any] = {
+            "healed_duplicates": 0,
+            "tier0_placed_matches": 0,
+            "tier1_exec_time_matches": 0,
+            "subpenny_price_matches": 0,
+            "rebuilt": False,
+            "backup_path": None,
+        }
         self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -4776,6 +4822,7 @@ class JournalDB:
                 self._migrate_v1_to_v2()
 
             self._heal_duplicate_schwab_tx_on_startup()
+            self._heal_duplicate_webull_cross_source_on_startup()
             self._heal_overrides_on_startup()
 
     def _migrate_v1_to_v2(self) -> Dict[str, Any]:
@@ -5249,6 +5296,350 @@ class JournalDB:
             "unresolved": unresolved_out,
         }
 
+    @staticmethod
+    def _find_duplicate_webull_cross_source_plan(conn: sqlite3.Connection) -> Dict[str, Any]:
+        """Pure SQLite read scan detecting unmerged cross-source `webull_csv`-only vs `webull_api`-only
+        duplicate executions on the same `(account, symbol, asset_type, side, qty)` (e.g. 10-dp CSV
+        sub-penny `Avg Price` vs 2-dp rounded/truncated Webull OpenAPI v2 `filled_price`), plus any
+        crash-interrupted rebuild marker (`pending_wb_dedup_rebuild`)."""
+        pend_row = conn.execute(
+            "SELECT meta_value FROM journal_meta WHERE meta_key = 'pending_wb_dedup_rebuild'"
+        ).fetchone()
+        pending_rebuild = bool(pend_row and str(pend_row["meta_value"]).strip() == "1")
+
+        rows = conn.execute(
+            """
+            SELECT e.exec_id, e.account, e.exec_time_utc, e.exec_time_et, e.trade_date_et,
+                   e.source, e.source_seq, e.symbol, e.asset_type, e.side, e.pos_effect,
+                   e.qty, e.price, e.commission, e.fees, e.fees_status, e.raw_ref,
+                   EXISTS (
+                       SELECT 1 FROM exec_aliases ac
+                        WHERE ac.exec_id = e.exec_id AND ac.source = 'webull_csv'
+                   ) AS has_csv_alias,
+                   EXISTS (
+                       SELECT 1 FROM exec_aliases aa
+                        WHERE aa.exec_id = e.exec_id AND aa.source = 'webull_api'
+                   ) AS has_api_alias
+              FROM executions e
+             WHERE UPPER(e.account) LIKE 'WEBULL\\_%' ESCAPE '\\'
+            """
+        ).fetchall()
+
+        csv_groups: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+        api_groups: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+
+        for r in rows:
+            has_csv = bool(r["has_csv_alias"])
+            has_api = bool(r["has_api_alias"])
+            if has_csv == has_api:
+                continue
+            try:
+                exec_dt = dt.datetime.strptime(str(r["exec_time_utc"]), "%Y-%m-%dT%H:%M:%SZ")
+            except Exception:
+                continue
+            placed_s = _extract_placed_utc_from_raw_ref(r["raw_ref"])
+            try:
+                placed_dt = dt.datetime.strptime(placed_s, "%Y-%m-%dT%H:%M:%SZ") if placed_s else None
+            except Exception:
+                placed_dt = None
+            rec = {
+                "exec_id": str(r["exec_id"]),
+                "account": str(r["account"]),
+                "exec_time_utc": str(r["exec_time_utc"]),
+                "exec_dt": exec_dt,
+                "placed_dt": placed_dt,
+                "trade_date_et": str(r["trade_date_et"]),
+                "source": str(r["source"]),
+                "source_seq": int(r["source_seq"] or 0),
+                "symbol": str(r["symbol"]),
+                "asset_type": str(r["asset_type"]),
+                "side": str(r["side"]),
+                "pos_effect": r["pos_effect"],
+                "qty": str(r["qty"]),
+                "price": str(r["price"]),
+                "commission": r["commission"],
+                "fees": r["fees"],
+                "fees_status": str(r["fees_status"] or "provisional"),
+                "raw_ref": r["raw_ref"],
+            }
+            gk = (rec["account"], rec["symbol"], rec["asset_type"], rec["side"], rec["qty"])
+            if has_csv:
+                csv_groups[gk].append(rec)
+            else:
+                api_groups[gk].append(rec)
+
+        if not csv_groups or not api_groups:
+            return {"pending_rebuild": pending_rebuild, "merges": []}
+
+        merges: List[Dict[str, Any]] = []
+        max_span_sec = 14 * 86400.0
+
+        for gk in sorted(set(csv_groups.keys()) & set(api_groups.keys())):
+            c_list = csv_groups[gk]
+            a_list = api_groups[gk]
+            edges: List[Tuple[Tuple[Any, ...], Dict[str, Any], Dict[str, Any], int, bool]] = []
+
+            for c_rec in c_list:
+                c_dt = c_rec["exec_dt"]
+                c_pdt = c_rec["placed_dt"]
+                c_seq = c_rec["source_seq"]
+                c_prc = c_rec["price"]
+                try:
+                    d_c = Decimal(c_prc)
+                except Exception:
+                    continue
+                for a_rec in a_list:
+                    a_dt = a_rec["exec_dt"]
+                    e_diff = abs((c_dt - a_dt).total_seconds())
+                    if e_diff > max_span_sec:
+                        continue
+                    a_pdt = a_rec["placed_dt"]
+                    a_seq = a_rec["source_seq"]
+                    a_prc = a_rec["price"]
+                    try:
+                        d_a = Decimal(a_prc)
+                    except Exception:
+                        continue
+                    price_diff_f = float(abs(d_c - d_a))
+                    is_subpenny = bool(c_prc != a_prc and d_c != d_a)
+                    matched_tier: Optional[int] = None
+                    t_diff = 0.0
+
+                    if c_pdt is not None and a_pdt is not None:
+                        p_diff = abs((c_pdt - a_pdt).total_seconds())
+                        if p_diff <= 2.0 and _webull_prices_match_placed_tier(c_prc, a_prc, True, False):
+                            matched_tier = 0
+                            t_diff = p_diff
+
+                    if matched_tier is None and e_diff <= 60.0 and _prices_match_ulp(c_prc, a_prc, min_scale=4):
+                        matched_tier = 1
+                        t_diff = e_diff
+
+                    if matched_tier is not None:
+                        rk = (
+                            matched_tier,
+                            t_diff,
+                            price_diff_f,
+                            min(c_seq, a_seq),
+                            max(c_seq, a_seq),
+                            c_rec["exec_id"],
+                            a_rec["exec_id"],
+                        )
+                        edges.append((rk, c_rec, a_rec, matched_tier, is_subpenny))
+
+            if not edges:
+                continue
+            edges.sort(key=lambda x: x[0])
+            claimed_csv: set[str] = set()
+            claimed_api: set[str] = set()
+            for _, c_rec, a_rec, matched_tier, is_subpenny in edges:
+                c_eid = c_rec["exec_id"]
+                a_eid = a_rec["exec_id"]
+                if c_eid in claimed_csv or a_eid in claimed_api:
+                    continue
+                claimed_csv.add(c_eid)
+                claimed_api.add(a_eid)
+
+                keep = (
+                    c_rec
+                    if (c_rec["source_seq"], c_eid) <= (a_rec["source_seq"], a_eid)
+                    else a_rec
+                )
+                dup = a_rec if keep is c_rec else c_rec
+
+                merged_price = (
+                    c_rec["price"]
+                    if _decimal_frac_scale(c_rec["price"]) >= _decimal_frac_scale(a_rec["price"])
+                    else a_rec["price"]
+                )
+                if a_rec["fees_status"] == "final":
+                    m_comm = a_rec["commission"] or "0"
+                    m_fees = a_rec["fees"] or "0"
+                    m_fs = "final"
+                elif a_rec["commission"] is not None or a_rec["fees"] is not None:
+                    m_comm = a_rec["commission"] or "0"
+                    m_fees = a_rec["fees"] or "0"
+                    m_fs = "provisional"
+                else:
+                    m_comm = keep["commission"]
+                    m_fees = keep["fees"]
+                    m_fs = keep["fees_status"]
+
+                merges.append(
+                    {
+                        "keep": keep,
+                        "dup": dup,
+                        "merged_price": merged_price,
+                        "merged_comm": m_comm,
+                        "merged_fees": m_fees,
+                        "merged_fees_status": m_fs,
+                        "tier": matched_tier,
+                        "is_subpenny": is_subpenny,
+                    }
+                )
+
+        return {"pending_rebuild": pending_rebuild, "merges": merges}
+
+    def _heal_duplicate_webull_cross_source_on_startup(self) -> Dict[str, Any]:
+        """Idempotent, crash-safe startup self-heal merging pre-existing unmerged `webull_csv`-only
+        and `webull_api`-only duplicate execution twins (e.g. 10-dp CSV vs 2-dp API fills).
+        Creates a verified backup inside `BEGIN IMMEDIATE` ONLY when >= 1 merge is needed, preserves
+        `E_keep`'s immutable ID/timestamps/pos_effect (keeping Tier-1 notes/overrides bound), keeps
+        the finer CSV price and API fees/fees_status (never freezing provisional API fees as final),
+        re-points ALL aliases of `E_dup` with a zero-dangling-alias assertion, and rebuilds trades."""
+        conn_ro = self._connect()
+        try:
+            pre_plan = self._find_duplicate_webull_cross_source_plan(conn_ro)
+        finally:
+            conn_ro.close()
+
+        if not pre_plan["merges"] and not pre_plan["pending_rebuild"]:
+            res_noop = {
+                "healed_duplicates": 0,
+                "tier0_placed_matches": 0,
+                "tier1_exec_time_matches": 0,
+                "subpenny_price_matches": 0,
+                "rebuilt": False,
+                "backup_path": None,
+            }
+            self.last_webull_dedup_heal = dict(res_noop)
+            return res_noop
+
+        healed_count = 0
+        tier0_count = 0
+        tier1_count = 0
+        subpenny_count = 0
+        backup_path: Optional[str] = None
+        needs_rebuild = False
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                plan = self._find_duplicate_webull_cross_source_plan(conn)
+                merges = plan["merges"]
+
+                if merges:
+                    bak_suffix = f"pre-wb_cross_dedup.{int(time.time())}.{secrets.token_hex(2)}.bak"
+                    backup_path = self._create_verified_backup(conn, bak_suffix)
+                    ts_now = now_utc_iso()
+
+                    for item in merges:
+                        keep_eid = item["keep"]["exec_id"]
+                        dup_eid = item["dup"]["exec_id"]
+
+                        conn.execute(
+                            """
+                            UPDATE executions
+                               SET price = ?, commission = ?, fees = ?, fees_status = ?
+                             WHERE exec_id = ?
+                            """,
+                            (
+                                item["merged_price"],
+                                item["merged_comm"],
+                                item["merged_fees"],
+                                item["merged_fees_status"],
+                                keep_eid,
+                            ),
+                        )
+                        conn.execute(
+                            "UPDATE OR IGNORE exec_aliases SET exec_id = ? WHERE exec_id = ?",
+                            (keep_eid, dup_eid),
+                        )
+                        conn.execute(
+                            "DELETE FROM exec_aliases WHERE exec_id = ?",
+                            (dup_eid,),
+                        )
+                        cur_del = conn.execute("DELETE FROM executions WHERE exec_id = ?", (dup_eid,))
+                        if int(cur_del.rowcount or 0) > 0:
+                            healed_count += 1
+                            if item["tier"] == 0:
+                                tier0_count += 1
+                            else:
+                                tier1_count += 1
+                            if item["is_subpenny"]:
+                                subpenny_count += 1
+
+                    dangling_row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS c
+                          FROM exec_aliases a
+                          LEFT JOIN executions e ON e.exec_id = a.exec_id
+                         WHERE e.exec_id IS NULL
+                        """
+                    ).fetchone()
+                    dangling_cnt = int((dangling_row["c"] if dangling_row else 0) or 0)
+                    if dangling_cnt != 0:
+                        raise RuntimeError(
+                            f"Dangling exec_aliases detected during Webull cross-source dedup heal: {dangling_cnt}"
+                        )
+
+                    prev_tot_row = conn.execute(
+                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_dedup_healed_total'"
+                    ).fetchone()
+                    try:
+                        prev_tot = int(prev_tot_row["meta_value"]) if prev_tot_row else 0
+                    except (TypeError, ValueError):
+                        prev_tot = 0
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                        VALUES ('webull_dedup_healed_total', ?, ?)
+                        """,
+                        (str(prev_tot + healed_count), ts_now),
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                        VALUES ('pending_wb_dedup_rebuild', '1', ?)
+                        """,
+                        (ts_now,),
+                    )
+                    conn.execute("COMMIT;")
+                    needs_rebuild = True
+                else:
+                    conn.execute("ROLLBACK;")
+                    needs_rebuild = bool(plan["pending_rebuild"])
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+            if needs_rebuild:
+                self.rebuild_trades()
+                conn_clr = self._connect()
+                try:
+                    conn_clr.execute("BEGIN IMMEDIATE;")
+                    conn_clr.execute(
+                        "DELETE FROM journal_meta WHERE meta_key = 'pending_wb_dedup_rebuild'"
+                    )
+                    conn_clr.execute("COMMIT;")
+                except Exception:
+                    try:
+                        if conn_clr.in_transaction:
+                            conn_clr.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn_clr.close()
+
+        res_out = {
+            "healed_duplicates": healed_count,
+            "tier0_placed_matches": tier0_count,
+            "tier1_exec_time_matches": tier1_count,
+            "subpenny_price_matches": subpenny_count,
+            "rebuilt": needs_rebuild,
+            "backup_path": backup_path,
+        }
+        self.last_webull_dedup_heal = dict(res_out)
+        return res_out
+
     def rekey_account(self, old_account: str, new_account: str) -> Dict[str, Any]:
         """Atomically re-keys an existing account (e.g. 'WEBULL_DEFAULT' -> 'WEBULL_<8hex>'):
           1. Creates & verifies a backup snapshot first.
@@ -5527,11 +5918,31 @@ class JournalDB:
                                 )
                                 upgraded_fills += 1
                                 did_upg = True
+                            elif (
+                                src == "webull_api"
+                                and f_status == "provisional"
+                                and cur_ex["fees_status"] == "provisional"
+                                and (comm_s is not None or fees_s is not None)
+                                and cur_ex["commission"] is None
+                                and cur_ex["fees"] is None
+                            ):
+                                conn.execute(
+                                    "UPDATE executions SET commission = ?, fees = ? WHERE exec_id = ?",
+                                    (comm_s or "0", fees_s or "0", eid),
+                                )
+                                upgraded_fills += 1
+                                did_upg = True
                         if (
                             cur_ex
                             and _is_webull_source(src)
                             and _decimal_frac_scale(price_s) > _decimal_frac_scale(cur_ex["price"])
-                            and _prices_match_ulp(cur_ex["price"], price_s, min_scale=4)
+                            and (
+                                _prices_match_ulp(cur_ex["price"], price_s, min_scale=4)
+                                or (
+                                    src == "webull_csv"
+                                    and _webull_prices_match_placed_tier(price_s, cur_ex["price"], True, False)
+                                )
+                            )
                         ):
                             conn.execute("UPDATE executions SET price = ? WHERE exec_id = ?", (price_s, eid))
                             price_upgraded_fills += 1
@@ -5622,15 +6033,21 @@ class JournalDB:
                                     skipped_fills += 1
                                 continue
 
-                    # 1B. Exact-price cross-source match
-                    eff_win = 60 if _is_webull_source(src) else cross_source_window_sec
+                    # Webull cross-source matching always goes directly to Pass 2's Two-Tier matcher
+                    # (Tier 0 placed_utc +-2s before Tier 1 exec_time +-60s) so an exact-price fill
+                    # from an adjacent scale-in order 20s away can never steal a sub-penny CSV fill's partner.
+                    if _is_webull_source(src):
+                        unmatched_pass2.append((ex, src, src_key, qty_s, price_s, mult_s, comm_s, fees_s, f_status))
+                        continue
+
+                    # 1B. Exact-price cross-source match (non-Webull sources)
                     ex_utc_dt = dt.datetime.strptime(ex["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ")
-                    low_utc = (ex_utc_dt - dt.timedelta(seconds=eff_win)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    high_utc = (ex_utc_dt + dt.timedelta(seconds=eff_win)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    low_utc = (ex_utc_dt - dt.timedelta(seconds=cross_source_window_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    high_utc = (ex_utc_dt + dt.timedelta(seconds=cross_source_window_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
                     exact_cands = conn.execute(
                         """
-                        SELECT e.exec_id, e.exec_time_utc, e.fees_status, e.raw_ref
+                        SELECT e.exec_id, e.exec_time_utc, e.fees_status, e.commission, e.fees, e.raw_ref
                           FROM executions e
                          WHERE e.account = ?
                            AND e.symbol = ?
@@ -5689,20 +6106,32 @@ class JournalDB:
                     is_wb = _is_webull_source(src)
                     ex_utc_dt = dt.datetime.strptime(ex["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ")
                     placed_utc_s = _extract_placed_utc_from_raw_ref(ex.get("raw_ref"))
-                    placed_dt = (
-                        dt.datetime.strptime(placed_utc_s, "%Y-%m-%dT%H:%M:%SZ")
-                        if placed_utc_s
-                        else None
-                    )
+                    try:
+                        placed_dt = (
+                            dt.datetime.strptime(placed_utc_s, "%Y-%m-%dT%H:%M:%SZ")
+                            if placed_utc_s
+                            else None
+                        )
+                    except ValueError:
+                        placed_dt = None
 
                     if is_wb:
-                        # Cancelled partial fills in Webull can have cancel/update time hours after fill time;
-                        # fetch same-day / +-1 day same-(account, symbol, asset_type, side, qty) candidates and rank by placed_utc +-2s first!
-                        wide_low = (ex_utc_dt - dt.timedelta(hours=18)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                        wide_high = (ex_utc_dt + dt.timedelta(hours=18)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        # Cancelled partial fills and multi-day GTC partials in Webull can have cancel/update time
+                        # days after placement; fetch +-14d same-(account, symbol, asset_type, side, qty) candidates
+                        # via `idx_exec_fifo` and evaluate Two-Tier matching:
+                        #   Tier 0: placed_utc +-2s -> directional sub-penny `_webull_prices_match_placed_tier`
+                        #   Tier 1: exec_time_utc +-60s -> strict `_prices_match_ulp(min_scale=4)` (no hard veto so
+                        #           OTO/bracket child orders with inherited parent place_time still match cleanly!)
+                        wide_low = (ex_utc_dt - dt.timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        wide_high = (ex_utc_dt + dt.timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
                         raw_cands = conn.execute(
                             """
-                            SELECT e.exec_id, e.exec_time_utc, e.price, e.fees_status, e.raw_ref, e.source_seq
+                            SELECT e.exec_id, e.exec_time_utc, e.price, e.fees_status,
+                                   e.commission, e.fees, e.raw_ref, e.source_seq,
+                                   EXISTS (
+                                       SELECT 1 FROM exec_aliases aw
+                                        WHERE aw.exec_id = e.exec_id AND aw.source = 'webull_api'
+                                   ) AS has_wb_api_alias
                               FROM executions e
                              WHERE e.account = ?
                                AND e.symbol = ?
@@ -5728,27 +6157,38 @@ class JournalDB:
                             ),
                         ).fetchall()
 
+                        inc_is_csv_only = src == "webull_csv"
+                        inc_price_d = Decimal(str(price_s))
                         best_cand = None
-                        best_rank: Optional[Tuple[int, float, int]] = None
+                        best_rank: Optional[Tuple[int, float, float, int]] = None
                         for rc in raw_cands:
                             if str(rc["exec_id"]) in claimed_eids_this_batch:
                                 continue
-                            if not _prices_match_ulp(rc["price"], price_s, min_scale=4):
+                            cand_is_csv_only = not bool(rc["has_wb_api_alias"])
+                            try:
+                                price_diff_f = float(abs(Decimal(str(rc["price"])) - inc_price_d))
+                            except Exception:
                                 continue
                             rc_placed_s = _extract_placed_utc_from_raw_ref(rc["raw_ref"])
                             if placed_dt is not None and rc_placed_s:
-                                rc_p_dt = dt.datetime.strptime(rc_placed_s, "%Y-%m-%dT%H:%M:%SZ")
-                                p_diff = abs((rc_p_dt - placed_dt).total_seconds())
-                                if p_diff <= 2.0:
-                                    rk = (0, p_diff, int(rc["source_seq"]))
-                                    if best_rank is None or rk < best_rank:
-                                        best_rank = rk
-                                        best_cand = rc
-                                    continue
+                                try:
+                                    rc_p_dt = dt.datetime.strptime(rc_placed_s, "%Y-%m-%dT%H:%M:%SZ")
+                                except ValueError:
+                                    rc_p_dt = None
+                                if rc_p_dt is not None:
+                                    p_diff = abs((rc_p_dt - placed_dt).total_seconds())
+                                    if p_diff <= 2.0 and _webull_prices_match_placed_tier(
+                                        rc["price"], price_s, cand_is_csv_only, inc_is_csv_only
+                                    ):
+                                        rk = (0, p_diff, price_diff_f, int(rc["source_seq"]))
+                                        if best_rank is None or rk < best_rank:
+                                            best_rank = rk
+                                            best_cand = rc
+                                        continue
                             rc_e_dt = dt.datetime.strptime(rc["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ")
                             e_diff = abs((rc_e_dt - ex_utc_dt).total_seconds())
-                            if e_diff <= 60.0:
-                                rk = (1, e_diff, int(rc["source_seq"]))
+                            if e_diff <= 60.0 and _prices_match_ulp(rc["price"], price_s, min_scale=4):
+                                rk = (1, e_diff, price_diff_f, int(rc["source_seq"]))
                                 if best_rank is None or rk < best_rank:
                                     best_rank = rk
                                     best_cand = rc
@@ -5803,6 +6243,20 @@ class JournalDB:
                         if f_status == "final" and best_cand["fees_status"] == "provisional":
                             conn.execute(
                                 "UPDATE executions SET commission = ?, fees = ?, fees_status = 'final' WHERE exec_id = ?",
+                                (comm_s or "0", fees_s or "0", matched_eid),
+                            )
+                            upgraded_fills += 1
+                            did_any_upg = True
+                        elif (
+                            src == "webull_api"
+                            and f_status == "provisional"
+                            and best_cand["fees_status"] == "provisional"
+                            and (comm_s is not None or fees_s is not None)
+                            and best_cand["commission"] is None
+                            and best_cand["fees"] is None
+                        ):
+                            conn.execute(
+                                "UPDATE executions SET commission = ?, fees = ? WHERE exec_id = ?",
                                 (comm_s or "0", fees_s or "0", matched_eid),
                             )
                             upgraded_fills += 1
@@ -8553,25 +9007,56 @@ class JournalDB:
                     dt_u = dt.datetime.strptime(str(ex["exec_time_utc"]), "%Y-%m-%dT%H:%M:%SZ")
                 except Exception:
                     continue
-                low_u = (dt_u - dt.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                high_u = (dt_u + dt.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                placed_s = _extract_placed_utc_from_raw_ref(ex.get("raw_ref"))
+                try:
+                    placed_dt = dt.datetime.strptime(placed_s, "%Y-%m-%dT%H:%M:%SZ") if placed_s else None
+                except Exception:
+                    placed_dt = None
+                low_u = (dt_u - dt.timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                high_u = (dt_u + dt.timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 cands = conn.execute(
                     """
-                    SELECT account, price
-                      FROM executions
-                     WHERE UPPER(account) LIKE 'WEBULL\\_%' ESCAPE '\\'
-                       AND UPPER(account) != ?
-                       AND symbol = ?
-                       AND asset_type = ?
-                       AND side = ?
-                       AND qty = ?
-                       AND exec_time_utc BETWEEN ? AND ?
-                     LIMIT 5
+                    SELECT e.account, e.price, e.exec_time_utc, e.raw_ref,
+                           EXISTS (
+                               SELECT 1 FROM exec_aliases a
+                                WHERE a.exec_id = e.exec_id AND a.source = 'webull_api'
+                           ) AS has_wb_api
+                      FROM executions e
+                     WHERE UPPER(e.account) LIKE 'WEBULL\\_%' ESCAPE '\\'
+                       AND UPPER(e.account) != ?
+                       AND e.symbol = ?
+                       AND e.asset_type = ?
+                       AND e.side = ?
+                       AND e.qty = ?
+                       AND e.exec_time_utc BETWEEN ? AND ?
+                     ORDER BY ABS(julianday(e.exec_time_utc) - julianday(?)) ASC
+                     LIMIT 50
                     """,
-                    (acct, ex["symbol"], ex["asset_type"], ex["side"], qty_s, low_u, high_u),
+                    (acct, ex["symbol"], ex["asset_type"], ex["side"], qty_s, low_u, high_u, str(ex["exec_time_utc"])),
                 ).fetchall()
+                inc_is_csv_only = str(ex.get("source") or "") == "webull_csv"
                 for c in cands:
-                    if _prices_match_ulp(c["price"], prc_s, min_scale=4):
+                    c_placed_s = _extract_placed_utc_from_raw_ref(c["raw_ref"])
+                    matched_twin = False
+                    if placed_dt is not None and c_placed_s:
+                        try:
+                            c_pdt = dt.datetime.strptime(c_placed_s, "%Y-%m-%dT%H:%M:%SZ")
+                            if abs((c_pdt - placed_dt).total_seconds()) <= 2.0 and _webull_prices_match_placed_tier(
+                                c["price"], prc_s, not bool(c["has_wb_api"]), inc_is_csv_only
+                            ):
+                                matched_twin = True
+                        except Exception:
+                            pass
+                    if not matched_twin:
+                        try:
+                            c_edt = dt.datetime.strptime(str(c["exec_time_utc"]), "%Y-%m-%dT%H:%M:%SZ")
+                            if abs((c_edt - dt_u).total_seconds()) <= 60.0 and _prices_match_ulp(
+                                c["price"], prc_s, min_scale=4
+                            ):
+                                matched_twin = True
+                        except Exception:
+                            pass
+                    if matched_twin:
                         other_counts[(acct, str(c["account"]))] += 1
                         break
         finally:
@@ -11932,6 +12417,36 @@ class JournalDB:
                 k = classify_import_source_strict(r["source"])
                 src_counts[k] = src_counts.get(k, 0) + int(r["c"] or 0)
 
+            wb_pair_row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN has_csv = 1 AND has_api = 1 THEN 1 ELSE 0 END) AS paired_cnt,
+                    SUM(CASE WHEN has_csv = 0 AND has_api = 1 THEN 1 ELSE 0 END) AS unpaired_api_cnt
+                  FROM (
+                      SELECT e.exec_id,
+                             EXISTS (
+                                 SELECT 1 FROM exec_aliases ac
+                                  WHERE ac.exec_id = e.exec_id AND ac.source = 'webull_csv'
+                             ) AS has_csv,
+                             EXISTS (
+                                 SELECT 1 FROM exec_aliases aa
+                                  WHERE aa.exec_id = e.exec_id AND aa.source = 'webull_api'
+                             ) AS has_api
+                        FROM executions e
+                       WHERE UPPER(e.account) LIKE 'WEBULL\\_%' ESCAPE '\\'
+                  )
+                """
+            ).fetchone()
+            paired_wb_cnt = int((wb_pair_row["paired_cnt"] if wb_pair_row else 0) or 0)
+            unpaired_wb_api_cnt = int((wb_pair_row["unpaired_api_cnt"] if wb_pair_row else 0) or 0)
+            healed_wb_row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_dedup_healed_total'"
+            ).fetchone()
+            try:
+                healed_wb_total = int(healed_wb_row["meta_value"]) if healed_wb_row else 0
+            except (TypeError, ValueError):
+                healed_wb_total = 0
+
             q_grouped: Dict[Tuple[str, str], int] = {}
             for r in conn.execute(
                 "SELECT source, reason, COUNT(*) AS c FROM quarantined_fills GROUP BY source, reason"
@@ -11982,6 +12497,9 @@ class JournalDB:
             "quarantined_count": q_cnt,
             "ohlcv_days_count": ohlcv_days_cnt,
             "executions_by_source": src_counts,
+            "paired_webull_cross_source_count": paired_wb_cnt,
+            "unpaired_webull_api_count": unpaired_wb_api_cnt,
+            "healed_webull_twins_total": healed_wb_total,
             "quarantine_reasons": quarantine_reasons,
             "recent_imports": recent_imports,
         }
@@ -12088,6 +12606,16 @@ def classify_import_warning_code(raw_warning: Any) -> str:
     low = str(raw_warning or "").strip().lower()
     if not low:
         return "other"
+    if "missing filled time" in low and "fell back to placed time" in low:
+        return "missing_filled_time_fallback"
+    if "skipped active non-terminal order" in low or "until order completes or cancels" in low:
+        return "active_partial_order_deferred"
+    if "status=filled row had filled=" in low:
+        return "filled_status_zero_qty"
+    if "skipped unrecognized webull status" in low:
+        return "unrecognized_order_status"
+    if "possible ticker rename detected" in low:
+        return "possible_ticker_rename"
     if "could not read file" in low:
         return "file_read_error"
     if "utf-16" in low or "utf16" in low:

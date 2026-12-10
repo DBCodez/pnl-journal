@@ -294,12 +294,15 @@ try:
         ALLOWED_AI_SOURCES,
         ALLOWED_TRACK_STATES,
         DEFAULT_DB_PATH,
+        DIAG_ALLOWED_QUARANTINE_REASONS,
+        DIAG_ALLOWED_SOURCES,
         JournalDB,
         JournalDBBusyError,
         MAX_AI_REVIEW_CHARS,
         SCHEMA_VERSION,
         SplitAdjustedCSVConfirmationRequired,
         TradeOverrideOpenTradeError,
+        _SYNC_TARGET_REF_RE,
         _UNSET,
         _count_covered_fill_buckets,
         _paths_point_to_same_target_hardened,
@@ -341,7 +344,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.5.2"
+APP_VERSION = "2.5.3"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -2200,28 +2203,11 @@ def _normalize_api_route_for_bug_signature(raw_path: str) -> str:
 
 def _classify_csv_or_quarantine_code(raw_msg: str, default_code: str = "csv_parse_issue") -> str:
     """Maps internal parser/FIFO warning strings to closed constant ASCII enum codes,
-    NEVER copying dynamic substrings (tickers, prices, filenames) from `raw_msg`."""
-    low = str(raw_msg or "").lower()
-    if "orphan" in low and "close" in low:
-        return "orphan_to_close"
-    if "utf-16" in low or "utf16" in low:
-        return "excel_utf16_encoding"
-    if "stripped" in low or "seconds" in low:
-        return "excel_stripped_timestamps"
-    if "future" in low:
-        return "unsupported_instrument_future"
-    if "forex" in low:
-        return "unsupported_instrument_forex"
-    if "multi-leg" in low or "multileg" in low or "per-leg" in low:
-        return "multileg_missing_leg_price"
-    if "combo" in low or "unrecognized" in low:
-        return "unrecognized_option_or_combo_symbol"
-    if "avg price" in low or "price" in low:
-        return "invalid_fill_price"
-    if "qty" in low or "quantity" in low:
-        return "invalid_fill_quantity"
-    if "header" in low or "unknown" in low or "format" in low:
-        return "unrecognized_csv_header"
+    delegating to `classify_import_warning_code` so Tier-1 and Tier-2 codes never drift
+    and NEVER copying dynamic substrings (tickers, prices, filenames) from `raw_msg`."""
+    mapped = classify_import_warning_code(raw_msg)
+    if mapped not in ("other", "csv_parse_warning"):
+        return mapped
     return default_code if _SAFE_BUG_TOKEN_RE.fullmatch(default_code) else "csv_parse_issue"
 
 
@@ -4297,6 +4283,83 @@ _SUPPORT_FOUR_DIGITS_RE = re.compile(r"\b[0-9]{4,}\b")
 _SUPPORT_ACCT_KEY_RE = re.compile(r"\b(?:SCHWAB|WEBULL|TOS)_[A-Za-z0-9_-]{2,32}\b", re.IGNORECASE)
 _SUPPORT_TB_FRAME_RE = re.compile(r'File\s+"([^"]+)",\s+line\s+(\d+),\s+in\s+([^\r\n]+)')
 
+# Exact all-lowercase closed enum allowlist exempted from `_SUPPORT_ACCT_KEY_RE` scrubbing
+# (zero prefix wildcards; canonical uppercase account keys like `WEBULL_1A2B3C4D`, mixed-case
+# custom labels like `Webull_Roth`, and unknown lowercase strings like `webull_roth` still scrub!).
+_SUPPORT_SAFE_LOWER_ENUM_TOKENS = frozenset(
+    {
+        *DIAG_ALLOWED_SOURCES,
+        *DIAG_ALLOWED_QUARANTINE_REASONS,
+        # OHLCV chart bar sources
+        "schwab_api_5m",
+        "schwab_api_15m",
+        "webull_api_5m",
+        "webull_api_15m",
+        # Closed quarantine, warning, market-data & diagnostic codes/schema keys
+        "webull_combo_missing_leg_prices",
+        "webull_option_missing_occ_details",
+        "webull_cross_account_twin",
+        "webull_lookback_exceeded",
+        "webull_marketdata_unentitled",
+        "schwab_marketdata_unauthorized",
+        "webull_sync",
+        "schwab_sync",
+        "schwab_status",
+        "webull_status",
+        "webull_account",
+        "webull_account_required",
+        "webull_config",
+        "webull_connect_ok",
+        "webull_connect_failed",
+        "webull_token_rejected",
+        "webull_ip_rejected",
+        "webull_error_code",
+        "webull_error_msg",
+        "schwab_oauth_ok",
+        "schwab_oauth_failed",
+        "tos_files",
+        "webull_files",
+        "tos_count",
+        "webull_count",
+        "webull_cross_source_dedup_healed",
+        "schwab_token_write_error",
+        "webull_token_write_error",
+        "webull_rate_limited",
+        "schwab_rate_limited",
+        "webull_auth_failed",
+        "webull_network_error",
+        "schwab_auth_failed",
+        "schwab_reauth_required",
+        "schwab_network_error",
+        "schwab_token_lock_busy",
+        "schwab_token_expired",
+        "schwab_oauth_client_error",
+        "schwab_oauth_transient_error",
+        "schwab_oauth_network_error",
+        "webull_all_accounts_disabled",
+        "schwab_all_accounts_disabled",
+    }
+)
+
+
+def _scrub_support_acct_keys(text: str) -> Tuple[str, int]:
+    """Scrubs canonical broker account keys and custom `Webull_*`/`Schwab_*`/`Tos_*` labels
+    to `[ACCT]` while preserving exact all-lowercase closed diagnostic enum literals."""
+    hits = 0
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal hits
+        tok = m.group(0)
+        if tok == tok.lower() and (
+            tok in _SUPPORT_SAFE_LOWER_ENUM_TOKENS
+            or _SYNC_TARGET_REF_RE.fullmatch(tok) is not None
+        ):
+            return tok
+        hits += 1
+        return "[ACCT]"
+
+    return _SUPPORT_ACCT_KEY_RE.sub(_repl, str(text or "")), hits
+
 _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
     {
         "http_status",
@@ -4329,6 +4392,16 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
         "out_of_window_rows",
         "skipped_incomplete_days",
         "skipped_incomplete_windows",
+        "resumed_skipped_windows",
+        "w0_floor_stopped",
+        "w0_includes_today_et",
+        "healed_count",
+        "tier0_placed_matches",
+        "tier1_exec_time_matches",
+        "subpenny_price_matches",
+        "paired_webull_cross_source_count",
+        "unpaired_webull_api_count",
+        "healed_webull_twins_total",
         "tx_fills_parsed",
         "order_fills_parsed",
         "tx_http_last",
@@ -4377,6 +4450,7 @@ _SUPPORT_CODE_KEYS = frozenset(
         "error_code",
         "latch_kind",
         "api_version",
+        "w0_mode",
         "mode",
         "token_state",
         "token_sdk_status",
@@ -4456,8 +4530,10 @@ def _build_tripwire_patterns(
       - `hard_pii`: account keys, key tails, home dir, OS username, hostname (for final serialized sweep)"""
     free_pats: List[re.Pattern[str]] = []
     hard_pats: List[re.Pattern[str]] = []
+    hard_key_pats: List[re.Pattern[str]] = []
     seen_free: set[str] = set()
     seen_hard: set[str] = set()
+    seen_hard_keys: set[str] = set()
 
     def _add(target_list: List[re.Pattern[str]], seen: set[str], raw_pat: str, flags: int = 0) -> None:
         key = f"{flags}:{raw_pat}"
@@ -4476,6 +4552,7 @@ def _build_tripwire_patterns(
             pat = re.escape(hv_s)
             _add(free_pats, seen_free, pat, re.IGNORECASE)
             _add(hard_pats, seen_hard, pat, re.IGNORECASE)
+            _add(hard_key_pats, seen_hard_keys, pat, re.IGNORECASE)
 
     uname = str(known_username if known_username is not None else os.path.basename(home_raw)).strip()
     if len(uname) >= 3:
@@ -4488,7 +4565,8 @@ def _build_tripwire_patterns(
     if len(hname) >= 3 and hname.lower() != "localhost":
         pat = rf"\b{re.escape(hname)}\b"
         _add(free_pats, seen_free, pat, re.IGNORECASE)
-        _add(hard_pats, seen_hard, pat, re.IGNORECASE)
+        if hname.lower() not in _SUPPORT_HARD_PII_RESERVED_WORDS:
+            _add(hard_pats, seen_hard, pat, re.IGNORECASE)
 
     for acct in db_accounts:
         ac_s = str(acct or "").strip()
@@ -4496,6 +4574,7 @@ def _build_tripwire_patterns(
             continue
         _add(free_pats, seen_free, re.escape(ac_s), re.IGNORECASE)
         _add(hard_pats, seen_hard, re.escape(ac_s), re.IGNORECASE)
+        _add(hard_key_pats, seen_hard_keys, re.escape(ac_s), re.IGNORECASE)
         if "_" in ac_s:
             sfx = ac_s.rsplit("_", 1)[-1].strip()
             if len(sfx) >= 3 and sfx.upper() != "DEFAULT":
@@ -4517,6 +4596,7 @@ def _build_tripwire_patterns(
         if len(ks) >= 4 and ks != "****":
             _add(free_pats, seen_free, re.escape(ks), re.IGNORECASE)
             _add(hard_pats, seen_hard, re.escape(ks), re.IGNORECASE)
+            _add(hard_key_pats, seen_hard_keys, re.escape(ks), re.IGNORECASE)
 
     for sym in db_symbols:
         ss = str(sym or "").strip()
@@ -4528,7 +4608,7 @@ def _build_tripwire_patterns(
             # 2-letter tickers (e.g. AA, GM, MU): match exact uppercase standalone word only
             _add(free_pats, seen_free, rf"\b{re.escape(ss.upper())}\b", 0)
 
-    return {"free_text": free_pats, "hard_pii": hard_pats}
+    return {"free_text": free_pats, "hard_pii": hard_pats, "hard_pii_keys": hard_key_pats}
 
 
 def _apply_tripwire_to_text(text: str, patterns: Sequence[re.Pattern[str]], repl: str = "[REDACTED]") -> Tuple[str, int]:
@@ -4561,8 +4641,14 @@ def _scrub_webull_error_msg_for_bundle(
         (_NOTE_EMAIL_RE, "[EMAIL]"),
         (_NOTE_QUERY_URL_RE, "[URL]"),
         (_NOTE_DOLLAR_RE, "$[AMT]"),
+    ):
+        s, n = pat.subn(repl, s)
+        red += n
+    # Scrub account keys BEFORE 4-digit replacement so hyphenated keys like `WEBULL_1-12345` scrub cleanly to `[ACCT]`
+    s, n_acct = _scrub_support_acct_keys(s)
+    red += n_acct
+    for pat, repl in (
         (_SUPPORT_OCC_SYM_RE, "[OPT]"),
-        (_SUPPORT_ACCT_KEY_RE, "[ACCT]"),
         (_SUPPORT_FOUR_DIGITS_RE, "[NUM]"),
     ):
         s, n = pat.subn(repl, s)
@@ -7342,6 +7428,19 @@ class JournalAppContext:
         }
 
         # 8. Final hard-PII recursive string sweep (guarantees zero home dir / username / account keys / tokens)
+        def _sweep_dict_key(k: str) -> str:
+            nonlocal total_redactions
+            s1 = _redact_sensitive(k)
+            if s1 != k:
+                total_redactions += 1
+            s2, n_acct = _scrub_support_acct_keys(s1)
+            total_redactions += n_acct
+            # Sweep dict keys against paths, DB account keys, and masked key tails (never bare OS username/hostname
+            # words, so a username/hostname like "summary" or "level" can never corrupt JSON schema keys!)
+            s3, n_hard = _apply_tripwire_to_text(s2, tripwire["hard_pii_keys"], "[REDACTED]")
+            total_redactions += n_hard
+            return s3
+
         def _final_hard_sweep(obj: Any) -> Any:
             nonlocal total_redactions
             if isinstance(obj, str):
@@ -7349,13 +7448,16 @@ class JournalAppContext:
                 s1 = _redact_sensitive(s0)
                 if s1 != s0:
                     total_redactions += 1
-                s2, n_acct = _SUPPORT_ACCT_KEY_RE.subn("[ACCT]", s1)
+                s2, n_acct = _scrub_support_acct_keys(s1)
                 total_redactions += n_acct
                 s3, n_hard = _apply_tripwire_to_text(s2, tripwire["hard_pii"], "[REDACTED]")
                 total_redactions += n_hard
                 return s3
             if isinstance(obj, dict):
-                return {k: _final_hard_sweep(v) for k, v in obj.items()}
+                return {
+                    (_sweep_dict_key(k) if isinstance(k, str) else k): _final_hard_sweep(v)
+                    for k, v in obj.items()
+                }
             if isinstance(obj, list):
                 return [_final_hard_sweep(v) for v in obj]
             return obj
@@ -28084,6 +28186,19 @@ def create_journal_server(
                         "disk_logging_enabled": bool(log_path or diagnostics_path),
                     },
                 )
+                wb_heal_meta = getattr(ctx.db, "last_webull_dedup_heal", None)
+                if isinstance(wb_heal_meta, dict) and int(wb_heal_meta.get("healed_duplicates") or 0) > 0:
+                    ctx.diagnostics.record(
+                        "INFO",
+                        "server",
+                        "webull_cross_source_dedup_healed",
+                        {
+                            "healed_count": int(wb_heal_meta.get("healed_duplicates") or 0),
+                            "tier0_placed_matches": int(wb_heal_meta.get("tier0_placed_matches") or 0),
+                            "tier1_exec_time_matches": int(wb_heal_meta.get("tier1_exec_time_matches") or 0),
+                            "subpenny_price_matches": int(wb_heal_meta.get("subpenny_price_matches") or 0),
+                        },
+                    )
             except Exception:
                 pass
 
