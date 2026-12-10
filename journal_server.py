@@ -14917,9 +14917,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   let lastAnyScrollMs = 0;
-  document.addEventListener("scroll", function() {
-    lastAnyScrollMs = Date.now();
-  }, { capture: true, passive: true });
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("scroll", function() {
+      lastAnyScrollMs = Date.now();
+    }, { capture: true, passive: true });
+  }
 
   function fmtAxisPrice(v) {
     const n = Number(v);
