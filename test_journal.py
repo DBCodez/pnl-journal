@@ -17457,5 +17457,216 @@ class TestWebullCrossSourceHealIntradayWindow0AndBundleEnums(SandboxedJournalTes
             srv.server_close()
 
 
+def _iter_suite_tests(suite: unittest.TestSuite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _iter_suite_tests(item)
+        else:
+            yield item
+
+
+def _make_worker_port_finder(slot_idx: int):
+    base_start = 28910 + (int(slot_idx) * 300)
+    base_end = base_start + 280
+
+    def _slot_find_consecutive_free_ports(count: int = 2) -> int:
+        for rng in (range(base_start, base_end, count + 1), range(35000, 39000, count + 1)):
+            for base_p in rng:
+                if all(_can_exclusively_bind_loopback(base_p + offset) for offset in range(count)):
+                    return base_p
+        raise RuntimeError(f"Could not locate {count} consecutive free loopback ports for worker {slot_idx}")
+
+    return _slot_find_consecutive_free_ports
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    import argparse
+    import concurrent.futures
+    import io
+
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    env_quiet = os.environ.get("PNL_TEST_QUIET", "").strip() == "1"
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("-j", "--jobs", default=None)
+    parser.add_argument("-q", "--quiet", action="store_true", default=env_quiet)
+    parser.add_argument("-k", dest="patterns", action="append", default=[])
+    parser.add_argument("-v", "--verbose", action="store_true", default=False)
+    parser.add_argument("-h", "--help", action="store_true", default=False)
+    parser.add_argument("--worker-slot", type=int, default=None)
+    parser.add_argument("--worker-in", default="")
+    parser.add_argument("--worker-out", default="")
+    ns, remaining = parser.parse_known_args(raw_args)
+
+    if ns.help:
+        print("Fast parallel/quiet options: [--jobs auto|N] [--quiet|-q] [-k PATTERN] [TestClass[.test_method] ...]\n")
+        unittest.main(argv=[sys.argv[0], "-h"])
+        return 0
+
+    # Keep plain `python test_journal.py` (including GitHub Actions CI) 100% untouched.
+    if ns.worker_slot is None and ns.jobs is None and not ns.quiet:
+        unittest.main(verbosity=2)
+        return 0
+
+    mod = sys.modules[__name__]
+
+    # Internal child worker execution path.
+    if ns.worker_slot is not None:
+        globals()["_find_consecutive_free_ports"] = _make_worker_port_finder(ns.worker_slot)
+        target_names = json.loads(pathlib.Path(ns.worker_in).read_text(encoding="utf-8"))
+        loader = unittest.TestLoader()
+        suite = loader.loadTestsFromNames(target_names, mod)
+        t0 = time.monotonic()
+        res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, buffer=True).run(suite)
+        elapsed = time.monotonic() - t0
+        payload = {
+            "ok": res.wasSuccessful(),
+            "tests_run": res.testsRun,
+            "skipped": len(res.skipped),
+            "elapsed": elapsed,
+            "failures": [(t.id(), tb) for t, tb in res.failures],
+            "errors": [(t.id(), tb) for t, tb in res.errors],
+        }
+        pathlib.Path(ns.worker_out).write_text(json.dumps(payload), encoding="utf-8")
+        return 0 if res.wasSuccessful() else 1
+
+    targets = [a for a in remaining if not a.startswith("-")]
+    unknown_flags = [a for a in remaining if a.startswith("-")]
+    if unknown_flags and ns.jobs is None:
+        unittest.main(verbosity=0 if ns.quiet else 2)
+        return 0
+
+    loader = unittest.TestLoader()
+    if ns.patterns:
+        loader.testNamePatterns = [f"*{p}*" if "*" not in p else p for p in ns.patterns]
+    suite = loader.loadTestsFromNames(targets, mod) if targets else loader.loadTestsFromModule(mod)
+    discovered = list(_iter_suite_tests(suite))
+
+    # Fail immediately in-process if a CLI target name had a typo (`unittest.loader._FailedTest`).
+    if any(t.__class__.__module__ == "unittest.loader" for t in discovered):
+        res_bad = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
+        return 0 if res_bad.wasSuccessful() else 1
+
+    if ns.jobs is None:
+        num_jobs = 1
+    elif str(ns.jobs).strip().lower() == "auto":
+        num_jobs = min(8, max(1, os.cpu_count() or 4))
+    else:
+        try:
+            num_jobs = max(1, min(32, int(ns.jobs)))
+        except ValueError:
+            print(f"Invalid --jobs value: {ns.jobs!r} (expected 'auto' or integer)", file=sys.stderr)
+            return 2
+
+    t0_all = time.monotonic()
+    if num_jobs == 1 or len(discovered) <= 1:
+        res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, buffer=True).run(suite)
+        elapsed_all = time.monotonic() - t0_all
+        if res.wasSuccessful():
+            sk_note = f", skipped={len(res.skipped)}" if res.skipped else ""
+            print(f"OK: {res.testsRun}/{res.testsRun} tests passed in {elapsed_all:.2f}s{sk_note}")
+            return 0
+        for kind, items in (("FAIL", res.failures), ("ERROR", res.errors)):
+            for test_obj, tb in items:
+                print("=" * 70, file=sys.stderr)
+                print(f"{kind}: {test_obj.id()}", file=sys.stderr)
+                print("-" * 70, file=sys.stderr)
+                print(tb.rstrip(), file=sys.stderr)
+        print(
+            f"FAILED: {len(res.failures)} failed, {len(res.errors)} errors out of {res.testsRun} tests ({elapsed_all:.2f}s)",
+            file=sys.stderr,
+        )
+        return 1
+
+    test_ids = [f"{t.__class__.__qualname__}.{t._testMethodName}" for t in discovered]
+    num_workers = min(num_jobs, len(test_ids))
+    shards = [test_ids[i::num_workers] for i in range(num_workers)]
+
+    child_env = os.environ.copy()
+    child_env["USERPROFILE"] = _REAL_USER_HOME
+    child_env["HOME"] = _REAL_USER_HOME
+    child_env.pop("WEBULL_OPENAPI_TOKEN_DIR", None)
+
+    total_ran = 0
+    total_skipped = 0
+    all_failures: list[tuple[str, str]] = []
+    all_errors: list[tuple[str, str]] = []
+    worker_summaries: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="pnl_journal_shards_") as shard_dir:
+        shard_path = pathlib.Path(shard_dir)
+
+        def _run_shard(slot_and_items: tuple[int, list[str]]):
+            slot, items = slot_and_items
+            in_p = shard_path / f"in_{slot}.json"
+            out_p = shard_path / f"out_{slot}.json"
+            in_p.write_text(json.dumps(items), encoding="utf-8")
+            cmd = [
+                sys.executable,
+                os.path.abspath(__file__),
+                "--worker-slot",
+                str(slot),
+                "--worker-in",
+                str(in_p),
+                "--worker-out",
+                str(out_p),
+            ]
+            proc = subprocess.run(
+                cmd,
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            data = json.loads(out_p.read_text(encoding="utf-8")) if out_p.is_file() else None
+            return slot, items, proc, data
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
+            results = list(pool.map(_run_shard, enumerate(shards)))
+
+    for slot, items, proc, data in results:
+        if data is None:
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
+            all_errors.append((f"worker_slot_{slot}", f"Worker exited (rc={proc.returncode}) without summary:\n{tail}"))
+            continue
+        ran = int(data.get("tests_run", 0))
+        total_ran += ran
+        total_skipped += int(data.get("skipped", 0))
+        worker_summaries.append(f"  [Worker {slot}] {ran}/{len(items)} ran in {float(data.get('elapsed', 0.0)):.2f}s")
+        for tid, tb in data.get("failures", []):
+            all_failures.append((tid, tb))
+        for tid, tb in data.get("errors", []):
+            all_errors.append((tid, tb))
+        if proc.returncode != 0 and not data.get("failures") and not data.get("errors"):
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
+            all_errors.append((f"worker_slot_{slot}", f"Worker rc={proc.returncode}:\n{tail}"))
+        elif ran != len(items) and not data.get("failures") and not data.get("errors"):
+            all_errors.append((f"worker_slot_{slot}", f"Expected {len(items)} tests to run, but worker ran {ran}."))
+
+    elapsed_all = time.monotonic() - t0_all
+    if ns.verbose and not ns.quiet:
+        for line in worker_summaries:
+            print(line)
+
+    if not all_failures and not all_errors and total_ran == len(test_ids):
+        sk_note = f", skipped={total_skipped}" if total_skipped else ""
+        print(f"OK: {total_ran}/{len(test_ids)} tests passed across {num_workers} workers in {elapsed_all:.2f}s{sk_note}")
+        return 0
+
+    for kind, items in (("FAIL", all_failures), ("ERROR", all_errors)):
+        for tid, tb in items:
+            print("=" * 70, file=sys.stderr)
+            print(f"{kind}: {tid}", file=sys.stderr)
+            print("-" * 70, file=sys.stderr)
+            print(str(tb).rstrip(), file=sys.stderr)
+    print(
+        f"FAILED: {len(all_failures)} failed, {len(all_errors)} errors ({total_ran}/{len(test_ids)} ran in {elapsed_all:.2f}s)",
+        file=sys.stderr,
+    )
+    return 1
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    sys.exit(_cli_main())
