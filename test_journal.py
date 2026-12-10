@@ -6252,7 +6252,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.4.2")
+        self.assertEqual(APP_VERSION, "2.5.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -13910,10 +13910,11 @@ class TestIntradayExecutionCharts(unittest.TestCase):
             self.assertEqual(len(sc_hits), 1)
 
             # 5. Guard #1: Manual Fetch (`manual=True`) bypasses latch AND evicts latch on ANY HTTP 200 (even empty candles!)
+            # (On a past date, empty 200 probes the 1m -> 5m -> 15m ladder = 3 calls; on today's live session, 1m only = 1 call.)
             mode_box["resp"] = (200, {"candles": [], "empty": True})
             st_m1, pay_m1 = _post("/api/chart-bars/fetch", {"date": "2026-12-09", "symbol": "NVDA", "manual": True})
             self.assertEqual(st_m1, 200)
-            self.assertEqual(len(sc_hits), 2)
+            self.assertEqual(len(sc_hits), 2 if jdb.now_et_date_str() == "2026-12-09" else 4)
             self.assertEqual(pay_m1["latched_brokers"], {})
 
             # Now auto-fetch runs cleanly once empty memo is cleared and returns candles!

@@ -9,7 +9,7 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
-## [Unreleased]
+## [2.5.0] - 2026-12-10
 
 ### Friendly Summary
 - **Tradervue-Style Intraday Execution Charts Inside Session Review (`Tickers Traded`):** Click **`Chart`** on any ticker row to widen the panel and open a tall (`440px`, drag-resizable), zero-dependency HTML5 `<canvas>` candlestick + volume chart right above that ticker's round-trip trade rows — auto-zoomed straight to your actual traded bars (`Trades` | `RTH` | `Full`) with high-contrast double-outlined buy (`▶`) and sell (`◀`) markers while keeping SQLite `trades` and stats 100% flat-to-flat.
