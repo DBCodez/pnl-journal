@@ -46,6 +46,7 @@ import os
 import pathlib
 import re
 import secrets
+import socket
 import ssl
 import stat
 import threading
@@ -87,10 +88,13 @@ from journal_db import (
     classify_webull_symbol_fail_closed,
     dec_str,
     ensure_private_dir,
+    et_date_utc_bounds,
     et_naive_to_utc,
     format_canonical_option_symbol,
     format_home_relative_display_path,
     is_enforcer_protected_path,
+    is_equity_chart_symbol,
+    normalize_chart_symbol,
     normalize_webull_side_fail_closed,
     now_et_date_str,
     parse_iso_to_utc_et_and_us,
@@ -174,6 +178,7 @@ DEFAULT_SCHWAB_CALLBACK_URL = "https://127.0.0.1:8182"
 ENFORCER_MUTEX_NAME = "Local\\PnLEnforcerBeta_SingleInstance_Mutex"
 SCHWAB_API_HOST = "api.schwabapi.com"
 SCHWAB_API_BASE = f"https://{SCHWAB_API_HOST}/trader/v1"
+SCHWAB_MARKETDATA_BASE = f"https://{SCHWAB_API_HOST}/marketdata/v1"
 SCHWAB_OAUTH_AUTHORIZE_URL = f"https://{SCHWAB_API_HOST}/v1/oauth/authorize"
 SCHWAB_OAUTH_TOKEN_URL = f"https://{SCHWAB_API_HOST}/v1/oauth/token"
 SCHWAB_REFRESH_TTL_SEC = 7 * 86400
@@ -183,6 +188,7 @@ _WEBULL_ALLOWED_GET_PATHS = frozenset({
     "/trading/accounts/list",
     "/app/subscriptions/list",
     "/trading/orders/historical-orders/list",
+    "/market-data/stocks/bars/get",
 })
 _WEBULL_MAX_SUCCESS_BYTES = 10 * 1024 * 1024
 _WEBULL_MAX_ERROR_BYTES = 65_536
@@ -1968,6 +1974,85 @@ def _et_midnight_to_utc(date_et: dt.date) -> dt.datetime:
     return naive_utc.replace(tzinfo=dt.timezone.utc)
 
 
+class _WebullEnforcerLiveAbort(Exception):
+    """Internal signal raised when PnL Enforcer becomes live before a Webull transient retry."""
+
+
+_TRANSIENT_NET_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "ECONNABORTED", None),
+        getattr(errno, "EPIPE", None),
+        getattr(errno, "ETIMEDOUT", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "EWOULDBLOCK", None),
+    )
+    if isinstance(e, int)
+)
+_TRANSIENT_NET_WINERRORS = frozenset({10053, 10054, 10060, 10061, 10065, 11001, 11002})
+
+
+def _is_transient_transport_exc(exc: BaseException) -> Tuple[bool, str]:
+    """Classifies transport exceptions for opt-in 1-shot market-data retry and returns
+    `(is_retryable, secret_free_structured_tag)`. Never retries certificate verification
+    failures, HTTP 4xx errors, size-limit/JSON `ValueError`s, or Enforcer live aborts."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False, f"HTTPError_{int(exc.code)}"
+    inner: BaseException = (
+        exc.reason
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException)
+        else exc
+    )
+    cls_name = type(inner).__name__
+    win_e = getattr(inner, "winerror", None)
+    err_e = getattr(inner, "errno", None)
+    if isinstance(win_e, int) and win_e:
+        detail_tag = f"{cls_name}:winerror={win_e}"
+    elif isinstance(err_e, int) and err_e:
+        detail_tag = f"{cls_name}:errno={err_e}"
+    else:
+        detail_tag = cls_name
+
+    # Explicitly NEVER retry TLS cert errors (subclass of ssl.SSLError), parse/overflow ValueErrors, or auth/perm errors
+    if isinstance(
+        inner,
+        (
+            ssl.SSLCertVerificationError,
+            ValueError,
+            TypeError,
+            KeyError,
+            MemoryError,
+            PermissionError,
+            _WebullEnforcerLiveAbort,
+        ),
+    ):
+        return False, detail_tag
+    if isinstance(
+        inner,
+        (
+            TimeoutError,
+            socket.timeout,
+            socket.gaierror,
+            ConnectionError,
+            http.client.HTTPException,
+            ssl.SSLError,
+        ),
+    ):
+        return True, detail_tag
+    if isinstance(exc, urllib.error.URLError):
+        return True, detail_tag
+    if isinstance(inner, OSError):
+        if (isinstance(win_e, int) and win_e in _TRANSIENT_NET_WINERRORS) or (
+            isinstance(err_e, int) and err_e in _TRANSIENT_NET_ERRNOS
+        ):
+            return True, detail_tag
+    return False, detail_tag
+
+
 def _mask_account_label(raw_label: str, raw_id: str, broker_prefix: str = "Webull") -> str:
     """Produces a clean, masked UI account label without leaking raw account IDs."""
     lbl = str(raw_label or "").strip()
@@ -2138,6 +2223,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         shared_replace_delay_sec: float = 0.1,
         oauth_post_fn: Optional[Callable[[str, Dict[str, str], Dict[str, str]], Tuple[int, Any]]] = None,
         forbidden_write_paths: Any = (),
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ):
         self.owns_token = bool(owns_token)
         self.allow_shared_token_refresh = bool(allow_shared_token_refresh)
@@ -2172,6 +2258,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         self._http_get_fn = http_get_fn
         self._oauth_post_fn = oauth_post_fn
         self._enforcer_running_fn = enforcer_running_fn or is_pnl_enforcer_running
+        self._sleep_fn = sleep_fn or time.sleep
 
     @property
     def _forbidden_paths(self) -> Tuple[str, ...]:
@@ -3340,20 +3427,38 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             return False, [], "No active Schwab brokerage accounts found on this login."
         return True, discovered, f"Discovered {len(discovered)} Schwab account(s)."
 
-    def _http_get_json(self, url: str, access_token: str) -> Tuple[int, Any]:
-        if not url.startswith(SCHWAB_API_BASE + "/"):
-            raise ValueError("Refusing non-Schwab Trader API URL")
-        if self._http_get_fn is not None:
-            return self._http_get_fn(url, access_token)
+    def _http_get_json(
+        self,
+        url: str,
+        access_token: str,
+        *,
+        allow_marketdata: bool = False,
+        retry_429: bool = True,
+        retry_transient: bool = False,
+        timeout_sec: float = 12.0,
+        max_bytes: int = 8 * 1024 * 1024,
+        meta_out: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, Any]:
+        if meta_out is not None:
+            meta_out.clear()
+        is_trader_url = url.startswith(SCHWAB_API_BASE + "/")
+        is_md_url = allow_marketdata and url.startswith(SCHWAB_MARKETDATA_BASE + "/pricehistory?")
+        if not (is_trader_url or is_md_url):
+            raise ValueError("Refusing non-allowlisted Schwab API URL")
 
-        ssl_ctx = ssl.create_default_context()
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=ssl_ctx),
-            _NoRedirectHandler(),
-        )
+        opener = None
+        if self._http_get_fn is None:
+            ssl_ctx = ssl.create_default_context()
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ssl_ctx),
+                _NoRedirectHandler(),
+            )
 
-        for attempt in range(2):
+        def _do_single_get(cur_timeout: float) -> Tuple[int, Any, Optional[float]]:
+            if self._http_get_fn is not None:
+                st_m, pay_m = self._http_get_fn(url, access_token)
+                return int(st_m), pay_m, None
             req = urllib.request.Request(
                 url,
                 method="GET",
@@ -3364,23 +3469,76 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 },
             )
             try:
-                with opener.open(req, timeout=12.0) as resp:
+                assert opener is not None
+                with opener.open(req, timeout=cur_timeout) as resp:
                     status = int(getattr(resp, "status", 200))
-                    body = resp.read().decode("utf-8", errors="replace")
+                    raw_b = resp.read(max_bytes + 1)
+                    if len(raw_b) > max_bytes:
+                        raise ValueError("Schwab API response exceeded size limit.")
+                    body = raw_b.decode("utf-8", errors="replace")
                     payload = json.loads(body) if body.strip() else None
-                    return status, payload
+                    return status, payload, None
             except urllib.error.HTTPError as he:
                 code = int(he.code)
                 retry_hdr = he.headers.get("Retry-After") if he.headers else None
+                ra_s = _parse_retry_after_sec(retry_hdr, dt.datetime.now(dt.timezone.utc))
                 try:
                     he.close()
                 except Exception:
                     pass
-                if code == 429 and attempt == 0:
-                    wait_s = min(3.0, max(0.5, float(retry_hdr))) if (retry_hdr and retry_hdr.isdigit()) else 1.5
-                    time.sleep(wait_s)
+                return code, None, ra_s
+
+        retries_429 = 0
+        transient_retries = 0
+        first_transient_err = ""
+        base_timeout = max(2.0, float(timeout_sec))
+
+        for _ in range(4):
+            cur_timeout = min(base_timeout, 8.0) if transient_retries > 0 else base_timeout
+            try:
+                status, payload, ra_sec = _do_single_get(cur_timeout)
+            except Exception as exc:
+                is_trans, err_tag = _is_transient_transport_exc(exc)
+                if meta_out is not None:
+                    meta_out["error_detail"] = err_tag
+                    meta_out["transient_retries"] = transient_retries
+                    if first_transient_err:
+                        meta_out["first_transient_error"] = first_transient_err
+                if retry_transient and is_trans and transient_retries == 0:
+                    transient_retries = 1
+                    first_transient_err = err_tag
+                    if meta_out is not None:
+                        meta_out["transient_retries"] = transient_retries
+                        meta_out["first_transient_error"] = first_transient_err
+                    self._sleep_fn(0.55)
                     continue
-                return code, None
+                raise
+
+            if meta_out is not None:
+                if ra_sec is not None:
+                    meta_out["retry_after_sec"] = ra_sec
+                else:
+                    meta_out.pop("retry_after_sec", None)
+
+            if status == 429 and retry_429 and retries_429 == 0:
+                retries_429 = 1
+                wait_s = min(3.0, max(0.5, float(ra_sec))) if ra_sec is not None else 1.5
+                self._sleep_fn(wait_s)
+                continue
+
+            if status in (502, 503, 504) and retry_transient and transient_retries == 0:
+                if not (status == 503 and ra_sec is not None and float(ra_sec) > 2.0):
+                    transient_retries = 1
+                    first_transient_err = f"HTTP_{status}"
+                    self._sleep_fn(0.55)
+                    continue
+
+            if meta_out is not None:
+                meta_out["transient_retries"] = transient_retries
+                if first_transient_err:
+                    meta_out["first_transient_error"] = first_transient_err
+            return status, payload
+
         return 500, None
 
     def sync_recent(
@@ -3806,6 +3964,370 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             out_res["write_error_code"] = write_error_code
         return out_res
 
+    def get_marketdata_latch_identity(self) -> str:
+        """Computes a secret-free in-memory credential identity hash for Schwab market-data
+        circuit-breaker latching. Anchors on `creation_timestamp` (preserved immutably across
+        30-minute access-token refreshes) falling back to `sha256(refresh_token)`, so routine
+        30-minute refreshes never clear a `401`/`403` scope latch while a full OAuth re-auth
+        or app-key/mode switch clears it immediately. Returns `""` when unconfigured/missing."""
+        if not self.token_path or not os.path.isfile(self.token_path):
+            return ""
+        try:
+            tok_doc = _read_json_one_shot(self.token_path)
+            if not isinstance(tok_doc, dict):
+                return ""
+            try:
+                tok_inner, _ = _locate_schwab_token_dict(tok_doc)
+            except ValueError:
+                tok_inner = tok_doc.get("token") if isinstance(tok_doc.get("token"), dict) else tok_doc
+            ct_i = _parse_epoch_int(tok_doc.get("creation_timestamp"))
+            if ct_i <= 0 and isinstance(tok_inner, dict):
+                ct_i = _parse_epoch_int(tok_inner.get("creation_timestamp"))
+            ref_s = str((tok_inner or {}).get("refresh_token") or "").strip() if isinstance(tok_inner, dict) else ""
+            scope_s = str((tok_inner or {}).get("scope") or "").strip() if isinstance(tok_inner, dict) else ""
+            if ct_i > 0:
+                grant_anchor = f"ct:{ct_i}"
+            elif ref_s:
+                grant_anchor = f"rt:{hashlib.sha256(ref_s.encode('utf-8')).hexdigest()}"
+            else:
+                return ""
+            cfg_fields = self._read_schwab_config_fields()
+            app_key = str(cfg_fields.get("app_key") or "").strip()
+            mode_tag = "standalone" if self.owns_token else "shared"
+            raw_id = f"{mode_tag}|{app_key}|{grant_anchor}|{scope_s}"
+            return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()
+        except Exception:
+            return ""
+
+    def fetch_intraday_1m_bars(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        *,
+        manual: bool = False,
+        disabled_accounts: Optional[Iterable[str]] = None,
+        known_accounts: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        """Fetches 1-minute equity/ETF OHLCV bars from Schwab `/marketdata/v1/pricehistory`.
+        Safety guarantees:
+          - NEVER calls `_refresh_access_token_on_401` (`force_refresh=True`) on market-data 401/403.
+          - Auto-fetch (`manual=False`) serves cache-only while live PnL Enforcer runs in shared mode,
+            and uses non-blocking `_load_readonly_credentials(allow_enforcer_wait=False)`.
+          - Only manual clicks may invoke `_ensure_*_access_token(force_refresh=False)` when locally expired.
+          - On 401, re-reads token file once read-only and retries only if on-disk `access_token` changed."""
+        sym = normalize_chart_symbol(symbol)
+        if not is_equity_chart_symbol(sym):
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 0,
+                "reason": "option_contract",
+                "enforcer_running": self._is_enforcer_open(),
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_identity": "",
+                "retry_after_sec": None,
+                "subtitle": "Option contract — showing Execution Map (use Import 1m CSV for option candles).",
+            }
+
+        start_utc, end_utc_excl, et_20_05_utc = et_date_utc_bounds(trade_date_et)
+        disabled_set = set(normalize_disabled_sync_accounts(disabled_accounts))
+        if known_accounts is not None:
+            known_pub = [str(k).strip().upper() for k in known_accounts if str(k or "").strip()]
+        else:
+            cfg_fields = self._read_schwab_config_fields()
+            known_pub = [str(a["account"]).strip().upper() for a in (cfg_fields.get("cached_accounts_public") or []) if a.get("account")]
+        if known_pub and set(known_pub).issubset(disabled_set):
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 0,
+                "reason": "all_accounts_disabled",
+                "enforcer_running": self._is_enforcer_open(),
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_identity": "",
+                "retry_after_sec": None,
+                "subtitle": "Schwab accounts are unchecked for sync — showing Execution Map.",
+            }
+
+        enforcer_open = self._is_enforcer_open()
+        if not manual and enforcer_open and not self.owns_token:
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 0,
+                "reason": "enforcer_live_shared_skip",
+                "enforcer_running": True,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_identity": "",
+                "retry_after_sec": None,
+                "subtitle": "Schwab auto-fetch paused while PnL Enforcer is live — click Fetch 1m Bars or use Import 1m CSV.",
+            }
+
+        if manual:
+            if self.owns_token:
+                creds = self._ensure_standalone_access_token(force_refresh=False)
+            elif self._is_shared_refresh_active():
+                creds = self._ensure_shared_enforcer_access_token(force_refresh=False)
+            else:
+                creds = self._load_readonly_credentials(allow_enforcer_wait=False)
+        else:
+            creds = self._load_readonly_credentials(allow_enforcer_wait=False)
+
+        # CRITICAL: `_load_readonly_credentials` returns `ready=True, status='ready_auto_refresh'` with an
+        # EXPIRED 30-min access_token. Auto-fetch MUST NOT send an expired Bearer token (which would 401 and
+        # falsely latch `schwab_marketdata_unauthorized` on `creation_timestamp`!).
+        is_usable_token = bool(
+            creds.get("ready")
+            and creds.get("access_token")
+            and (manual or str(creds.get("status") or "") == "ready")
+        )
+        if not is_usable_token:
+            raw_st = str(creds.get("status") or "not_configured")
+            st_r = "token_expired" if raw_st == "ready_auto_refresh" else raw_st
+            sub_map = {
+                "missing_token": "Schwab token not found — authenticate in Settings or use Import 1m CSV.",
+                "token_expired": "Schwab 30-min access token expired — click Fetch 1m Bars to refresh and load candlesticks.",
+                "reauth_required": "Schwab 7-day OAuth session expired — re-authenticate in Settings or PnL Enforcer.",
+                "not_configured": "Schwab sync not configured — showing offline Execution Map.",
+            }
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 0,
+                "reason": st_r,
+                "enforcer_running": bool(creds.get("enforcer_running", enforcer_open)),
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_identity": "",
+                "retry_after_sec": None,
+                "subtitle": sub_map.get(st_r, str(creds.get("message") or "Schwab credentials unavailable.")),
+            }
+
+        access_token = str(creds["access_token"]).strip()
+        latch_id = self.get_marketdata_latch_identity()
+
+        def _q_strict(val: str, safe: str = "", encoding: Optional[str] = None, errors: Optional[str] = None) -> str:
+            return urllib.parse.quote(val, safe="", encoding=encoding, errors=errors)
+
+        qs = urllib.parse.urlencode(
+            [
+                ("symbol", sym),
+                ("periodType", "day"),
+                ("frequencyType", "minute"),
+                ("frequency", "1"),
+                ("startDate", str(start_utc * 1000)),
+                ("endDate", str(end_utc_excl * 1000 - 1)),
+                ("needExtendedHoursData", "true"),
+            ],
+            quote_via=_q_strict,
+        )
+        url = f"{SCHWAB_MARKETDATA_BASE}/pricehistory?{qs}"
+        req_meta: Dict[str, Any] = {}
+        total_trans_retries = 0
+        first_trans_err = ""
+        try:
+            st_code, payload = self._http_get_json(
+                url,
+                access_token,
+                allow_marketdata=True,
+                retry_429=False,
+                retry_transient=True,
+                timeout_sec=12.0,
+                max_bytes=4 * 1024 * 1024,
+                meta_out=req_meta,
+            )
+            total_trans_retries += int(req_meta.get("transient_retries") or 0)
+            if not first_trans_err and req_meta.get("first_transient_error"):
+                first_trans_err = str(req_meta["first_transient_error"])
+            # On 401, re-read token file once read-only; retry ONLY if disk access_token rotated.
+            # NEVER call `_refresh_access_token_on_401` (`force_refresh=True`) from chart fetches.
+            if st_code == 401:
+                creds2 = self._load_readonly_credentials(allow_enforcer_wait=False)
+                tok2 = (
+                    str(creds2.get("access_token") or "").strip()
+                    if (creds2.get("ready") and str(creds2.get("status") or "") == "ready")
+                    else ""
+                )
+                if tok2 and tok2 != access_token:
+                    access_token = tok2
+                    req_meta.clear()
+                    st_code, payload = self._http_get_json(
+                        url,
+                        access_token,
+                        allow_marketdata=True,
+                        retry_429=False,
+                        retry_transient=True,
+                        timeout_sec=12.0,
+                        max_bytes=4 * 1024 * 1024,
+                        meta_out=req_meta,
+                    )
+                    total_trans_retries += int(req_meta.get("transient_retries") or 0)
+                    if not first_trans_err and req_meta.get("first_transient_error"):
+                        first_trans_err = str(req_meta["first_transient_error"])
+        except Exception as exc:
+            err_detail = str(req_meta.get("error_detail") or _is_transient_transport_exc(exc)[1])
+            tot_r = total_trans_retries + int(req_meta.get("transient_retries") or 0)
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 0,
+                "reason": "network_error",
+                "error_detail": err_detail,
+                "transient_retries": tot_r,
+                "first_transient_error": first_trans_err or str(req_meta.get("first_transient_error") or ""),
+                "enforcer_running": enforcer_open,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_identity": latch_id,
+                "retry_after_sec": None,
+                "subtitle": f"Schwab market-data network error ({type(exc).__name__}) — click Retry 1m Fetch or use Import 1m CSV.",
+            }
+
+        if st_code in (401, 403):
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": st_code,
+                "reason": "schwab_marketdata_unauthorized",
+                "enforcer_running": enforcer_open,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": True,
+                "latch_identity": latch_id,
+                "retry_after_sec": None,
+                "subtitle": (
+                    f"Schwab Market Data returned HTTP {st_code} — enable 'Market Data Production' on your Schwab app "
+                    "(and re-authenticate if added after login), or use Import 1m CSV."
+                ),
+            }
+
+        if st_code == 429:
+            ra_s = req_meta.get("retry_after_sec")
+            ra_note = f" (retry in ~{int(round(ra_s))}s)" if isinstance(ra_s, (int, float)) else ""
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 429,
+                "reason": "rate_limited",
+                "enforcer_running": enforcer_open,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_identity": latch_id,
+                "retry_after_sec": ra_s,
+                "subtitle": f"Schwab market-data rate limit reached (HTTP 429){ra_note} — showing Execution Map.",
+            }
+
+        if st_code != 200 or not isinstance(payload, dict):
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": st_code,
+                "reason": f"http_{st_code}",
+                "error_detail": f"HTTP_{st_code}",
+                "transient_retries": total_trans_retries,
+                "first_transient_error": first_trans_err,
+                "enforcer_running": enforcer_open,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_identity": latch_id,
+                "retry_after_sec": req_meta.get("retry_after_sec"),
+                "subtitle": f"Schwab market-data returned HTTP {st_code} — click Retry 1m Fetch or use Import 1m CSV.",
+            }
+
+        raw_candles = payload.get("candles")
+        bars_out: List[Dict[str, Any]] = []
+        if isinstance(raw_candles, list):
+            for c in raw_candles:
+                if not isinstance(c, dict):
+                    continue
+                dt_ms = c.get("datetime")
+                if dt_ms is None:
+                    continue
+                try:
+                    ts_sec = (int(float(dt_ms) // 1000) // 60) * 60
+                    o_f = float(c["open"])
+                    h_f = float(c["high"])
+                    l_f = float(c["low"])
+                    c_f = float(c["close"])
+                    v_f = float(c.get("volume") or 0.0)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if ts_sec < start_utc or ts_sec >= end_utc_excl:
+                    continue
+                if not (math.isfinite(o_f) and math.isfinite(h_f) and math.isfinite(l_f) and math.isfinite(c_f)):
+                    continue
+                if o_f <= 0.0 or h_f <= 0.0 or l_f <= 0.0 or c_f <= 0.0:
+                    continue
+                if not math.isfinite(v_f) or v_f < 0.0:
+                    v_f = 0.0
+                bars_out.append(
+                    {
+                        "bar_ts_utc": ts_sec,
+                        "open": o_f,
+                        "high": max(h_f, o_f, c_f, l_f),
+                        "low": min(l_f, o_f, c_f, h_f),
+                        "close": c_f,
+                        "volume": v_f,
+                    }
+                )
+
+        if not bars_out:
+            return {
+                "ok": True,
+                "entitlement_ok": True,
+                "broker": self.broker_name,
+                "http_status": 200,
+                "reason": "no_bars_returned",
+                "transient_retries": total_trans_retries,
+                "first_transient_error": first_trans_err,
+                "enforcer_running": enforcer_open,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_identity": latch_id,
+                "retry_after_sec": None,
+                "subtitle": (
+                    "No 1m bars returned by Schwab (date may be outside Schwab's 1m retention window) — "
+                    "use Import 1m CSV to load historical candles."
+                ),
+            }
+
+        return {
+            "ok": True,
+            "entitlement_ok": True,
+            "broker": self.broker_name,
+            "http_status": 200,
+            "reason": "ok",
+            "transient_retries": total_trans_retries,
+            "first_transient_error": first_trans_err,
+            "enforcer_running": enforcer_open,
+            "bars": bars_out,
+            "has_volume": any(b["volume"] > 0.0 for b in bars_out),
+            "is_complete": bool(int(time.time()) >= et_20_05_utc),
+            "latch_eligible": False,
+            "latch_identity": latch_id,
+            "retry_after_sec": None,
+            "subtitle": "",
+        }
+
 
 def _dedup_orders_against_transactions(
     ord_execs: Sequence[Dict[str, Any]],
@@ -3980,7 +4502,7 @@ def _parse_schwab_transactions(
                         "price": price_d,
                         "reason": f"unsupported_asset_type:{inst.get('assetType')}",
                         "source": "schwab_tx",
-                        "raw_ref": f"schwab_tx:...{act_tail}:{orig_idx}",
+                        "raw_ref": f"schwab_tx:...{act_tail}:{pos_idx}",
                     }
                 )
                 continue
@@ -3994,7 +4516,7 @@ def _parse_schwab_transactions(
                     "exec_time_utc": utc_iso,
                     "exec_time_et": et_str,
                     "trade_date_et": date_et,
-                    "_sort_key": (epoch_us, 0, act_id_int, orig_idx, 0, 0),
+                    "_sort_key": (epoch_us, 0, act_id_int, pos_idx, 0, 0),
                     "symbol": canon_sym,
                     "underlying": underlying,
                     "asset_type": sup_type,
@@ -4007,8 +4529,8 @@ def _parse_schwab_transactions(
                     "fees": l_fees,
                     "fees_status": "final",
                     "source": "schwab_tx",
-                    "source_key": f"sc_tx1|{canon_acct}|{act_id}|{orig_idx}",
-                    "raw_ref": f"schwab_tx:...{act_tail}:{orig_idx}",
+                    "source_key": f"sc_tx2|{canon_acct}|{act_id}|{pos_idx}",
+                    "raw_ref": f"schwab_tx:...{act_tail}:{pos_idx}",
                 }
             )
             if oid:
@@ -5353,6 +5875,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         *,
         access_token: Optional[str] = None,
         meta_out: Optional[Dict[str, Any]] = None,
+        retry_transient: bool = False,
+        abort_on_enforcer_live: bool = False,
     ) -> Tuple[int, Any]:
         if meta_out is not None:
             meta_out.clear()
@@ -5361,140 +5885,197 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         if uri_path not in _WEBULL_ALLOWED_GET_PATHS:
             raise ValueError(f"Refusing non-allowlisted Webull OpenAPI path: {uri_path!r}")
         clean_params = {str(k): str(v) for k, v in (query_params or {}).items() if v is not None}
-        headers = build_webull_signed_headers(
-            uri_path=uri_path,
-            query_params=clean_params,
-            app_key=app_key,
-            app_secret=app_secret,
-            api_version=api_version,
-            access_token=access_token,
-        )
         qs = urllib.parse.urlencode(sorted(clean_params.items(), key=lambda kv: kv[0]))
         full_url = f"{WEBULL_API_BASE}{uri_path}" + (f"?{qs}" if qs else "")
         parsed = urllib.parse.urlparse(full_url)
         if parsed.scheme != "https" or parsed.hostname != WEBULL_API_HOST:
             raise ValueError("Refusing non-Webull OpenAPI host")
 
-        sent_has_tok = bool(headers.get("x-access-token"))
-        if self._http_get_fn is not None:
-            st_m, pay_m = self._http_get_fn(uri_path, clean_params, headers)
-            if meta_out is not None:
-                meta_out.update(
-                    {
-                        "transport": "mock",
-                        "uri_path": uri_path,
-                        "api_version": api_version,
-                        "sent_access_token": sent_has_tok,
-                        "body_shape": (
-                            "empty"
-                            if pay_m is None
-                            else ("json_dict" if isinstance(pay_m, dict) else "json_other")
-                        ),
-                        "clock_skew_sec": None,
-                        "retry_after_sec": None,
-                    }
-                )
-            return st_m, pay_m
-
         target_path = f"{uri_path}?{qs}" if qs else uri_path
-        req_headers = dict(headers)
-        req_headers.setdefault("Host", WEBULL_API_HOST)
-        req_headers.setdefault("Accept-Encoding", "identity")
-        req_headers.setdefault("Connection", "close")
-        ssl_ctx = ssl.create_default_context()
-        if self._http_conn_factory is not None:
-            conn = self._http_conn_factory(WEBULL_API_HOST, 443, 14.0, ssl_ctx)
-        else:
-            conn = http.client.HTTPSConnection(WEBULL_API_HOST, 443, timeout=14.0, context=ssl_ctx)
-        try:
-            # Use http.client directly so lowercase `x-access-token` / `x-signature` headers
-            # are transmitted verbatim (urllib.request capitalizes them to `X-access-token`),
-            # with zero env-proxy routing and zero automatic redirects.
-            conn.request("GET", target_path, headers=req_headers)
-            resp = conn.getresponse()
-            resp_local_utc = dt.datetime.now(dt.timezone.utc)
-            status = int(resp.status)
-            content_enc = str(resp.getheader("Content-Encoding") or "")
-            skew_sec = _measure_http_date_skew_sec(resp.getheader("Date"), resp_local_utc)
-            if 200 <= status < 300:
-                raw_bytes = resp.read(_WEBULL_MAX_SUCCESS_BYTES + 1)
-                dec_bytes = _decode_http_body_bounded(
-                    raw_bytes,
-                    content_enc,
-                    _WEBULL_MAX_SUCCESS_BYTES,
-                    raise_on_overflow=True,
-                )
-                body = dec_bytes.decode("utf-8", errors="replace")
-                if not body.strip():
-                    if meta_out is not None:
-                        meta_out.update(
-                            {
-                                "transport": "https",
-                                "uri_path": uri_path,
-                                "api_version": api_version,
-                                "sent_access_token": sent_has_tok,
-                                "body_shape": "empty",
-                                "clock_skew_sec": skew_sec,
-                                "retry_after_sec": None,
-                            }
-                        )
-                    return status, None
-                try:
-                    parsed_body = json.loads(body)
-                    if meta_out is not None:
-                        meta_out.update(
-                            {
-                                "transport": "https",
-                                "uri_path": uri_path,
-                                "api_version": api_version,
-                                "sent_access_token": sent_has_tok,
-                                "body_shape": "json_dict" if isinstance(parsed_body, dict) else "json_other",
-                                "clock_skew_sec": skew_sec,
-                                "retry_after_sec": None,
-                            }
-                        )
-                    return status, parsed_body
-                except json.JSONDecodeError as je:
-                    raise ValueError(f"Webull API returned non-JSON response (HTTP {status}).") from je
+        max_attempts = 2 if retry_transient else 1
+        transient_retries = 0
+        first_transient_err = ""
 
-            retry_after_sec = _parse_retry_after_sec(resp.getheader("Retry-After"), resp_local_utc)
-            err_payload = None
-            body_shape = "empty"
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                self._sleep_fn(0.55)
+                if abort_on_enforcer_live and self._is_enforcer_open():
+                    raise _WebullEnforcerLiveAbort("PnL Enforcer became active before Webull transient retry.")
+
+            # Rebuild signed HMAC headers inside each attempt so attempt 2 gets a fresh timestamp & nonce
+            headers = build_webull_signed_headers(
+                uri_path=uri_path,
+                query_params=clean_params,
+                app_key=app_key,
+                app_secret=app_secret,
+                api_version=api_version,
+                access_token=access_token,
+            )
+            sent_has_tok = bool(headers.get("x-access-token"))
+
+            if self._http_get_fn is not None:
+                try:
+                    st_m, pay_m = self._http_get_fn(uri_path, clean_params, headers)
+                except Exception as exc:
+                    is_trans, err_tag = _is_transient_transport_exc(exc)
+                    if meta_out is not None:
+                        meta_out["error_detail"] = err_tag
+                        meta_out["transient_retries"] = transient_retries
+                        if first_transient_err:
+                            meta_out["first_transient_error"] = first_transient_err
+                    if retry_transient and is_trans and attempt == 0:
+                        transient_retries = 1
+                        first_transient_err = err_tag
+                        continue
+                    raise
+                st_m = int(st_m)
+                if st_m in (502, 503, 504) and retry_transient and attempt == 0:
+                    transient_retries = 1
+                    first_transient_err = f"HTTP_{st_m}"
+                    continue
+                if meta_out is not None:
+                    meta_out.update(
+                        {
+                            "transport": "mock",
+                            "uri_path": uri_path,
+                            "api_version": api_version,
+                            "sent_access_token": sent_has_tok,
+                            "body_shape": (
+                                "empty"
+                                if pay_m is None
+                                else ("json_dict" if isinstance(pay_m, dict) else "json_other")
+                            ),
+                            "clock_skew_sec": None,
+                            "retry_after_sec": None,
+                            "transient_retries": transient_retries,
+                            "first_transient_error": first_transient_err,
+                        }
+                    )
+                return st_m, pay_m
+
+            req_headers = dict(headers)
+            req_headers.setdefault("Host", WEBULL_API_HOST)
+            req_headers.setdefault("Accept-Encoding", "identity")
+            req_headers.setdefault("Connection", "close")
+            ssl_ctx = ssl.create_default_context()
+            cur_timeout = 8.0 if attempt > 0 else 14.0
+            if self._http_conn_factory is not None:
+                conn = self._http_conn_factory(WEBULL_API_HOST, 443, cur_timeout, ssl_ctx)
+            else:
+                conn = http.client.HTTPSConnection(WEBULL_API_HOST, 443, timeout=cur_timeout, context=ssl_ctx)
             try:
-                raw_err = resp.read(_WEBULL_MAX_ERROR_BYTES)
-                dec_err = _decode_http_body_bounded(
-                    raw_err,
-                    content_enc,
-                    _WEBULL_MAX_ERROR_BYTES,
-                    raise_on_overflow=False,
-                )
-                err_txt = dec_err.decode("utf-8", errors="replace")
-                if err_txt.strip():
+                # Use http.client directly so lowercase `x-access-token` / `x-signature` headers
+                # are transmitted verbatim (urllib.request capitalizes them to `X-access-token`),
+                # with zero env-proxy routing and zero automatic redirects.
+                conn.request("GET", target_path, headers=req_headers)
+                resp = conn.getresponse()
+                resp_local_utc = dt.datetime.now(dt.timezone.utc)
+                status = int(resp.status)
+                content_enc = str(resp.getheader("Content-Encoding") or "")
+                skew_sec = _measure_http_date_skew_sec(resp.getheader("Date"), resp_local_utc)
+                if 200 <= status < 300:
+                    raw_bytes = resp.read(_WEBULL_MAX_SUCCESS_BYTES + 1)
+                    dec_bytes = _decode_http_body_bounded(
+                        raw_bytes,
+                        content_enc,
+                        _WEBULL_MAX_SUCCESS_BYTES,
+                        raise_on_overflow=True,
+                    )
+                    body = dec_bytes.decode("utf-8", errors="replace")
+                    if not body.strip():
+                        if meta_out is not None:
+                            meta_out.update(
+                                {
+                                    "transport": "https",
+                                    "uri_path": uri_path,
+                                    "api_version": api_version,
+                                    "sent_access_token": sent_has_tok,
+                                    "body_shape": "empty",
+                                    "clock_skew_sec": skew_sec,
+                                    "retry_after_sec": None,
+                                    "transient_retries": transient_retries,
+                                    "first_transient_error": first_transient_err,
+                                }
+                            )
+                        return status, None
                     try:
-                        err_payload = json.loads(err_txt)
-                        body_shape = "json_dict" if isinstance(err_payload, dict) else "json_other"
-                    except json.JSONDecodeError:
-                        body_shape = "non_json"
-            except Exception:
-                pass
-            if meta_out is not None:
-                meta_out.update(
-                    {
-                        "transport": "https",
-                        "uri_path": uri_path,
-                        "api_version": api_version,
-                        "sent_access_token": sent_has_tok,
-                        "body_shape": body_shape,
-                        "clock_skew_sec": skew_sec,
-                        "retry_after_sec": retry_after_sec,
-                    }
-                )
-            return status, err_payload
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
+                        parsed_body = json.loads(body)
+                        if meta_out is not None:
+                            meta_out.update(
+                                {
+                                    "transport": "https",
+                                    "uri_path": uri_path,
+                                    "api_version": api_version,
+                                    "sent_access_token": sent_has_tok,
+                                    "body_shape": "json_dict" if isinstance(parsed_body, dict) else "json_other",
+                                    "clock_skew_sec": skew_sec,
+                                    "retry_after_sec": None,
+                                    "transient_retries": transient_retries,
+                                    "first_transient_error": first_transient_err,
+                                }
+                            )
+                        return status, parsed_body
+                    except json.JSONDecodeError as je:
+                        raise ValueError(f"Webull API returned non-JSON response (HTTP {status}).") from je
+
+                retry_after_sec = _parse_retry_after_sec(resp.getheader("Retry-After"), resp_local_utc)
+                err_payload = None
+                body_shape = "empty"
+                try:
+                    raw_err = resp.read(_WEBULL_MAX_ERROR_BYTES)
+                    dec_err = _decode_http_body_bounded(
+                        raw_err,
+                        content_enc,
+                        _WEBULL_MAX_ERROR_BYTES,
+                        raise_on_overflow=False,
+                    )
+                    err_txt = dec_err.decode("utf-8", errors="replace")
+                    if err_txt.strip():
+                        try:
+                            err_payload = json.loads(err_txt)
+                            body_shape = "json_dict" if isinstance(err_payload, dict) else "json_other"
+                        except json.JSONDecodeError:
+                            body_shape = "non_json"
+                except Exception:
+                    pass
+                if status in (502, 503, 504) and retry_transient and attempt == 0:
+                    if not (status == 503 and retry_after_sec is not None and float(retry_after_sec) > 2.0):
+                        transient_retries = 1
+                        first_transient_err = f"HTTP_{status}"
+                        continue
+                if meta_out is not None:
+                    meta_out.update(
+                        {
+                            "transport": "https",
+                            "uri_path": uri_path,
+                            "api_version": api_version,
+                            "sent_access_token": sent_has_tok,
+                            "body_shape": body_shape,
+                            "clock_skew_sec": skew_sec,
+                            "retry_after_sec": retry_after_sec,
+                            "transient_retries": transient_retries,
+                            "first_transient_error": first_transient_err,
+                        }
+                    )
+                return status, err_payload
+            except Exception as exc:
+                is_trans, err_tag = _is_transient_transport_exc(exc)
+                if meta_out is not None:
+                    meta_out["error_detail"] = err_tag
+                    meta_out["transient_retries"] = transient_retries
+                    if first_transient_err:
+                        meta_out["first_transient_error"] = first_transient_err
+                if retry_transient and is_trans and attempt == 0:
+                    transient_retries = 1
+                    first_transient_err = err_tag
+                    continue
+                raise
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return 500, None
 
     def _http_get_with_token_retry(
         self,
@@ -5508,6 +6089,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         extra_secrets: List[str],
         *,
         meta_out: Optional[Dict[str, Any]] = None,
+        retry_transient: bool = False,
+        abort_on_enforcer_live: bool = False,
     ) -> Tuple[int, Any]:
         """Executes a signed Webull GET with optional `x-access-token` and performs a strictly
         bounded paced recovery once per sync/discovery call on HTTP 401 token errors:
@@ -5525,19 +6108,27 @@ class WebullSyncAdapter(BrokerSyncAdapter):
 
         sent_tok = str(token_ctx.get("token") or "")
         meta1: Dict[str, Any] = {}
-        st, payload = self._http_get_signed(
-            uri_path,
-            query_params,
-            app_key,
-            app_secret,
-            api_version=api_version,
-            access_token=sent_tok or None,
-            meta_out=meta1,
-        )
+        try:
+            st, payload = self._http_get_signed(
+                uri_path,
+                query_params,
+                app_key,
+                app_secret,
+                api_version=api_version,
+                access_token=sent_tok or None,
+                meta_out=meta1,
+                retry_transient=retry_transient,
+                abort_on_enforcer_live=abort_on_enforcer_live,
+            )
+        except Exception:
+            _commit_meta(meta1)
+            raise
         if sent_tok and not token_ctx.get("retried") and _is_webull_invalid_token_401(st, payload, extra_secrets):
             token_ctx["retried"] = True
             if self._http_get_fn is None or self._sleep_fn is not time.sleep:
                 self._sleep_fn(pace_sec)
+            if abort_on_enforcer_live and self._is_enforcer_open():
+                raise _WebullEnforcerLiveAbort("PnL Enforcer became active before Webull 401 token recovery.")
 
             re_info = (
                 _read_webull_token_readonly(token_ctx["candidates"], app_key=app_key)
@@ -5567,15 +6158,21 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 token_ctx["display"] = re_info.get("display") or token_ctx.get("display")
                 extra_secrets.append(re_tok)
                 meta_rot: Dict[str, Any] = {}
-                st_rot, pay_rot = self._http_get_signed(
-                    uri_path,
-                    query_params,
-                    app_key,
-                    app_secret,
-                    api_version=api_version,
-                    access_token=re_tok,
-                    meta_out=meta_rot,
-                )
+                try:
+                    st_rot, pay_rot = self._http_get_signed(
+                        uri_path,
+                        query_params,
+                        app_key,
+                        app_secret,
+                        api_version=api_version,
+                        access_token=re_tok,
+                        meta_out=meta_rot,
+                        retry_transient=retry_transient,
+                        abort_on_enforcer_live=abort_on_enforcer_live,
+                    )
+                except Exception:
+                    _commit_meta(meta_rot)
+                    raise
                 _commit_meta(meta_rot)
                 return st_rot, pay_rot
 
@@ -5585,15 +6182,21 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 alt_tok = str(alt_cand["token"])
                 extra_secrets.append(alt_tok)
                 meta_alt: Dict[str, Any] = {}
-                st_alt, payload_alt = self._http_get_signed(
-                    uri_path,
-                    query_params,
-                    app_key,
-                    app_secret,
-                    api_version=api_version,
-                    access_token=alt_tok,
-                    meta_out=meta_alt,
-                )
+                try:
+                    st_alt, payload_alt = self._http_get_signed(
+                        uri_path,
+                        query_params,
+                        app_key,
+                        app_secret,
+                        api_version=api_version,
+                        access_token=alt_tok,
+                        meta_out=meta_alt,
+                        retry_transient=retry_transient,
+                        abort_on_enforcer_live=abort_on_enforcer_live,
+                    )
+                except Exception:
+                    _commit_meta(meta_alt)
+                    raise
                 if (200 <= st_alt < 300) or st_alt == 404:
                     token_ctx["token"] = alt_tok
                     token_ctx["sdk_status"] = str(alt_cand.get("sdk_status") or "")
@@ -5610,17 +6213,25 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     return st_alt, payload_alt
                 if self._http_get_fn is None or self._sleep_fn is not time.sleep:
                     self._sleep_fn(pace_sec)
+                if abort_on_enforcer_live and self._is_enforcer_open():
+                    raise _WebullEnforcerLiveAbort("PnL Enforcer became active before Webull no-token fallback.")
 
             meta2: Dict[str, Any] = {}
-            st2, payload2 = self._http_get_signed(
-                uri_path,
-                query_params,
-                app_key,
-                app_secret,
-                api_version=api_version,
-                access_token=None,
-                meta_out=meta2,
-            )
+            try:
+                st2, payload2 = self._http_get_signed(
+                    uri_path,
+                    query_params,
+                    app_key,
+                    app_secret,
+                    api_version=api_version,
+                    access_token=None,
+                    meta_out=meta2,
+                    retry_transient=retry_transient,
+                    abort_on_enforcer_live=abort_on_enforcer_live,
+                )
+            except Exception:
+                _commit_meta(meta2)
+                raise
             if (200 <= st2 < 300) or st2 == 404:
                 token_ctx["token"] = ""
                 token_ctx["stale_ignored"] = True
@@ -6356,6 +6967,521 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             }
         return ok_res
 
+    def get_marketdata_latch_identities(self) -> Tuple[str, str]:
+        """Returns `(entitlement_hash, token_401_hash)` for Webull market-data circuit breaking:
+          - `entitlement_hash` keys on `(mode, app_key, app_secret)` only, so routine 2FA `token.txt`
+            rotations do NOT reset a missing-quote-plan `403` latch.
+          - `token_401_hash` additionally incorporates `sha256(active_2fa_token)` so refreshing
+            `token.txt` clears a 2FA `401` latch immediately."""
+        creds = self._load_readonly_credentials()
+        if not creds.get("ready"):
+            return "", ""
+        app_key = str(creds.get("app_key") or "")
+        app_secret = str(creds.get("app_secret") or "")
+        if not app_key or not app_secret:
+            return "", ""
+        mode_tag = "standalone" if self.standalone_mode else "enforcer_readonly"
+        ent_hash = hashlib.sha256(f"{mode_tag}|{app_key}|{app_secret}".encode("utf-8")).hexdigest()
+        tok_ctx = self._init_token_context(app_key, [])
+        tok_val = str(tok_ctx.get("token") or "")
+        tok_digest = hashlib.sha256(tok_val.encode("utf-8")).hexdigest() if tok_val else "none"
+        tok_401_hash = hashlib.sha256(f"{mode_tag}|{app_key}|{app_secret}|{tok_digest}".encode("utf-8")).hexdigest()
+        return ent_hash, tok_401_hash
+
+    def fetch_intraday_1m_bars(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        *,
+        manual: bool = False,
+        disabled_accounts: Optional[Iterable[str]] = None,
+        known_accounts: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        """Fetches 1-minute US equity/ETF bars via Webull OpenAPI v3 `GET /market-data/stocks/bars/get`.
+        Safety guarantees:
+          - Hard live PnL Enforcer guard checked BEFORE any HTTP call and BEFORE page 2.
+          - Fresh isolated per-call `token_ctx` (never mutates trade-sync state).
+          - Accepts both ISO-8601 (`+0000` / `Z`) and Unix `s`/`ms` timestamps + string OHLCV numbers.
+          - Picks page-2 `last_time` from the chronologically oldest bar (`min(epoch_us)`) verbatim.
+          - Discards all bars outside `trade_date_et`, and only marks `is_complete = True` when the
+            day is past `20:05 ET` AND pagination actually reached `start_utc` (or the final page
+            returned fewer than `count` bars)."""
+        if self._is_enforcer_open():
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 0,
+                "reason": "enforcer_live_paused",
+                "enforcer_running": True,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_kind": "",
+                "latch_identity": "",
+                "retry_after_sec": None,
+                "subtitle": "Webull 1m bars paused while PnL Enforcer is live — showing Execution Map.",
+            }
+
+        sym = normalize_chart_symbol(symbol)
+        if not is_equity_chart_symbol(sym):
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 0,
+                "reason": "option_contract",
+                "enforcer_running": False,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_kind": "",
+                "latch_identity": "",
+                "retry_after_sec": None,
+                "subtitle": "Option contract — showing Execution Map (use Import 1m CSV for option candles).",
+            }
+
+        start_utc, end_utc_excl, et_20_05_utc = et_date_utc_bounds(trade_date_et)
+        creds = self._load_readonly_credentials()
+        if not creds.get("ready"):
+            st_r = str(creds.get("status") or "not_configured")
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 0,
+                "reason": st_r,
+                "enforcer_running": bool(creds.get("enforcer_running")),
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_kind": "",
+                "latch_identity": "",
+                "retry_after_sec": None,
+                "subtitle": str(creds.get("message") or "Webull OpenAPI keys not configured."),
+            }
+
+        disabled_set = set(normalize_disabled_sync_accounts(disabled_accounts))
+        if known_accounts is not None:
+            cfg_accts = [str(k).strip().upper() for k in known_accounts if str(k or "").strip()]
+        else:
+            cfg_accts = [str(a["account"]).strip().upper() for a in (creds.get("accounts") or []) if a.get("account")]
+        if cfg_accts and set(cfg_accts).issubset(disabled_set):
+            return {
+                "ok": False,
+                "entitlement_ok": False,
+                "broker": self.broker_name,
+                "http_status": 0,
+                "reason": "all_accounts_disabled",
+                "enforcer_running": False,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_kind": "",
+                "latch_identity": "",
+                "retry_after_sec": None,
+                "subtitle": "Webull accounts are unchecked for sync — showing Execution Map.",
+            }
+
+        app_key: str = creds["app_key"]
+        app_secret: str = creds["app_secret"]
+        cfg_disp: str = str(creds.get("config_display") or self._config_display_label())
+        key_masked: str = mask_key_tail(app_key)
+        extra_secrets: List[str] = [app_key, app_secret]
+        token_ctx = self._init_token_context(app_key, extra_secrets)
+        ent_hash, tok_401_hash = self.get_marketdata_latch_identities()
+
+        bar_count_limit = 1650
+        max_pages = 2
+        should_pace = (self._http_get_fn is None) or (self._sleep_fn is not time.sleep)
+        day_bars_by_ts: Dict[int, Dict[str, Any]] = {}
+        global_oldest_ts_sec: Optional[int] = None
+        prev_oldest_us: Optional[int] = None
+        last_time_cursor: Optional[str] = None
+        last_page_len = 0
+        reached_before_day_start = False
+        total_trans_retries = 0
+        first_trans_err = ""
+
+        for page_idx in range(max_pages):
+            if page_idx > 0:
+                if should_pace:
+                    self._sleep_fn(0.45)
+                if self._is_enforcer_open():
+                    return {
+                        "ok": False,
+                        "entitlement_ok": False,
+                        "broker": self.broker_name,
+                        "http_status": 0,
+                        "reason": "enforcer_live_paused",
+                        "enforcer_running": True,
+                        "bars": [],
+                        "is_complete": False,
+                        "latch_eligible": False,
+                        "latch_kind": "",
+                        "latch_identity": "",
+                        "retry_after_sec": None,
+                        "subtitle": "Webull 1m bars paused while PnL Enforcer is live — showing Execution Map.",
+                    }
+
+            q_params: Dict[str, Any] = {
+                "symbol": sym,
+                "category": "US_STOCK",
+                "interval": "M1",
+                "count": str(bar_count_limit),
+                "real_time_required": "true",
+                "trading_sessions": "PRE,RTH,ATH",
+            }
+            if last_time_cursor:
+                q_params["last_time"] = last_time_cursor
+
+            req_meta: Dict[str, Any] = {}
+            try:
+                st_code, payload = self._http_get_with_token_retry(
+                    "/market-data/stocks/bars/get",
+                    q_params,
+                    app_key,
+                    app_secret,
+                    "v3",
+                    token_ctx,
+                    0.35,
+                    extra_secrets,
+                    meta_out=req_meta,
+                    retry_transient=True,
+                    abort_on_enforcer_live=True,
+                )
+            except _WebullEnforcerLiveAbort:
+                return {
+                    "ok": False,
+                    "entitlement_ok": False,
+                    "broker": self.broker_name,
+                    "http_status": 0,
+                    "reason": "enforcer_live_paused",
+                    "enforcer_running": True,
+                    "bars": [],
+                    "is_complete": False,
+                    "latch_eligible": False,
+                    "latch_kind": "",
+                    "latch_identity": "",
+                    "retry_after_sec": None,
+                    "subtitle": "Webull 1m bars paused while PnL Enforcer is live — showing Execution Map.",
+                }
+            except Exception as exc:
+                err_detail = str(req_meta.get("error_detail") or _is_transient_transport_exc(exc)[1])
+                tot_r = total_trans_retries + int(req_meta.get("transient_retries") or 0)
+                return {
+                    "ok": False,
+                    "entitlement_ok": False,
+                    "broker": self.broker_name,
+                    "http_status": 0,
+                    "reason": "network_error",
+                    "error_detail": err_detail,
+                    "transient_retries": tot_r,
+                    "first_transient_error": first_trans_err or str(req_meta.get("first_transient_error") or ""),
+                    "enforcer_running": False,
+                    "bars": [],
+                    "is_complete": False,
+                    "latch_eligible": False,
+                    "latch_kind": "",
+                    "latch_identity": "",
+                    "retry_after_sec": None,
+                    "subtitle": f"Webull market-data network error ({_format_transport_exc(exc, extra_secrets)}) — click Retry 1m Fetch or use Import 1m CSV.",
+                }
+            total_trans_retries += int(req_meta.get("transient_retries") or 0)
+            if not first_trans_err and req_meta.get("first_transient_error"):
+                first_trans_err = str(req_meta["first_transient_error"])
+
+            if st_code == 429:
+                ra_s = req_meta.get("retry_after_sec")
+                ra_note = f" (retry in ~{int(round(ra_s))}s)" if isinstance(ra_s, (int, float)) else ""
+                return {
+                    "ok": False,
+                    "entitlement_ok": False,
+                    "broker": self.broker_name,
+                    "http_status": 429,
+                    "reason": "rate_limited",
+                    "enforcer_running": False,
+                    "bars": [],
+                    "is_complete": False,
+                    "latch_eligible": False,
+                    "latch_kind": "",
+                    "latch_identity": "",
+                    "retry_after_sec": ra_s,
+                    "subtitle": f"Webull market-data rate limit reached (HTTP 429){ra_note} — showing Execution Map.",
+                }
+
+            if st_code in (401, 403):
+                auth_diag = _build_webull_auth_diagnostics(
+                    http_code=st_code,
+                    payload=payload,
+                    transport_meta=req_meta,
+                    standalone_mode=self.standalone_mode,
+                    app_key_masked=key_masked,
+                    config_display=cfg_disp,
+                    token_info=token_ctx,
+                    dual_config_diverged=False,
+                    extra_secrets=extra_secrets,
+                )
+                err_c, err_m = _extract_webull_error_info(payload, extra_secrets)
+                code_up = err_c.upper()
+                msg_up = err_m.upper()
+                is_tok_401 = _is_webull_invalid_token_401(st_code, payload, extra_secrets)
+                is_ip_err = _is_webull_ip_whitelist_error(code_up, msg_up)
+                key_tag = f" [key {key_masked}]" if key_masked else ""
+
+                if is_tok_401:
+                    sub_txt = (
+                        f"Webull 2FA access token rejected for market data (HTTP 401){key_tag} — "
+                        "refresh token via PnL Enforcer or use Import 1m CSV."
+                    )
+                    reason_s = "webull_token_rejected"
+                    l_kind = "token_401"
+                    # Recompute post-retry token digest from active token_ctx so mid-call rotation stays latched
+                    post_tok = str(token_ctx.get("token") or "")
+                    post_tok_dig = hashlib.sha256(post_tok.encode("utf-8")).hexdigest() if post_tok else "none"
+                    mode_tag_wb = "standalone" if self.standalone_mode else "enforcer_readonly"
+                    l_id = hashlib.sha256(f"{mode_tag_wb}|{app_key}|{app_secret}|{post_tok_dig}".encode("utf-8")).hexdigest()
+                elif is_ip_err:
+                    sub_txt = (
+                        f"Webull rejected public IP for market data (HTTP {st_code}){key_tag} — "
+                        "check Webull Developer Portal IP Whitelist or use Import 1m CSV."
+                    )
+                    reason_s = "webull_ip_rejected"
+                    l_kind = "entitlement"
+                    l_id = ent_hash
+                else:
+                    sub_txt = (
+                        f"Webull OpenAPI quote plan not enabled (HTTP {st_code}){key_tag} — "
+                        "Trade Sync still works; use Import 1m CSV for candlesticks."
+                    )
+                    reason_s = "webull_marketdata_unentitled"
+                    l_kind = "entitlement"
+                    l_id = ent_hash
+
+                return {
+                    "ok": False,
+                    "entitlement_ok": False,
+                    "broker": self.broker_name,
+                    "http_status": st_code,
+                    "reason": reason_s,
+                    "enforcer_running": False,
+                    "bars": [],
+                    "is_complete": False,
+                    "latch_eligible": True,
+                    "latch_kind": l_kind,
+                    "latch_identity": l_id,
+                    "retry_after_sec": None,
+                    "auth_diagnostics": auth_diag,
+                    "subtitle": sub_txt,
+                }
+
+            if st_code != 200:
+                return {
+                    "ok": False,
+                    "entitlement_ok": False,
+                    "broker": self.broker_name,
+                    "http_status": st_code,
+                    "reason": f"http_{st_code}",
+                    "error_detail": f"HTTP_{st_code}",
+                    "transient_retries": total_trans_retries,
+                    "first_transient_error": first_trans_err,
+                    "enforcer_running": False,
+                    "bars": [],
+                    "is_complete": False,
+                    "latch_eligible": False,
+                    "latch_kind": "",
+                    "latch_identity": "",
+                    "retry_after_sec": req_meta.get("retry_after_sec"),
+                    "subtitle": f"Webull market-data returned HTTP {st_code} — click Retry 1m Fetch or use Import 1m CSV.",
+                }
+
+            raw_bars: Optional[List[Any]] = None
+            if isinstance(payload, list):
+                raw_bars = payload
+            elif isinstance(payload, dict):
+                for list_k in ("result", "data", "bars", "items"):
+                    cand_l = payload.get(list_k)
+                    if isinstance(cand_l, list):
+                        raw_bars = cand_l
+                        break
+
+            # Catch disguised HTTP 200 business-error envelopes (ignoring benign empty success wrappers like code=0/200 + msg=OK/success)
+            if raw_bars is None:
+                err_c, err_m = _extract_webull_error_info(payload, extra_secrets)
+                is_benign_ok = (
+                    err_c.upper() in ("", "0", "200", "OK", "SUCCESS")
+                    and err_m.upper() in ("", "OK", "SUCCESS")
+                )
+                if (err_c or err_m) and not is_benign_ok:
+                    auth_diag = _build_webull_auth_diagnostics(
+                        http_code=200,
+                        payload=payload,
+                        transport_meta=req_meta,
+                        standalone_mode=self.standalone_mode,
+                        app_key_masked=key_masked,
+                        config_display=cfg_disp,
+                        token_info=token_ctx,
+                        dual_config_diverged=False,
+                        extra_secrets=extra_secrets,
+                    )
+                    key_tag = f" [key {key_masked}]" if key_masked else ""
+                    detail_s = f" ({err_c}: {err_m})" if (err_c and err_m) else (f" ({err_c or err_m})" if (err_c or err_m) else "")
+                    return {
+                        "ok": False,
+                        "entitlement_ok": False,
+                        "broker": self.broker_name,
+                        "http_status": 200,
+                        "reason": "webull_marketdata_unentitled",
+                        "enforcer_running": False,
+                        "bars": [],
+                        "is_complete": False,
+                        "latch_eligible": True,
+                        "latch_kind": "entitlement",
+                        "latch_identity": ent_hash,
+                        "retry_after_sec": None,
+                        "auth_diagnostics": auth_diag,
+                        "subtitle": (
+                            f"Webull OpenAPI quote plan not enabled{detail_s}{key_tag} — "
+                            "Trade Sync still works; use Import 1m CSV for candlesticks."
+                        ),
+                    }
+                raw_bars = []
+
+            last_page_len = len(raw_bars)
+            parsed_page: List[Dict[str, Any]] = []
+            for item in raw_bars:
+                if not isinstance(item, dict):
+                    continue
+                raw_t = item.get("time")
+                if raw_t is None:
+                    raw_t = item.get("timestamp")
+                if raw_t is None:
+                    raw_t = item.get("bar_time")
+                if raw_t is None:
+                    continue
+                try:
+                    _, _, _, ep_us = _parse_webull_api_timestamp(raw_t)
+                    ts_sec = int(ep_us // 1_000_000)
+                    o_f = float(item["open"])
+                    h_f = float(item["high"])
+                    l_f = float(item["low"])
+                    c_f = float(item["close"])
+                    v_f = float(item.get("volume") or 0.0)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not (math.isfinite(o_f) and math.isfinite(h_f) and math.isfinite(l_f) and math.isfinite(c_f)):
+                    continue
+                if o_f <= 0.0 or h_f <= 0.0 or l_f <= 0.0 or c_f <= 0.0:
+                    continue
+                if not math.isfinite(v_f) or v_f < 0.0:
+                    v_f = 0.0
+                bar_ts = (ts_sec // 60) * 60
+                raw_time_str = str(raw_t).strip()
+                parsed_page.append(
+                    {
+                        "epoch_us": ep_us,
+                        "ts_sec": ts_sec,
+                        "bar_ts_utc": bar_ts,
+                        "raw_time": raw_time_str,
+                        "open": o_f,
+                        "high": max(h_f, o_f, c_f, l_f),
+                        "low": min(l_f, o_f, c_f, h_f),
+                        "close": c_f,
+                        "volume": v_f,
+                    }
+                )
+                if start_utc <= bar_ts < end_utc_excl:
+                    day_bars_by_ts[bar_ts] = {
+                        "bar_ts_utc": bar_ts,
+                        "open": o_f,
+                        "high": max(h_f, o_f, c_f, l_f),
+                        "low": min(l_f, o_f, c_f, h_f),
+                        "close": c_f,
+                        "volume": v_f,
+                    }
+
+            if not parsed_page:
+                break
+
+            oldest_item = min(parsed_page, key=lambda x: x["epoch_us"])
+            if global_oldest_ts_sec is None or oldest_item["ts_sec"] < global_oldest_ts_sec:
+                global_oldest_ts_sec = oldest_item["ts_sec"]
+            if oldest_item["ts_sec"] < start_utc:
+                reached_before_day_start = True
+                break
+            if last_page_len < bar_count_limit:
+                break
+            if prev_oldest_us is not None and oldest_item["epoch_us"] >= prev_oldest_us:
+                # Strict backward-progress guard prevents looping on repeated cursors
+                break
+            prev_oldest_us = oldest_item["epoch_us"]
+            last_time_cursor = oldest_item["raw_time"]
+
+        day_bars = [day_bars_by_ts[k] for k in sorted(day_bars_by_ts.keys())]
+        if not day_bars:
+            if global_oldest_ts_sec is not None and global_oldest_ts_sec >= end_utc_excl:
+                return {
+                    "ok": True,
+                    "entitlement_ok": True,
+                    "broker": self.broker_name,
+                    "http_status": 200,
+                    "reason": "webull_lookback_exceeded",
+                    "transient_retries": total_trans_retries,
+                    "first_transient_error": first_trans_err,
+                    "enforcer_running": False,
+                    "bars": [],
+                    "is_complete": False,
+                    "latch_eligible": False,
+                    "latch_kind": "",
+                    "latch_identity": "",
+                    "retry_after_sec": None,
+                    "subtitle": (
+                        "Date is older than Webull's recent 1m bar window — "
+                        "use Import 1m CSV to load historical candles."
+                    ),
+                }
+            return {
+                "ok": True,
+                "entitlement_ok": True,
+                "broker": self.broker_name,
+                "http_status": 200,
+                "reason": "no_bars_returned",
+                "transient_retries": total_trans_retries,
+                "first_transient_error": first_trans_err,
+                "enforcer_running": False,
+                "bars": [],
+                "is_complete": False,
+                "latch_eligible": False,
+                "latch_kind": "",
+                "latch_identity": "",
+                "retry_after_sec": None,
+                "subtitle": "No 1m bars returned by Webull for this date — use Import 1m CSV to load candles.",
+            }
+
+        # Prevent locking in a mid-day truncated session when page 2 terminated partway through target_date_et
+        day_complete = bool(
+            int(time.time()) >= et_20_05_utc
+            and (reached_before_day_start or last_page_len < bar_count_limit)
+        )
+        return {
+            "ok": True,
+            "entitlement_ok": True,
+            "broker": self.broker_name,
+            "http_status": 200,
+            "reason": "ok",
+            "transient_retries": total_trans_retries,
+            "first_transient_error": first_trans_err,
+            "enforcer_running": False,
+            "bars": day_bars,
+            "has_volume": any(b["volume"] > 0.0 for b in day_bars),
+            "is_complete": day_complete,
+            "latch_eligible": False,
+            "latch_kind": "",
+            "latch_identity": "",
+            "retry_after_sec": None,
+            "subtitle": "",
+        }
+
 
 def _extract_webull_container_key_or_cursor(ord_obj: Dict[str, Any], for_cursor: bool = False) -> str:
     """Extracts an order's deduplication key or `last_client_order_id` cursor, falling back
@@ -6474,14 +7600,16 @@ def _parse_webull_api_timestamp(raw_ts: Any) -> Tuple[str, str, str, int]:
     s = str(raw_ts).strip()
     if not s:
         raise ValueError("Empty timestamp")
-    if re.match(r"^\d{10,16}$", s):
-        val_i = int(s)
-        if len(s) >= 16:
-            sec_f = val_i / 1_000_000.0
-        elif len(s) >= 13:
-            sec_f = val_i / 1000.0
+    if re.fullmatch(r"\d{9,16}(?:\.\d+)?", s):
+        val_f = float(s)
+        if not math.isfinite(val_f):
+            raise ValueError("Non-finite epoch timestamp")
+        if val_f > 1e14:
+            sec_f = val_f / 1_000_000.0
+        elif val_f > 1e11:
+            sec_f = val_f / 1000.0
         else:
-            sec_f = float(val_i)
+            sec_f = val_f
         utc_dt = dt.datetime.fromtimestamp(sec_f, tz=dt.timezone.utc)
         naive_utc = utc_dt.replace(tzinfo=None)
         naive_et = utc_naive_to_et(naive_utc)

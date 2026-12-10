@@ -1732,6 +1732,45 @@ def now_et_date_str() -> str:
     return utc_naive_to_et(naive_utc).strftime("%Y-%m-%d")
 
 
+def et_date_utc_bounds(trade_date_et: str) -> Tuple[int, int, int]:
+    """Returns DST-exact `(start_utc_sec, end_utc_excl_sec, et_20_05_utc_sec)` for `YYYY-MM-DD` (US Eastern).
+    Uses half-open `[start_utc, next_et_midnight_utc)` rather than `start + 86400` so 23h/25h DST days are exact."""
+    s = str(trade_date_et or "").strip()
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", s):
+        raise ValueError(f"Invalid trade_date_et format (expected YYYY-MM-DD): {trade_date_et!r}")
+    d = dt.date.fromisoformat(s)
+    next_d = d + dt.timedelta(days=1)
+    start_u = et_naive_to_utc(dt.datetime(d.year, d.month, d.day, 0, 0, 0))
+    end_u = et_naive_to_utc(dt.datetime(next_d.year, next_d.month, next_d.day, 0, 0, 0))
+    et_20_05_u = et_naive_to_utc(dt.datetime(d.year, d.month, d.day, 20, 5, 0))
+    return (
+        int(start_u.replace(tzinfo=dt.timezone.utc).timestamp()),
+        int(end_u.replace(tzinfo=dt.timezone.utc).timestamp()),
+        int(et_20_05_u.replace(tzinfo=dt.timezone.utc).timestamp()),
+    )
+
+
+def normalize_chart_symbol(raw_sym: Any) -> str:
+    """Normalizes a chart symbol (equity/ETF or canonical option contract string)."""
+    if not isinstance(raw_sym, str):
+        raise ValueError("Symbol must be a string.")
+    collapsed = " ".join(raw_sym.strip().upper().split())
+    if not collapsed or len(collapsed) > 32:
+        raise ValueError("Invalid symbol.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
+        raise ValueError("Invalid symbol.")
+    if not re.fullmatch(r"[A-Z0-9./_-]+(?: [A-Z0-9./_-]+)*", collapsed):
+        raise ValueError("Invalid symbol characters.")
+    return collapsed
+
+
+def is_equity_chart_symbol(sym: str) -> bool:
+    """Returns True for equity/ETF tickers (including share classes like `BRK.B` or `BRK/B`),
+    and False for option contract symbols containing spaces or non-equity characters."""
+    s = str(sym or "").strip().upper()
+    return bool(re.fullmatch(r"[A-Z0-9./_-]{1,16}", s))
+
+
 # ==============================================================================
 # Decimal, Account, Symbol & Bucket Formatting Helpers
 # ==============================================================================
@@ -3448,6 +3487,645 @@ def parse_trade_csv_bytes(
     }
 
 
+def _parse_ohlcv_csv_timestamp(raw_ts: str, raw_time_part: str = "") -> Tuple[int, bool]:
+    """Parses a 1m OHLCV CSV timestamp into `(epoch_sec, is_naive_et)`.
+    Supports Unix s/ms/us (including decimal strings), ISO-8601 with `Z`/`±HH:MM`/`±HHMM`,
+    and naive US Eastern date/time strings (`YYYY-MM-DD HH:MM[:SS]`, `MM/DD/YYYY HH:MM[:SS] [AM/PM]`)."""
+    s1 = str(raw_ts or "").strip().strip('"').strip("'")
+    s2 = str(raw_time_part or "").strip().strip('"').strip("'")
+    combined = f"{s1} {s2}".strip() if (s1 and s2) else (s1 or s2)
+    if not combined:
+        raise ValueError("Empty timestamp")
+
+    # 1. Numeric Unix epoch (magnitude-based: >=1e14 us, >=1e11 ms, >=1e8 s)
+    if not s2 and re.fullmatch(r"\d{9,16}(?:\.\d+)?", s1):
+        val_f = float(s1)
+        if not math.isfinite(val_f):
+            raise ValueError("Non-finite epoch timestamp")
+        if val_f >= 1e14:
+            sec_i = int(val_f // 1_000_000)
+        elif val_f >= 1e11:
+            sec_i = int(val_f // 1_000)
+        elif val_f >= 1e8:
+            sec_i = int(val_f)
+        else:
+            raise ValueError("Out-of-range epoch timestamp")
+        return sec_i, False
+
+    # 2. ISO-8601 with explicit timezone (`Z` or `±HH:MM` or `±HHMM`)
+    iso_s = combined
+    if re.search(r"(?:Z|[+-]\d{2}:?\d{2})$", iso_s, re.IGNORECASE):
+        if iso_s[-1] in ("Z", "z"):
+            iso_norm = iso_s[:-1] + "+00:00"
+        elif re.search(r"[+-]\d{4}$", iso_s):
+            iso_norm = iso_s[:-5] + iso_s[-5:-2] + ":" + iso_s[-2:]
+        else:
+            iso_norm = iso_s
+        parsed_dt = dt.datetime.fromisoformat(iso_norm.replace(" ", "T", 1))
+        aware_utc = parsed_dt.astimezone(dt.timezone.utc)
+        return int(aware_utc.timestamp()), False
+
+    # 3. Strip trailing US Eastern label if present (e.g. '2026-12-09 09:30:00 EST/EDT/ET')
+    tz_clean = re.sub(r"\s+(?:EST|EDT|ET)$", "", combined, flags=re.IGNORECASE).strip()
+
+    # 4. Naive US Eastern formats
+    naive_formats = (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%y %H:%M:%S",
+        "%m/%d/%y %H:%M",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m/%d/%Y %I:%M %p",
+        "%m/%d/%y %I:%M:%S %p",
+        "%m/%d/%y %I:%M %p",
+        "%Y-%m-%d %I:%M:%S %p",
+        "%Y-%m-%d %I:%M %p",
+    )
+    for fmt in naive_formats:
+        try:
+            naive_et = dt.datetime.strptime(tz_clean, fmt)
+            naive_utc = et_naive_to_utc(naive_et)
+            return int(naive_utc.replace(tzinfo=dt.timezone.utc).timestamp()), True
+        except ValueError:
+            continue
+
+    raise ValueError(f"Unrecognized timestamp format: {combined!r}")
+
+
+def _parse_ohlcv_num(raw_val: Any) -> Optional[float]:
+    s = str(raw_val if raw_val is not None else "").strip().strip('"').strip("'")
+    if not s or s.lower() in ("nan", "null", "none", "n/a", "--", "inf", "-inf", "+inf"):
+        return None
+    s = s.replace("$", "").replace(",", "").strip()
+    if not s:
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+class SplitAdjustedCSVConfirmationRequired(ValueError):
+    """Raised when an imported 1m OHLCV CSV fails raw fill alignment but matches session fills
+    under a post-trade corporate split factor, requiring explicit user confirmation before storing."""
+
+    def __init__(self, message: str, split_info: Dict[str, Any]):
+        super().__init__(message)
+        self.split_info = dict(split_info)
+
+
+def _parse_sc_tx_source_key(source_key: str) -> Optional[Tuple[str, str, str, str]]:
+    """Parses canonical Schwab transaction alias keys `sc_tx1|<acct>|<act_id>|<idx>` or
+    `sc_tx2|<acct>|<act_id>|<idx>`. Returns `(prefix, acct, act_id, idx)` or `None` on
+    malformed or synthetic test keys (such as `'sc_tx1|dup'`)."""
+    parts = str(source_key or "").split("|")
+    if len(parts) != 4 or parts[0] not in ("sc_tx1", "sc_tx2"):
+        return None
+    if not parts[1] or not parts[2] or parts[3] == "":
+        return None
+    return parts[0], parts[1], parts[2], parts[3]
+
+
+def normalize_bars_for_post_trade_split(
+    bars: Sequence[Dict[str, Any]],
+    fills: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Read-time post-trade corporate split normalizer (reverse & forward splits).
+    Compares 1-minute OHLCV bars against unadjusted trade-day execution prices strictly on exact
+    matching minutes, scores rational `N / D` split factors by exact zero-tolerance containment
+    first (preventing loose-tolerance tie-break errors such as `17` vs `17.5`), scales only
+    `O/H/L/C` by `1 / factor`, and keeps `volume` unadjusted (VWAP is scale-invariant and Schwab
+    leaves historical intraday 1m share volume in trade-day shares)."""
+    raw_bars = list(bars or ())
+    no_op = {
+        "applied": False,
+        "bars": raw_bars,
+        "factor": 1.0,
+        "num": 1,
+        "den": 1,
+        "direction": "",
+        "ratio_label": "",
+        "label": "",
+    }
+    if not raw_bars or not fills:
+        return no_op
+
+    short_keys = ("o" in raw_bars[0]) and ("h" in raw_bars[0]) and ("l" in raw_bars[0]) and ("c" in raw_bars[0])
+    k_ts = "ts" if "ts" in raw_bars[0] else "bar_ts_utc"
+    k_o = "o" if short_keys else "open"
+    k_h = "h" if short_keys else "high"
+    k_l = "l" if short_keys else "low"
+    k_c = "c" if short_keys else "close"
+
+    bar_by_ts: Dict[int, Tuple[float, float]] = {}
+    for b in raw_bars:
+        if not isinstance(b, dict):
+            continue
+        raw_t = b.get(k_ts)
+        if raw_t is None:
+            continue
+        try:
+            ts_m = (int(raw_t) // 60) * 60
+            b_lo = float(b[k_l])
+            b_hi = float(b[k_h])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(b_lo) and math.isfinite(b_hi) and b_lo > 0.0 and b_hi >= b_lo:
+            bar_by_ts[ts_m] = (b_lo, b_hi)
+
+    if not bar_by_ts:
+        return no_op
+
+    pairs: List[Tuple[float, float, float]] = []
+    for f in fills:
+        if not isinstance(f, dict):
+            continue
+        raw_ft = f.get("exec_ts_utc")
+        raw_fp = f.get("price")
+        if raw_ft is None or raw_fp is None:
+            continue
+        try:
+            f_min = (int(raw_ft) // 60) * 60
+            f_p = float(raw_fp)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(f_p) or f_p <= 0.0:
+            continue
+        b_hit = bar_by_ts.get(f_min)
+        if b_hit is not None:
+            pairs.append((f_p, b_hit[0], b_hit[1]))
+
+    if not pairs:
+        return no_op
+
+    n_pairs = len(pairs)
+    raw_hits = 0
+    ratios: List[float] = []
+    for fp, bl, bh in pairs:
+        tol_raw = max(0.05, 0.03 * fp)
+        if (bl - tol_raw) <= fp <= (bh + tol_raw):
+            raw_hits += 1
+        ratios.append(((bh + bl) * 0.5) / fp)
+
+    r_med = float(statistics.median(ratios))
+    if (raw_hits / n_pairs) >= 0.50 or (0.68 < r_med < 1.45):
+        return no_op
+
+    # Cross-fill dispersion guard: require consistent scale ratio across fills
+    tight_cnt = sum(1 for r in ratios if (0.75 * r_med) <= r <= (1.33 * r_med))
+    if (tight_cnt / n_pairs) < 0.75:
+        return no_op
+
+    is_reverse = r_med >= 1.45
+    denoms = (1, 2, 3, 4, 5, 8, 10)
+    cand_fracs: set[Tuple[int, int]] = set()
+
+    def _add_frac(num_v: int, den_v: int) -> None:
+        if num_v <= 0 or den_v <= 0:
+            return
+        g = math.gcd(num_v, den_v)
+        cand_fracs.add((num_v // g, den_v // g))
+
+    if is_reverse:
+        for d in denoms:
+            scaled = r_med * d
+            for n_c in (
+                max(1, int(math.floor(scaled))),
+                max(1, int(math.ceil(scaled))),
+                max(1, int(round(scaled))),
+            ):
+                _add_frac(n_c, d)
+    else:
+        inv_med = 1.0 / r_med
+        for d in denoms:
+            scaled = inv_med * d
+            for n_inv in (
+                max(2, int(math.floor(scaled))),
+                max(2, int(math.ceil(scaled))),
+                max(2, int(round(scaled))),
+            ):
+                _add_frac(d, n_inv)
+
+    # Also probe exact & 10%-trimmed feasible-interval intersections `[max(l/p), min(h/p)]`
+    lo_vals = sorted(bl / fp for fp, bl, bh in pairs)
+    hi_vals = sorted(bh / fp for fp, bl, bh in pairs)
+    iv_bounds: List[Tuple[float, float]] = [(lo_vals[-1], hi_vals[0])]
+    if n_pairs >= 10:
+        trim_k = max(1, n_pairs // 20)
+        iv_bounds.append((lo_vals[-1 - trim_k], hi_vals[trim_k]))
+
+    for iv_lo, iv_hi in iv_bounds:
+        if iv_lo <= 0.0 or iv_hi < iv_lo - 1e-9:
+            continue
+        if is_reverse:
+            for d in denoms:
+                n_lo = max(1, int(math.ceil(iv_lo * d - 1e-9)))
+                n_hi = int(math.floor(iv_hi * d + 1e-9))
+                if 0 <= (n_hi - n_lo) <= 50:
+                    for n_c in range(n_lo, n_hi + 1):
+                        _add_frac(n_c, d)
+        else:
+            inv_lo = 1.0 / max(1e-9, iv_hi)
+            inv_hi = 1.0 / max(1e-9, iv_lo)
+            for d in denoms:
+                n_lo = max(2, int(math.ceil(inv_lo * d - 1e-9)))
+                n_hi = int(math.floor(inv_hi * d + 1e-9))
+                if 0 <= (n_hi - n_lo) <= 50:
+                    for n_inv in range(n_lo, n_hi + 1):
+                        _add_frac(d, n_inv)
+
+    min_loose_rate = 1.0 if n_pairs <= 2 else 0.75
+    min_exact_rate = 1.0 if n_pairs == 1 else 0.50
+    med_half_spread = float(statistics.median(((bh - bl) / (bh + bl)) for _, bl, bh in pairs))
+    max_mid_dev = max(0.045, med_half_spread + 0.025)
+
+    best_rank: Optional[Tuple[int, float, int, float]] = None
+    best_frac: Optional[Tuple[int, int]] = None
+
+    for num_c, den_c in cand_fracs:
+        cand = num_c / den_c
+        if is_reverse and cand < 1.45:
+            continue
+        if not is_reverse and cand > 0.68:
+            continue
+        in_iv = any(
+            (iv_lo > 0.0 and iv_hi >= iv_lo - 1e-9 and (iv_lo - 1e-6) <= cand <= (iv_hi + 1e-6))
+            for iv_lo, iv_hi in iv_bounds
+        )
+        if not in_iv and (abs(cand - r_med) / r_med > max_mid_dev):
+            continue
+
+        exact_hits = 0
+        loose_hits = 0
+        rel_res_sum = 0.0
+        for fp, bl, bh in pairs:
+            s_lo = bl / cand
+            s_hi = bh / cand
+            if (s_lo - 1e-6) <= fp <= (s_hi + 1e-6):
+                exact_hits += 1
+                loose_hits += 1
+            else:
+                dev = min(abs(fp - s_lo), abs(fp - s_hi))
+                rel_res_sum += dev / fp
+                tol_post = max(0.01, 0.02 * fp)
+                if dev <= tol_post:
+                    loose_hits += 1
+
+        if (loose_hits / n_pairs) < min_loose_rate or (exact_hits / n_pairs) < min_exact_rate:
+            continue
+
+        rel_res = rel_res_sum / n_pairs
+        simplicity = den_c if is_reverse else num_c
+        rk = (-exact_hits, round(rel_res, 5), simplicity, abs(cand - r_med))
+        if best_rank is None or rk < best_rank:
+            best_rank = rk
+            best_frac = (num_c, den_c)
+
+    if best_frac is None:
+        return no_op
+
+    b_num, b_den = best_frac
+    factor = b_num / b_den
+    scaled_bars: List[Dict[str, Any]] = []
+    for b in raw_bars:
+        nb = dict(b)
+        try:
+            o_s = round(float(b[k_o]) / factor, 6)
+            h_s = round(float(b[k_h]) / factor, 6)
+            l_s = round(float(b[k_l]) / factor, 6)
+            c_s = round(float(b[k_c]) / factor, 6)
+            h_s = max(h_s, o_s, c_s, l_s)
+            l_s = min(l_s, o_s, c_s, h_s)
+            nb[k_o] = o_s
+            nb[k_h] = h_s
+            nb[k_l] = l_s
+            nb[k_c] = c_s
+        except (KeyError, TypeError, ValueError):
+            pass
+        scaled_bars.append(nb)
+
+    if is_reverse:
+        if b_den == 1:
+            ratio_s = f"1-for-{b_num}"
+        else:
+            f_txt = f"{factor:.4f}".rstrip("0").rstrip(".")
+            ratio_s = f"1-for-{f_txt} ({b_den}-for-{b_num})"
+        direction = "reverse"
+        label = f"Normalized to trade-day prices (later {ratio_s} reverse split)"
+    else:
+        inv_f = b_den / b_num
+        if b_num == 1:
+            ratio_s = f"{b_den}-for-1"
+        else:
+            f_txt = f"{inv_f:.4f}".rstrip("0").rstrip(".")
+            ratio_s = f"{f_txt}-for-1 ({b_den}-for-{b_num})"
+        direction = "forward"
+        label = f"Normalized to trade-day prices (later {ratio_s} forward split)"
+
+    return {
+        "applied": True,
+        "bars": scaled_bars,
+        "factor": factor,
+        "num": b_num,
+        "den": b_den,
+        "direction": direction,
+        "ratio_label": ratio_s,
+        "label": label,
+    }
+
+
+def parse_ohlcv_1m_csv_bytes(
+    raw_bytes: bytes,
+    target_symbol: str,
+    target_date_et: str,
+    session_fills: Sequence[Dict[str, Any]] = (),
+    file_name: str = "bars.csv",
+    allow_split_adjusted: bool = False,
+) -> Dict[str, Any]:
+    """Parses a standard 1-minute OHLCV CSV (TradingView export with arbitrary extra indicator
+    columns, thinkorswim `Date,Time,Open,High,Low,Close,Volume`, or generic OHLCV CSV) for
+    `(target_symbol, target_date_et)`. Enforces 60-second median intra-session spacing and an
+    odd-lot-safe fill-alignment sanity gate (`max($0.05, 3% * price)`)."""
+    sym_target = normalize_chart_symbol(target_symbol)
+    start_utc, end_utc_excl, _ = et_date_utc_bounds(target_date_et)
+    safe_name = os.path.basename(str(file_name or "bars.csv"))
+    text = _decode_csv_bytes_strict(raw_bytes, safe_name)
+    lines = text.splitlines()
+    if not lines:
+        raise ValueError(f"{safe_name}: CSV file is empty.")
+
+    # Locate header line within first 15 non-empty lines containing open/high/low/close
+    header_line_idx: Optional[int] = None
+    chosen_delim = ","
+    header_cols_norm: List[str] = []
+    scanned_nonempty = 0
+    for idx, ln in enumerate(lines):
+        if not ln.strip():
+            continue
+        scanned_nonempty += 1
+        if scanned_nonempty > 15:
+            break
+        for delim in (",", "\t", ";"):
+            row = next(csv.reader([ln], delimiter=delim))
+            norm = [re.sub(r"[^a-z0-9]+", "", c.strip().lower()) for c in row]
+            has_o = any(c in ("open", "o") for c in norm)
+            has_h = any(c in ("high", "h") for c in norm)
+            has_l = any(c in ("low", "l") for c in norm)
+            has_c = any(c in ("close", "c", "last") for c in norm)
+            has_t = any(c in ("time", "datetime", "timestamp", "date", "bartime", "epoch", "unixtime") for c in norm)
+            if has_o and has_h and has_l and has_c and has_t:
+                header_line_idx = idx
+                chosen_delim = delim
+                header_cols_norm = norm
+                break
+        if header_line_idx is not None:
+            break
+
+    if header_line_idx is None:
+        raise ValueError(
+            f"{safe_name}: Could not find OHLC header row (expected columns like time/date, open, high, low, close)."
+        )
+
+    def _find_col(candidates: Tuple[str, ...]) -> Optional[int]:
+        for cand in candidates:
+            for ci, cn in enumerate(header_cols_norm):
+                if cn == cand:
+                    return ci
+        return None
+
+    date_idx = _find_col(("date", "tradedate", "day"))
+    time_idx = _find_col(("time", "datetime", "timestamp", "bartime", "epoch", "unixtime", "date"))
+    if date_idx is not None and time_idx is not None and date_idx == time_idx:
+        date_idx = None
+    open_idx = _find_col(("open", "o"))
+    high_idx = _find_col(("high", "h"))
+    low_idx = _find_col(("low", "l"))
+    close_idx = _find_col(("close", "c", "last"))
+    vol_idx = _find_col(("volume", "vol", "v"))
+    sym_idx = _find_col(("symbol", "ticker"))
+
+    if time_idx is None or open_idx is None or high_idx is None or low_idx is None or close_idx is None:
+        raise ValueError(f"{safe_name}: Missing required timestamp or OHLC columns.")
+
+    all_parsed: List[Dict[str, Any]] = []
+    observed_dates: set[str] = set()
+    observed_symbols: set[str] = set()
+    used_naive_ts = False
+    skipped_bad_rows = 0
+
+    reader = csv.reader(lines[header_line_idx + 1 :], delimiter=chosen_delim)
+    for row in reader:
+        if not row or not any(cell.strip() for cell in row):
+            continue
+        max_req = max(
+            idx for idx in (time_idx, date_idx, open_idx, high_idx, low_idx, close_idx) if idx is not None
+        )
+        if len(row) <= max_req:
+            skipped_bad_rows += 1
+            continue
+
+        if sym_idx is not None and len(row) > sym_idx:
+            row_sym_raw = row[sym_idx].strip().upper()
+            if row_sym_raw:
+                observed_symbols.add(row_sym_raw)
+                if row_sym_raw != sym_target:
+                    continue
+
+        try:
+            if date_idx is not None:
+                try:
+                    ts_sec, is_naive = _parse_ohlcv_csv_timestamp(row[date_idx], row[time_idx])
+                except ValueError:
+                    ts_sec, is_naive = _parse_ohlcv_csv_timestamp(row[time_idx])
+            else:
+                ts_sec, is_naive = _parse_ohlcv_csv_timestamp(row[time_idx])
+        except ValueError:
+            skipped_bad_rows += 1
+            continue
+
+        if is_naive:
+            used_naive_ts = True
+
+        o_v = _parse_ohlcv_num(row[open_idx])
+        h_v = _parse_ohlcv_num(row[high_idx])
+        l_v = _parse_ohlcv_num(row[low_idx])
+        c_v = _parse_ohlcv_num(row[close_idx])
+        if o_v is None or h_v is None or l_v is None or c_v is None:
+            skipped_bad_rows += 1
+            continue
+        if o_v <= 0.0 or h_v <= 0.0 or l_v <= 0.0 or c_v <= 0.0:
+            skipped_bad_rows += 1
+            continue
+        h_v = max(h_v, o_v, c_v, l_v)
+        l_v = min(l_v, o_v, c_v, h_v)
+
+        v_v = 0.0
+        if vol_idx is not None and len(row) > vol_idx:
+            parsed_vol = _parse_ohlcv_num(row[vol_idx])
+            if parsed_vol is not None and parsed_vol >= 0.0:
+                v_v = parsed_vol
+
+        bar_ts = (ts_sec // 60) * 60
+        try:
+            et_dt = utc_naive_to_et(dt.datetime.fromtimestamp(bar_ts, tz=dt.timezone.utc).replace(tzinfo=None))
+        except (OSError, OverflowError, ValueError):
+            skipped_bad_rows += 1
+            continue
+        observed_dates.add(et_dt.strftime("%Y-%m-%d"))
+        all_parsed.append(
+            {
+                "bar_ts_utc": bar_ts,
+                "open": o_v,
+                "high": h_v,
+                "low": l_v,
+                "close": c_v,
+                "volume": v_v,
+                "min_et": et_dt.hour * 60 + et_dt.minute,
+            }
+        )
+
+    if sym_idx is not None and observed_symbols and sym_target not in observed_symbols:
+        found_syms = ", ".join(sorted(observed_symbols)[:4])
+        raise ValueError(
+            f"{safe_name}: CSV contains symbol(s) {found_syms}, not {sym_target}."
+        )
+
+    day_map: Dict[int, Dict[str, Any]] = {}
+    for b in all_parsed:
+        ts_b = b["bar_ts_utc"]
+        if start_utc <= ts_b < end_utc_excl:
+            day_map[ts_b] = b
+
+    if not day_map:
+        if observed_dates:
+            d_sorted = sorted(observed_dates)
+            span_s = d_sorted[0] if len(d_sorted) == 1 else f"{d_sorted[0]}..{d_sorted[-1]}"
+            raise ValueError(
+                f"{safe_name}: No 1-minute bars found for {target_date_et} (CSV covers {span_s})."
+            )
+        raise ValueError(f"{safe_name}: No valid OHLCV rows could be parsed for {target_date_et}.")
+
+    day_bars = [day_map[k] for k in sorted(day_map.keys())]
+
+    # Reject non-1m files (median intra-session spacing != 60s)
+    deltas = [
+        day_bars[i]["bar_ts_utc"] - day_bars[i - 1]["bar_ts_utc"]
+        for i in range(1, len(day_bars))
+        if 0 < (day_bars[i]["bar_ts_utc"] - day_bars[i - 1]["bar_ts_utc"]) <= 3600
+    ]
+    if len(deltas) >= 2:
+        med_delta = int(round(statistics.median(deltas)))
+        if med_delta != 60:
+            if med_delta % 60 == 0:
+                lbl = f"{med_delta // 60}-minute"
+            else:
+                lbl = f"{med_delta}-second"
+            raise ValueError(
+                f"{safe_name}: Expected 1-minute bars, but detected {lbl} bar spacing — export 1m candles and re-import."
+            )
+
+    # Odd-lot-safe fill-alignment sanity gate (max($0.05, 3% of fill price))
+    alignment_note = ""
+    valid_fills = [
+        f
+        for f in (session_fills or ())
+        if isinstance(f, dict) and f.get("exec_ts_utc") is not None and f.get("price") is not None
+    ]
+    if valid_fills:
+        matched_excesses: List[float] = []
+        fill_prices: List[float] = []
+        for f in valid_fills:
+            f_min_ts = (int(f["exec_ts_utc"]) // 60) * 60
+            f_price = float(f["price"])
+            if f_price <= 0.0:
+                continue
+            fill_prices.append(f_price)
+            bar_hit = day_map.get(f_min_ts)
+            if bar_hit is None:
+                continue
+            if bar_hit["low"] <= f_price <= bar_hit["high"]:
+                dev = 0.0
+            else:
+                dev = min(abs(f_price - bar_hit["low"]), abs(f_price - bar_hit["high"]))
+            tol = max(0.05, 0.03 * f_price)
+            matched_excesses.append(max(0.0, dev - tol))
+
+        if not matched_excesses:
+            alignment_note = "Imported bars do not overlap execution minutes (e.g., RTH-only CSV vs extended-hours fills)."
+        elif statistics.median(matched_excesses) > 0.0:
+            bar_lo = min(b["low"] for b in day_bars)
+            bar_hi = max(b["high"] for b in day_bars)
+            f_lo = min(fill_prices) if fill_prices else 0.0
+            f_hi = max(fill_prices) if fill_prices else 0.0
+
+            split_chk = normalize_bars_for_post_trade_split(day_bars, valid_fills)
+            if split_chk["applied"]:
+                if not allow_split_adjusted:
+                    split_msg = (
+                        f"{safe_name}: Imported bars (${bar_lo:.2f}–${bar_hi:.2f}) appear post-split adjusted "
+                        f"({split_chk['ratio_label']} vs your {sym_target} fills at ${f_lo:.2f}–${f_hi:.2f})."
+                    )
+                    raise SplitAdjustedCSVConfirmationRequired(
+                        split_msg,
+                        {
+                            "factor": split_chk["factor"],
+                            "ratio_label": split_chk["ratio_label"],
+                            "direction": split_chk["direction"],
+                            "label": split_chk["label"],
+                            "bar_range": f"${bar_lo:.2f}–${bar_hi:.2f}",
+                            "fill_range": f"${f_lo:.2f}–${f_hi:.2f}",
+                        },
+                    )
+            else:
+                tz_hint = ""
+                if used_naive_ts and all_parsed:
+                    all_by_ts = {b["bar_ts_utc"]: b for b in all_parsed}
+                    for shift_h in (-5, -4, -3, -2, -1, 1, 2, 3, 4, 5):
+                        shift_sec = shift_h * 3600
+                        sh_ex: List[float] = []
+                        for f in valid_fills:
+                            f_min_ts = (int(f["exec_ts_utc"]) // 60) * 60
+                            f_price = float(f["price"])
+                            b_sh = all_by_ts.get(f_min_ts - shift_sec)
+                            if b_sh is None:
+                                continue
+                            dev_s = 0.0 if (b_sh["low"] <= f_price <= b_sh["high"]) else min(
+                                abs(f_price - b_sh["low"]), abs(f_price - b_sh["high"])
+                            )
+                            sh_ex.append(max(0.0, dev_s - max(0.05, 0.03 * f_price)))
+                        if sh_ex and statistics.median(sh_ex) <= 0.0:
+                            disp_h = -shift_h
+                            sign_s = "+" if disp_h > 0 else ""
+                            tz_hint = f" Timestamps appear shifted by {sign_s}{disp_h}h (check CSV export timezone vs US Eastern)."
+                            break
+
+                raise ValueError(
+                    f"{safe_name}: Imported bars (${bar_lo:.2f}–${bar_hi:.2f}) do not align with your {sym_target} fills "
+                    f"(${f_lo:.2f}–${f_hi:.2f}) — verify ticker symbol, unadjusted prices, or CSV timezone.{tz_hint}"
+                )
+
+    has_volume = bool(vol_idx is not None and any(b["volume"] > 0.0 for b in day_bars))
+    max_min_et = max(b["min_et"] for b in day_bars)
+    is_complete = bool(max_min_et >= (15 * 60 + 59) or target_date_et < now_et_date_str())
+
+    return {
+        "symbol": sym_target,
+        "trade_date_et": target_date_et,
+        "bars": day_bars,
+        "has_volume": has_volume,
+        "is_complete": is_complete,
+        "skipped_rows": skipped_bad_rows,
+        "alignment_note": alignment_note,
+    }
+
+
 # ==============================================================================
 # JournalDB — SQLite WAL Store, Cross-Source Dedup, FIFO Engine & Analytics
 # ==============================================================================
@@ -3850,6 +4528,31 @@ class JournalDB:
             updated_at_utc TEXT NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS ohlcv_bars (
+            symbol TEXT NOT NULL,
+            bar_ts_utc INTEGER NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            volume REAL NOT NULL DEFAULT 0.0,
+            source TEXT NOT NULL,
+            PRIMARY KEY (symbol, bar_ts_utc)
+        ) WITHOUT ROWID
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS ohlcv_days (
+            symbol TEXT NOT NULL,
+            trade_date_et TEXT NOT NULL,
+            source TEXT NOT NULL,
+            bar_count INTEGER NOT NULL,
+            has_volume INTEGER NOT NULL DEFAULT 1,
+            fetched_at_utc TEXT NOT NULL,
+            is_complete INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (symbol, trade_date_et)
+        ) WITHOUT ROWID
+        """,
     )
 
     def init_schema(self) -> None:
@@ -3942,6 +4645,7 @@ class JournalDB:
             if needs_v2_heal:
                 self._migrate_v1_to_v2()
 
+            self._heal_duplicate_schwab_tx_on_startup()
             self._heal_overrides_on_startup()
 
     def _migrate_v1_to_v2(self) -> Dict[str, Any]:
@@ -4102,6 +4806,318 @@ class JournalDB:
                 "deleted_dup_api": deleted_dup_api,
                 "fixed_neg_tos": fixed_neg_tos,
             }
+
+    @staticmethod
+    def _find_duplicate_schwab_tx_plan(conn: sqlite3.Connection) -> Dict[str, Any]:
+        """Pure SQLite read scan detecting shifted-index `sc_tx1`/`sc_tx2` Schwab transaction
+        duplicates across N-way chains (`idx 4 -> 2 -> 1`) plus any crash-interrupted rebuild
+        marker (`pending_sc_tx_dedup_rebuild`)."""
+        pend_row = conn.execute(
+            "SELECT meta_value FROM journal_meta WHERE meta_key = 'pending_sc_tx_dedup_rebuild'"
+        ).fetchone()
+        pending_rebuild = bool(pend_row and str(pend_row["meta_value"]).strip() == "1")
+
+        alias_rows = conn.execute(
+            """
+            SELECT a.source_key, a.exec_id, a.created_at_utc,
+                   e.account, e.trade_date_et, e.exec_time_utc, e.source, e.source_seq,
+                   e.symbol, e.asset_type, e.side, e.qty, e.price,
+                   e.commission, e.fees, e.fees_status
+              FROM exec_aliases a
+              JOIN executions e ON e.exec_id = a.exec_id
+             WHERE a.source = 'schwab_tx'
+               AND ((a.source_key >= 'sc_tx1|' AND a.source_key < 'sc_tx1|\uffff')
+                    OR (a.source_key >= 'sc_tx2|' AND a.source_key < 'sc_tx2|\uffff'))
+            """
+        ).fetchall()
+
+        by_acct_act: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = collections.defaultdict(dict)
+        for r in alias_rows:
+            parsed = _parse_sc_tx_source_key(str(r["source_key"]))
+            if parsed is None:
+                continue
+            pfx, _acct_k, act_id, idx_s = parsed
+            eid = str(r["exec_id"])
+            grp_key = (str(r["account"]), act_id)
+            grp = by_acct_act[grp_key]
+            rec = grp.get(eid)
+            if rec is None:
+                rec = {
+                    "exec_id": eid,
+                    "account": str(r["account"]),
+                    "act_id": act_id,
+                    "trade_date_et": str(r["trade_date_et"]),
+                    "exec_time_utc": str(r["exec_time_utc"]),
+                    "source": str(r["source"]),
+                    "source_seq": int(r["source_seq"] or 0),
+                    "symbol": str(r["symbol"]),
+                    "asset_type": str(r["asset_type"]),
+                    "side": str(r["side"]),
+                    "qty": str(r["qty"]),
+                    "price": str(r["price"]),
+                    "commission": r["commission"],
+                    "fees": r["fees"],
+                    "fees_status": str(r["fees_status"] or "final"),
+                    "sc_tx_keys": set(),
+                    "sc_tx_created": [],
+                    "non_sc_tx_sources": set(),
+                }
+                grp[eid] = rec
+            rec["sc_tx_keys"].add((pfx, idx_s))
+            rec["sc_tx_created"].append(str(r["created_at_utc"] or ""))
+
+        multi_groups = {gk: gmap for gk, gmap in by_acct_act.items() if len(gmap) >= 2}
+        if not multi_groups:
+            return {
+                "pending_rebuild": pending_rebuild,
+                "merges": [],
+                "unresolved": [],
+            }
+
+        cand_eids = sorted({eid for gmap in multi_groups.values() for eid in gmap.keys()})
+        non_sc_by_eid: Dict[str, set[str]] = collections.defaultdict(set)
+        chunk_sz = 400
+        for ci in range(0, len(cand_eids), chunk_sz):
+            sub_ids = cand_eids[ci : ci + chunk_sz]
+            ph = ",".join("?" for _ in sub_ids)
+            for ar in conn.execute(
+                f"SELECT exec_id, source FROM exec_aliases WHERE exec_id IN ({ph}) AND source != 'schwab_tx'",
+                sub_ids,
+            ).fetchall():
+                non_sc_by_eid[str(ar["exec_id"])].add(str(ar["source"]))
+
+        merges: List[Dict[str, Any]] = []
+        unresolved: List[str] = []
+
+        for (acct_g, act_id_g), gmap in sorted(multi_groups.items()):
+            for eid, rec in gmap.items():
+                rec["non_sc_tx_sources"] = non_sc_by_eid.get(eid, set())
+                rec["min_created_at_utc"] = min(rec["sc_tx_created"]) if rec["sc_tx_created"] else ""
+
+            # Cluster distinct exec_ids sharing identical (account, trade_date_et, symbol, asset_type, side, qty) + exact/ULP price
+            clusters: List[List[Dict[str, Any]]] = []
+            for rec in sorted(
+                gmap.values(),
+                key=lambda x: (0 if x["non_sc_tx_sources"] else 1, x["source_seq"], x["exec_id"]),
+            ):
+                placed = False
+                for cl in clusters:
+                    rep = cl[0]
+                    if (
+                        rep["trade_date_et"] == rec["trade_date_et"]
+                        and rep["symbol"] == rec["symbol"]
+                        and rep["asset_type"] == rec["asset_type"]
+                        and rep["side"] == rec["side"]
+                        and rep["qty"] == rec["qty"]
+                        and (rep["price"] == rec["price"] or _prices_match_ulp(rep["price"], rec["price"], min_scale=4))
+                    ):
+                        cl.append(rec)
+                        placed = True
+                        break
+                if not placed:
+                    clusters.append([rec])
+
+            single_leg_after_dedup = len(clusters) == 1
+            for cl in clusters:
+                if len(cl) < 2:
+                    continue
+                keep = cl[0]
+                for cand in cl[1:]:
+                    is_sc_only = cand["source"] == "schwab_tx" and len(cand["non_sc_tx_sources"]) == 0
+                    diff_idx = cand["sc_tx_keys"] != keep["sc_tx_keys"]
+                    diff_batch = bool(
+                        cand["min_created_at_utc"]
+                        and keep["min_created_at_utc"]
+                        and cand["min_created_at_utc"] != keep["min_created_at_utc"]
+                    )
+                    if is_sc_only and diff_idx and diff_batch:
+                        merges.append(
+                            {
+                                "keep": keep,
+                                "dup": cand,
+                                "account": acct_g,
+                                "act_id": act_id_g,
+                                "single_leg_after_dedup": single_leg_after_dedup,
+                            }
+                        )
+                    else:
+                        unresolved.append(
+                            f"{acct_g}:{act_id_g}:{cand['symbol']}:{cand['trade_date_et']} "
+                            f"(sc_only={is_sc_only}, diff_idx={diff_idx}, diff_batch={diff_batch})"
+                        )
+
+        return {
+            "pending_rebuild": pending_rebuild,
+            "merges": merges,
+            "unresolved": unresolved,
+        }
+
+    def _heal_duplicate_schwab_tx_on_startup(self) -> Dict[str, Any]:
+        """Idempotent, crash-safe startup self-heal for historical Schwab `/transactions`
+        duplicates caused by pre-vs-post-settlement `transferItems` index shifts (`sc_tx1|...|4`
+        -> `...|1/2/3`). Takes a verified timestamped backup inside `BEGIN IMMEDIATE`, merges
+        aliases and final fees onto `E_keep`, updates `tos_day_snapshots` inline (zero self-lock),
+        stamps a durable crash-recovery marker, and rebuilds FIFO trades."""
+        conn_ro = self._connect()
+        try:
+            pre_plan = self._find_duplicate_schwab_tx_plan(conn_ro)
+        finally:
+            conn_ro.close()
+
+        if not pre_plan["merges"] and not pre_plan["pending_rebuild"]:
+            return {
+                "healed_duplicates": 0,
+                "rebuilt": False,
+                "backup_path": None,
+                "unresolved": pre_plan["unresolved"],
+            }
+
+        healed_count = 0
+        backup_path: Optional[str] = None
+        needs_rebuild = False
+        unresolved_out: List[str] = list(pre_plan["unresolved"])
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                plan = self._find_duplicate_schwab_tx_plan(conn)
+                merges = plan["merges"]
+                unresolved_out = list(plan["unresolved"])
+
+                if merges:
+                    bak_suffix = f"pre-sc_tx_dedup.{int(time.time())}.{secrets.token_hex(2)}.bak"
+                    backup_path = self._create_verified_backup(conn, bak_suffix)
+                    ts_now = now_utc_iso()
+                    touched_acct_dates: set[Tuple[str, str]] = set()
+                    keep_fee_state: Dict[str, str] = {}
+
+                    for item in merges:
+                        keep = item["keep"]
+                        dup = item["dup"]
+                        keep_eid = keep["exec_id"]
+                        dup_eid = dup["exec_id"]
+                        touched_acct_dates.add((keep["account"], keep["trade_date_et"]))
+
+                        conn.execute(
+                            "UPDATE OR IGNORE exec_aliases SET exec_id = ? WHERE exec_id = ? AND source = 'schwab_tx'",
+                            (keep_eid, dup_eid),
+                        )
+                        if item["single_leg_after_dedup"]:
+                            canon_sk = f"sc_tx2|{item['account']}|{item['act_id']}|0"
+                            conn.execute(
+                                "INSERT OR IGNORE INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('schwab_tx', ?, ?, ?)",
+                                (canon_sk, keep_eid, ts_now),
+                            )
+
+                        cur_keep_fs = keep_fee_state.get(keep_eid, keep["fees_status"])
+                        keep_tot_fee = (to_decimal(keep["commission"], DEC_ZERO) or DEC_ZERO) + (
+                            to_decimal(keep["fees"], DEC_ZERO) or DEC_ZERO
+                        )
+                        dup_tot_fee = (to_decimal(dup["commission"], DEC_ZERO) or DEC_ZERO) + (
+                            to_decimal(dup["fees"], DEC_ZERO) or DEC_ZERO
+                        )
+                        should_upg_fee = (
+                            (cur_keep_fs == "provisional" and dup["fees_status"] == "final")
+                            or (
+                                keep["source"] == "schwab_tx"
+                                and len(keep["non_sc_tx_sources"]) == 0
+                                and keep_tot_fee == DEC_ZERO
+                                and dup_tot_fee > DEC_ZERO
+                            )
+                        )
+                        if should_upg_fee:
+                            conn.execute(
+                                "UPDATE executions SET commission = ?, fees = ?, fees_status = 'final' WHERE exec_id = ?",
+                                (dup["commission"] or "0", dup["fees"] or "0", keep_eid),
+                            )
+                            keep_fee_state[keep_eid] = "final"
+                            keep["commission"] = dup["commission"] or "0"
+                            keep["fees"] = dup["fees"] or "0"
+
+                        cur_del = conn.execute("DELETE FROM executions WHERE exec_id = ?", (dup_eid,))
+                        if int(cur_del.rowcount or 0) > 0:
+                            healed_count += 1
+
+                    # Inline `tos_day_snapshots` refresh on `conn` (NEVER open a second write connection here!)
+                    for acct_t, date_t in sorted(touched_acct_dates):
+                        s_rows = conn.execute(
+                            """
+                            SELECT e.qty, e.fees_status
+                              FROM executions e
+                              JOIN exec_aliases a ON a.exec_id = e.exec_id AND a.source = 'tos_csv'
+                             WHERE e.account = ? AND e.trade_date_et = ?
+                            """,
+                            (acct_t, date_t),
+                        ).fetchall()
+                        if s_rows:
+                            tq_s = sum((Decimal(x["qty"]) for x in s_rows), DEC_ZERO)
+                            fc_s = len(s_rows)
+                            finc_s = sum(1 for x in s_rows if x["fees_status"] == "final")
+                            conn.execute(
+                                """
+                                INSERT INTO tos_day_snapshots (account, trade_date_et, total_qty, fill_count, final_count)
+                                VALUES (?, ?, ?, ?, ?)
+                                ON CONFLICT(account, trade_date_et) DO UPDATE SET
+                                    total_qty = excluded.total_qty,
+                                    fill_count = excluded.fill_count,
+                                    final_count = excluded.final_count
+                                """,
+                                (acct_t, date_t, dec_str(tq_s, QTY_QUANT) or "0", fc_s, finc_s),
+                            )
+                        else:
+                            conn.execute(
+                                "DELETE FROM tos_day_snapshots WHERE account = ? AND trade_date_et = ?",
+                                (acct_t, date_t),
+                            )
+
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                        VALUES ('pending_sc_tx_dedup_rebuild', '1', ?)
+                        """,
+                        (ts_now,),
+                    )
+                    conn.execute("COMMIT;")
+                    needs_rebuild = True
+                else:
+                    conn.execute("ROLLBACK;")
+                    needs_rebuild = bool(plan["pending_rebuild"])
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+            if needs_rebuild:
+                self.rebuild_trades()
+                conn_clr = self._connect()
+                try:
+                    conn_clr.execute("BEGIN IMMEDIATE;")
+                    conn_clr.execute(
+                        "DELETE FROM journal_meta WHERE meta_key = 'pending_sc_tx_dedup_rebuild'"
+                    )
+                    conn_clr.execute("COMMIT;")
+                except Exception:
+                    try:
+                        if conn_clr.in_transaction:
+                            conn_clr.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn_clr.close()
+
+        return {
+            "healed_duplicates": healed_count,
+            "rebuilt": needs_rebuild,
+            "backup_path": backup_path,
+            "unresolved": unresolved_out,
+        }
 
     def rekey_account(self, old_account: str, new_account: str) -> Dict[str, Any]:
         """Atomically re-keys an existing account (e.g. 'WEBULL_DEFAULT' -> 'WEBULL_<8hex>'):
@@ -4321,8 +5337,13 @@ class JournalDB:
                     if cur.rowcount > 0:
                         quarantined_added += 1
 
-                # Normalize batch fields once and run Pass 1 (exact alias + exact price cross-source)
+                # Normalize batch fields once:
+                # Pass 0: Exact `(source, source_key)` alias matches across the ENTIRE batch first so
+                #         an un-aliased row can never steal an `exec_id` belonging to a later exact-aliased leg!
+                # Pass 1: Cross-version `sc_tx1`/`sc_tx2` prefix fallback (1A-bis) + exact-price cross-source (1B)
+                unmatched_pass1: List[Tuple[Dict[str, Any], str, str, str, str, str, Optional[str], Optional[str], str]] = []
                 unmatched_pass2: List[Tuple[Dict[str, Any], str, str, str, str, str, Optional[str], Optional[str], str]] = []
+                claimed_eids_this_batch: set[str] = set()
 
                 for ex in executions:
                     src = str(ex.get("source") or source_label)
@@ -4336,25 +5357,41 @@ class JournalDB:
                     fees_s = dec_str(fees_dec, FEE_QUANT) if fees_dec is not None else None
                     f_status = str(ex.get("fees_status") or ("final" if comm_s is not None else "provisional"))
 
-                    # 1A. Existing alias for (src, src_key)
+                    # 1A. Existing exact alias for (src, src_key)
                     existing_alias = conn.execute(
                         "SELECT exec_id FROM exec_aliases WHERE source = ? AND source_key = ?",
                         (src, src_key),
                     ).fetchone()
                     if existing_alias is not None:
-                        eid = existing_alias["exec_id"]
+                        eid = str(existing_alias["exec_id"])
+                        claimed_eids_this_batch.add(eid)
                         cur_ex = conn.execute(
-                            "SELECT fees_status, price FROM executions WHERE exec_id = ?",
+                            "SELECT source, fees_status, price, commission, fees FROM executions WHERE exec_id = ?",
                             (eid,),
                         ).fetchone()
                         did_upg = False
-                        if cur_ex and f_status == "final" and cur_ex["fees_status"] == "provisional":
-                            conn.execute(
-                                "UPDATE executions SET commission = ?, fees = ?, fees_status = 'final' WHERE exec_id = ?",
-                                (comm_s or "0", fees_s or "0", eid),
+                        if cur_ex:
+                            cur_tot_fee = (to_decimal(cur_ex["commission"], DEC_ZERO) or DEC_ZERO) + (
+                                to_decimal(cur_ex["fees"], DEC_ZERO) or DEC_ZERO
                             )
-                            upgraded_fills += 1
-                            did_upg = True
+                            inc_tot_fee = (comm_dec or DEC_ZERO) + (fees_dec or DEC_ZERO)
+                            can_sc_settled_upg = (
+                                src == "schwab_tx"
+                                and cur_ex["source"] == "schwab_tx"
+                                and cur_tot_fee == DEC_ZERO
+                                and inc_tot_fee > DEC_ZERO
+                                and conn.execute(
+                                    "SELECT 1 FROM exec_aliases WHERE exec_id = ? AND source != 'schwab_tx' LIMIT 1",
+                                    (eid,),
+                                ).fetchone() is None
+                            )
+                            if (f_status == "final" and cur_ex["fees_status"] == "provisional") or can_sc_settled_upg:
+                                conn.execute(
+                                    "UPDATE executions SET commission = ?, fees = ?, fees_status = 'final' WHERE exec_id = ?",
+                                    (comm_s or "0", fees_s or "0", eid),
+                                )
+                                upgraded_fills += 1
+                                did_upg = True
                         if (
                             cur_ex
                             and _is_webull_source(src)
@@ -4368,13 +5405,95 @@ class JournalDB:
                             skipped_fills += 1
                         continue
 
+                    unmatched_pass1.append((ex, src, src_key, qty_s, price_s, mult_s, comm_s, fees_s, f_status))
+
+                for ex, src, src_key, qty_s, price_s, mult_s, comm_s, fees_s, f_status in unmatched_pass1:
+                    # 1A-bis. Cross-version / shifted-index Schwab transaction prefix fallback (`sc_tx1` <-> `sc_tx2`)
+                    if src == "schwab_tx":
+                        parsed_sc = _parse_sc_tx_source_key(src_key)
+                        if parsed_sc is not None:
+                            _, sc_acct_k, sc_act_id, _ = parsed_sc
+                            p1_lo = f"sc_tx1|{sc_acct_k}|{sc_act_id}|"
+                            p1_hi = p1_lo + "\uffff"
+                            p2_lo = f"sc_tx2|{sc_acct_k}|{sc_act_id}|"
+                            p2_hi = p2_lo + "\uffff"
+                            sc_cands = conn.execute(
+                                """
+                                SELECT DISTINCT e.exec_id, e.source, e.exec_time_utc, e.price,
+                                       e.commission, e.fees, e.fees_status, e.source_seq
+                                  FROM exec_aliases a
+                                  JOIN executions e ON e.exec_id = a.exec_id
+                                 WHERE a.source = 'schwab_tx'
+                                   AND ((a.source_key >= ? AND a.source_key < ?)
+                                        OR (a.source_key >= ? AND a.source_key < ?))
+                                   AND e.account = ?
+                                   AND e.symbol = ?
+                                   AND e.asset_type = ?
+                                   AND e.side = ?
+                                   AND e.qty = ?
+                                 ORDER BY ABS(julianday(e.exec_time_utc) - julianday(?)) ASC,
+                                          e.source_seq ASC, e.exec_id ASC
+                                """,
+                                (
+                                    p1_lo,
+                                    p1_hi,
+                                    p2_lo,
+                                    p2_hi,
+                                    ex["account"],
+                                    ex["symbol"],
+                                    ex["asset_type"],
+                                    ex["side"],
+                                    qty_s,
+                                    ex["exec_time_utc"],
+                                ),
+                            ).fetchall()
+                            sc_hit = None
+                            for rc in sc_cands:
+                                r_eid = str(rc["exec_id"])
+                                if r_eid in claimed_eids_this_batch:
+                                    continue
+                                if rc["price"] == price_s or _prices_match_ulp(rc["price"], price_s, min_scale=4):
+                                    sc_hit = rc
+                                    break
+                            if sc_hit is not None:
+                                eid = str(sc_hit["exec_id"])
+                                claimed_eids_this_batch.add(eid)
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                                    (src, src_key, eid, ts_now),
+                                )
+                                hit_tot_fee = (to_decimal(sc_hit["commission"], DEC_ZERO) or DEC_ZERO) + (
+                                    to_decimal(sc_hit["fees"], DEC_ZERO) or DEC_ZERO
+                                )
+                                inc_tot_fee = (to_decimal(comm_s, DEC_ZERO) or DEC_ZERO) + (
+                                    to_decimal(fees_s, DEC_ZERO) or DEC_ZERO
+                                )
+                                can_sc_settled_upg = (
+                                    sc_hit["source"] == "schwab_tx"
+                                    and hit_tot_fee == DEC_ZERO
+                                    and inc_tot_fee > DEC_ZERO
+                                    and conn.execute(
+                                        "SELECT 1 FROM exec_aliases WHERE exec_id = ? AND source != 'schwab_tx' LIMIT 1",
+                                        (eid,),
+                                    ).fetchone() is None
+                                )
+                                if (f_status == "final" and sc_hit["fees_status"] == "provisional") or can_sc_settled_upg:
+                                    conn.execute(
+                                        "UPDATE executions SET commission = ?, fees = ?, fees_status = 'final' WHERE exec_id = ?",
+                                        (comm_s or "0", fees_s or "0", eid),
+                                    )
+                                    upgraded_fills += 1
+                                else:
+                                    skipped_fills += 1
+                                continue
+
                     # 1B. Exact-price cross-source match
                     eff_win = 60 if _is_webull_source(src) else cross_source_window_sec
                     ex_utc_dt = dt.datetime.strptime(ex["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ")
                     low_utc = (ex_utc_dt - dt.timedelta(seconds=eff_win)).strftime("%Y-%m-%dT%H:%M:%SZ")
                     high_utc = (ex_utc_dt + dt.timedelta(seconds=eff_win)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-                    exact_cand = conn.execute(
+                    exact_cands = conn.execute(
                         """
                         SELECT e.exec_id, e.exec_time_utc, e.fees_status, e.raw_ref
                           FROM executions e
@@ -4391,7 +5510,7 @@ class JournalDB:
                            )
                          ORDER BY ABS(julianday(e.exec_time_utc) - julianday(?)) ASC,
                                   e.source_seq ASC, e.exec_id ASC
-                         LIMIT 1
+                         LIMIT 20
                         """,
                         (
                             ex["account"],
@@ -4405,10 +5524,15 @@ class JournalDB:
                             src,
                             ex["exec_time_utc"],
                         ),
-                    ).fetchone()
+                    ).fetchall()
+                    exact_cand = next(
+                        (r for r in exact_cands if str(r["exec_id"]) not in claimed_eids_this_batch),
+                        None,
+                    )
 
                     if exact_cand is not None:
-                        matched_eid = exact_cand["exec_id"]
+                        matched_eid = str(exact_cand["exec_id"])
+                        claimed_eids_this_batch.add(matched_eid)
                         conn.execute(
                             "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
                             (src, src_key, matched_eid, ts_now),
@@ -4472,6 +5596,8 @@ class JournalDB:
                         best_cand = None
                         best_rank: Optional[Tuple[int, float, int]] = None
                         for rc in raw_cands:
+                            if str(rc["exec_id"]) in claimed_eids_this_batch:
+                                continue
                             if not _prices_match_ulp(rc["price"], price_s, min_scale=4):
                                 continue
                             rc_placed_s = _extract_placed_utc_from_raw_ref(rc["raw_ref"])
@@ -4525,12 +5651,15 @@ class JournalDB:
                         ).fetchall()
                         best_cand = None
                         for rc in raw_cands:
+                            if str(rc["exec_id"]) in claimed_eids_this_batch:
+                                continue
                             if _prices_match_ulp(rc["price"], price_s, min_scale=4):
                                 best_cand = rc
                                 break
 
                     if best_cand is not None:
-                        matched_eid = best_cand["exec_id"]
+                        matched_eid = str(best_cand["exec_id"])
+                        claimed_eids_this_batch.add(matched_eid)
                         conn.execute(
                             "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
                             (src, src_key, matched_eid, ts_now),
@@ -4615,6 +5744,7 @@ class JournalDB:
                         "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
                         (src, src_key, exec_id, ts_now),
                     )
+                    claimed_eids_this_batch.add(exec_id)
                     next_seq += 1
                     new_fills += 1
 
@@ -4913,31 +6043,44 @@ class JournalDB:
                     continue
 
                 # Precompute normalized fields for dry-run 1:1 pairing
-                db_meta = [
-                    {
-                        "exec_id": r["exec_id"],
-                        "dt": dt.datetime.strptime(r["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ"),
-                        "symbol": r["symbol"],
-                        "asset_type": r["asset_type"],
-                        "side": r["side"],
-                        "qty_s": r["qty"],
-                        "price_s": r["price"],
-                        "aliases": alias_by_eid.get(r["exec_id"], set()),
-                    }
-                    for r in db_rows
-                ]
-                inc_meta = [
-                    {
-                        "dt": dt.datetime.strptime(e["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ"),
-                        "symbol": e["symbol"],
-                        "asset_type": e["asset_type"],
-                        "side": e["side"],
-                        "qty_s": dec_str(to_decimal(e["qty"]), QTY_QUANT) or "0",
-                        "price_s": dec_str(to_decimal(e["price"]), PRICE_QUANT) or "0",
-                        "alias_pair": (str(e.get("source") or ""), str(e["source_key"])),
-                    }
-                    for e in inc_list
-                ]
+                db_meta = []
+                for r in db_rows:
+                    al_set = alias_by_eid.get(r["exec_id"], set())
+                    sc_act_ids: set[Tuple[str, str]] = set()
+                    for a_src, a_sk in al_set:
+                        if a_src == "schwab_tx":
+                            p_al = _parse_sc_tx_source_key(a_sk)
+                            if p_al is not None:
+                                sc_act_ids.add((p_al[1], p_al[2]))
+                    db_meta.append(
+                        {
+                            "exec_id": r["exec_id"],
+                            "dt": dt.datetime.strptime(r["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ"),
+                            "symbol": r["symbol"],
+                            "asset_type": r["asset_type"],
+                            "side": r["side"],
+                            "qty_s": r["qty"],
+                            "price_s": r["price"],
+                            "aliases": al_set,
+                            "sc_tx_act_ids": sc_act_ids,
+                        }
+                    )
+                inc_meta = []
+                for e in inc_list:
+                    i_src = str(e.get("source") or "")
+                    i_sk = str(e["source_key"])
+                    inc_meta.append(
+                        {
+                            "dt": dt.datetime.strptime(e["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ"),
+                            "symbol": e["symbol"],
+                            "asset_type": e["asset_type"],
+                            "side": e["side"],
+                            "qty_s": dec_str(to_decimal(e["qty"]), QTY_QUANT) or "0",
+                            "price_s": dec_str(to_decimal(e["price"]), PRICE_QUANT) or "0",
+                            "alias_pair": (i_src, i_sk),
+                            "sc_tx_parsed": _parse_sc_tx_source_key(i_sk) if i_src == "schwab_tx" else None,
+                        }
+                    )
 
                 paired_db: set[int] = set()
                 paired_inc: set[int] = set()
@@ -4951,6 +6094,32 @@ class JournalDB:
                             paired_db.add(d_idx)
                             paired_inc.add(i_idx)
                             break
+
+                # Pass A1b: cross-version / shifted-index Schwab `sc_tx1`/`sc_tx2` activityId match
+                for i_idx, im in enumerate(inc_meta):
+                    if i_idx in paired_inc or im["sc_tx_parsed"] is None:
+                        continue
+                    sc_key_pair = (im["sc_tx_parsed"][1], im["sc_tx_parsed"][2])
+                    best_d = None
+                    best_diff = None
+                    for d_idx, dm in enumerate(db_meta):
+                        if d_idx in paired_db:
+                            continue
+                        if (
+                            sc_key_pair in dm["sc_tx_act_ids"]
+                            and dm["symbol"] == im["symbol"]
+                            and dm["asset_type"] == im["asset_type"]
+                            and dm["side"] == im["side"]
+                            and dm["qty_s"] == im["qty_s"]
+                            and (dm["price_s"] == im["price_s"] or _prices_match_ulp(dm["price_s"], im["price_s"], min_scale=4))
+                        ):
+                            diff = abs((dm["dt"] - im["dt"]).total_seconds())
+                            if best_diff is None or diff < best_diff:
+                                best_diff = diff
+                                best_d = d_idx
+                    if best_d is not None:
+                        paired_db.add(best_d)
+                        paired_inc.add(i_idx)
 
                 # Pass A2: exact price match within +-window_sec
                 for i_idx, im in enumerate(inc_meta):
@@ -7860,6 +9029,532 @@ class JournalDB:
                 "mood_discipline": note_row["mood_discipline"] if note_row else "",
                 "updated_at_utc": note_row["updated_at_utc"] if note_row else None,
             },
+        }
+
+    # --------------------------------------------------------------------------
+    # Intraday Execution Chart Fills, Bridges & Permanent OHLCV Bar Cache
+    # --------------------------------------------------------------------------
+
+    @staticmethod
+    def _build_exact_account_clause(col_expr: str, account: Optional[str]) -> Tuple[str, List[Any]]:
+        """Mirrors `_build_date_and_symbol_where`'s 3-case account predicate
+        (`ALL`, broker-wide `SCHWAB`/`WEBULL`, or exact canonical account key)."""
+        acct_s = str(account or "").strip().upper()
+        if not acct_s or acct_s == "ALL":
+            return "", []
+        if acct_s == "SCHWAB":
+            return f" AND UPPER({col_expr}) LIKE 'SCHWAB\\_%' ESCAPE '\\'", []
+        if acct_s == "WEBULL":
+            return f" AND UPPER({col_expr}) LIKE 'WEBULL\\_%' ESCAPE '\\'", []
+        if re.fullmatch(r"[A-Z0-9_]{3,32}", acct_s):
+            return f" AND UPPER({col_expr}) = ?", [acct_s]
+        return "", []
+
+    def get_chart_session_context(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        account: Optional[str] = None,
+        pnl_mode: str = "net",
+    ) -> Dict[str, Any]:
+        """Returns exact session fills, per-trade P&L bridge anchors, asset type, and traded-pair
+        verification for `(symbol, trade_date_et)` respecting `is_excluded = 0`, dynamic `B4`
+        overnight-open swing exclusion, and the 3-case account filter."""
+        sym = normalize_chart_symbol(symbol)
+        et_date_utc_bounds(trade_date_et)
+        pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
+        acct_sql_e, acct_params_e = self._build_exact_account_clause("e.account", account)
+        acct_sql_l, acct_params_l = self._build_exact_account_clause("lm.account", account)
+        today_et_now = now_et_date_str()
+
+        conn = self._connect()
+        try:
+            ignore_swings_active = bool(
+                (
+                    conn.execute(
+                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'ignore_swing_trades'"
+                    ).fetchone()
+                    or {"meta_value": "0"}
+                )["meta_value"]
+                == "1"
+            )
+
+            exec_rows = conn.execute(
+                f"""
+                SELECT te.trade_id, te.exec_id, te.leg_role, te.matched_qty, te.price,
+                       e.exec_time_utc, e.exec_time_et, e.side, e.pos_effect, e.account,
+                       e.asset_type, t.status AS trade_status, t.side AS trade_side,
+                       t.entry_date_et, t.trade_date_et AS close_date_et,
+                       t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
+                       t.is_excluded, t.exclude_reason,
+                       COALESCE(ov.track_state, 'default') AS track_state
+                  FROM trade_executions te
+                  JOIN trades t ON t.trade_id = te.trade_id
+                  JOIN executions e ON e.exec_id = te.exec_id
+                  LEFT JOIN trade_overrides ov ON ov.trade_id = t.trade_id
+                 WHERE e.trade_date_et = ?
+                   AND UPPER(e.symbol) = ?
+                   AND COALESCE(t.exclude_reason, '') != 'deleted'
+                   AND t.is_excluded = 0
+                   {acct_sql_e}
+                 ORDER BY e.exec_time_utc ASC, e.source_seq ASC, te.leg_role ASC, e.exec_id ASC
+                """,
+                [trade_date_et, sym, *acct_params_e],
+            ).fetchall()
+
+            lot_rows = conn.execute(
+                f"""
+                SELECT lm.trade_id, lm.account, lm.asset_type, lm.side,
+                       lm.matched_qty, lm.entry_price, lm.exit_price,
+                       lm.entry_time_et, lm.close_time_et, lm.entry_date_et, lm.close_date_et,
+                       lm.gross_pnl, lm.net_pnl,
+                       t.status AS trade_status, t.side AS trade_side,
+                       t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares
+                  FROM lot_matches lm
+                  JOIN trades t ON t.trade_id = lm.trade_id
+                 WHERE lm.is_excluded = 0
+                   AND lm.close_date_et = ?
+                   AND UPPER(lm.symbol) = ?
+                   {acct_sql_l}
+                 ORDER BY lm.close_time_et ASC, lm.match_id ASC
+                """,
+                [trade_date_et, sym, *acct_params_l],
+            ).fetchall()
+        finally:
+            conn.close()
+
+        lot_tids: set[str] = {str(lr["trade_id"]) for lr in lot_rows}
+        fills_out: List[Dict[str, Any]] = []
+        accounts_set: set[str] = set()
+        asset_types_seen: set[str] = set()
+        max_exec_ts_utc: Optional[int] = None
+
+        trade_meta: Dict[str, Dict[str, Any]] = {}
+        day_entries_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        day_exits_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+
+        for r in exec_rows:
+            # Dynamic query-time B4 classification for unclosed overnight swings (only when no non-excluded day lot exists)
+            if (
+                str(r["trade_id"]) not in lot_tids
+                and str(r["trade_status"]) == "OPEN"
+                and str(r["track_state"] or "default") != "track"
+                and ignore_swings_active
+                and str(r["entry_date_et"]) < today_et_now
+            ):
+                continue
+
+            utc_s = str(r["exec_time_utc"] or "").strip()
+            et_s = str(r["exec_time_et"] or "").strip()
+            try:
+                utc_dt = dt.datetime.strptime(utc_s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+                ts_sec = int(utc_dt.timestamp())
+            except ValueError:
+                _, _, _, ep_us = parse_iso_to_utc_et_and_us(utc_s)
+                ts_sec = int(ep_us // 1_000_000)
+
+            t_part = et_s.split(" ")[1] if " " in et_s else et_s
+            t_bits = t_part.split(":")
+            hh = int(t_bits[0]) if len(t_bits) >= 1 and t_bits[0].isdigit() else 9
+            mm = int(t_bits[1]) if len(t_bits) >= 2 and t_bits[1].isdigit() else 30
+            ss = int(t_bits[2]) if len(t_bits) >= 3 and t_bits[2].isdigit() else 0
+            min_et = max(0, min(1439, hh * 60 + mm))
+            sec_et = max(0, min(59, ss))
+
+            tid = str(r["trade_id"])
+            acct_k = str(r["account"])
+            atype = str(r["asset_type"] or "").upper()
+            accounts_set.add(acct_k)
+            if atype:
+                asset_types_seen.add(atype)
+            if max_exec_ts_utc is None or ts_sec > max_exec_ts_utc:
+                max_exec_ts_utc = ts_sec
+
+            fill_item = {
+                "exec_id": str(r["exec_id"]),
+                "trade_id": tid,
+                "leg_role": str(r["leg_role"]),
+                "side": str(r["side"]),
+                "pos_effect": str(r["pos_effect"] or ""),
+                "matched_qty": round(float(r["matched_qty"]), 4),
+                "price": round(float(r["price"]), 10),
+                "exec_ts_utc": ts_sec,
+                "time_et": f"{hh:02d}:{mm:02d}:{sec_et:02d}",
+                "min_et": min_et,
+                "sec_et": sec_et,
+                "account": acct_k,
+                "trade_status": str(r["trade_status"]),
+                "trade_side": str(r["trade_side"]),
+            }
+            fills_out.append(fill_item)
+            if fill_item["leg_role"] == "ENTRY":
+                day_entries_by_tid[tid].append(fill_item)
+            else:
+                day_exits_by_tid[tid].append(fill_item)
+
+            if tid not in trade_meta:
+                trade_meta[tid] = {
+                    "trade_id": tid,
+                    "account": acct_k,
+                    "side": str(r["trade_side"]),
+                    "status": str(r["trade_status"]),
+                    "entry_date_et": str(r["entry_date_et"]),
+                    "avg_entry": float(r["avg_entry"]),
+                    "hold_seconds": r["hold_seconds"],
+                    "day_pnl": DEC_ZERO,
+                    "day_closed_shares": DEC_ZERO,
+                    "has_day_lots": False,
+                }
+
+        for lr in lot_rows:
+            tid = str(lr["trade_id"])
+            acct_k = str(lr["account"])
+            atype = str(lr["asset_type"] or "").upper()
+            accounts_set.add(acct_k)
+            if atype:
+                asset_types_seen.add(atype)
+            if tid not in trade_meta:
+                trade_meta[tid] = {
+                    "trade_id": tid,
+                    "account": acct_k,
+                    "side": str(lr["trade_side"]),
+                    "status": str(lr["trade_status"]),
+                    "entry_date_et": str(lr["entry_date_et"]),
+                    "avg_entry": float(lr["avg_entry"]),
+                    "hold_seconds": lr["hold_seconds"],
+                    "day_pnl": DEC_ZERO,
+                    "day_closed_shares": DEC_ZERO,
+                    "has_day_lots": False,
+                }
+            tm = trade_meta[tid]
+            tm["has_day_lots"] = True
+            tm["day_pnl"] += Decimal(str(lr[pnl_col]))
+            tm["day_closed_shares"] += Decimal(str(lr["matched_qty"]))
+
+        def _vwap_price(fill_list: Sequence[Dict[str, Any]], fallback: float) -> float:
+            tot_q = sum(float(x["matched_qty"]) for x in fill_list)
+            if tot_q <= 0.0:
+                return fallback
+            return sum(float(x["matched_qty"]) * float(x["price"]) for x in fill_list) / tot_q
+
+        trade_bridges: List[Dict[str, Any]] = []
+        for tid, tm in trade_meta.items():
+            ent_fills = day_entries_by_tid.get(tid, [])
+            ext_fills = day_exits_by_tid.get(tid, [])
+            carried_in = bool(tm["entry_date_et"] < trade_date_et and not ent_fills)
+            still_open_or_future = bool(not ext_fills)
+
+            if ent_fills:
+                first_ent = ent_fills[0]
+                ent_price = _vwap_price(ent_fills, tm["avg_entry"])
+                ent_ts_utc: Optional[int] = first_ent["exec_ts_utc"]
+                ent_min_et: Optional[int] = first_ent["min_et"]
+                ent_sec_et: Optional[int] = first_ent["sec_et"]
+            else:
+                ent_price = tm["avg_entry"]
+                ent_ts_utc = None
+                ent_min_et = None
+                ent_sec_et = None
+
+            if ext_fills:
+                last_ext = ext_fills[-1]
+                ext_price: Optional[float] = round(_vwap_price(ext_fills, float(last_ext["price"])), 6)
+                ext_ts_utc: Optional[int] = last_ext["exec_ts_utc"]
+                ext_min_et: Optional[int] = last_ext["min_et"]
+                ext_sec_et: Optional[int] = last_ext["sec_et"]
+            else:
+                ext_price = None
+                ext_ts_utc = None
+                ext_min_et = None
+                ext_sec_et = None
+
+            trade_bridges.append(
+                {
+                    "trade_id": tid,
+                    "account": tm["account"],
+                    "side": tm["side"],
+                    "status": tm["status"],
+                    "entry_date_et": tm["entry_date_et"],
+                    "carried_in": carried_in,
+                    "still_open_or_future_exit": still_open_or_future,
+                    "has_day_lots": tm["has_day_lots"],
+                    "entry_price": round(float(ent_price), 6),
+                    "exit_price": ext_price,
+                    "entry_ts_utc": ent_ts_utc,
+                    "entry_min_et": ent_min_et,
+                    "entry_sec_et": ent_sec_et,
+                    "exit_ts_utc": ext_ts_utc,
+                    "exit_min_et": ext_min_et,
+                    "exit_sec_et": ext_sec_et,
+                    "entry_exec_ids": [str(f["exec_id"]) for f in ent_fills],
+                    "exit_exec_ids": [str(f["exec_id"]) for f in ext_fills],
+                    "day_pnl": round(float(tm["day_pnl"]), 2),
+                    "day_closed_shares": round(float(tm["day_closed_shares"]), 4),
+                    "hold_seconds": tm["hold_seconds"],
+                }
+            )
+
+        trade_bridges.sort(
+            key=lambda b: (
+                b["entry_ts_utc"] if b["entry_ts_utc"] is not None else -1,
+                b["exit_ts_utc"] if b["exit_ts_utc"] is not None else -1,
+                b["trade_id"],
+            )
+        )
+
+        if "OPTION" in asset_types_seen and "EQUITY" not in asset_types_seen:
+            eff_asset_type = "OPTION"
+        elif "EQUITY" in asset_types_seen:
+            eff_asset_type = "EQUITY"
+        elif not is_equity_chart_symbol(sym):
+            eff_asset_type = "OPTION"
+        else:
+            eff_asset_type = ""
+
+        return {
+            "symbol": sym,
+            "date": trade_date_et,
+            "traded": bool(fills_out or lot_rows),
+            "asset_type": eff_asset_type,
+            "accounts": sorted(accounts_set),
+            "max_exec_ts_utc": max_exec_ts_utc,
+            "fills": fills_out,
+            "trade_bridges": trade_bridges,
+        }
+
+    def verify_symbol_traded_on_date(self, symbol: str, trade_date_et: str) -> Dict[str, Any]:
+        """Verifies `(symbol, trade_date_et)` was traded (non-deleted, non-excluded) across all
+        accounts using the exact same predicate as `get_chart_session_context`."""
+        return self.get_chart_session_context(symbol=symbol, trade_date_et=trade_date_et, account=None)
+
+    def upsert_ohlcv_day_bars(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        bars: Sequence[Dict[str, Any]],
+        source: str,
+        *,
+        has_volume: bool = True,
+        is_complete: bool = False,
+        protect_csv: bool = True,
+        lock_timeout_sec: float = 1.5,
+    ) -> Dict[str, Any]:
+        """Permanently caches valid 1-minute OHLCV bars for `(symbol, trade_date_et)` inside
+        `ohlcv_bars` / `ohlcv_days` (`WITHOUT ROWID`). Never writes empty/negative tombstones."""
+        sym = normalize_chart_symbol(symbol)
+        start_utc, end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
+        src_clean = re.sub(r"[^a-z0-9_.-]", "_", str(source or "unknown").strip().lower())[:24] or "unknown"
+
+        valid_by_ts: Dict[int, Tuple[float, float, float, float, float]] = {}
+        for raw_b in (bars or ()):
+            if not isinstance(raw_b, dict):
+                continue
+            raw_ts = raw_b.get("bar_ts_utc")
+            if raw_ts is None:
+                raw_ts = raw_b.get("ts")
+            if raw_ts is None:
+                continue
+            try:
+                ts_i = (int(raw_ts) // 60) * 60
+                o_f = float(raw_b.get("open") if "open" in raw_b else raw_b.get("o"))
+                h_f = float(raw_b.get("high") if "high" in raw_b else raw_b.get("h"))
+                l_f = float(raw_b.get("low") if "low" in raw_b else raw_b.get("l"))
+                c_f = float(raw_b.get("close") if "close" in raw_b else raw_b.get("c"))
+                v_raw = raw_b.get("volume") if "volume" in raw_b else raw_b.get("v", 0.0)
+                v_f = float(v_raw if v_raw is not None else 0.0)
+            except (TypeError, ValueError):
+                continue
+            if ts_i < start_utc or ts_i >= end_utc_excl:
+                continue
+            if not (math.isfinite(o_f) and math.isfinite(h_f) and math.isfinite(l_f) and math.isfinite(c_f)):
+                continue
+            if o_f <= 0.0 or h_f <= 0.0 or l_f <= 0.0 or c_f <= 0.0:
+                continue
+            if not math.isfinite(v_f) or v_f < 0.0:
+                v_f = 0.0
+            h_f = max(h_f, o_f, c_f, l_f)
+            l_f = min(l_f, o_f, c_f, h_f)
+            valid_by_ts[ts_i] = (o_f, h_f, l_f, c_f, v_f)
+
+        # Strict zero-tombstone guarantee: never write ohlcv_bars or ohlcv_days when 0 valid bars
+        if not valid_by_ts:
+            return {"saved": 0, "bar_count": 0, "skipped_csv_protected": False}
+
+        fetched_at = now_utc_iso()
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError(
+                "Database is busy importing or syncing trades — wait a moment and try again."
+            )
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError(
+                            "Database is busy importing or syncing trades — wait a moment and try again."
+                        ) from oe
+                    raise
+
+                existing = conn.execute(
+                    "SELECT source, has_volume, is_complete FROM ohlcv_days WHERE symbol = ? AND trade_date_et = ?",
+                    (sym, trade_date_et),
+                ).fetchone()
+                if protect_csv and existing is not None and str(existing["source"]) == "csv_1m":
+                    conn.execute("ROLLBACK;")
+                    return {"saved": 0, "bar_count": 0, "skipped_csv_protected": True}
+
+                if src_clean == "csv_1m":
+                    conn.execute(
+                        "DELETE FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                        (sym, start_utc, end_utc_excl),
+                    )
+
+                rows_to_insert = [
+                    (sym, ts_i, vals[0], vals[1], vals[2], vals[3], vals[4], src_clean)
+                    for ts_i, vals in sorted(valid_by_ts.items())
+                ]
+                conn.executemany(
+                    """
+                    INSERT INTO ohlcv_bars (symbol, bar_ts_utc, open, high, low, close, volume, source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(symbol, bar_ts_utc) DO UPDATE SET
+                        open = excluded.open,
+                        high = excluded.high,
+                        low = excluded.low,
+                        close = excluded.close,
+                        volume = excluded.volume,
+                        source = excluded.source
+                    """,
+                    rows_to_insert,
+                )
+
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS c, MAX(volume) AS max_v FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                    (sym, start_utc, end_utc_excl),
+                ).fetchone()
+                bar_cnt = int(cnt_row["c"] if cnt_row else len(rows_to_insert))
+                eff_has_vol = 1 if (has_volume and float((cnt_row["max_v"] if cnt_row else 0.0) or 0.0) > 0.0) else (
+                    1 if (has_volume and src_clean != "csv_1m") else 0
+                )
+                eff_complete = 1 if (
+                    bool(is_complete)
+                    or (src_clean != "csv_1m" and existing is not None and int(existing["is_complete"] or 0) == 1)
+                ) else 0
+
+                conn.execute(
+                    """
+                    INSERT INTO ohlcv_days (symbol, trade_date_et, source, bar_count, has_volume, fetched_at_utc, is_complete)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(symbol, trade_date_et) DO UPDATE SET
+                        source = excluded.source,
+                        bar_count = excluded.bar_count,
+                        has_volume = excluded.has_volume,
+                        fetched_at_utc = excluded.fetched_at_utc,
+                        is_complete = excluded.is_complete
+                    """,
+                    (sym, trade_date_et, src_clean, bar_cnt, eff_has_vol, fetched_at, eff_complete),
+                )
+                conn.execute("COMMIT;")
+                return {
+                    "saved": len(rows_to_insert),
+                    "bar_count": bar_cnt,
+                    "has_volume": bool(eff_has_vol),
+                    "is_complete": bool(eff_complete),
+                    "skipped_csv_protected": False,
+                }
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+    def get_ohlcv_day_bars(self, symbol: str, trade_date_et: str) -> Dict[str, Any]:
+        """Reads cached 1-minute OHLCV bars for `(symbol, trade_date_et)` via a primary-key
+        range scan on `ohlcv_bars` (`WITHOUT ROWID`), computing canonical US Eastern `min_et`
+        and `t_et` (`HH:MM`) server-side via `utc_naive_to_et`."""
+        sym = normalize_chart_symbol(symbol)
+        start_utc, end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
+
+        conn = self._connect()
+        try:
+            bar_rows = conn.execute(
+                """
+                SELECT bar_ts_utc, open, high, low, close, volume, source
+                  FROM ohlcv_bars
+                 WHERE symbol = ?
+                   AND bar_ts_utc >= ?
+                   AND bar_ts_utc < ?
+                 ORDER BY bar_ts_utc ASC
+                """,
+                (sym, start_utc, end_utc_excl),
+            ).fetchall()
+            day_row = conn.execute(
+                """
+                SELECT source, bar_count, has_volume, fetched_at_utc, is_complete
+                  FROM ohlcv_days
+                 WHERE symbol = ? AND trade_date_et = ?
+                """,
+                (sym, trade_date_et),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        bars_out: List[Dict[str, Any]] = []
+        any_pos_vol = False
+        first_src = ""
+        for r in bar_rows:
+            ts_i = int(r["bar_ts_utc"])
+            et_dt = utc_naive_to_et(dt.datetime.fromtimestamp(ts_i, tz=dt.timezone.utc).replace(tzinfo=None))
+            vol_f = float(r["volume"] or 0.0)
+            if vol_f > 0.0:
+                any_pos_vol = True
+            if not first_src:
+                first_src = str(r["source"] or "")
+            bars_out.append(
+                {
+                    "ts": ts_i,
+                    "t_et": f"{et_dt.hour:02d}:{et_dt.minute:02d}",
+                    "min_et": et_dt.hour * 60 + et_dt.minute,
+                    "o": float(r["open"]),
+                    "h": float(r["high"]),
+                    "l": float(r["low"]),
+                    "c": float(r["close"]),
+                    "v": vol_f,
+                }
+            )
+
+        day_meta: Optional[Dict[str, Any]] = None
+        if day_row is not None and bars_out:
+            day_meta = {
+                "source": str(day_row["source"]),
+                "bar_count": len(bars_out),
+                "has_volume": bool(int(day_row["has_volume"] or 0) and any_pos_vol) if str(day_row["source"]) == "csv_1m" else bool(int(day_row["has_volume"] or 0)),
+                "fetched_at_utc": str(day_row["fetched_at_utc"]),
+                "is_complete": bool(int(day_row["is_complete"] or 0)),
+            }
+        elif bars_out:
+            day_meta = {
+                "source": first_src or "cached",
+                "bar_count": len(bars_out),
+                "has_volume": any_pos_vol,
+                "fetched_at_utc": "",
+                "is_complete": False,
+            }
+
+        return {
+            "symbol": sym,
+            "date": trade_date_et,
+            "bars": bars_out,
+            "day_meta": day_meta,
         }
 
     # --------------------------------------------------------------------------

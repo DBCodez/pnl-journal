@@ -13283,5 +13283,1491 @@ class TestWebullMultiAccountResilienceAndPartialSyncUX(SandboxedJournalTestCase)
             t_sc.join(timeout=2.0)
 
 
+class TestIntradayExecutionCharts(unittest.TestCase):
+    """Comprehensive verification for Tradervue-style Intraday Execution Charts,
+    permanent WITHOUT ROWID SQLite OHLCV cache, 1m CSV parser, hardened Schwab/Webull
+    market-data fetchers, circuit-breaker unlatch, and localhost API consent gates."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory(prefix="pnl_journal_charts_test_")
+        self.tmp_path = pathlib.Path(self.tmp_dir.name)
+        self.db_path = str(self.tmp_path / "charts_test.db")
+        self.db = JournalDB(self.db_path)
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    @staticmethod
+    def _mk_exec(
+        *,
+        exec_id: str,
+        account: str,
+        symbol: str,
+        exec_time_et: str,
+        side: str,
+        qty: str,
+        price: str,
+        asset_type: str = "EQUITY",
+        underlying: Optional[str] = None,
+        pos_effect: str = "AUTO",
+        source_seq: int = 0,
+    ) -> dict:
+        from decimal import Decimal
+        import journal_db as jdb
+
+        utc_iso = jdb.et_str_to_utc_iso(exec_time_et)
+        return {
+            "exec_id": exec_id,
+            "account": account,
+            "exec_time_utc": utc_iso,
+            "exec_time_et": exec_time_et,
+            "trade_date_et": exec_time_et[:10],
+            "source_seq": source_seq,
+            "symbol": symbol,
+            "underlying": underlying or symbol.split(" ")[0],
+            "asset_type": asset_type,
+            "multiplier": Decimal("100") if asset_type == "OPTION" else Decimal("1"),
+            "side": side,
+            "pos_effect": pos_effect,
+            "qty": Decimal(qty),
+            "price": Decimal(price),
+            "commission": Decimal("0"),
+            "fees": Decimal("0"),
+            "fees_status": "final",
+            "source": "test_seed",
+            "source_key": f"tst|{exec_id}",
+            "raw_ref": exec_id,
+        }
+
+    def test_ohlcv_schema_without_rowid_bounds_zero_tombstone_and_csv_protection(self) -> None:
+        import journal_db as jdb
+
+        conn = self.db._connect()
+        try:
+            ver = conn.execute("PRAGMA user_version;").fetchone()[0]
+            self.assertEqual(ver, jdb.SCHEMA_VERSION)
+            self.assertEqual(ver, 2)
+            ddl_rows = {
+                r["name"]: str(r["sql"])
+                for r in conn.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type='table' AND name IN ('ohlcv_bars', 'ohlcv_days')"
+                ).fetchall()
+            }
+            self.assertIn("WITHOUT ROWID", ddl_rows["ohlcv_bars"].upper())
+            self.assertIn("WITHOUT ROWID", ddl_rows["ohlcv_days"].upper())
+            # Zero secondary indexes on ohlcv_bars
+            sec_idx = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='ohlcv_bars' AND sql IS NOT NULL"
+            ).fetchall()
+            self.assertEqual(sec_idx, [])
+        finally:
+            conn.close()
+
+        # Half-open DST-exact bounds (2026-03-08 = 23h, 2026-11-01 = 25h, 2026-12-09 = 24h)
+        s_sp, e_sp, _ = jdb.et_date_utc_bounds("2026-03-08")
+        self.assertEqual(e_sp - s_sp, 23 * 3600)
+        s_fb, e_fb, _ = jdb.et_date_utc_bounds("2026-11-01")
+        self.assertEqual(e_fb - s_fb, 25 * 3600)
+        s_nm, e_nm, et_2005 = jdb.et_date_utc_bounds("2026-12-09")
+        self.assertEqual(e_nm - s_nm, 24 * 3600)
+        self.assertEqual(et_2005 - s_nm, 20 * 3600 + 5 * 60)
+
+        # Zero negative tombstones when upserting empty bars
+        res_empty = self.db.upsert_ohlcv_day_bars("NVDA", "2026-12-09", [], source="schwab_api")
+        self.assertEqual(res_empty["saved"], 0)
+        conn = self.db._connect()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM ohlcv_bars").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM ohlcv_days").fetchone()[0], 0)
+        finally:
+            conn.close()
+
+        # Upsert csv_1m bars and verify protect_csv=True blocks API overwrite
+        t0930 = s_nm + 9 * 3600 + 30 * 60
+        csv_bars = [
+            {"bar_ts_utc": t0930, "open": 140.0, "high": 141.0, "low": 139.5, "close": 140.5, "volume": 5000},
+            {"bar_ts_utc": t0930 + 60, "open": 140.5, "high": 142.0, "low": 140.2, "close": 141.8, "volume": 6000},
+        ]
+        u_csv = self.db.upsert_ohlcv_day_bars(
+            "NVDA", "2026-12-09", csv_bars, source="csv_1m", has_volume=True, is_complete=True, protect_csv=False
+        )
+        self.assertEqual(u_csv["saved"], 2)
+        api_bars = [
+            {"bar_ts_utc": t0930, "open": 999.0, "high": 999.5, "low": 998.0, "close": 999.0, "volume": 100},
+        ]
+        u_prot = self.db.upsert_ohlcv_day_bars(
+            "NVDA", "2026-12-09", api_bars, source="schwab_api", protect_csv=True
+        )
+        self.assertTrue(u_prot["skipped_csv_protected"])
+        got = self.db.get_ohlcv_day_bars("NVDA", "2026-12-09")
+        self.assertEqual(len(got["bars"]), 2)
+        self.assertEqual(got["bars"][0]["o"], 140.0)
+        self.assertEqual(got["bars"][0]["t_et"], "09:30")
+        self.assertEqual(got["bars"][0]["min_et"], 570)
+        self.assertEqual(got["day_meta"]["source"], "csv_1m")
+        self.assertTrue(got["day_meta"]["is_complete"])
+
+    def test_chart_session_context_open_positions_multiday_flips_exclusions_and_account_filters(self) -> None:
+        execs = [
+            # 1. SCHWAB_101 NVDA across-zero flip on 2026-12-09 (BUY 100 -> SELL 200 -> BUY 100)
+            self._mk_exec(exec_id="e1", account="SCHWAB_101", symbol="NVDA", exec_time_et="2026-12-09 09:31:10", side="BUY", qty="100", price="140.00", source_seq=1),
+            self._mk_exec(exec_id="e2_flip", account="SCHWAB_101", symbol="NVDA", exec_time_et="2026-12-09 09:32:20", side="SELL", qty="200", price="141.00", source_seq=2),
+            self._mk_exec(exec_id="e3", account="SCHWAB_101", symbol="NVDA", exec_time_et="2026-12-09 09:35:05", side="BUY", qty="100", price="140.25", source_seq=3),
+            # 2. SCHWAB_101 NVDA still-OPEN entry on 2026-12-09
+            self._mk_exec(exec_id="e4_open", account="SCHWAB_101", symbol="NVDA", exec_time_et="2026-12-09 15:45:00", side="BUY", qty="50", price="142.00", source_seq=4),
+            # 3. WEBULL_202 NVDA carried-in multi-day trade (entry Dec 8 @ 100, partial exit Dec 9 @ 105, final exit Dec 10 @ 115)
+            self._mk_exec(exec_id="e5_in", account="WEBULL_202", symbol="NVDA", exec_time_et="2026-12-08 15:50:00", side="BUY", qty="200", price="100.00", source_seq=5),
+            self._mk_exec(exec_id="e6_p1", account="WEBULL_202", symbol="NVDA", exec_time_et="2026-12-09 10:05:00", side="SELL", qty="100", price="105.00", source_seq=6),
+            self._mk_exec(exec_id="e7_p2", account="WEBULL_202", symbol="NVDA", exec_time_et="2026-12-10 10:15:00", side="SELL", qty="100", price="115.00", source_seq=7),
+            # 4. Option-only AAPL trade on 2026-12-09 (must NOT authorize equity "AAPL")
+            self._mk_exec(exec_id="e8_opt1", account="SCHWAB_101", symbol="AAPL 261218C00230000", underlying="AAPL", asset_type="OPTION", exec_time_et="2026-12-09 09:40:00", side="BUY", qty="1", price="3.50", pos_effect="TO OPEN", source_seq=8),
+            self._mk_exec(exec_id="e9_opt2", account="SCHWAB_101", symbol="AAPL 261218C00230000", underlying="AAPL", asset_type="OPTION", exec_time_et="2026-12-09 09:55:00", side="SELL", qty="1", price="4.10", pos_effect="TO CLOSE", source_seq=9),
+            # 5. Unclosed overnight swing position entered on 2026-12-01 (for dynamic B4 test)
+            self._mk_exec(exec_id="e10_sw", account="SCHWAB_101", symbol="MSFT", exec_time_et="2026-12-01 11:00:00", side="BUY", qty="10", price="420.00", source_seq=10),
+        ]
+        self.db.ingest_executions(execs)
+
+        # Full ALL-accounts view on NVDA 2026-12-09
+        ctx_all = self.db.get_chart_session_context("NVDA", "2026-12-09", account=None)
+        self.assertTrue(ctx_all["traded"])
+        self.assertEqual(ctx_all["asset_type"], "EQUITY")
+        self.assertEqual(ctx_all["accounts"], ["SCHWAB_101", "WEBULL_202"])
+        fill_times = [f["time_et"] for f in ctx_all["fills"]]
+        # Position-flip fill at 09:32:20 appears twice with the SAME deterministic exec_id (T1 EXIT + T2 ENTRY)
+        flip_fills = [f for f in ctx_all["fills"] if f["time_et"] == "09:32:20"]
+        self.assertEqual(len(flip_fills), 2)
+        self.assertEqual(flip_fills[0]["exec_id"], flip_fills[1]["exec_id"])
+        self.assertEqual({f["leg_role"] for f in flip_fills}, {"ENTRY", "EXIT"})
+        # Still-OPEN entry at 15:45:00 appears; Dec 9 partial exit at 10:05:00 appears; Dec 8 (15:50) & Dec 10 (10:15) do NOT
+        self.assertIn("15:45:00", fill_times)
+        self.assertIn("10:05:00", fill_times)
+        self.assertNotIn("15:50:00", fill_times)
+        self.assertNotIn("10:15:00", fill_times)
+
+        # Verify carried-in multi-day bridge uses Dec 9 exit VWAP ($105), NOT trade-level avg_exit ($110)!
+        wb_bridges = [b for b in ctx_all["trade_bridges"] if b["account"] == "WEBULL_202"]
+        self.assertEqual(len(wb_bridges), 1)
+        self.assertTrue(wb_bridges[0]["carried_in"])
+        self.assertAlmostEqual(wb_bridges[0]["entry_price"], 100.0, places=4)
+        self.assertAlmostEqual(wb_bridges[0]["exit_price"], 105.0, places=4)
+        self.assertAlmostEqual(wb_bridges[0]["day_pnl"], 500.0, places=2)
+
+        # Verify still-OPEN position has still_open_or_future_exit=True
+        open_brs = [b for b in ctx_all["trade_bridges"] if b["status"] == "OPEN"]
+        self.assertEqual(len(open_brs), 1)
+        self.assertTrue(open_brs[0]["still_open_or_future_exit"])
+
+        # 3-case account filter parity: broker-wide SCHWAB vs WEBULL vs exact account
+        ctx_sc = self.db.get_chart_session_context("NVDA", "2026-12-09", account="SCHWAB")
+        self.assertEqual(ctx_sc["accounts"], ["SCHWAB_101"])
+        self.assertNotIn("10:05:00", [f["time_et"] for f in ctx_sc["fills"]])
+        ctx_wb = self.db.get_chart_session_context("NVDA", "2026-12-09", account="WEBULL")
+        self.assertEqual(ctx_wb["accounts"], ["WEBULL_202"])
+        self.assertEqual([f["time_et"] for f in ctx_wb["fills"]], ["10:05:00"])
+
+        # Exact symbol isolation: AAPL equity MUST NOT match AAPL option day
+        self.assertFalse(self.db.verify_symbol_traded_on_date("AAPL", "2026-12-09")["traded"])
+        opt_chk = self.db.verify_symbol_traded_on_date("AAPL 261218C00230000", "2026-12-09")
+        self.assertTrue(opt_chk["traded"])
+        self.assertEqual(opt_chk["asset_type"], "OPTION")
+
+        # Excluded / deleted trade never renders on chart
+        t1_id = next(f["trade_id"] for f in ctx_sc["fills"] if f["time_et"] == "09:31:10")
+        self.db.save_trade_override(t1_id, track_state="deleted")
+        ctx_after_del = self.db.get_chart_session_context("NVDA", "2026-12-09", account="SCHWAB")
+        self.assertNotIn("09:31:10", [f["time_et"] for f in ctx_after_del["fills"]])
+        # Dynamic B4 overnight-open exclusion when ignore_swing_trades is ON
+        self.assertTrue(self.db.get_chart_session_context("MSFT", "2026-12-01")["traded"])
+        self.db.set_ignore_swing_trades(True)
+        self.assertFalse(self.db.get_chart_session_context("MSFT", "2026-12-01")["traded"])
+
+    def test_parse_ohlcv_1m_csv_tradingview_tos_spacing_and_alignment_gates(self) -> None:
+        import journal_db as jdb
+
+        s_utc, _, _ = jdb.et_date_utc_bounds("2026-12-09")
+        t0930 = s_utc + 9 * 3600 + 30 * 60
+        fills = [{"exec_ts_utc": t0930 + 15, "price": 140.40}, {"exec_ts_utc": t0930 + 75, "price": 141.10}]
+
+        # 1. TradingView CSV with extra VWAP/EMA indicator columns between close and Volume + UNIX epoch
+        tv_csv = (
+            "time,open,high,low,close,VWAP,EMA 20,Volume,Volume MA\n"
+            f"{t0930},140.00,140.80,139.90,140.60,140.30,140.10,12500,10000\n"
+            f"{t0930 + 60}.0,140.60,141.40,140.50,141.20,140.70,140.30,18000,12000\n"
+            f"{t0930 + 120},141.20,141.60,140.90,141.00,140.85,140.45,9500,11000\n"
+        ).encode("utf-8")
+        res_tv = jdb.parse_ohlcv_1m_csv_bytes(tv_csv, "NVDA", "2026-12-09", session_fills=fills, file_name="tv_nvda.csv")
+        self.assertEqual(len(res_tv["bars"]), 3)
+        self.assertTrue(res_tv["has_volume"])
+        self.assertEqual(res_tv["alignment_note"], "")
+
+        # 2. thinkorswim split Date,Time naive ET CSV + preamble line
+        tos_csv = (
+            "Chart Export - NVDA 1m\n"
+            "Date,Time,Open,High,Low,Close,Volume\n"
+            "12/09/2026,09:30:00,140.00,140.80,139.90,140.60,12500\n"
+            "12/09/2026,09:31:00,140.60,141.40,140.50,141.20,18000\n"
+            "12/09/2026,09:32:00,141.20,141.60,140.90,141.00,9500\n"
+        ).encode("utf-8")
+        res_tos = jdb.parse_ohlcv_1m_csv_bytes(tos_csv, "NVDA", "2026-12-09", session_fills=fills, file_name="tos_nvda.csv")
+        self.assertEqual(len(res_tos["bars"]), 3)
+
+        # 3. Reject 5-minute spacing
+        csv_5m = (
+            "time,open,high,low,close,volume\n"
+            f"{t0930},140.00,140.80,139.90,140.60,1000\n"
+            f"{t0930 + 300},140.60,141.40,140.50,141.20,1000\n"
+            f"{t0930 + 600},141.20,141.60,140.90,141.00,1000\n"
+        ).encode("utf-8")
+        with self.assertRaisesRegex(ValueError, "5-minute"):
+            jdb.parse_ohlcv_1m_csv_bytes(csv_5m, "NVDA", "2026-12-09", session_fills=fills)
+
+        # 4. Tight low-priced ($2.00) fill-alignment gate catches $0.30 mismatch (15% > max($0.05, 3%))
+        cheap_fills = [{"exec_ts_utc": t0930 + 10, "price": 2.00}]
+        cheap_bad_csv = (
+            "time,open,high,low,close,volume\n"
+            f"{t0930},2.35,2.45,2.30,2.40,5000\n"
+            f"{t0930 + 60},2.40,2.48,2.38,2.45,5000\n"
+            f"{t0930 + 120},2.45,2.50,2.42,2.48,5000\n"
+        ).encode("utf-8")
+        with self.assertRaisesRegex(ValueError, "do not align"):
+            jdb.parse_ohlcv_1m_csv_bytes(cheap_bad_csv, "PENNY", "2026-12-09", session_fills=cheap_fills)
+
+        # 5. Naive timezone shift hint (-3h PT vs ET)
+        shifted_csv = (
+            "Date,Time,Open,High,Low,Close,Volume\n"
+            "2026-12-09,06:30:00,140.00,140.80,139.90,140.60,1000\n"
+            "2026-12-09,06:31:00,140.60,141.40,140.50,141.20,1000\n"
+            "2026-12-09,09:30:00,180.00,181.00,179.00,180.50,1000\n"
+            "2026-12-09,09:31:00,180.50,181.50,180.00,181.00,1000\n"
+        ).encode("utf-8")
+        with self.assertRaisesRegex(ValueError, r"shifted by -3h"):
+            jdb.parse_ohlcv_1m_csv_bytes(shifted_csv, "NVDA", "2026-12-09", session_fills=fills)
+
+        # 6. Zero overlap (premarket-only fill vs RTH-only CSV) accepts with non-empty alignment_note
+        pm_fills = [{"exec_ts_utc": s_utc + 8 * 3600 + 15 * 60, "price": 139.00}]
+        res_no_ov = jdb.parse_ohlcv_1m_csv_bytes(tv_csv, "NVDA", "2026-12-09", session_fills=pm_fills)
+        self.assertEqual(len(res_no_ov["bars"]), 3)
+        self.assertIn("do not overlap", res_no_ov["alignment_note"])
+
+    def test_schwab_fetch_1m_bars_safety_no_401_refresh_and_latch_identity(self) -> None:
+        tok_path = self.tmp_path / "schwab_token.json"
+        cfg_path = self.tmp_path / "enforcer_config.json"
+        now_s = int(time.time())
+        cfg_path.write_text(json.dumps({"brokers": {"SCHWAB": {"app_key": "SC_KEY_1234", "app_secret": "SC_SEC"}}}), encoding="utf-8")
+
+        def _write_tok(acc_tok: str, creation_ts: int, ref_tok: str = "REF_1") -> None:
+            tok_path.write_text(
+                json.dumps(
+                    {
+                        "creation_timestamp": creation_ts,
+                        "token": {
+                            "access_token": acc_tok,
+                            "refresh_token": ref_tok,
+                            "expires_at": now_s + 1500,
+                            "scope": "api",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        _write_tok("ACC_V1", creation_ts=1700000000)
+
+        oauth_calls = []
+        http_urls = []
+
+        def _fake_get(url: str, tok: str):
+            http_urls.append((url, tok))
+            if "401_ROTATE" in url:
+                if tok == "ACC_V1":
+                    _write_tok("ACC_V2", creation_ts=1700000000)
+                    return 401, None
+                return 200, {"candles": [{"datetime": 1796826600000, "open": 10, "high": 11, "low": 9.5, "close": 10.5, "volume": 500}]}
+            if "BRK%2FB" in url:
+                return 200, {"candles": [{"datetime": 1796826600000, "open": 450, "high": 452, "low": 449, "close": 451, "volume": 200}]}
+            return 403, None
+
+        ad = SchwabSyncAdapter(
+            token_path=str(tok_path),
+            config_path=str(cfg_path),
+            owns_token=False,
+            allow_shared_token_refresh=True,
+            http_get_fn=_fake_get,
+            oauth_post_fn=lambda *a, **kw: oauth_calls.append(a) or (200, {}),
+            enforcer_running_fn=lambda: False,
+        )
+
+        # 1. Exact allowlist rejects non-pricehistory marketdata paths
+        with self.assertRaises(ValueError):
+            ad._http_get_json("https://api.schwabapi.com/marketdata/v1/quotes?symbols=AAPL", "ACC_V1", allow_marketdata=True)
+
+        # 2. Share-class ticker BRK/B encodes cleanly + periodType=day present
+        res_brk = ad.fetch_intraday_1m_bars("BRK/B", "2026-12-09", manual=True)
+        self.assertTrue(res_brk["ok"])
+        self.assertTrue(res_brk["entitlement_ok"])
+        self.assertIn("symbol=BRK%2FB", http_urls[-1][0])
+        self.assertIn("periodType=day", http_urls[-1][0])
+
+        # 3. 403 NEVER calls OAuth refresh
+        res_403 = ad.fetch_intraday_1m_bars("NVDA", "2026-12-09", manual=True)
+        self.assertFalse(res_403["ok"])
+        self.assertTrue(res_403["latch_eligible"])
+        self.assertEqual(len(oauth_calls), 0)
+
+        # 4. Latch identity stays identical across 30-min access-token refresh (same creation_timestamp),
+        #    and changes immediately upon full OAuth re-auth (new creation_timestamp)
+        id1 = ad.get_marketdata_latch_identity()
+        _write_tok("ACC_V1_REFRESHED", creation_ts=1700000000, ref_tok="REF_ROTATED")
+        id2 = ad.get_marketdata_latch_identity()
+        self.assertEqual(id1, id2)
+        _write_tok("ACC_REAUTH", creation_ts=1700099999, ref_tok="REF_NEW")
+        id3 = ad.get_marketdata_latch_identity()
+        self.assertNotEqual(id1, id3)
+
+        # 5. On 401, re-reads token once read-only and retries ONLY when on-disk access_token differs (zero OAuth POST!)
+        _write_tok("ACC_V1", creation_ts=1700000000)
+        res_rot = ad.fetch_intraday_1m_bars("401_ROTATE", "2026-12-09", manual=True)
+        self.assertTrue(res_rot["ok"])
+        self.assertEqual(len(oauth_calls), 0)
+
+        # 6. Shared-mode enforcer_running=True skips auto-fetch (`manual=False`) with zero HTTP calls
+        pre_cnt = len(http_urls)
+        ad_live = SchwabSyncAdapter(
+            token_path=str(tok_path),
+            config_path=str(cfg_path),
+            owns_token=False,
+            allow_shared_token_refresh=True,
+            http_get_fn=_fake_get,
+            enforcer_running_fn=lambda: True,
+        )
+        res_skip = ad_live.fetch_intraday_1m_bars("NVDA", "2026-12-09", manual=False)
+        self.assertEqual(res_skip["reason"], "enforcer_live_shared_skip")
+        self.assertEqual(len(http_urls), pre_cnt)
+
+    def test_webull_fetch_1m_bars_enforcer_guard_timestamps_pagination_and_split_latches(self) -> None:
+        import journal_db as jdb
+
+        cfg_path = self.tmp_path / "wb_cfg.json"
+        tok_file = self.tmp_path / "wb_token.txt"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "WB_TEST_KEY_ABCD",
+                            "app_secret": "WB_TEST_SECRET_9999",
+                            "cached_accounts": [{"id": "WB_ACC_1", "label": "Webull (...1111)"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        tok_file.write_text("TOKEN_ALPHA_1234567890\n2099-01-01\nNORMAL\n", encoding="utf-8")
+
+        # 1. Hard enforcer_running=True guard makes 0 HTTP calls
+        calls = []
+        ad_enf = WebullSyncAdapter(
+            config_path=str(cfg_path),
+            standalone_mode=True,
+            webull_token_path=str(tok_file),
+            http_get_fn=lambda u, p, h: calls.append((u, p)) or (200, {}),
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+        )
+        res_paused = ad_enf.fetch_intraday_1m_bars("NVDA", "2026-12-09", manual=True)
+        self.assertEqual(res_paused["reason"], "enforcer_live_paused")
+        self.assertEqual(calls, [])
+
+        # 2. Split latch hashes: rotating token.txt leaves 403 entitlement hash stable while changing 401 token hash
+        ad_wb = WebullSyncAdapter(
+            config_path=str(cfg_path),
+            standalone_mode=True,
+            webull_token_path=str(tok_file),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        ent_h1, tok_h1 = ad_wb.get_marketdata_latch_identities()
+        tok_file.write_text("TOKEN_BETA_98765432100\n2099-01-01\nNORMAL\n", encoding="utf-8")
+        ent_h2, tok_h2 = ad_wb.get_marketdata_latch_identities()
+        self.assertEqual(ent_h1, ent_h2)
+        self.assertNotEqual(tok_h1, tok_h2)
+
+        # 3. Dual ISO +0000 & epoch timestamps + verbatim min(epoch_us) last_time cursor on page 2 +
+        #    morning-truncation is_complete=False guard when full 1650 page cuts off mid-session!
+        s_utc, _, _ = jdb.et_date_utc_bounds("2026-12-08")
+        # Build 1650 bars on page 1 ending at Dec 8 15:00 ET (ascending order so result[-1] is NEWEST, NOT oldest!)
+        p1_oldest_iso = "2026-12-08T20:00:00.000+0000"  # 15:00 ET
+        p1_bars = [
+            {"time": p1_oldest_iso, "open": "100.0", "high": "101.0", "low": "99.5", "close": "100.5", "volume": "1000"},
+        ]
+        # Fill remaining 1649 bars on Dec 9 (adjacent day -> must be discarded!)
+        s_dec9, _, _ = jdb.et_date_utc_bounds("2026-12-09")
+        for i in range(1649):
+            p1_bars.append(
+                {
+                    "time": str(s_dec9 + 9 * 3600 + i * 60),
+                    "open": "102.0",
+                    "high": "103.0",
+                    "low": "101.5",
+                    "close": "102.5",
+                    "volume": "500",
+                }
+            )
+        # Page 2 returns 1650 bars still starting mid-day Dec 8 11:00 ET (never reached 00:00 ET -> is_complete MUST be False!)
+        p2_bars = [
+            {
+                "time": str(s_utc + 11 * 3600 + (i % 240) * 60) + ".0",
+                "open": "99.0",
+                "high": "100.0",
+                "low": "98.5",
+                "close": "99.5",
+                "volume": "800",
+            }
+            for i in range(1650)
+        ]
+        seen_params = []
+
+        def _wb_page_get(uri: str, params: dict, headers: dict):
+            self.assertEqual(uri, "/market-data/stocks/bars/get")
+            seen_params.append(dict(params))
+            if "last_time" not in params:
+                return 200, {"symbol": "NVDA", "result": p1_bars}
+            return 200, {"symbol": "NVDA", "result": p2_bars}
+
+        ad_pg = WebullSyncAdapter(
+            config_path=str(cfg_path),
+            standalone_mode=True,
+            webull_token_path=str(tok_file),
+            http_get_fn=_wb_page_get,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_pg = ad_pg.fetch_intraday_1m_bars("NVDA", "2026-12-08", manual=True)
+        self.assertTrue(res_pg["ok"])
+        self.assertTrue(res_pg["entitlement_ok"])
+        self.assertEqual(len(seen_params), 2)
+        # Verifies min(epoch_us) raw ISO +0000 string was sent verbatim as last_time (NOT result[-1]!)
+        self.assertEqual(seen_params[1]["last_time"], p1_oldest_iso)
+        # Adjacent Dec 9 bars were discarded
+        self.assertTrue(all(s_utc <= b["bar_ts_utc"] < s_dec9 for b in res_pg["bars"]))
+        # Mid-day page-2 cutoff MUST keep is_complete=False so missing morning is never frozen!
+        self.assertFalse(res_pg["is_complete"])
+
+        # 4. Disguised HTTP 200 business-error envelope sets entitlement_ok=False + latch_eligible=True
+        ad_biz = WebullSyncAdapter(
+            config_path=str(cfg_path),
+            standalone_mode=True,
+            webull_token_path=str(tok_file),
+            http_get_fn=lambda u, p, h: (200, {"error_code": "NO_QUOTE_PERMISSION", "message": "Market data plan required"}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_biz = ad_biz.fetch_intraday_1m_bars("NVDA", "2026-12-09", manual=True)
+        self.assertFalse(res_biz["ok"])
+        self.assertFalse(res_biz["entitlement_ok"])
+        self.assertTrue(res_biz["latch_eligible"])
+        self.assertEqual(res_biz["reason"], "webull_marketdata_unentitled")
+        self.assertIn("ABCD", res_biz["subtitle"])
+
+    def test_http_chart_endpoints_consent_manual_unlatch_csv_cap_and_zero_bug_buffer(self) -> None:
+        import journal_db as jdb
+
+        # Seed a traded symbol NVDA on 2026-12-09
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="h1", account="SCHWAB_555", symbol="NVDA", exec_time_et="2026-12-09 09:31:00", side="BUY", qty="100", price="140.00", source_seq=1),
+                self._mk_exec(exec_id="h2", account="SCHWAB_555", symbol="NVDA", exec_time_et="2026-12-09 09:35:00", side="SELL", qty="100", price="141.00", source_seq=2),
+            ]
+        )
+
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        sc_tok = self.tmp_path / "pnl_journal_schwab_token.json"
+        now_s = int(time.time())
+        j_cfg.write_text(
+            json.dumps(
+                {
+                    "use_enforcer_credentials": False,
+                    "brokers": {
+                        "SCHWAB": {
+                            "app_key": "SC_HTTP_KEY",
+                            "app_secret": "SC_HTTP_SEC",
+                            "cached_accounts": [{"id": "H555", "account": "SCHWAB_555", "label": "Schwab (...555)"}],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        sc_tok.write_text(
+            json.dumps(
+                {
+                    "creation_timestamp": 1700123456,
+                    "token": {"access_token": "TOK_LIVE", "refresh_token": "REF_LIVE", "expires_at": now_s + 1500},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        mode_box = {"resp": (403, None)}
+        sc_hits = []
+
+        def _sc_http(url: str, tok: str):
+            sc_hits.append(url)
+            return mode_box["resp"]
+
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(sc_tok),
+            config_path=str(self.tmp_path / "no_enforcer.json"),
+            token_path=str(self.tmp_path / "no_enforcer_tok.json"),
+            schwab_http_get_fn=_sc_http,
+            enforcer_running_fn=lambda: False,
+            bug_buffer_path=str(self.tmp_path / "bug_buf.json"),
+            diagnostics_path=str(self.tmp_path / "diag.jsonl"),
+            sync_cooldown_sec=0.0,
+        )
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Content-Type": "application/json"}
+
+            def _get(p: str):
+                with op.open(urllib.request.Request(base + p, headers={"X-Journal-Token": ctx.csrf_token}), timeout=4.0) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+
+            def _post(p: str, body: dict):
+                req = urllib.request.Request(base + p, data=json.dumps(body).encode("utf-8"), method="POST", headers=hdrs)
+                try:
+                    with op.open(req, timeout=5.0) as r:
+                        return r.status, json.loads(r.read().decode("utf-8"))
+                except urllib.error.HTTPError as he:
+                    try:
+                        return he.code, json.loads(he.read().decode("utf-8"))
+                    finally:
+                        he.close()
+
+            # 1. GET /api/chart-bars makes 0 network calls & auto_fetch_chart_bars defaults OFF
+            st, snap = _get("/api/chart-bars?date=2026-12-09&symbol=NVDA")
+            self.assertEqual(st, 200)
+            self.assertEqual(sc_hits, [])
+            self.assertFalse(snap["auto_fetch_chart_bars"])
+            self.assertFalse(snap["should_auto_fetch"])
+            self.assertTrue(snap["can_fetch_api"])
+            self.assertEqual(len(snap["fills"]), 2)
+
+            # 2. Untraded (symbol, date) is rejected with 403 untraded_symbol_date (zero network calls)
+            st_u, pay_u = _post("/api/chart-bars/fetch", {"date": "2026-12-09", "symbol": "TSLA", "manual": True})
+            self.assertEqual(st_u, 403)
+            self.assertEqual(pay_u["code"], "untraded_symbol_date")
+            self.assertEqual(sc_hits, [])
+
+            # 3. Server-side consent gate: manual=False blocked while auto_fetch_chart_bars is OFF
+            st_off, pay_off = _post("/api/chart-bars/fetch", {"date": "2026-12-09", "symbol": "NVDA", "manual": False})
+            self.assertEqual(st_off, 200)
+            self.assertEqual(pay_off["reason"], "auto_fetch_disabled")
+            self.assertEqual(sc_hits, [])
+
+            # 4. Opt in to auto_fetch_chart_bars -> 403 latches circuit breaker, 0 bug_buffer entries, 2nd auto skips!
+            st_p, _ = _post("/api/settings/preferences", {"auto_fetch_chart_bars": True})
+            self.assertEqual(st_p, 200)
+            st_f1, pay_f1 = _post("/api/chart-bars/fetch", {"date": "2026-12-09", "symbol": "NVDA", "manual": False})
+            self.assertEqual(st_f1, 200)
+            self.assertEqual(len(sc_hits), 1)
+            self.assertEqual(pay_f1["reason"], "schwab_marketdata_unauthorized")
+            self.assertIn("Market Data Production", pay_f1["subtitle"])
+            self.assertTrue(pay_f1["can_fetch_api"])  # stays visible while latched!
+            self.assertEqual(ctx.bug_buffer.get_summary_counts()["buffered_signatures"], 0)
+
+            # Second auto-fetch is short-circuited by latch (0 extra HTTP calls!)
+            st_f2, _ = _post("/api/chart-bars/fetch", {"date": "2026-12-09", "symbol": "NVDA", "manual": False})
+            self.assertEqual(st_f2, 200)
+            self.assertEqual(len(sc_hits), 1)
+
+            # 5. Guard #1: Manual Fetch (`manual=True`) bypasses latch AND evicts latch on ANY HTTP 200 (even empty candles!)
+            mode_box["resp"] = (200, {"candles": [], "empty": True})
+            st_m1, pay_m1 = _post("/api/chart-bars/fetch", {"date": "2026-12-09", "symbol": "NVDA", "manual": True})
+            self.assertEqual(st_m1, 200)
+            self.assertEqual(len(sc_hits), 2)
+            self.assertEqual(pay_m1["latched_brokers"], {})
+
+            # Now auto-fetch runs cleanly once empty memo is cleared and returns candles!
+            ctx.clear_md_empty_memo_for_day("NVDA", "2026-12-09")
+            s_utc, _, _ = jdb.et_date_utc_bounds("2026-12-09")
+            t0931_ms = (s_utc + 9 * 3600 + 31 * 60) * 1000
+            mode_box["resp"] = (
+                200,
+                {"candles": [{"datetime": t0931_ms, "open": 139.9, "high": 140.5, "low": 139.8, "close": 140.2, "volume": 9000}]},
+            )
+            st_f3, pay_f3 = _post("/api/chart-bars/fetch", {"date": "2026-12-09", "symbol": "NVDA", "manual": False})
+            self.assertEqual(st_f3, 200)
+            self.assertTrue(pay_f3["fetched"])
+            self.assertEqual(len(pay_f3["bars"]), 1)
+
+            # 6. POST /api/chart-bars/import-csv accepts >2 MB base64 body (validates 8 MB cap!)
+            lines = ["time,open,high,low,close,Volume"]
+            base_t = s_utc + 9 * 3600 + 30 * 60
+            for m_i in range(390):
+                lines.append(f"{base_t + m_i * 60},140.00,141.20,139.80,140.50,15000")
+            # Pad with valid comment/prior-day rows to push raw CSV ~1.8 MB (> 2.4 MB base64, exceeding default 2 MB cap)
+            pad_ts = s_utc - 86400 * 2
+            pad_row = f"{pad_ts},135.00,136.00,134.50,135.50,10000"
+            while sum(len(x) + 1 for x in lines) < 1_750_000:
+                lines.extend([pad_row] * 500)
+            big_csv_b = ("\n".join(lines) + "\n").encode("utf-8")
+            big_b64 = base64.b64encode(big_csv_b).decode("ascii")
+            self.assertGreater(len(big_b64), 2_100_000)
+            st_imp, pay_imp = _post(
+                "/api/chart-bars/import-csv",
+                {"date": "2026-12-09", "symbol": "NVDA", "file_name": "big_nvda.csv", "content_b64": big_b64},
+            )
+            self.assertEqual(st_imp, 200)
+            self.assertEqual(pay_imp["imported_count"], 390)
+            self.assertEqual(pay_imp["day_meta"]["source"], "csv_1m")
+
+            # 7. Disabling all Schwab accounts hides Fetch button & returns zero-network offline subtitle
+            _post("/api/settings/preferences", {"disabled_sync_accounts": ["SCHWAB_555"]})
+            st_dis, snap_dis = _get("/api/chart-bars?date=2026-12-09&symbol=NVDA")
+            self.assertEqual(st_dis, 200)
+            self.assertFalse(snap_dis["can_fetch_api"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=2.0)
+
+    def test_cold_audit_regressions_expired_auto_refresh_known_accounts_benign_wb200_and_b4_partial_lot(self) -> None:
+        # 1. Schwab expired 30-min access token (`ready_auto_refresh`) MUST NOT fire HTTP on auto-fetch or latch 401!
+        tok_path = self.tmp_path / "sc_exp_tok.json"
+        cfg_path = self.tmp_path / "sc_exp_cfg.json"
+        now_s = int(time.time())
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "SCHWAB": {
+                            "app_key": "SC_EXP_K",
+                            "app_secret": "SC_EXP_S",
+                            "cached_accounts": [{"id": "H101", "account": "SCHWAB_101", "label": "Schwab (...101)"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        tok_path.write_text(
+            json.dumps(
+                {
+                    "creation_timestamp": 1700555000,
+                    "refresh_expires_at": now_s + 86400 * 5,
+                    "token": {
+                        "access_token": "EXPIRED_BEARER",
+                        "refresh_token": "VALID_REFRESH",
+                        "expires_at": now_s - 600,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        sc_calls = []
+        ad_exp = SchwabSyncAdapter(
+            token_path=str(tok_path),
+            config_path=str(cfg_path),
+            owns_token=True,
+            http_get_fn=lambda u, t: sc_calls.append((u, t)) or (401, None),
+            enforcer_running_fn=lambda: False,
+        )
+        self.assertEqual(ad_exp.get_status()["status"], "ready_auto_refresh")
+        res_auto_exp = ad_exp.fetch_intraday_1m_bars("NVDA", "2026-12-09", manual=False)
+        self.assertFalse(res_auto_exp["ok"])
+        self.assertEqual(res_auto_exp["reason"], "token_expired")
+        self.assertFalse(res_auto_exp["latch_eligible"])
+        self.assertEqual(sc_calls, [])
+
+        # 2. Multi-account `known_accounts` override prevents false `all_accounts_disabled` when 2nd discovered account is enabled
+        tok_path.write_text(
+            json.dumps(
+                {
+                    "creation_timestamp": 1700555000,
+                    "refresh_expires_at": now_s + 86400 * 5,
+                    "token": {"access_token": "LIVE_TOK", "refresh_token": "VALID_REFRESH", "expires_at": now_s + 1500},
+                }
+            ),
+            encoding="utf-8",
+        )
+        ad_multi = SchwabSyncAdapter(
+            token_path=str(tok_path),
+            config_path=str(cfg_path),
+            owns_token=True,
+            http_get_fn=lambda u, t: (200, {"candles": []}),
+            enforcer_running_fn=lambda: False,
+        )
+        res_multi = ad_multi.fetch_intraday_1m_bars(
+            "NVDA",
+            "2026-12-09",
+            manual=True,
+            disabled_accounts=["SCHWAB_101"],
+            known_accounts=["SCHWAB_101", "SCHWAB_202"],
+        )
+        self.assertTrue(res_multi["ok"])
+        self.assertTrue(res_multi["entitlement_ok"])
+
+        # 3. Webull benign HTTP 200 empty envelope (`code: "0", msg: "success", result: null`) does NOT latch!
+        wb_cfg = self.tmp_path / "wb_benign.json"
+        wb_cfg.write_text(
+            json.dumps({"brokers": {"WEBULL": {"app_key": "WB_K_BENIGN", "app_secret": "WB_S_BENIGN"}}}),
+            encoding="utf-8",
+        )
+        ad_wb_ok = WebullSyncAdapter(
+            config_path=str(wb_cfg),
+            standalone_mode=True,
+            http_get_fn=lambda u, p, h: (200, {"code": "0", "msg": "success", "result": None}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_wb_benign = ad_wb_ok.fetch_intraday_1m_bars("NVDA", "2026-12-09", manual=True)
+        self.assertTrue(res_wb_benign["ok"])
+        self.assertTrue(res_wb_benign["entitlement_ok"])
+        self.assertFalse(res_wb_benign["latch_eligible"])
+
+        # 4. Prior-day OPEN trade that realized a same-day partial lot MUST retain its fills under ignore_swing_trades=ON
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="amd_b", account="SCHWAB_101", symbol="AMD", exec_time_et="2026-12-01 09:35:00", side="BUY", qty="200", price="120.00", source_seq=1),
+                self._mk_exec(exec_id="amd_s", account="SCHWAB_101", symbol="AMD", exec_time_et="2026-12-01 09:50:00", side="SELL", qty="100", price="122.00", source_seq=2),
+            ]
+        )
+        self.db.set_ignore_swing_trades(True)
+        day_amd = self.db.get_day_detail("2026-12-01")
+        self.assertTrue(any(tk["symbol"] == "AMD" for tk in day_amd["tickers"]))
+        ctx_amd = self.db.get_chart_session_context("AMD", "2026-12-01")
+        self.assertEqual(len(ctx_amd["fills"]), 2)
+        self.assertEqual(len(ctx_amd["trade_bridges"]), 1)
+        self.assertAlmostEqual(ctx_amd["trade_bridges"][0]["exit_price"], 122.0, places=4)
+        self.assertEqual(len(ctx_amd["trade_bridges"][0]["entry_exec_ids"]), 1)
+        self.assertEqual(len(ctx_amd["trade_bridges"][0]["exit_exec_ids"]), 1)
+
+    def test_v2_transient_retries_bridge_exec_ids_auto_eligible_and_ui_contract(self) -> None:
+        import ssl as _ssl
+        from broker_sync import _is_transient_transport_exc
+        from journal_db import et_date_utc_bounds
+        from journal_server import DASHBOARD_HTML_TEMPLATE, JournalAppContext
+
+        # 1. Shared transient transport classifier rules
+        ok_u, tag_u = _is_transient_transport_exc(urllib.error.URLError(TimeoutError("timed out")))
+        self.assertTrue(ok_u)
+        self.assertIn("TimeoutError", tag_u)
+        ok_rst, tag_rst = _is_transient_transport_exc(ConnectionResetError(10054, "reset"))
+        self.assertTrue(ok_rst)
+        self.assertIn("ConnectionResetError", tag_rst)
+        ok_cert, _ = _is_transient_transport_exc(_ssl.SSLCertVerificationError("bad cert"))
+        self.assertFalse(ok_cert)
+        ok_cert_wrap, _ = _is_transient_transport_exc(urllib.error.URLError(_ssl.SSLCertVerificationError("bad cert")))
+        self.assertFalse(ok_cert_wrap)
+        ok_val, _ = _is_transient_transport_exc(ValueError("size cap"))
+        self.assertFalse(ok_val)
+
+        # 2. Schwab 1-shot transient URLError recovery + non-retry on SSLCertVerificationError
+        now_s = int(time.time())
+        cfg_path = self.tmp_path / "sc_v2_cfg.json"
+        tok_path = self.tmp_path / "sc_v2_tok.json"
+        cfg_path.write_text(json.dumps({"brokers": {"SCHWAB": {"app_key": "K_V2", "app_secret": "S_V2"}}}), encoding="utf-8")
+        tok_path.write_text(
+            json.dumps(
+                {
+                    "creation_timestamp": 1700888000,
+                    "refresh_expires_at": now_s + 86400 * 5,
+                    "token": {"access_token": "TOK_V2", "refresh_token": "REF_V2", "expires_at": now_s + 1500},
+                }
+            ),
+            encoding="utf-8",
+        )
+        start_ts, _, _ = et_date_utc_bounds("2026-12-09")
+        sc_attempts = []
+
+        def _sc_flaky(url: str, tok: str):
+            sc_attempts.append(url)
+            if len(sc_attempts) == 1:
+                raise urllib.error.URLError(TimeoutError("cold tls timeout"))
+            return 200, {
+                "candles": [
+                    {"datetime": (start_ts + 9 * 3600 + 35 * 60) * 1000, "open": 1.5, "high": 1.6, "low": 1.48, "close": 1.55, "volume": 12000}
+                ]
+            }
+
+        ad_sc = SchwabSyncAdapter(
+            token_path=str(tok_path),
+            config_path=str(cfg_path),
+            owns_token=True,
+            http_get_fn=_sc_flaky,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_sc_ok = ad_sc.fetch_intraday_1m_bars("MOBX", "2026-12-09", manual=True)
+        self.assertTrue(res_sc_ok["ok"])
+        self.assertEqual(len(sc_attempts), 2)
+        self.assertEqual(res_sc_ok["transient_retries"], 1)
+        self.assertIn("TimeoutError", res_sc_ok["first_transient_error"])
+        self.assertEqual(len(res_sc_ok["bars"]), 1)
+
+        cert_calls = []
+
+        def _sc_cert_fail(url: str, tok: str):
+            cert_calls.append(url)
+            raise urllib.error.URLError(_ssl.SSLCertVerificationError("self-signed"))
+
+        ad_sc_cert = SchwabSyncAdapter(
+            token_path=str(tok_path),
+            config_path=str(cfg_path),
+            owns_token=True,
+            http_get_fn=_sc_cert_fail,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_cert = ad_sc_cert.fetch_intraday_1m_bars("MOBX", "2026-12-09", manual=True)
+        self.assertFalse(res_cert["ok"])
+        self.assertEqual(len(cert_calls), 1)
+        self.assertEqual(res_cert["transient_retries"], 0)
+        self.assertIn("SSLCertVerificationError", res_cert["error_detail"])
+
+        # 3. Webull 1-shot transient recovery inside `_http_get_signed` (fresh nonce, NO false 401 latch)
+        #    AND live Enforcer mid-retry abort!
+        wb_cfg = self.tmp_path / "wb_v2_cfg.json"
+        wb_cfg.write_text(
+            json.dumps({"brokers": {"WEBULL": {"app_key": "WB_K_V2", "app_secret": "WB_S_V2"}}}),
+            encoding="utf-8",
+        )
+        wb_nonces = []
+
+        def _wb_flaky(uri_path: str, params: dict, hdrs: dict):
+            wb_nonces.append(hdrs.get("x-signature-nonce"))
+            if len(wb_nonces) == 1:
+                raise ConnectionResetError("transient reset")
+            return 200, {
+                "result": [
+                    {
+                        "time": "2026-12-09T14:35:00+0000",
+                        "open": "0.74",
+                        "high": "0.76",
+                        "low": "0.71",
+                        "close": "0.75",
+                        "volume": "25000",
+                    }
+                ]
+            }
+
+        ad_wb = WebullSyncAdapter(
+            config_path=str(wb_cfg),
+            standalone_mode=True,
+            http_get_fn=_wb_flaky,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_wb = ad_wb.fetch_intraday_1m_bars("FAMI", "2026-12-09", manual=True)
+        self.assertTrue(res_wb["ok"])
+        self.assertEqual(len(wb_nonces), 2)
+        self.assertNotEqual(wb_nonces[0], wb_nonces[1])
+        self.assertEqual(res_wb["transient_retries"], 1)
+
+        enf_state = {"open": False}
+        wb_enf_calls = []
+
+        def _wb_enf_flips(uri_path: str, params: dict, hdrs: dict):
+            wb_enf_calls.append(uri_path)
+            enf_state["open"] = True  # PnL Enforcer opens right before attempt 2!
+            raise TimeoutError("attempt 1 timed out")
+
+        ad_wb_enf = WebullSyncAdapter(
+            config_path=str(wb_cfg),
+            standalone_mode=True,
+            http_get_fn=_wb_enf_flips,
+            enforcer_running_fn=lambda: enf_state["open"],
+            sleep_fn=lambda _s: None,
+        )
+        res_wb_abort = ad_wb_enf.fetch_intraday_1m_bars("FAMI", "2026-12-09", manual=True)
+        self.assertFalse(res_wb_abort["ok"])
+        self.assertEqual(res_wb_abort["reason"], "enforcer_live_paused")
+        self.assertEqual(len(wb_enf_calls), 1)
+
+        # 4. Snapshot exposes `auto_fetch_eligible`, and recovered transient fetch logs Tier-1 diagnostic with 0 bug_buffer
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="mobx_b", account="SCHWAB_101", symbol="MOBX", exec_time_et="2026-12-09 09:34:06", side="BUY", qty="2500", price="1.4698", source_seq=1),
+                self._mk_exec(exec_id="mobx_s", account="SCHWAB_101", symbol="MOBX", exec_time_et="2026-12-09 09:34:15", side="SELL", qty="2500", price="1.4603", source_seq=2),
+            ]
+        )
+        sc_attempts.clear()
+        j_cfg = self.tmp_path / "j_v2_cfg.json"
+        j_cfg.write_text(json.dumps({"auto_fetch_chart_bars": False}), encoding="utf-8")
+        diag_p = self.tmp_path / "v2_diag.jsonl"
+        bug_p = self.tmp_path / "v2_bugs.json"
+        ctx = JournalAppContext(
+            db=self.db,
+            schwab_adapter=ad_sc,
+            webull_adapter=ad_wb,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(tok_path),
+            diagnostics_path=str(diag_p),
+            bug_buffer_path=str(bug_p),
+            sync_cooldown_sec=0.0,
+        )
+        snap = ctx.get_chart_bars_snapshot("MOBX", "2026-12-09")
+        self.assertIn("auto_fetch_eligible", snap)
+        self.assertIn("auto_brokers_ready", snap)
+        self.assertTrue(snap["auto_brokers_ready"])
+        self.assertFalse(snap["auto_fetch_eligible"])
+        self.assertTrue(snap["can_fetch_api"])
+        self.assertEqual(len(snap["trade_bridges"][0]["entry_exec_ids"]), 1)
+        self.assertEqual(len(snap["trade_bridges"][0]["exit_exec_ids"]), 1)
+
+        j_cfg.write_text(json.dumps({"auto_fetch_chart_bars": True}), encoding="utf-8")
+        snap_on = ctx.get_chart_bars_snapshot("MOBX", "2026-12-09")
+        self.assertTrue(snap_on["auto_brokers_ready"])
+        self.assertTrue(snap_on["auto_fetch_eligible"])
+
+        st_f, doc_f = ctx.fetch_chart_bars_coordinated("MOBX", "2026-12-09", manual=True)
+        self.assertEqual(st_f, 200)
+        self.assertTrue(doc_f["fetched"])
+        self.assertEqual(len(sc_attempts), 2)
+        self.assertIn("marketdata_transient_recovered", diag_p.read_text(encoding="utf-8"))
+        self.assertEqual(ctx.bug_buffer.get_summary_counts()["unsent_signatures"], 0)
+
+        # 5. Dashboard V2/V3 HTML/CSS/JS contract tokens present
+        for tok in (
+            "tk-chart-overlay",
+            "tk-chart-overlay-card",
+            "tk-chart-resize-grip",
+            "buildAggregatedMarkersForFills",
+            "toggleAutoFetchChartBarsFromUi",
+            "positionAnchoredMarkerTooltip",
+            "drawHudStrip",
+            "drawSpotlightCalloutLabels",
+            "lastToolbarSig",
+            "lastOverlaySig",
+            "lastAnyScrollMs",
+            "setHoverTradeId",
+            "pj_day_chart_prefs_v2",
+            "enable_autoload_and_fetch",
+            "show_timeline",
+            "preferTimelineWithoutBars",
+            "manual_fetch_paused",
+            "empty_bars_cached",
+            "needs_split_confirm",
+        ):
+            self.assertIn(tok, DASHBOARD_HTML_TEMPLATE)
+
+    def test_schwab_sc_tx2_shifted_transfer_items_and_startup_self_heal(self):
+        """Pillar 1: Verifies `_parse_schwab_transactions` emits stable `sc_tx2|acct|act_id|pos_idx`,
+        handles post-settlement fee-item pruning without duplicating fills across mixed TOS+API or
+        pure-API days, preserves genuine 2-leg twin fills under one `activityId`, and runs the
+        crash-safe `_heal_duplicate_schwab_tx_on_startup()` with verified timestamped backup."""
+        from broker_sync import _parse_schwab_transactions
+        from journal_db import JOURNAL_BACKUPS_DIR_NAME
+
+        def _make_tx(act_id: str, time_iso: str, sym: str, amt: float, price: float, n_fee_items: int, pos_eff: str = "OPENING"):
+            items = [
+                {"feeType": f"FEE_{i}", "amount": 0.0, "cost": 0.0, "instrument": {"assetType": "CURRENCY"}}
+                for i in range(n_fee_items)
+            ]
+            items.append(
+                {
+                    "amount": amt,
+                    "price": price,
+                    "positionEffect": pos_eff,
+                    "instrument": {"assetType": "EQUITY", "symbol": sym},
+                }
+            )
+            return {
+                "type": "TRADE",
+                "activityId": act_id,
+                "orderId": f"ORD_{act_id}",
+                "time": time_iso,
+                "transferItems": items,
+            }
+
+        # 1. `_parse_schwab_transactions` produces identical `sc_tx2|...|0` regardless of fee item count
+        tx_day0 = [_make_tx("9001", "2026-12-02T12:07:19+0000", "TWG", 250, 4.87, 4, "OPENING")]
+        tx_day2 = [_make_tx("9001", "2026-12-02T12:07:19+0000", "TWG", 250, 4.87, 1, "OPENING")]
+        ex_d0, _, _, _ = _parse_schwab_transactions(tx_day0, "SCHWAB_101")
+        ex_d2, _, _, _ = _parse_schwab_transactions(tx_day2, "SCHWAB_101")
+        self.assertEqual(ex_d0[0]["source_key"], "sc_tx2|SCHWAB_101|9001|0")
+        self.assertEqual(ex_d2[0]["source_key"], "sc_tx2|SCHWAB_101|9001|0")
+
+        # 2. Legacy `sc_tx1|...|4` already in DB + incoming `sc_tx2|...|0` matches cleanly (0 duplicates)
+        db_p = self.tmp_path / "sc_tx_dedup.db"
+        db = JournalDB(str(db_p))
+        legacy_buy = dict(ex_d0[0])
+        legacy_buy["source_key"] = "sc_tx1|SCHWAB_101|9001|4"
+        legacy_sell = _parse_schwab_transactions(
+            [_make_tx("9002", "2026-12-02T12:07:35+0000", "TWG", -250, 5.07, 4, "CLOSING")],
+            "SCHWAB_101",
+        )[0][0]
+        legacy_sell["source_key"] = "sc_tx1|SCHWAB_101|9002|4"
+        r1 = db.ingest_executions([legacy_buy, legacy_sell], source_label="schwab_tx")
+        self.assertEqual(r1["new_fills"], 2)
+
+        # Re-sync after fee pruning (`sc_tx2|...|0`) through `reconcile_schwab_days` + `ingest_executions`
+        ex_sell_d2 = _parse_schwab_transactions(
+            [_make_tx("9002", "2026-12-02T12:07:35+0000", "TWG", -250, 5.07, 2, "CLOSING")],
+            "SCHWAB_101",
+        )[0][0]
+        chosen, pre_sk, _, _, _, _ = db.reconcile_schwab_days({("SCHWAB_101", "2026-12-02"): [ex_d2[0], ex_sell_d2]})
+        self.assertEqual(len(chosen), 2)
+        self.assertEqual(pre_sk, 0)
+        r2 = db.ingest_executions(chosen, source_label="schwab_tx")
+        self.assertEqual(r2["new_fills"], 0)
+        self.assertEqual(r2["skipped_fills"], 2)
+
+        # 3. Genuine 2-leg transaction with identical legs under one `activityId` preserves BOTH legs
+        twin_tx = {
+            "type": "TRADE",
+            "activityId": "9010",
+            "orderId": "ORD_9010",
+            "time": "2026-12-02T13:00:00+0000",
+            "transferItems": [
+                {"feeType": "COMMISSION", "amount": 0.0, "cost": 0.0, "instrument": {"assetType": "CURRENCY"}},
+                {"amount": 100, "price": 5.00, "positionEffect": "OPENING", "instrument": {"assetType": "EQUITY", "symbol": "TWIN"}},
+                {"amount": 100, "price": 5.00, "positionEffect": "OPENING", "instrument": {"assetType": "EQUITY", "symbol": "TWIN"}},
+            ],
+        }
+        twin_execs, _, _, _ = _parse_schwab_transactions([twin_tx], "SCHWAB_101")
+        self.assertEqual(len(twin_execs), 2)
+        self.assertEqual(twin_execs[0]["source_key"], "sc_tx2|SCHWAB_101|9010|0")
+        self.assertEqual(twin_execs[1]["source_key"], "sc_tx2|SCHWAB_101|9010|1")
+        r_twin1 = db.ingest_executions(twin_execs, source_label="schwab_tx")
+        self.assertEqual(r_twin1["new_fills"], 2)
+        # Re-ingesting legacy shifted keys (`sc_tx1|...|1` and `sc_tx1|...|2`) must claim distinct exec_ids!
+        twin_leg_resync = [dict(twin_execs[0], source_key="sc_tx1|SCHWAB_101|9010|1"), dict(twin_execs[1], source_key="sc_tx1|SCHWAB_101|9010|2")]
+        r_twin2 = db.ingest_executions(twin_leg_resync, source_label="schwab_tx")
+        self.assertEqual(r_twin2["new_fills"], 0)
+        self.assertEqual(r_twin2["skipped_fills"], 2)
+
+        # Pass-0 exact-alias precedence: un-aliased `sc_tx2|...|0` preceding an already-aliased `sc_tx2|...|1`
+        # must NOT steal the exact-aliased leg's `exec_id` (preserves new leg insertion!)
+        ex_pass0_a = dict(twin_execs[0], source_key="sc_tx2|SCHWAB_101|9011|1", fees="0")
+        self.assertEqual(db.ingest_executions([ex_pass0_a], source_label="schwab_tx")["new_fills"], 1)
+        ex_pass0_new0 = dict(twin_execs[0], source_key="sc_tx2|SCHWAB_101|9011|0", fees="0")
+        ex_pass0_same1 = dict(twin_execs[0], source_key="sc_tx2|SCHWAB_101|9011|1", fees="0.04")
+        r_p0 = db.ingest_executions([ex_pass0_new0, ex_pass0_same1], source_label="schwab_tx")
+        # Pass 0 claims existing `...|1` (and upgrades Day-0 $0 -> Day-2 $0.04 settled fees), so `...|0` inserts as new leg!
+        self.assertEqual(r_p0["new_fills"], 1)
+        self.assertEqual(r_p0["upgraded_fills"], 1)
+
+        # 4. Startup self-heal on a v2 DB containing N-way shifted `sc_tx1` duplicates (`idx 4 -> 2 -> 1`),
+        #    a TOS+API duplicate that caused a bogus `(partial)` OPEN trade + orphan sell quarantine,
+        #    a pure-API shifted duplicate, and a malformed `'sc_tx1|dup'` key.
+        heal_p = self.tmp_path / "heal_sc_tx.db"
+        hdb = JournalDB(str(heal_p))
+        conn = hdb._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            # Clean TOS round-trip #1: BUY 250 @ 4.87, SELL 250 @ 4.97 (+$25.00 gross)
+            # Clean TOS round-trip #2: BUY 100 @ 5.00, SELL 100 @ 5.20 (+$20.00 gross)
+            seed_execs = [
+                ("e_b1", "SCHWAB_101", "2026-12-02T12:07:19Z", "2026-12-02 07:07:19", "2026-12-02", 1, "TWG", "TWG", "EQUITY", "1", "BUY", "TO OPEN", "250", "4.87", "0", "0", "provisional", "tos_csv", "tos:1"),
+                ("e_b1_dup1", "SCHWAB_101", "2026-12-02T12:07:19Z", "2026-12-02 07:07:19", "2026-12-02", 10, "TWG", "TWG", "EQUITY", "1", "BUY", "TO OPEN", "250", "4.87", "0", "0.05", "final", "schwab_tx", "sc:2"),
+                ("e_b1_dup2", "SCHWAB_101", "2026-12-02T12:07:19Z", "2026-12-02 07:07:19", "2026-12-02", 11, "TWG", "TWG", "EQUITY", "1", "BUY", "TO OPEN", "250", "4.87", "0", "0.05", "final", "schwab_tx", "sc:1"),
+                ("e_s1", "SCHWAB_101", "2026-12-02T12:07:30Z", "2026-12-02 07:07:30", "2026-12-02", 2, "TWG", "TWG", "EQUITY", "1", "SELL", "TO CLOSE", "250", "4.97", "0", "0.02", "final", "tos_csv", "tos:2"),
+                ("e_b2", "SCHWAB_101", "2026-12-02T12:08:00Z", "2026-12-02 07:08:00", "2026-12-02", 3, "TWG", "TWG", "EQUITY", "1", "BUY", "TO OPEN", "100", "5.00", "0", "0", "final", "tos_csv", "tos:3"),
+                ("e_s2", "SCHWAB_101", "2026-12-02T12:08:20Z", "2026-12-02 07:08:20", "2026-12-02", 4, "TWG", "TWG", "EQUITY", "1", "SELL", "TO CLOSE", "100", "5.20", "0", "0.01", "final", "tos_csv", "tos:4"),
+                # Pure-API duplicate sell (causes orphan close before heal)
+                ("e_s2_dup", "SCHWAB_101", "2026-12-02T12:08:20Z", "2026-12-02 07:08:20", "2026-12-02", 12, "TWG", "TWG", "EQUITY", "1", "SELL", "TO CLOSE", "100", "5.20", "0", "0.01", "final", "schwab_tx", "sc:1"),
+                # Pure-API standalone day with shifted duplicate
+                ("e_p1", "SCHWAB_101", "2026-12-03T14:30:00Z", "2026-12-03 09:30:00", "2026-12-03", 20, "PURE", "PURE", "EQUITY", "1", "BUY", "TO OPEN", "50", "2.00", "0", "0", "final", "schwab_tx", "sc:4"),
+                ("e_p1_dup", "SCHWAB_101", "2026-12-03T14:30:00Z", "2026-12-03 09:30:00", "2026-12-03", 25, "PURE", "PURE", "EQUITY", "1", "BUY", "TO OPEN", "50", "2.00", "0", "0", "final", "schwab_tx", "sc:2"),
+                ("e_p2", "SCHWAB_101", "2026-12-03T14:31:00Z", "2026-12-03 09:31:00", "2026-12-03", 21, "PURE", "PURE", "EQUITY", "1", "SELL", "TO CLOSE", "50", "2.50", "0", "0", "final", "schwab_tx", "sc:4"),
+                # Malformed synthetic key row (must not crash heal)
+                ("e_syn", "SCHWAB_101", "2026-12-03T15:00:00Z", "2026-12-03 10:00:00", "2026-12-03", 30, "SYN", "SYN", "EQUITY", "1", "BUY", "TO OPEN", "10", "1.00", "0", "0", "final", "schwab_tx", "sc:0"),
+                ("e_syn_s", "SCHWAB_101", "2026-12-03T15:01:00Z", "2026-12-03 10:01:00", "2026-12-03", 31, "SYN", "SYN", "EQUITY", "1", "SELL", "TO CLOSE", "10", "1.10", "0", "0", "final", "schwab_tx", "sc:0"),
+            ]
+            conn.executemany(
+                """
+                INSERT INTO executions (
+                    exec_id, account, exec_time_utc, exec_time_et, trade_date_et, source_seq,
+                    symbol, underlying, asset_type, multiplier, side, pos_effect, qty, price,
+                    commission, fees, fees_status, source, raw_ref
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                seed_execs,
+            )
+            seed_aliases = [
+                ("tos_csv", "tos1|b1", "e_b1", "2026-12-02T20:00:00Z"),
+                ("schwab_tx", "sc_tx1|SCHWAB_101|7001|4", "e_b1", "2026-12-02T20:05:00Z"),
+                ("schwab_tx", "sc_tx1|SCHWAB_101|7001|2", "e_b1_dup1", "2026-12-04T12:00:00Z"),
+                ("schwab_tx", "sc_tx1|SCHWAB_101|7001|1", "e_b1_dup2", "2026-12-05T12:00:00Z"),
+                ("tos_csv", "tos1|s1", "e_s1", "2026-12-02T20:00:00Z"),
+                ("tos_csv", "tos1|b2", "e_b2", "2026-12-02T20:00:00Z"),
+                ("tos_csv", "tos1|s2", "e_s2", "2026-12-02T20:00:00Z"),
+                ("schwab_tx", "sc_tx1|SCHWAB_101|7004|4", "e_s2", "2026-12-02T20:05:00Z"),
+                ("schwab_tx", "sc_tx1|SCHWAB_101|7004|1", "e_s2_dup", "2026-12-04T12:00:00Z"),
+                ("schwab_tx", "sc_tx1|SCHWAB_101|8001|4", "e_p1", "2026-12-03T20:05:00Z"),
+                ("schwab_tx", "sc_tx1|SCHWAB_101|8001|2", "e_p1_dup", "2026-12-05T12:00:00Z"),
+                ("schwab_tx", "sc_tx1|SCHWAB_101|8002|4", "e_p2", "2026-12-03T20:05:00Z"),
+                ("schwab_tx", "sc_tx1|dup", "e_syn", "2026-12-03T20:05:00Z"),
+                ("schwab_tx", "sc_tx1|SCHWAB_101|8099|0", "e_syn_s", "2026-12-03T20:05:00Z"),
+            ]
+            conn.executemany(
+                "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                seed_aliases,
+            )
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+
+        # Before heal: broken open trades exist on TWG and PURE
+        pre_rb = hdb.rebuild_trades()
+        self.assertGreater(pre_rb["open_trades"], 0)
+
+        # Re-open JournalDB -> triggers `_heal_duplicate_schwab_tx_on_startup()` automatically
+        healed = JournalDB(str(heal_p))
+        bak_dir = os.path.join(os.path.dirname(str(heal_p)), JOURNAL_BACKUPS_DIR_NAME)
+        baks = [n for n in os.listdir(bak_dir) if ".pre-sc_tx_dedup." in n and n.endswith(".bak")]
+        self.assertEqual(len(baks), 1)
+        self.assertTrue(JournalDB._verify_sqlite_file_quick_check(os.path.join(bak_dir, baks[0])))
+
+        c_v = healed._connect()
+        try:
+            rem_dups = c_v.execute(
+                "SELECT COUNT(*) FROM executions WHERE exec_id IN ('e_b1_dup1', 'e_b1_dup2', 'e_s2_dup', 'e_p1_dup')"
+            ).fetchone()[0]
+            self.assertEqual(rem_dups, 0)
+            # Fee upgrade from dup1 propagated onto provisional `e_b1`, and `tos_day_snapshots` updated
+            eb1 = c_v.execute("SELECT fees_status, fees FROM executions WHERE exec_id = 'e_b1'").fetchone()
+            self.assertEqual(eb1["fees_status"], "final")
+            self.assertEqual(eb1["fees"], "0.05")
+            snap_r = c_v.execute(
+                "SELECT fill_count, final_count FROM tos_day_snapshots WHERE account='SCHWAB_101' AND trade_date_et='2026-12-02'"
+            ).fetchone()
+            self.assertEqual((snap_r["fill_count"], snap_r["final_count"]), (4, 4))
+            # Crash marker cleared
+            self.assertIsNone(
+                c_v.execute("SELECT meta_value FROM journal_meta WHERE meta_key='pending_sc_tx_dedup_rebuild'").fetchone()
+            )
+            # Zero open trades & zero fifo_engine orphan quarantines
+            self.assertEqual(c_v.execute("SELECT COUNT(*) FROM trades WHERE status='OPEN'").fetchone()[0], 0)
+            self.assertEqual(c_v.execute("SELECT COUNT(*) FROM quarantined_fills WHERE source='fifo_engine'").fetchone()[0], 0)
+        finally:
+            c_v.close()
+
+        d2 = healed.get_day_detail("2026-12-02", pnl_mode="gross")
+        self.assertEqual(len(d2["trades"]), 2)
+        self.assertAlmostEqual(d2["summary"]["gross_pnl"], 45.00, places=2)
+
+        # 5. Crash-recovery marker check: if `pending_sc_tx_dedup_rebuild='1'` was left set with stale trades,
+        #    next startup rebuilds trades and clears the marker!
+        c_cr = healed._connect()
+        try:
+            c_cr.execute("BEGIN IMMEDIATE;")
+            c_cr.execute("DELETE FROM trades;")
+            c_cr.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('pending_sc_tx_dedup_rebuild', '1', '2026-12-05T00:00:00Z')"
+            )
+            c_cr.execute("COMMIT;")
+        finally:
+            c_cr.close()
+        healed2 = JournalDB(str(heal_p))
+        self.assertEqual(len(healed2.get_day_detail("2026-12-02", pnl_mode="gross")["trades"]), 2)
+
+    def test_post_trade_split_normalization_and_csv_confirmation(self):
+        """Pillar 2: Verifies 1-for-17.5 reverse split picks 17.5 (not 17/18), preserves unadjusted
+        volume, handles 10-for-1 forward splits, stays invariant under account filter, rejects
+        wrong-ticker CSVs, and gates split-adjusted CSV imports behind explicit confirmation."""
+        import base64
+        from journal_db import (
+            SplitAdjustedCSVConfirmationRequired,
+            et_date_utc_bounds,
+            normalize_bars_for_post_trade_split,
+            parse_ohlcv_1m_csv_bytes,
+        )
+        from journal_server import JournalAppContext
+
+        s_utc, _, _ = et_date_utc_bounds("2026-11-05")
+        base_ts = s_utc + 9 * 3600 + 40 * 60  # 09:40 ET
+        # 1-for-17.5 (2-for-35) reverse split bars where fills at $0.4641..$0.6800 lie inside bar/17.5,
+        # while 17 and 18 fail zero-tolerance containment on tight candles!
+        rev_bars = [
+            {"ts": base_ts, "t_et": "09:40", "min_et": 580, "o": 8.10, "h": 8.16, "l": 8.08, "c": 8.14, "v": 218300.0},
+            {"ts": base_ts + 60, "t_et": "09:41", "min_et": 581, "o": 10.50, "h": 10.60, "l": 10.45, "c": 10.55, "v": 104438.0},
+            {"ts": base_ts + 120, "t_et": "09:42", "min_et": 582, "o": 11.88, "h": 11.95, "l": 11.82, "c": 11.90, "v": 78124.0},
+        ]
+        rev_fills = [
+            {"exec_ts_utc": base_ts + 10, "price": 0.4641},   # 8.12175 / 17.5
+            {"exec_ts_utc": base_ts + 25, "price": 0.4650},   # inside [0.4617, 0.4663]
+            {"exec_ts_utc": base_ts + 70, "price": 0.6000},   # 10.50 / 17.5 -> inside [0.5971, 0.6057]
+            {"exec_ts_utc": base_ts + 135, "price": 0.6800},  # 11.90 / 17.5 -> inside [0.6754, 0.6829]
+        ]
+        res_rev = normalize_bars_for_post_trade_split(rev_bars, rev_fills)
+        self.assertTrue(res_rev["applied"])
+        self.assertAlmostEqual(res_rev["factor"], 17.5, places=6)
+        self.assertIn("1-for-17.5", res_rev["label"])
+        self.assertAlmostEqual(res_rev["bars"][0]["o"], round(8.10 / 17.5, 6), places=6)
+        # Volume MUST remain unadjusted
+        self.assertEqual(res_rev["bars"][0]["v"], 218300.0)
+        self.assertEqual(res_rev["bars"][1]["v"], 104438.0)
+
+        # Forward 10-for-1 split ($50 fills vs $5 post-split bars -> factor = 0.1 -> scaled back to $50)
+        fwd_bars = [
+            {"ts": base_ts, "t_et": "09:40", "min_et": 580, "o": 4.95, "h": 5.10, "l": 4.90, "c": 5.05, "v": 10000.0},
+            {"ts": base_ts + 60, "t_et": "09:41", "min_et": 581, "o": 5.05, "h": 5.20, "l": 5.00, "c": 5.15, "v": 12000.0},
+        ]
+        fwd_fills = [
+            {"exec_ts_utc": base_ts + 5, "price": 50.00},
+            {"exec_ts_utc": base_ts + 65, "price": 51.00},
+        ]
+        res_fwd = normalize_bars_for_post_trade_split(fwd_bars, fwd_fills)
+        self.assertTrue(res_fwd["applied"])
+        self.assertAlmostEqual(res_fwd["factor"], 0.1, places=6)
+        self.assertIn("10-for-1", res_fwd["label"])
+        self.assertAlmostEqual(res_fwd["bars"][0]["o"], 49.5, places=4)
+        self.assertEqual(res_fwd["bars"][0]["v"], 10000.0)
+
+        # Volatile wide 1m candle (`$0.40-$0.45` pre-split -> `$4.00-$4.50` post-split, fills near low `$0.402/$0.408`)
+        # must still lock onto exact 1-for-10 (not 10.5 or 11 due to midpoint offset > 4.5%!)
+        vol_rev = normalize_bars_for_post_trade_split(
+            [{"ts": base_ts, "o": 4.02, "h": 4.50, "l": 4.00, "c": 4.45, "v": 50000.0}],
+            [{"exec_ts_utc": base_ts + 5, "price": 0.402}, {"exec_ts_utc": base_ts + 12, "price": 0.408}],
+        )
+        self.assertTrue(vol_rev["applied"])
+        self.assertAlmostEqual(vol_rev["factor"], 10.0, places=6)
+
+        # Normal unsplit bars -> untouched
+        norm_res = normalize_bars_for_post_trade_split(
+            [{"ts": base_ts, "o": 1.00, "h": 1.25, "l": 0.95, "c": 1.20, "v": 5000.0}],
+            [{"exec_ts_utc": base_ts + 5, "price": 1.10}],
+        )
+        self.assertFalse(norm_res["applied"])
+
+        # CSV gate: split-adjusted CSV requires explicit confirmation; wrong-ticker CSV raises plain ValueError
+        csv_split = (
+            "time,open,high,low,close,volume\n"
+            f"{base_ts},8.10,8.16,8.08,8.14,218300\n"
+            f"{base_ts + 60},10.50,10.60,10.45,10.55,104438\n"
+            f"{base_ts + 120},11.88,11.95,11.82,11.90,78124\n"
+        ).encode("utf-8")
+        with self.assertRaises(SplitAdjustedCSVConfirmationRequired) as cm_sp:
+            parse_ohlcv_1m_csv_bytes(csv_split, "LABT", "2026-11-05", session_fills=rev_fills, file_name="labt.csv")
+        self.assertAlmostEqual(cm_sp.exception.split_info["factor"], 17.5, places=4)
+
+        parsed_ok = parse_ohlcv_1m_csv_bytes(
+            csv_split, "LABT", "2026-11-05", session_fills=rev_fills, file_name="labt.csv", allow_split_adjusted=True
+        )
+        # Raw bars stored in DB (no double-scaling!)
+        self.assertAlmostEqual(parsed_ok["bars"][0]["open"], 8.10, places=4)
+
+        # Unrelated volatile wrong-ticker CSV (ratio swings wildly across minutes) -> rejected as plain ValueError
+        csv_wrong = (
+            "time,open,high,low,close,volume\n"
+            f"{base_ts},50.0,50.2,49.9,50.1,1000\n"
+            f"{base_ts + 60},12.0,12.2,11.9,12.1,1000\n"
+            f"{base_ts + 120},88.0,88.2,87.9,88.1,1000\n"
+        ).encode("utf-8")
+        with self.assertRaises(ValueError) as cm_wr:
+            parse_ohlcv_1m_csv_bytes(csv_wrong, "LABT", "2026-11-05", session_fills=rev_fills, file_name="wrong.csv")
+        self.assertNotIsInstance(cm_wr.exception, SplitAdjustedCSVConfirmationRequired)
+
+        # End-to-end `get_chart_bars_snapshot` read-time normalization + account-filter invariance
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="l_b1", account="SCHWAB_101", symbol="LABT", exec_time_et="2026-11-05 09:40:10", side="BUY", qty="1000", price="0.4641", source_seq=1),
+                self._mk_exec(exec_id="l_s1", account="SCHWAB_101", symbol="LABT", exec_time_et="2026-11-05 09:41:10", side="SELL", qty="1000", price="0.6000", source_seq=2),
+                self._mk_exec(exec_id="l_b2", account="WEBULL_202", symbol="LABT", exec_time_et="2026-11-05 09:42:15", side="BUY", qty="500", price="0.6800", source_seq=3),
+                self._mk_exec(exec_id="l_s2", account="WEBULL_202", symbol="LABT", exec_time_et="2026-11-05 09:42:45", side="SELL", qty="500", price="0.6810", source_seq=4),
+            ]
+        )
+        self.db.upsert_ohlcv_day_bars("LABT", "2026-11-05", parsed_ok["bars"], source="csv_1m", has_volume=True, is_complete=True, protect_csv=False)
+        j_cfg = self.tmp_path / "j_sp_cfg.json"
+        j_cfg.write_text(json.dumps({"auto_fetch_chart_bars": False}), encoding="utf-8")
+        ctx = JournalAppContext(
+            db=self.db,
+            schwab_adapter=SchwabSyncAdapter(token_path=str(self.tmp_path / "no_tok.json"), config_path=str(self.tmp_path / "no_cfg.json"), owns_token=True, enforcer_running_fn=lambda: False),
+            webull_adapter=WebullSyncAdapter(config_path=str(self.tmp_path / "no_wb.json"), standalone_mode=True, enforcer_running_fn=lambda: False),
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(self.tmp_path / "no_tok.json"),
+            diagnostics_path=str(self.tmp_path / "sp_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "sp_bugs.json"),
+            sync_cooldown_sec=0.0,
+        )
+        snap_all = ctx.get_chart_bars_snapshot("LABT", "2026-11-05")
+        snap_wb = ctx.get_chart_bars_snapshot("LABT", "2026-11-05", account="WEBULL_202")
+        self.assertTrue(snap_all["split_adjustment"]["applied"])
+        self.assertAlmostEqual(snap_all["split_adjustment"]["factor"], 17.5, places=4)
+        self.assertAlmostEqual(snap_wb["split_adjustment"]["factor"], 17.5, places=4)
+        self.assertAlmostEqual(snap_all["bars"][0]["o"], round(8.10 / 17.5, 6), places=6)
+        self.assertEqual(snap_all["bars"][0]["v"], 218300.0)
+        # Re-reading snapshot does NOT double-scale
+        snap_again = ctx.get_chart_bars_snapshot("LABT", "2026-11-05")
+        self.assertAlmostEqual(snap_again["bars"][0]["o"], snap_all["bars"][0]["o"], places=6)
+
+        # HTTP endpoint `/api/chart-bars/import-csv` returns `needs_split_confirm=True` first, then imports on confirm
+        import http.client
+        import threading
+        from journal_server import make_request_handler
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_request_handler(ctx))
+        port = srv.server_address[1]
+        ctx.bound_port = port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            b64_csv = base64.b64encode(csv_split).decode("ascii")
+            hdrs = {"Content-Type": "application/json", "X-Journal-Token": ctx.csrf_token}
+            c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c1.request(
+                "POST",
+                "/api/chart-bars/import-csv",
+                body=json.dumps({"date": "2026-11-05", "symbol": "LABT", "file_name": "labt.csv", "content_b64": b64_csv}),
+                headers=hdrs,
+            )
+            r1 = c1.getresponse()
+            d1 = json.loads(r1.read().decode("utf-8"))
+            c1.close()
+            self.assertEqual(r1.status, 200)
+            self.assertTrue(d1["needs_split_confirm"])
+            self.assertAlmostEqual(d1["split_info"]["factor"], 17.5, places=4)
+
+            c_str_false = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c_str_false.request(
+                "POST",
+                "/api/chart-bars/import-csv",
+                body=json.dumps({"date": "2026-11-05", "symbol": "LABT", "file_name": "labt.csv", "content_b64": b64_csv, "confirm_split_adjusted": "false"}),
+                headers=hdrs,
+            )
+            r_sf = c_str_false.getresponse()
+            d_sf = json.loads(r_sf.read().decode("utf-8"))
+            c_str_false.close()
+            self.assertEqual(r_sf.status, 200)
+            self.assertTrue(d_sf["needs_split_confirm"])
+
+            c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c2.request(
+                "POST",
+                "/api/chart-bars/import-csv",
+                body=json.dumps({"date": "2026-11-05", "symbol": "LABT", "file_name": "labt.csv", "content_b64": b64_csv, "confirm_split_adjusted": True}),
+                headers=hdrs,
+            )
+            r2 = c2.getresponse()
+            d2 = json.loads(r2.read().decode("utf-8"))
+            c2.close()
+            self.assertEqual(r2.status, 200)
+            self.assertFalse(d2.get("needs_split_confirm", False))
+            self.assertEqual(d2["imported_count"], 3)
+            self.assertAlmostEqual(d2["split_adjustment"]["factor"], 17.5, places=4)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_chart_snapshot_webull_enforcer_paused_and_empty_bars_cached(self):
+        """Pillar 3 + Webull Guard: Verifies `manual_fetch_paused=True` and `can_fetch_api=False`
+        when Webull is the sole broker and PnL Enforcer is live, plus `empty_bars_cached=True`
+        after an empty HTTP 200 response memo."""
+        from journal_server import JournalAppContext
+
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="w_b", account="WEBULL_202", symbol="TWG", exec_time_et="2026-12-08 09:55:00", side="BUY", qty="1000", price="3.09", source_seq=1),
+                self._mk_exec(exec_id="w_s", account="WEBULL_202", symbol="TWG", exec_time_et="2026-12-08 09:55:11", side="SELL", qty="1000", price="3.15", source_seq=2),
+            ]
+        )
+        wb_cfg = self.tmp_path / "wb_p3_cfg.json"
+        wb_cfg.write_text(
+            json.dumps({"brokers": {"WEBULL": {"app_key": "WB_K_P3", "app_secret": "WB_S_P3"}}}),
+            encoding="utf-8",
+        )
+        j_cfg = self.tmp_path / "j_p3_cfg.json"
+        j_cfg.write_text(json.dumps({"auto_fetch_chart_bars": True}), encoding="utf-8")
+
+        enf_flag = {"open": True}
+        ad_wb = WebullSyncAdapter(
+            config_path=str(wb_cfg),
+            standalone_mode=True,
+            http_get_fn=lambda _u, _p, _h: (200, {"result": []}),
+            enforcer_running_fn=lambda: enf_flag["open"],
+            sleep_fn=lambda _s: None,
+        )
+        ad_sc_none = SchwabSyncAdapter(
+            token_path=str(self.tmp_path / "missing_sc_tok.json"),
+            config_path=str(self.tmp_path / "missing_sc_cfg.json"),
+            owns_token=True,
+            enforcer_running_fn=lambda: False,
+        )
+        ctx = JournalAppContext(
+            db=self.db,
+            schwab_adapter=ad_sc_none,
+            webull_adapter=ad_wb,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(self.tmp_path / "missing_sc_tok.json"),
+            diagnostics_path=str(self.tmp_path / "p3_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "p3_bugs.json"),
+            sync_cooldown_sec=0.0,
+        )
+
+        # 1. Webull-only + Enforcer live -> `manual_fetch_paused=True`, `can_fetch_api=False` (skips opt-in card!)
+        snap_paused = ctx.get_chart_bars_snapshot("TWG", "2026-12-08")
+        self.assertTrue(snap_paused["manual_fetch_paused"])
+        self.assertFalse(snap_paused["can_fetch_api"])
+        self.assertFalse(snap_paused["auto_fetch_eligible"])
+        self.assertIn("paused while PnL Enforcer is live", snap_paused["subtitle"])
+
+        # 2. Enforcer closes -> Webull returns HTTP 200 with 0 bars -> `empty_bars_cached=True`
+        enf_flag["open"] = False
+        snap_ready = ctx.get_chart_bars_snapshot("TWG", "2026-12-08")
+        self.assertFalse(snap_ready["manual_fetch_paused"])
+        self.assertTrue(snap_ready["can_fetch_api"])
+        self.assertFalse(snap_ready["empty_bars_cached"])
+
+        st_e, doc_e = ctx.fetch_chart_bars_coordinated("TWG", "2026-12-08", manual=True)
+        self.assertEqual(st_e, 200)
+        self.assertFalse(doc_e["fetched"])
+        self.assertEqual(doc_e["reason"], "no_bars_returned")
+        self.assertTrue(doc_e["empty_bars_cached"])
+        snap_after = ctx.get_chart_bars_snapshot("TWG", "2026-12-08")
+        self.assertTrue(snap_after["empty_bars_cached"])
+        self.assertIn("Execution Timeline", snap_after["subtitle"])
+
+        # 3. Dual-broker user with 1 latched broker (Schwab 403) + 1 unlatched broker (Webull empty 200) ->
+        #    `empty_bars_cached` MUST still be True so Opt-In card never blocks!
+        sc_tok = self.tmp_path / "dual_sc_tok.json"
+        sc_tok.write_text(
+            json.dumps({
+                "creation_timestamp": 1796000000,
+                "token": {"access_token": "A", "refresh_token": "R", "expires_at": int(time.time()) + 1800},
+            }),
+            encoding="utf-8",
+        )
+        sc_cfg = self.tmp_path / "dual_sc_cfg.json"
+        sc_cfg.write_text(json.dumps({"brokers": {"SCHWAB": {"app_key": "K", "app_secret": "S"}}}), encoding="utf-8")
+        ad_sc_latched = SchwabSyncAdapter(
+            token_path=str(sc_tok),
+            config_path=str(sc_cfg),
+            owns_token=True,
+            enforcer_running_fn=lambda: False,
+        )
+        ctx_dual = JournalAppContext(
+            db=self.db,
+            schwab_adapter=ad_sc_latched,
+            webull_adapter=ad_wb,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(sc_tok),
+            diagnostics_path=str(self.tmp_path / "p3_dual_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "p3_dual_bugs.json"),
+            sync_cooldown_sec=0.0,
+        )
+        ctx_dual._latch_md_broker(
+            "SCHWAB",
+            identity_hash=ad_sc_latched.get_marketdata_latch_identity(),
+            latch_kind="schwab_entitlement",
+            reason="missing_entitlement",
+            subtitle="Schwab Market Data Production missing",
+        )
+        ctx_dual._set_md_empty_memo("WEBULL", "TWG", "2026-12-08")
+        snap_dual = ctx_dual.get_chart_bars_snapshot("TWG", "2026-12-08")
+        self.assertTrue(snap_dual["empty_bars_cached"])
+        self.assertFalse(snap_dual["should_auto_fetch"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

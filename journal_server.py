@@ -297,17 +297,23 @@ try:
         JournalDBBusyError,
         MAX_AI_REVIEW_CHARS,
         SCHEMA_VERSION,
+        SplitAdjustedCSVConfirmationRequired,
         TradeOverrideOpenTradeError,
         _UNSET,
         _paths_point_to_same_target_hardened,
         canonicalize_account,
         commit_legacy_migration,
         ensure_private_dir,
+        et_date_utc_bounds,
         format_home_relative_display_path,
         has_pending_legacy_migration,
+        is_equity_chart_symbol,
         is_migration_lock_held,
         migration_lock_scope,
+        normalize_bars_for_post_trade_split,
+        normalize_chart_symbol,
         now_et_date_str,
+        parse_ohlcv_1m_csv_bytes,
         prepare_legacy_migration,
         resolve_default_db_path,
         resolve_journal_data_dir,
@@ -377,6 +383,8 @@ MAX_LOG_BYTES = 262_144
 KEEP_LOG_TAIL_BYTES = 131_072
 
 MAX_JSON_BODY_DEFAULT = 2_000_000
+MAX_JSON_BODY_CHART_CSV = 8_500_000
+MAX_SINGLE_CHART_CSV_BYTES = 6_000_000
 MAX_JSON_BODY_CSV_UPLOAD = 25_000_000
 MAX_UPLOAD_FILES = 50
 MAX_SINGLE_CSV_BYTES = 15_000_000
@@ -1177,6 +1185,9 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/ai-reviews/save",
         "/api/ai-reviews/delete",
         "/api/calendar",
+        "/api/chart-bars",
+        "/api/chart-bars/fetch",
+        "/api/chart-bars/import-csv",
         "/api/day/:date",
         "/api/day/:date/notes",
         "/api/trades/:id/notes",
@@ -4826,6 +4837,12 @@ class JournalAppContext:
         self.sync_cooldown_sec = max(0.0, float(sync_cooldown_sec))
         self._cooldown_lock = threading.Lock()
         self._last_sync_ts: Dict[str, float] = {}
+        self.chart_fetch_pace_sec: float = 0.0 if self.sync_cooldown_sec == 0.0 else 1.0
+        self._md_lock = threading.Lock()
+        self._chart_fetch_lock = threading.Lock()
+        self._last_chart_fetch_mono: float = 0.0
+        self._md_circuit_breaker: Dict[str, Dict[str, Any]] = {}
+        self._md_empty_memo: Dict[Tuple[str, str, str], float] = {}
 
     def _set_active_picker_proc(self, proc: Any) -> None:
         with self._active_picker_proc_lock:
@@ -5274,6 +5291,7 @@ class JournalAppContext:
                 doc = {}
 
         auto_upd = doc.get("auto_check_updates") is True
+        auto_fetch_bars = doc.get("auto_fetch_chart_bars") is True
         dismissed_optin = doc.get("dismissed_update_optin_hint") is True
         hide_support = doc.get("hide_support_prompt") is True
         skipped_ver = str(doc.get("skipped_release_version") or "").strip()
@@ -5301,6 +5319,7 @@ class JournalAppContext:
         return {
             "preferences": {
                 "auto_check_updates": auto_upd,
+                "auto_fetch_chart_bars": auto_fetch_bars,
                 "skipped_release_version": skipped_ver,
                 "dismissed_update_optin_hint": dismissed_optin,
                 "hide_support_prompt": hide_support,
@@ -6195,6 +6214,565 @@ class JournalAppContext:
             },
         }
 
+    # --------------------------------------------------------------------------
+    # Intraday Execution Chart Bars — Local Cache, Eligibility & Circuit Breaker
+    # --------------------------------------------------------------------------
+
+    def _current_md_identity_for_broker(self, broker: str, latch_kind: str = "") -> str:
+        b_up = str(broker or "").strip().upper()
+        if b_up == "SCHWAB":
+            fn = getattr(self.schwab_adapter, "get_marketdata_latch_identity", None)
+            return str(fn() or "") if callable(fn) else ""
+        if b_up == "WEBULL":
+            fn = getattr(self.webull_adapter, "get_marketdata_latch_identities", None)
+            if not callable(fn):
+                return ""
+            ent_h, tok_h = fn()
+            return str(tok_h or "") if latch_kind == "token_401" else str(ent_h or "")
+        return ""
+
+    def _get_active_md_latch(self, broker: str) -> Optional[Dict[str, Any]]:
+        b_up = str(broker or "").strip().upper()
+        with self._md_lock:
+            entry = self._md_circuit_breaker.get(b_up)
+            if not entry:
+                return None
+            now_m = time.monotonic()
+            cd_until = entry.get("cooldown_until_mono")
+            if isinstance(cd_until, (int, float)) and now_m >= cd_until:
+                self._md_circuit_breaker.pop(b_up, None)
+                return None
+            rec = dict(entry)
+
+        if rec.get("identity_hash"):
+            live_id = self._current_md_identity_for_broker(b_up, str(rec.get("latch_kind") or ""))
+            if live_id != rec["identity_hash"]:
+                with self._md_lock:
+                    cur = self._md_circuit_breaker.get(b_up)
+                    if cur and cur.get("identity_hash") == rec["identity_hash"]:
+                        self._md_circuit_breaker.pop(b_up, None)
+                return None
+        return rec
+
+    def _latch_md_broker(
+        self,
+        broker: str,
+        *,
+        identity_hash: str,
+        latch_kind: str,
+        reason: str,
+        subtitle: str,
+        cooldown_sec: Optional[float] = None,
+        auth_diag: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        b_up = str(broker or "").strip().upper()
+        now_m = time.monotonic()
+        cd_until = (now_m + max(1.0, float(cooldown_sec))) if cooldown_sec is not None else None
+        should_log = False
+        with self._md_lock:
+            prev = self._md_circuit_breaker.get(b_up)
+            if (
+                prev is None
+                or prev.get("identity_hash") != identity_hash
+                or prev.get("reason") != reason
+            ):
+                should_log = True
+            self._md_circuit_breaker[b_up] = {
+                "broker": b_up,
+                "identity_hash": identity_hash,
+                "latch_kind": latch_kind,
+                "reason": reason,
+                "subtitle": subtitle,
+                "latched_at_mono": now_m,
+                "cooldown_until_mono": cd_until,
+            }
+        if should_log:
+            meta_d: Dict[str, Any] = {
+                "broker": b_up,
+                "reason": reason,
+                "latch_kind": latch_kind,
+                "has_cooldown": cd_until is not None,
+            }
+            if isinstance(auth_diag, dict):
+                meta_d["auth_diagnostics"] = auth_diag
+            # Tier-1 local diagnostics ONLY — never pollute Tier-2 `bug_buffer` on broker market-data status
+            self.diagnostics.record("INFO", "chart_bars", "marketdata_circuit_breaker_latched", meta_d)
+
+    def _evict_md_latch(self, broker: str) -> None:
+        b_up = str(broker or "").strip().upper()
+        with self._md_lock:
+            self._md_circuit_breaker.pop(b_up, None)
+
+    def _is_md_empty_memo_active(self, broker: str, symbol: str, trade_date_et: str) -> bool:
+        key = (str(broker).upper(), str(symbol).upper(), str(trade_date_et))
+        now_m = time.monotonic()
+        with self._md_lock:
+            exp = self._md_empty_memo.get(key)
+            if exp is None:
+                return False
+            if now_m >= exp:
+                self._md_empty_memo.pop(key, None)
+                return False
+            return True
+
+    def _set_md_empty_memo(self, broker: str, symbol: str, trade_date_et: str) -> None:
+        key = (str(broker).upper(), str(symbol).upper(), str(trade_date_et))
+        ttl = 90.0 if trade_date_et == now_et_date_str() else 900.0
+        with self._md_lock:
+            if len(self._md_empty_memo) > 256:
+                now_m = time.monotonic()
+                expired_ks = [k for k, v in self._md_empty_memo.items() if now_m >= v]
+                for ek in expired_ks:
+                    self._md_empty_memo.pop(ek, None)
+                if len(self._md_empty_memo) > 256:
+                    self._md_empty_memo.clear()
+            self._md_empty_memo[key] = time.monotonic() + ttl
+
+    def clear_md_empty_memo_for_day(self, symbol: str, trade_date_et: str) -> None:
+        sym_u = str(symbol).upper()
+        with self._md_lock:
+            for b_k in ("SCHWAB", "WEBULL"):
+                self._md_empty_memo.pop((b_k, sym_u, trade_date_et), None)
+
+    def _evaluate_chart_broker_state(
+        self,
+        session_ctx: Dict[str, Any],
+        pref_bundle: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Evaluates local-only broker eligibility, circuit-breaker latch state, and the exact
+        calm 1-line subtitle for 0-bar Execution Map fallback. Makes ZERO network calls."""
+        self.ensure_adapters_current()
+        sc_st = self.schwab_adapter.get_status()
+        wb_st = self.webull_adapter.get_status()
+        disabled_set = set(pref_bundle["preferences"]["disabled_sync_accounts"])
+        disc_cache = pref_bundle["discovered_accounts_cache"]
+        auto_pref = bool(pref_bundle["preferences"]["auto_fetch_chart_bars"])
+        asset_type = str(session_ctx.get("asset_type") or "")
+
+        if asset_type == "OPTION" or (asset_type != "EQUITY" and not is_equity_chart_symbol(session_ctx.get("symbol", ""))):
+            return {
+                "can_fetch_api": False,
+                "auto_fetch_eligible": False,
+                "manual_fetch_paused": False,
+                "enforcer_paused_webull": False,
+                "manual_brokers": [],
+                "auto_brokers": [],
+                "latched_brokers": {},
+                "subtitle": "Option contract — showing Execution Timeline (use Import CSV to overlay option candles).",
+            }
+
+        traded_brokers: set[str] = set()
+        for ak in (session_ctx.get("accounts") or ()):
+            ak_u = str(ak).upper()
+            if ak_u.startswith("SCHWAB_"):
+                traded_brokers.add("SCHWAB")
+            elif ak_u.startswith("WEBULL_"):
+                traded_brokers.add("WEBULL")
+
+        broker_order = sorted(
+            ("SCHWAB", "WEBULL"),
+            key=lambda b: (0 if b in traded_brokers else 1, 0 if b == "SCHWAB" else 1),
+        )
+
+        configured_brokers: List[str] = []
+        disabled_only_brokers: List[str] = []
+        enforcer_paused_wb = False
+        manual_brokers: List[str] = []
+        auto_brokers: List[str] = []
+        latched_brokers: Dict[str, Dict[str, Any]] = {}
+        not_ready_msgs: List[str] = []
+
+        for b_tag in broker_order:
+            st_doc = sc_st if b_tag == "SCHWAB" else wb_st
+            st_code = str(st_doc.get("status") or "not_configured")
+            is_cfg = bool(st_doc.get("ready") or st_code not in ("not_configured", "missing_config"))
+            if not is_cfg:
+                continue
+            configured_brokers.append(b_tag)
+
+            known_keys = self.known_sync_account_keys_for_broker(b_tag, st_doc, disc_cache)
+            if known_keys and known_keys.issubset(disabled_set):
+                disabled_only_brokers.append(b_tag)
+                continue
+
+            enf_open = bool(st_doc.get("enforcer_running"))
+            if b_tag == "WEBULL" and enf_open:
+                enforcer_paused_wb = True
+                continue
+
+            latch = self._get_active_md_latch(b_tag)
+            if latch is not None:
+                latched_brokers[b_tag] = {
+                    "reason": latch.get("reason", ""),
+                    "subtitle": latch.get("subtitle", ""),
+                }
+
+            # Keep manual Fetch visible & clickable even when latched so portal upgrades can be re-tested
+            if st_doc.get("ready") or st_code in ("ready", "ready_auto_refresh", "token_expired"):
+                manual_brokers.append(b_tag)
+                sc_shared_live = bool(
+                    b_tag == "SCHWAB"
+                    and enf_open
+                    and not getattr(self.schwab_adapter, "owns_token", False)
+                )
+                # Require `st_code == "ready"` (exclude `ready_auto_refresh` with expired 30-min token!) for auto-fetch
+                if st_doc.get("ready") and st_code == "ready" and latch is None and not sc_shared_live:
+                    auto_brokers.append(b_tag)
+            else:
+                not_ready_msgs.append(str(st_doc.get("message") or f"{b_tag.title()} credentials not ready."))
+
+        if not configured_brokers:
+            subtitle = "Offline / CSV mode — showing Execution Timeline (use Import CSV to load 1m candlesticks & VWAP/EMA)."
+        elif not manual_brokers and disabled_only_brokers and len(disabled_only_brokers) == len(configured_brokers):
+            subtitle = "All broker accounts are unchecked for sync — showing Execution Timeline (use Import CSV for candles)."
+        elif not manual_brokers and enforcer_paused_wb:
+            subtitle = "Webull market data paused while PnL Enforcer is live — showing Execution Timeline."
+        elif latched_brokers and not auto_brokers:
+            first_l = next(iter(latched_brokers.values()))
+            subtitle = str(first_l.get("subtitle") or "Broker market-data unavailable — use Import CSV.")
+        elif not manual_brokers and not_ready_msgs:
+            subtitle = f"{not_ready_msgs[0]} (Showing Execution Timeline — or use Import CSV.)"
+        elif manual_brokers and not auto_pref:
+            subtitle = "Auto-Load is OFF — load 1-minute candlesticks on demand or enable Auto-Load."
+        elif manual_brokers and not auto_brokers and str(sc_st.get("status") or "") == "ready_auto_refresh":
+            subtitle = "Schwab 30-min access token expired — click Fetch 1m Candlesticks to refresh and load."
+        elif manual_brokers and not auto_brokers and bool(sc_st.get("enforcer_running")):
+            subtitle = "Schwab auto-load paused while PnL Enforcer is live — click Fetch 1m Candlesticks to load on demand."
+        else:
+            subtitle = "1-minute candlesticks available on demand or via Import CSV."
+
+        return {
+            "can_fetch_api": bool(manual_brokers),
+            "auto_fetch_eligible": bool(auto_pref and auto_brokers),
+            "manual_fetch_paused": bool(enforcer_paused_wb and not manual_brokers),
+            "enforcer_paused_webull": bool(enforcer_paused_wb),
+            "manual_brokers": manual_brokers,
+            "auto_brokers": auto_brokers,
+            "latched_brokers": latched_brokers,
+            "subtitle": subtitle,
+        }
+
+    def get_chart_bars_snapshot(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        account: Optional[str] = None,
+        pnl_mode: str = "net",
+    ) -> Dict[str, Any]:
+        """100% offline SQLite read + local broker eligibility snapshot for `GET /api/chart-bars`."""
+        sym = normalize_chart_symbol(symbol)
+        session_ctx = self.db.get_chart_session_context(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+        bar_data = self.db.get_ohlcv_day_bars(sym, trade_date_et)
+        pref_b = self.read_user_preferences_and_relay()
+        broker_st = self._evaluate_chart_broker_state(session_ctx, pref_b)
+
+        day_meta = bar_data.get("day_meta")
+        bars_list = bar_data.get("bars") or []
+        split_adj: Optional[Dict[str, Any]] = None
+        if bars_list:
+            acct_filtered = bool(account and str(account).strip().upper() != "ALL")
+            ref_fills = (
+                self.db.verify_symbol_traded_on_date(sym, trade_date_et)["fills"]
+                if acct_filtered
+                else session_ctx["fills"]
+            )
+            if ref_fills:
+                split_res = normalize_bars_for_post_trade_split(bars_list, ref_fills)
+                if split_res["applied"]:
+                    bars_list = split_res["bars"]
+                    split_adj = {
+                        "applied": True,
+                        "factor": split_res["factor"],
+                        "ratio_label": split_res["ratio_label"],
+                        "direction": split_res["direction"],
+                        "label": split_res["label"],
+                    }
+
+        is_today = bool(trade_date_et == now_et_date_str())
+        cache_complete = bool(day_meta and day_meta.get("is_complete"))
+        source_s = str(day_meta.get("source") or "") if day_meta else ""
+        has_volume = bool(day_meta.get("has_volume")) if day_meta else False
+        unlatched_manual = [
+            b for b in broker_st["manual_brokers"]
+            if b not in broker_st["latched_brokers"]
+        ]
+        empty_bars_cached = bool(
+            not bars_list
+            and unlatched_manual
+            and all(
+                self._is_md_empty_memo_active(b, sym, trade_date_et)
+                for b in unlatched_manual
+            )
+        )
+        should_auto_fetch = bool(
+            broker_st["auto_fetch_eligible"]
+            and session_ctx["traded"]
+            and source_s != "csv_1m"
+            and not cache_complete
+            and any(
+                not self._is_md_empty_memo_active(b, sym, trade_date_et)
+                for b in broker_st["auto_brokers"]
+            )
+        )
+        # If today already has partial cached bars < 60s old, suppress redundant auto-fetch churn
+        if should_auto_fetch and is_today and bars_list and day_meta and day_meta.get("fetched_at_utc"):
+            try:
+                f_dt = dt.datetime.strptime(day_meta["fetched_at_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+                if (dt.datetime.now(dt.timezone.utc) - f_dt).total_seconds() < 60.0:
+                    should_auto_fetch = False
+            except ValueError:
+                pass
+
+        eff_subtitle = ""
+        if not bars_list:
+            if empty_bars_cached:
+                eff_subtitle = "No 1-minute bars returned by broker for this session (e.g., outside lookback window) — showing Execution Timeline."
+            else:
+                eff_subtitle = broker_st["subtitle"]
+
+        return {
+            "ok": True,
+            "symbol": sym,
+            "date": trade_date_et,
+            "traded": session_ctx["traded"],
+            "asset_type": session_ctx["asset_type"],
+            "is_today": is_today,
+            "bars": bars_list,
+            "day_meta": day_meta,
+            "has_volume": has_volume,
+            "cache_complete": cache_complete,
+            "split_adjustment": split_adj,
+            "fills": session_ctx["fills"],
+            "trade_bridges": session_ctx["trade_bridges"],
+            "can_fetch_api": broker_st["can_fetch_api"],
+            "manual_fetch_paused": bool(broker_st.get("manual_fetch_paused")),
+            "manual_brokers": list(broker_st["manual_brokers"]),
+            "auto_brokers_ready": bool(broker_st["auto_brokers"]),
+            "auto_fetch_eligible": broker_st["auto_fetch_eligible"],
+            "auto_fetch_chart_bars": bool(pref_b["preferences"]["auto_fetch_chart_bars"]),
+            "should_auto_fetch": should_auto_fetch,
+            "empty_bars_cached": empty_bars_cached,
+            "latched_brokers": broker_st["latched_brokers"],
+            "subtitle": eff_subtitle,
+        }
+
+    def fetch_chart_bars_coordinated(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        *,
+        account: Optional[str] = None,
+        pnl_mode: str = "net",
+        manual: bool = False,
+    ) -> Tuple[int, Dict[str, Any]]:
+        """Coordinated, consent-enforced, circuit-broken intraday 1m bar fetcher for `POST /api/chart-bars/fetch`."""
+        sym = normalize_chart_symbol(symbol)
+        et_date_utc_bounds(trade_date_et)
+
+        auth_ctx = self.db.verify_symbol_traded_on_date(sym, trade_date_et)
+        if not auth_ctx["traded"]:
+            return (
+                403,
+                {
+                    "ok": False,
+                    "code": "untraded_symbol_date",
+                    "error": f"Refusing market-data request for untraded pair ({sym}, {trade_date_et}).",
+                },
+            )
+
+        pref_b = self.read_user_preferences_and_relay()
+        if not manual and not pref_b["preferences"]["auto_fetch_chart_bars"]:
+            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            snap.update({"fetched": False, "reason": "auto_fetch_disabled"})
+            return 200, snap
+
+        if auth_ctx["asset_type"] != "EQUITY" or not is_equity_chart_symbol(sym):
+            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            snap.update({"fetched": False, "reason": "option_contract"})
+            return 200, snap
+
+        cur_bars = self.db.get_ohlcv_day_bars(sym, trade_date_et)
+        cur_meta = cur_bars.get("day_meta")
+        if not manual and cur_bars["bars"] and cur_meta:
+            if cur_meta.get("source") == "csv_1m" or cur_meta.get("is_complete"):
+                snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                snap.update({"fetched": False, "reason": "cache_hit"})
+                return 200, snap
+            if trade_date_et == now_et_date_str() and cur_meta.get("fetched_at_utc"):
+                try:
+                    f_dt = dt.datetime.strptime(cur_meta["fetched_at_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+                    if (dt.datetime.now(dt.timezone.utc) - f_dt).total_seconds() < 60.0:
+                        snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                        snap.update({"fetched": False, "reason": "fresh_cache"})
+                        return 200, snap
+                except ValueError:
+                    pass
+
+        broker_st = self._evaluate_chart_broker_state(auth_ctx, pref_b)
+        candidates = list(broker_st["manual_brokers"] if manual else broker_st["auto_brokers"])
+        if not candidates:
+            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            snap.update({"fetched": False, "reason": "no_eligible_broker"})
+            return 200, snap
+
+        if not self._chart_fetch_lock.acquire(timeout=0.15):
+            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            busy_msg = "Another chart fetch is running — wait a moment and retry."
+            snap.update(
+                {
+                    "fetched": False,
+                    "busy": True,
+                    "reason": "busy",
+                    "subtitle": busy_msg,
+                    "fetch_subtitle": busy_msg,
+                }
+            )
+            return 200, snap
+
+        try:
+            # Re-check SQLite cache after acquiring `_chart_fetch_lock` to avoid duplicate concurrent auto-fetches
+            if not manual:
+                re_bars = self.db.get_ohlcv_day_bars(sym, trade_date_et)
+                re_meta = re_bars.get("day_meta")
+                if re_bars["bars"] and re_meta and (re_meta.get("source") == "csv_1m" or re_meta.get("is_complete")):
+                    snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                    snap.update({"fetched": False, "reason": "cache_hit"})
+                    return 200, snap
+
+            disabled_set = set(pref_b["preferences"]["disabled_sync_accounts"])
+            disc_cache_f = pref_b["discovered_accounts_cache"]
+            saved_count = 0
+            fetched_broker = ""
+            last_reason = "no_bars_returned"
+            last_subtitle = ""
+
+            for b_tag in candidates:
+                if not manual:
+                    if self._get_active_md_latch(b_tag) is not None:
+                        continue
+                    if self._is_md_empty_memo_active(b_tag, sym, trade_date_et):
+                        continue
+                else:
+                    # Manual retry bypasses 401/403 latches, only honoring active 429 rate-limit cooldown
+                    cur_l = self._get_active_md_latch(b_tag)
+                    if cur_l is not None and cur_l.get("reason") == "rate_limited" and cur_l.get("cooldown_until_mono"):
+                        last_reason = "rate_limited"
+                        last_subtitle = str(cur_l.get("subtitle") or "")
+                        continue
+
+                if self.chart_fetch_pace_sec > 0.0:
+                    elapsed_since = time.monotonic() - self._last_chart_fetch_mono
+                    if elapsed_since < self.chart_fetch_pace_sec:
+                        time.sleep(self.chart_fetch_pace_sec - elapsed_since)
+                self._last_chart_fetch_mono = time.monotonic()
+
+                adapter = self.schwab_adapter if b_tag == "SCHWAB" else self.webull_adapter
+                auth_known = self.known_sync_account_keys_for_broker(b_tag, adapter.get_status(), disc_cache_f)
+                res = dict(
+                    adapter.fetch_intraday_1m_bars(  # type: ignore[attr-defined]
+                        sym,
+                        trade_date_et,
+                        manual=manual,
+                        disabled_accounts=disabled_set,
+                        known_accounts=auth_known,
+                    )
+                )
+                auth_diag = res.pop("auth_diagnostics", None)
+                last_reason = str(res.get("reason") or "no_bars_returned")
+                if res.get("subtitle"):
+                    last_subtitle = str(res["subtitle"])
+
+                # Guard #1: Evict active broker latch on ANY valid non-error HTTP 200 (even 0 bars)
+                if res.get("entitlement_ok") is True and int(res.get("http_status") or 0) == 200:
+                    self._evict_md_latch(b_tag)
+                    trans_r = int(res.get("transient_retries") or 0)
+                    if trans_r > 0:
+                        self.diagnostics.record(
+                            "INFO",
+                            "chart_bars",
+                            "marketdata_transient_recovered",
+                            {
+                                "broker": b_tag,
+                                "retries": trans_r,
+                                "first_error": str(res.get("first_transient_error") or ""),
+                            },
+                        )
+                    got_bars = res.get("bars") or []
+                    if got_bars:
+                        up_res = self.db.upsert_ohlcv_day_bars(
+                            sym,
+                            trade_date_et,
+                            got_bars,
+                            source=f"{b_tag.lower()}_api",
+                            has_volume=bool(res.get("has_volume", True)),
+                            is_complete=bool(res.get("is_complete")),
+                            protect_csv=not manual,
+                        )
+                        saved_count = int(up_res.get("saved") or 0)
+                        fetched_broker = b_tag
+                        self.clear_md_empty_memo_for_day(sym, trade_date_et)
+                        break
+                    else:
+                        self._set_md_empty_memo(b_tag, sym, trade_date_et)
+                        continue
+
+                if int(res.get("http_status") or 0) == 429:
+                    raw_ra = res.get("retry_after_sec")
+                    cd_s = max(30.0, float(raw_ra)) if isinstance(raw_ra, (int, float)) else 30.0
+                    self._latch_md_broker(
+                        b_tag,
+                        identity_hash="",
+                        latch_kind="rate_limit",
+                        reason="rate_limited",
+                        subtitle=last_subtitle or f"{b_tag.title()} market-data rate limited (HTTP 429).",
+                        cooldown_sec=cd_s,
+                    )
+                    continue
+
+                if res.get("latch_eligible") and res.get("latch_identity"):
+                    self._latch_md_broker(
+                        b_tag,
+                        identity_hash=str(res["latch_identity"]),
+                        latch_kind=str(res.get("latch_kind") or "entitlement"),
+                        reason=last_reason,
+                        subtitle=last_subtitle or f"{b_tag.title()} market-data unavailable.",
+                        auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
+                    )
+                    continue
+
+                if last_reason not in ("enforcer_live_paused", "enforcer_live_shared_skip", "not_configured", "missing_token"):
+                    issue_det: Dict[str, Any] = {
+                        "broker": b_tag,
+                        "reason": last_reason,
+                        "http_status": int(res.get("http_status") or 0),
+                    }
+                    if res.get("error_detail"):
+                        issue_det["error_detail"] = str(res["error_detail"])
+                    if int(res.get("transient_retries") or 0) > 0:
+                        issue_det["transient_retries"] = int(res["transient_retries"])
+                    self.diagnostics.record(
+                        "INFO",
+                        "chart_bars",
+                        "marketdata_fetch_issue",
+                        issue_det,
+                    )
+
+            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            if not snap["bars"] and last_subtitle:
+                snap["subtitle"] = last_subtitle
+            snap.update(
+                {
+                    "fetched": bool(saved_count > 0),
+                    "fetched_count": saved_count,
+                    "fetched_broker": fetched_broker,
+                    "reason": "ok" if saved_count > 0 else last_reason,
+                    "fetch_subtitle": "" if saved_count > 0 else last_subtitle,
+                }
+            )
+            return 200, snap
+        finally:
+            self._chart_fetch_lock.release()
+
 
 def make_request_handler(ctx: JournalAppContext):
     class JournalRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -6431,6 +7009,19 @@ def make_request_handler(ctx: JournalAppContext):
                         account=_q("account") or None,
                     )
                     self._send_json(200, {"ok": True, **data})
+                elif path == "/api/chart-bars":
+                    date_s = _q("date")
+                    sym_s = _q("symbol")
+                    if not date_s or not sym_s:
+                        self._send_json(400, {"ok": False, "error": "Missing required 'date' and 'symbol' parameters."})
+                        return
+                    snap_c = ctx.get_chart_bars_snapshot(
+                        symbol=sym_s,
+                        trade_date_et=date_s,
+                        account=_q("account") or None,
+                        pnl_mode=_q("pnl_mode", "net"),
+                    )
+                    self._send_json(200, snap_c)
                 elif path.startswith("/api/day/"):
                     date_s = path[len("/api/day/"):].strip("/")
                     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_s):
@@ -6535,6 +7126,18 @@ def make_request_handler(ctx: JournalAppContext):
                     self._send_json(409, {"ok": False, "error": msg, "job": cur_job})
                     return
                 body = self._read_json_body(max_bytes=MAX_JSON_BODY_CSV_UPLOAD, timeout_sec=20.0)
+            elif path == "/api/chart-bars/import-csv":
+                if ctx.jobs.is_closing() or ctx.jobs.is_updating():
+                    self._drain_small_request_body_on_reject()
+                    self.close_connection = True
+                    msg = (
+                        "Server is shutting down."
+                        if ctx.jobs.is_closing()
+                        else "Application update is currently in progress."
+                    )
+                    self._send_json(409, {"ok": False, "error": msg})
+                    return
+                body = self._read_json_body(max_bytes=MAX_JSON_BODY_CHART_CSV, timeout_sec=15.0)
             else:
                 body = self._read_json_body(max_bytes=MAX_JSON_BODY_DEFAULT, timeout_sec=10.0)
 
@@ -7379,6 +7982,113 @@ def make_request_handler(ctx: JournalAppContext):
                 ):
                     self._handle_ai_review_action_post(path, body)
 
+                elif path == "/api/chart-bars/fetch":
+                    if ctx.jobs.is_closing() or ctx.jobs.is_updating():
+                        self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+                        return
+                    date_s = str(body.get("date") or "").strip()
+                    sym_s = str(body.get("symbol") or "").strip()
+                    raw_manual = body.get("manual", False)
+                    if type(raw_manual) is not bool:
+                        self._send_json(400, {"ok": False, "error": "Expected strict boolean 'manual'."})
+                        return
+                    if not date_s or not sym_s:
+                        self._send_json(400, {"ok": False, "error": "Missing required 'date' and 'symbol'."})
+                        return
+                    try:
+                        st_c, pay_c = ctx.fetch_chart_bars_coordinated(
+                            symbol=sym_s,
+                            trade_date_et=date_s,
+                            account=(str(body.get("account") or "").strip() or None),
+                            pnl_mode=str(body.get("pnl_mode") or "net"),
+                            manual=raw_manual,
+                        )
+                    except JournalDBBusyError as busy_err:
+                        self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+                        return
+                    self._send_json(st_c, pay_c)
+
+                elif path == "/api/chart-bars/import-csv":
+                    date_s = str(body.get("date") or "").strip()
+                    sym_s = str(body.get("symbol") or "").strip()
+                    fname_s = str(body.get("file_name") or "bars.csv").strip() or "bars.csv"
+                    b64_s = body.get("content_b64")
+                    if not date_s or not sym_s or not isinstance(b64_s, str) or not b64_s.strip():
+                        self._send_json(400, {"ok": False, "error": "Missing required 'date', 'symbol', or 'content_b64'."})
+                        return
+                    sym_norm = normalize_chart_symbol(sym_s)
+                    et_date_utc_bounds(date_s)
+                    auth_ctx = ctx.db.verify_symbol_traded_on_date(sym_norm, date_s)
+                    if not auth_ctx["traded"]:
+                        self._send_json(
+                            403,
+                            {
+                                "ok": False,
+                                "code": "untraded_symbol_date",
+                                "error": f"Cannot import chart CSV for untraded pair ({sym_norm}, {date_s}).",
+                            },
+                        )
+                        return
+                    try:
+                        raw_csv_bytes = base64.b64decode(b64_s, validate=True)
+                    except Exception:
+                        self._send_json(400, {"ok": False, "error": "Invalid base64 CSV payload."})
+                        return
+                    if len(raw_csv_bytes) > MAX_SINGLE_CHART_CSV_BYTES:
+                        self._send_json(
+                            413,
+                            {"ok": False, "error": f"Chart CSV exceeds {MAX_SINGLE_CHART_CSV_BYTES // 1_000_000} MB limit."},
+                        )
+                        return
+                    try:
+                        parsed_csv = parse_ohlcv_1m_csv_bytes(
+                            raw_csv_bytes,
+                            target_symbol=sym_norm,
+                            target_date_et=date_s,
+                            session_fills=auth_ctx["fills"],
+                            file_name=fname_s,
+                            allow_split_adjusted=(body.get("confirm_split_adjusted") is True),
+                        )
+                    except SplitAdjustedCSVConfirmationRequired as split_err:
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "imported": False,
+                                "needs_split_confirm": True,
+                                "prompt_message": str(split_err),
+                                "split_info": split_err.split_info,
+                            },
+                        )
+                        return
+                    try:
+                        up_res = ctx.db.upsert_ohlcv_day_bars(
+                            sym_norm,
+                            date_s,
+                            parsed_csv["bars"],
+                            source="csv_1m",
+                            has_volume=parsed_csv["has_volume"],
+                            is_complete=parsed_csv["is_complete"],
+                            protect_csv=False,
+                        )
+                    except JournalDBBusyError as busy_err:
+                        self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+                        return
+                    ctx.clear_md_empty_memo_for_day(sym_norm, date_s)
+                    snap_imp = ctx.get_chart_bars_snapshot(
+                        symbol=sym_norm,
+                        trade_date_et=date_s,
+                        account=(str(body.get("account") or "").strip() or None),
+                        pnl_mode=str(body.get("pnl_mode") or "net"),
+                    )
+                    snap_imp.update(
+                        {
+                            "imported_count": int(up_res.get("saved") or 0),
+                            "alignment_note": parsed_csv.get("alignment_note") or "",
+                        }
+                    )
+                    self._send_json(200, snap_imp)
+
                 else:
                     self._send_json(404, {"ok": False, "error": f"Unknown POST endpoint: {path}"})
             except ValueError as ve:
@@ -7441,6 +8151,7 @@ def make_request_handler(ctx: JournalAppContext):
             never takes `_settings_lock` or reloads broker adapters, and rejects unknown keys/coercions."""
             allowed_keys = {
                 "auto_check_updates",
+                "auto_fetch_chart_bars",
                 "skipped_release_version",
                 "dismissed_update_optin_hint",
                 "hide_support_prompt",
@@ -7458,6 +8169,7 @@ def make_request_handler(ctx: JournalAppContext):
 
             bool_keys = (
                 "auto_check_updates",
+                "auto_fetch_chart_bars",
                 "dismissed_update_optin_hint",
                 "hide_support_prompt",
                 "auto_send_daily_bug_report",
@@ -9193,6 +9905,7 @@ def make_request_handler(ctx: JournalAppContext):
                     "use_enforcer_credentials": mode_info["use_enforcer_credentials"],
                     "broker_sync_configured": broker_sync_configured,
                     "auto_check_updates": pref_b["preferences"]["auto_check_updates"],
+                    "auto_fetch_chart_bars": pref_b["preferences"]["auto_fetch_chart_bars"],
                     "hide_support_prompt": pref_b["preferences"]["hide_support_prompt"],
                     "ai_review": {
                         "enabled": ai_cfg["enabled"],
@@ -9758,6 +10471,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     grid-template-columns: 1.35fr 1fr;
     gap: 16px;
   }
+  .drill-split.has-open-chart {
+    grid-template-columns: 1fr;
+  }
   .drill-split > .card { min-width: 0; }
   .day-notes-card {
     display: flex;
@@ -9850,9 +10566,298 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: #0d1520;
     border-left: 2px solid rgba(125, 211, 252, 0.35);
     padding: 0 12px 10px 24px;
-    max-height: min(380px, 55vh);
+  }
+  .ticker-trades-subscroll {
+    max-height: min(320px, 48vh);
     overflow-y: auto;
     overflow-x: auto;
+  }
+  .tk-sym-cell {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tk-chart-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid rgba(125, 211, 252, 0.25);
+    background: rgba(125, 211, 252, 0.07);
+    color: var(--accent-sky);
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 5px;
+    cursor: pointer;
+    line-height: 1.25;
+    white-space: nowrap;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
+  }
+  .tk-chart-btn:hover {
+    background: rgba(125, 211, 252, 0.18);
+    border-color: rgba(125, 211, 252, 0.5);
+  }
+  .tk-chart-btn.active {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: var(--accent-sky);
+    color: #e0f2fe;
+  }
+  .tk-chart-btn:focus-visible {
+    outline: 1px solid var(--accent-sky);
+    outline-offset: 1px;
+  }
+  .tk-chart-panel {
+    display: none;
+    background: #09101a;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 9px 11px 8px;
+    margin: 10px 0 8px;
+  }
+  .tk-chart-panel.open {
+    display: block;
+  }
+  .tk-chart-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 7px;
+    margin-bottom: 6px;
+  }
+  .tk-chart-grp {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .tk-chart-pill {
+    border: 1px solid var(--border-subtle);
+    background: #101a29;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    line-height: 1.25;
+    white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .tk-chart-pill:hover:not(:disabled) {
+    background: #18273b;
+    border-color: #35527a;
+    color: var(--text-primary);
+  }
+  .tk-chart-pill.active {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: var(--accent-sky);
+    color: #e0f2fe;
+  }
+  .tk-chart-pill.vwap-on {
+    border-color: rgba(251, 191, 36, 0.65);
+    color: #fde68a;
+    background: rgba(251, 191, 36, 0.13);
+  }
+  .tk-chart-pill.ema9-on {
+    border-color: rgba(167, 139, 250, 0.65);
+    color: #ddd6fe;
+    background: rgba(167, 139, 250, 0.14);
+  }
+  .tk-chart-pill.ema20-on {
+    border-color: rgba(56, 189, 248, 0.65);
+    color: #bae6fd;
+    background: rgba(56, 189, 248, 0.14);
+  }
+  .tk-chart-pill.autoload-on {
+    border-color: rgba(52, 211, 153, 0.6);
+    color: #a7f3d0;
+    background: rgba(16, 185, 129, 0.15);
+  }
+  .tk-chart-pill.autoload-paused {
+    border-color: rgba(251, 191, 36, 0.6);
+    color: #fde68a;
+    background: rgba(251, 191, 36, 0.13);
+  }
+  .tk-chart-pill.primary {
+    border-color: rgba(56, 189, 248, 0.7);
+    background: rgba(56, 189, 248, 0.22);
+    color: #e0f2fe;
+  }
+  .tk-chart-pill.primary:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.34);
+    border-color: var(--accent-sky);
+  }
+  .tk-chart-pill:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .tk-chart-sep {
+    display: inline-block;
+    width: 1px;
+    height: 14px;
+    background: rgba(53, 82, 122, 0.65);
+    margin: 0 3px;
+  }
+  .tk-chart-spot-badge {
+    font-size: 11px;
+    font-weight: 600;
+    color: #e0f2fe;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    border-radius: 5px;
+    padding: 2px 8px;
+    white-space: nowrap;
+  }
+  .tk-chart-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: radial-gradient(circle at center, rgba(13, 22, 36, 0.96), rgba(8, 14, 23, 0.985));
+  }
+  .tk-chart-overlay.open {
+    display: flex;
+  }
+  .tk-chart-overlay-card {
+    max-width: 470px;
+    width: 100%;
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: 10px;
+    background: rgba(15, 25, 42, 0.96);
+    padding: 20px 22px;
+    text-align: center;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42);
+  }
+  .tk-chart-overlay-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-bottom: 6px;
+  }
+  .tk-chart-overlay-body {
+    font-size: 12px;
+    line-height: 1.48;
+    color: var(--text-muted);
+    margin-bottom: 14px;
+  }
+  .tk-chart-overlay-acts {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tk-chart-overlay-acts .tk-chart-pill {
+    padding: 6px 13px;
+    font-size: 12px;
+  }
+  .tk-chart-overlay-link {
+    margin-top: 11px;
+    display: inline-block;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    padding: 2px 6px;
+  }
+  .tk-chart-overlay-link:hover {
+    color: var(--accent-sky);
+  }
+  .tk-chart-subtitle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+    min-height: 16px;
+  }
+  .tk-chart-subtitle .tk-chart-sub-msg.warn {
+    color: var(--amber-fg);
+  }
+  .tk-chart-canvas-wrap {
+    position: relative;
+    width: 100%;
+    height: 440px;
+    border-radius: 6px;
+    border: 1px solid rgba(31, 47, 69, 0.7);
+    background: #080e17;
+    overflow: hidden;
+    user-select: none;
+  }
+  .tk-chart-canvas-wrap.exec-map-mode {
+    height: 330px;
+  }
+  .tk-chart-canvas-wrap.zoom-focused {
+    border-color: rgba(56, 189, 248, 0.55);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.2);
+  }
+  .tk-chart-resize-grip {
+    height: 10px;
+    margin-top: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: ns-resize;
+    border-radius: 4px;
+    user-select: none;
+  }
+  .tk-chart-resize-grip::before {
+    content: "";
+    width: 42px;
+    height: 3px;
+    border-radius: 99px;
+    background: rgba(125, 211, 252, 0.24);
+    transition: background 0.12s, width 0.12s;
+  }
+  .tk-chart-resize-grip:hover::before,
+  .tk-chart-resize-grip.dragging::before {
+    background: rgba(125, 211, 252, 0.65);
+    width: 58px;
+  }
+  .tk-chart-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: crosshair;
+  }
+  .tk-chart-canvas.dragging {
+    cursor: grabbing;
+  }
+  .tk-chart-tip {
+    max-width: 340px;
+    white-space: normal;
+    line-height: 1.42;
+    font-size: 11.5px;
+  }
+  tr.tk-sub-trade-row {
+    cursor: pointer;
+  }
+  tr.tk-sub-trade-row:focus-visible {
+    outline: 1px solid var(--accent-sky);
+    outline-offset: -1px;
+  }
+  tr.tk-sub-trade-row.spotlight td {
+    background: rgba(56, 189, 248, 0.14);
+  }
+  tr.tk-sub-trade-row.spotlight td:first-child {
+    box-shadow: inset 3px 0 0 var(--accent-sky);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .tk-chart-btn, .tk-chart-pill, .tk-chart-resize-grip::before { transition: none; }
   }
   table.tk-sub-table {
     width: 100%;
@@ -10861,7 +11866,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="drill-split">
+    <div class="drill-split" id="dayDrillSplit">
       <div class="card">
         <div class="sec-title">
           <span>Tickers Traded</span>
@@ -11519,6 +12524,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
+      <!-- Opt-In Intraday Execution Chart Bar Fetching Card (Strictly OFF by default) -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;color:var(--text-primary);font-weight:600;">
+            <input type="checkbox" id="autoFetchChartBarsChk" style="margin:0;cursor:pointer;">
+            <span>Automatically fetch 1-minute chart candles when opening Session Review charts</span>
+          </label>
+        </div>
+        <div id="genAutoFetchChartBarsText" style="font-size:11.5px;color:var(--text-muted);margin-top:6px;">
+          Off by default &mdash; zero background market-data calls unless enabled or clicked manually via <strong>Fetch 1m Bars</strong>. Cached 1m bars stay stored permanently offline in SQLite (or load anytime via <strong>Import 1m CSV</strong>).
+        </div>
+      </div>
+
       <!-- Two-Tier Diagnostics & Safe/Sanitized Bug Reporting Card -->
       <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
@@ -11904,6 +12922,36 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   let folderInTimer = null;
   let bugNotePreviewTimer = null;
 
+  const DAY_CHART_PREFS_STORAGE_KEY = "pj_day_chart_prefs_v2";
+  function loadSavedDayChartPrefs() {
+    const def = { timeframe: 1, vwapMode: "ext", ema9: false, ema20: true, heightPx: 440 };
+    try {
+      const raw = safeStorageGet(DAY_CHART_PREFS_STORAGE_KEY, "");
+      if (!raw) return def;
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object") return def;
+      const tf = Number(obj.timeframe);
+      if (tf === 1 || tf === 5 || tf === 15) def.timeframe = tf;
+      if (obj.vwapMode === "ext" || obj.vwapMode === "rth" || obj.vwapMode === "off") def.vwapMode = obj.vwapMode;
+      if (typeof obj.ema9 === "boolean") def.ema9 = obj.ema9;
+      if (typeof obj.ema20 === "boolean") def.ema20 = obj.ema20;
+      const hp = Math.round(Number(obj.heightPx));
+      if (Number.isFinite(hp) && hp >= 320 && hp <= 760) def.heightPx = hp;
+    } catch (_) {}
+    return def;
+  }
+  function saveDayChartPrefs() {
+    try {
+      safeStorageSet(DAY_CHART_PREFS_STORAGE_KEY, JSON.stringify({
+        timeframe: state.dayChartPrefs.timeframe,
+        vwapMode: state.dayChartPrefs.vwapMode,
+        ema9: Boolean(state.dayChartPrefs.ema9),
+        ema20: Boolean(state.dayChartPrefs.ema20),
+        heightPx: Math.max(320, Math.min(760, Math.round(Number(state.dayChartPrefs.heightPx) || 440)))
+      }));
+    } catch (_) {}
+  }
+
   const state = {
     activeView: "calendar", // 'calendar' | 'day' | 'stats'
     calYear: new Date().getFullYear(),
@@ -11921,8 +12969,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     ignoredTickers: [],
     confirmDeleteTradeId: null,
     expandedDayTickersByDate: new Map(),
+    openDayChartsByDate: new Map(),
+    dayChartSpotlightByDate: new Map(),
+    dayChartViewports: new Map(),
+    dayChartPrefs: loadSavedDayChartPrefs(),
+    autoFetchChartBars: false,
     openDayFillsByDate: new Map(),
     currentDayExpandableSymbols: [],
+    currentDayTradesBySymbol: new Map(),
     symbol: "",
     yearFilter: "ALL",
     dateFrom: "",
@@ -12047,7 +13101,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     offlineSinceMs: 0,
     offlinePollTimer: null,
     offlineProbePromise: null,
-    offlineDbMismatch: false
+    offlineDbMismatch: false,
+    preferTimelineWithoutBars: false
   };
 
   function syncAppInertState() {
@@ -12538,7 +13593,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     scheduleNextOfflinePoll();
   }
 
-  async function apiCall(path, method, bodyObj) {
+  async function apiCall(path, method, bodyObj, abortSignal) {
     if (state.serverStopped) {
       const offErr = new Error("Local PnL Journal server is offline. Double-click Launch_Journal.bat to start it.");
       offErr.isOffline = true;
@@ -12551,6 +13606,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         "Accept": "application/json"
       }
     };
+    if (abortSignal) {
+      opts.signal = abortSignal;
+    }
     if (bodyObj !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(bodyObj);
@@ -12559,6 +13617,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     try {
       resp = await fetch(path, opts);
     } catch (netErr) {
+      if (netErr && netErr.name === "AbortError") {
+        netErr.isAbort = true;
+        throw netErr;
+      }
       const ping = await probeServerPing(1200);
       if (!ping) {
         enterOfflineState();
@@ -13230,6 +14292,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function switchView(viewName) {
+    if (viewName !== "day") {
+      destroyAllDayCharts();
+    }
     state.activeView = viewName;
     document.getElementById("viewCalendar").classList.toggle("active", viewName === "calendar");
     document.getElementById("viewDay").classList.toggle("active", viewName === "day");
@@ -13510,6 +14575,3279 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
   }
 
+  /* ---------------- INTRADAY EXECUTION CANVAS CHART ENGINE ---------------- */
+  const dayChartRegistry = new Map();
+
+  function destroyDayChart(sym) {
+    const ctrl = dayChartRegistry.get(sym);
+    if (ctrl) {
+      try { ctrl.destroy(); } catch (_) {}
+      dayChartRegistry.delete(sym);
+    }
+  }
+
+  function destroyAllDayCharts() {
+    dayChartRegistry.forEach(function(ctrl) {
+      try { ctrl.destroy(); } catch (_) {}
+    });
+    dayChartRegistry.clear();
+  }
+
+  function getBoundedSpotlightMap(dateStr, createIfMissing) {
+    if (!dateStr) return new Map();
+    let m = state.dayChartSpotlightByDate.get(dateStr);
+    if (!m && createIfMissing) {
+      m = new Map();
+      state.dayChartSpotlightByDate.set(dateStr, m);
+      while (state.dayChartSpotlightByDate.size > 40) {
+        const oldestKey = state.dayChartSpotlightByDate.keys().next().value;
+        state.dayChartSpotlightByDate.delete(oldestKey);
+      }
+    }
+    return m || new Map();
+  }
+
+  function syncDrillSplitChartClass() {
+    const splitEl = document.getElementById("dayDrillSplit");
+    if (!splitEl) return;
+    const openCharts = getBoundedDateSet(state.openDayChartsByDate, state.selectedDate, false);
+    const openTickers = getBoundedDateSet(state.expandedDayTickersByDate, state.selectedDate, false);
+    const anyVisible = Array.from(openCharts).some(function(sym) {
+      return openTickers.has(sym) && (state.currentDayExpandableSymbols || []).some(function(it) { return it.symbol === sym; });
+    });
+    splitEl.classList.toggle("has-open-chart", anyVisible);
+  }
+
+  function syncSubTableSpotlightClasses(idx, sym) {
+    const drawerEl = document.getElementById("day-tk-trades-" + idx);
+    if (!drawerEl) return;
+    const spotMap = getBoundedSpotlightMap(state.selectedDate, false);
+    const spotObj = spotMap.get(sym);
+    const activeTid = spotObj ? spotObj.tradeId : null;
+    drawerEl.querySelectorAll("tr.tk-sub-trade-row").forEach(function(rEl) {
+      const tid = rEl.getAttribute("data-tid");
+      const isHit = Boolean(activeTid && tid === activeTid);
+      rEl.classList.toggle("spotlight", isHit);
+      rEl.setAttribute("aria-selected", isHit ? "true" : "false");
+    });
+  }
+
+  function formatMinEtLabel(minEt) {
+    const m = Math.max(0, Math.min(1439, Math.floor(Number(minEt) || 0)));
+    const hh = Math.floor(m / 60);
+    const mm = m % 60;
+    return (hh < 10 ? "0" : "") + hh + ":" + (mm < 10 ? "0" : "") + mm;
+  }
+
+  function formatSecEtLabel(secOfDay) {
+    const s = Math.max(0, Math.min(86399, Math.floor(Number(secOfDay) || 0)));
+    const hh = Math.floor(s / 3600);
+    const mm = Math.floor((s % 3600) / 60);
+    const ss = s % 60;
+    return (hh < 10 ? "0" : "") + hh + ":" + (mm < 10 ? "0" : "") + mm + (ss > 0 ? (":" + (ss < 10 ? "0" : "") + ss) : "");
+  }
+
+  function fmtCompactVol(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0";
+    if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
+    if (n >= 1000) return (n / 1000).toFixed(1) + "K";
+    return String(Math.round(n));
+  }
+
+  let lastAnyScrollMs = 0;
+  document.addEventListener("scroll", function() {
+    lastAnyScrollMs = Date.now();
+  }, { capture: true, passive: true });
+
+  function fmtAxisPrice(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "";
+    if (Math.abs(n) >= 100) return n.toFixed(2);
+    if (Math.abs(n) >= 1) return n.toFixed(2);
+    return n.toFixed(4);
+  }
+
+  function fmtSecEtFull(secOfDay) {
+    const s = Math.max(0, Math.min(86399, Math.floor(Number(secOfDay) || 0)));
+    const hh = Math.floor(s / 3600);
+    const mm = Math.floor((s % 3600) / 60);
+    const ss = s % 60;
+    return (hh < 10 ? "0" : "") + hh + ":" + (mm < 10 ? "0" : "") + mm + ":" + (ss < 10 ? "0" : "") + ss;
+  }
+
+  function traceRoundRect(ctx, x, y, w, h, r) {
+    const rad = Math.max(0, Math.min(Number(r || 0), w * 0.5, h * 0.5));
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
+
+  function getEffectiveChartHeightPx(isExecMap) {
+    const maxAllowed = Math.max(300, Math.min(760, (window.innerHeight || 900) - 160));
+    const baseH = Math.max(300, Math.min(maxAllowed, Math.round(Number(state.dayChartPrefs.heightPx) || 440)));
+    if (isExecMap) {
+      return Math.max(280, Math.min(maxAllowed, Math.round(baseH * 0.75)));
+    }
+    return baseH;
+  }
+
+  function scrollSubTableRowIntoViewLocal(idx, tid) {
+    if (!tid) return;
+    const drawerEl = document.getElementById("day-tk-trades-" + idx);
+    if (!drawerEl) return;
+    const scroller = drawerEl.querySelector(".ticker-trades-subscroll");
+    const rowEl = findElByAttr(drawerEl, "tr.tk-sub-trade-row", "data-tid", tid);
+    if (!scroller || !rowEl) return;
+    const scRect = scroller.getBoundingClientRect();
+    const rRect = rowEl.getBoundingClientRect();
+    const headerOffset = 30;
+    if (rRect.top < scRect.top + headerOffset) {
+      scroller.scrollTop = Math.max(0, scroller.scrollTop + (rRect.top - scRect.top) - headerOffset - 4);
+    } else if (rRect.bottom > scRect.bottom - 4) {
+      scroller.scrollTop = scroller.scrollTop + (rRect.bottom - scRect.bottom) + 8;
+    }
+  }
+
+  function pickNiceSecStep(spanSec, maxTicks) {
+    const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+    const target = Math.max(1, Number(spanSec || 60) / Math.max(2, maxTicks || 6));
+    for (let i = 0; i < steps.length; i += 1) {
+      if (steps[i] >= target) return steps[i];
+    }
+    return 3600;
+  }
+
+  function buildAggregatedMarkersForFills(fillsList) {
+    const out = [];
+    if (!Array.isArray(fillsList) || !fillsList.length) return out;
+    const sorted = fillsList.slice().sort(function(a, b) {
+      return (Number(a.exec_ts_utc) - Number(b.exec_ts_utc))
+        || (a.side === b.side ? 0 : (a.side === "BUY" ? -1 : 1))
+        || (Number(a.price) - Number(b.price));
+    });
+    const byExecKey = new Map();
+    const byBucketKey = new Map();
+    sorted.forEach(function(f) {
+      const eid = String(f.exec_id || "");
+      const tid = String(f.trade_id || "");
+      const side = String(f.side || "BUY");
+      const priceNum = Number(f.price || 0);
+      const bKey = side + "|" + Number(f.min_et || 0) + "|" + Number(f.sec_et || 0) + "|" + priceNum.toFixed(6);
+      let grp = (eid && byExecKey.get(eid)) || byBucketKey.get(bKey) || null;
+      if (!grp) {
+        grp = {
+          key: bKey,
+          side: side,
+          price: priceNum,
+          min_et: Number(f.min_et || 0),
+          sec_et: Number(f.sec_et || 0),
+          time_et: String(f.time_et || fmtSecEtFull(Number(f.min_et || 0) * 60 + Number(f.sec_et || 0))),
+          exec_ts_utc: Number(f.exec_ts_utc || 0),
+          totalQty: 0,
+          fillCount: 0,
+          execIds: new Set(),
+          tradeIds: [],
+          fills: [],
+          isOpen: false,
+          fx: 0,
+          fy: 0,
+          sz: 8
+        };
+        byBucketKey.set(bKey, grp);
+        out.push(grp);
+      }
+      if (eid) {
+        byExecKey.set(eid, grp);
+        if (!grp.execIds.has(eid)) {
+          grp.execIds.add(eid);
+          grp.fillCount += 1;
+          grp.totalQty += Number(f.matched_qty || 0);
+        } else {
+          const dupSameTrade = grp.fills.some(function(x) { return x.exec_id === eid && x.trade_id === tid; });
+          if (!dupSameTrade) {
+            grp.totalQty += Number(f.matched_qty || 0);
+          }
+        }
+      } else {
+        grp.fillCount += 1;
+        grp.totalQty += Number(f.matched_qty || 0);
+      }
+      if (tid && grp.tradeIds.indexOf(tid) < 0) grp.tradeIds.push(tid);
+      if (f.trade_status === "OPEN") grp.isOpen = true;
+      grp.fills.push(f);
+    });
+    return out;
+  }
+
+  let autoLoadToggleInFlight = false;
+  async function toggleAutoFetchChartBarsFromUi(desiredVal, initiatorCtrl) {
+    if (autoLoadToggleInFlight) return;
+    autoLoadToggleInFlight = true;
+    const desired = Boolean(desiredVal);
+    if (desired) {
+      state.preferTimelineWithoutBars = false;
+    }
+    dayChartRegistry.forEach(function(c) {
+      if (c && !c.destroyed && typeof c.redraw === "function") c.redraw();
+    });
+    let prefSaved = false;
+    try {
+      await apiCall("/api/settings/preferences", "POST", { auto_fetch_chart_bars: desired });
+      prefSaved = true;
+      state.autoFetchChartBars = desired;
+      const chk = document.getElementById("autoFetchChartBarsChk");
+      if (chk) chk.checked = desired;
+      dayChartRegistry.forEach(function(c) {
+        if (c && typeof c.onAutoFetchPrefChanged === "function") c.onAutoFetchPrefChanged();
+      });
+    } catch (err) {
+      if (!err || !err.isOffline) {
+        const msg = (err && err.message) ? err.message : "Could not update Auto-Load preference.";
+        if (desired && initiatorCtrl && !initiatorCtrl.destroyed) {
+          if (typeof initiatorCtrl.setTransientNotice === "function") {
+            initiatorCtrl.setTransientNotice(msg + " — loading this chart on demand.", "warn");
+          }
+        } else {
+          dayChartRegistry.forEach(function(c) {
+            if (c && !c.destroyed && typeof c.setTransientNotice === "function") {
+              c.setTransientNotice(msg, "warn");
+            }
+          });
+        }
+      }
+    }
+
+    try {
+      if (desired) {
+        // Run manual=true on the clicked chart first (refreshes expired 30m Schwab token & unlatches on 200)
+        if (
+          initiatorCtrl && !initiatorCtrl.destroyed
+          && initiatorCtrl.data
+          && (!initiatorCtrl.data.bars || initiatorCtrl.data.bars.length === 0)
+          && initiatorCtrl.data.can_fetch_api
+          && !initiatorCtrl.data.manual_fetch_paused
+        ) {
+          await initiatorCtrl.triggerBrokerFetch(true);
+        }
+        // Only fan out sequentially (`manual=false`) to sibling open charts when the preference saved cleanly
+        if (prefSaved) {
+          const openCtrls = Array.from(dayChartRegistry.values());
+          for (let i = 0; i < openCtrls.length; i += 1) {
+            const c = openCtrls[i];
+            if (
+              c && c !== initiatorCtrl && !c.destroyed
+              && c.data && (!c.data.bars || c.data.bars.length === 0)
+              && c.data.can_fetch_api && !c.data.manual_fetch_paused
+            ) {
+              await c.triggerBrokerFetch(false);
+            }
+          }
+        }
+      }
+    } finally {
+      autoLoadToggleInFlight = false;
+      dayChartRegistry.forEach(function(c) {
+        if (c && !c.destroyed && typeof c.redraw === "function") c.redraw();
+      });
+    }
+  }
+
+  function createIntradayTickerChart(hostEl, idx, sym, sessionDate, seqToken) {
+    const ctrl = {
+      hostEl: hostEl,
+      idx: idx,
+      sym: sym,
+      date: sessionDate,
+      seq: seqToken,
+      destroyed: false,
+      abortCtrl: null,
+      ro: null,
+      rafId: 0,
+      isFocused: false,
+      dragMode: null, // null | 'pan_pending' | 'pan' | 'x_scale' | 'y_scale' | 'resize_h'
+      dragStartX: 0,
+      dragStartY: 0,
+      dragStartViewStart: 0,
+      dragStartViewEnd: 1,
+      dragStartYView: null,
+      dragStartHeight: 440,
+      hoverX: null,
+      hoverY: null,
+      hoverTradeId: null,
+      hoveredMarkerKey: null,
+      lastAimPos: null,
+      lastPointerAimMs: 0,
+      lastIgnoredWheelMs: 0,
+      data: null,
+      loading: false,
+      fetchingApi: false,
+      lastFetchFailed: false,
+      statusOverride: "",
+      statusTone: "",
+      computed: null,
+      scopePreset: "trades", // 'trades' | 'rth' | 'full' | 'custom'
+      clusterIdx: 0,
+      viewStart: 0,
+      viewEnd: 1,
+      yView: null, // null (Auto-Y) | { min, max }
+      preSpotlightVp: null,
+      geom: null,
+      autoYPillRect: null,
+      hitMarkers: [],
+      lastToolbarSig: "",
+      lastOverlaySig: "",
+      pendingSplitCsv: null,
+      importingCsv: false,
+      busyRetryTimer: null,
+      busyRetryCount: 0,
+      windowListeners: [],
+      canvas: null,
+      wrap: null,
+      overlayEl: null,
+      tip: null,
+      grip: null,
+      fileInput: null
+    };
+
+    const vpKey = sessionDate + "|" + sym;
+    let savedVp = state.dayChartViewports.get(vpKey) || null;
+
+    function getSpotlightState() {
+      const m = getBoundedSpotlightMap(ctrl.date, false);
+      return m.get(ctrl.sym) || null;
+    }
+
+    function cancelActiveDrag() {
+      if (ctrl.dragMode) {
+        ctrl.dragMode = null;
+        if (ctrl.canvas) ctrl.canvas.classList.remove("dragging");
+        if (ctrl.grip) ctrl.grip.classList.remove("dragging");
+      }
+    }
+
+    function clearBusyRetryTimer() {
+      if (ctrl.busyRetryTimer) {
+        clearTimeout(ctrl.busyRetryTimer);
+        ctrl.busyRetryTimer = null;
+      }
+    }
+
+    function applyHeightToWrap(overridePx) {
+      if (!ctrl.wrap) return;
+      const isExec = Boolean(ctrl.data && (!ctrl.data.bars || ctrl.data.bars.length === 0));
+      ctrl.wrap.classList.toggle("exec-map-mode", isExec);
+      const px = overridePx !== undefined ? overridePx : getEffectiveChartHeightPx(isExec);
+      ctrl.wrap.style.height = px + "px";
+    }
+
+    function minEtAtSlotPos(slots, pos, tfOverride) {
+      if (!slots || !slots.length) return 570;
+      const n = slots.length;
+      const tfVal = Number(tfOverride || (ctrl.computed && ctrl.computed.tf) || state.dayChartPrefs.timeframe || 1);
+      const clamped = Math.max(0, Math.min(n, Number(pos) || 0));
+      if (clamped >= n) return slots[n - 1].bMin + tfVal;
+      const lo = Math.floor(clamped);
+      const frac = clamped - lo;
+      const m0 = slots[lo].bMin;
+      const m1 = (lo + 1 < n) ? slots[lo + 1].bMin : (m0 + tfVal);
+      return m0 + frac * (m1 - m0);
+    }
+
+    function slotPosForMinEt(slots, minEt, tfOverride) {
+      if (!slots || !slots.length) return 0;
+      const n = slots.length;
+      if (minEt <= slots[0].bMin) return 0;
+      const tf = Number(tfOverride || (ctrl.computed && ctrl.computed.tf) || state.dayChartPrefs.timeframe || 1);
+      const endMin = slots[n - 1].bMin + tf;
+      if (minEt >= endMin) return n;
+      let lo = 0;
+      let hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (slots[mid].bMin <= minEt) lo = mid;
+        else hi = mid - 1;
+      }
+      const m0 = slots[lo].bMin;
+      const m1 = (lo + 1 < n) ? slots[lo + 1].bMin : (m0 + tf);
+      const denom = Math.max(0.001, m1 - m0);
+      return lo + Math.max(0, Math.min(1, (minEt - m0) / denom));
+    }
+
+    function captureCurrentVpInTimeUnits() {
+      const comp = ctrl.computed;
+      if (!comp) return null;
+      if (comp.mode === "candles") {
+        return {
+          mode: "candles",
+          scopePreset: ctrl.scopePreset,
+          clusterIdx: ctrl.clusterIdx,
+          startUnit: minEtAtSlotPos(comp.slots, ctrl.viewStart, comp.tf),
+          endUnit: minEtAtSlotPos(comp.slots, ctrl.viewEnd, comp.tf)
+        };
+      }
+      return {
+        mode: "exec_map",
+        scopePreset: ctrl.scopePreset,
+        clusterIdx: ctrl.clusterIdx,
+        startUnit: ctrl.viewStart,
+        endUnit: ctrl.viewEnd
+      };
+    }
+
+    function saveViewport() {
+      const snap = captureCurrentVpInTimeUnits();
+      if (!snap) return;
+      state.dayChartViewports.set(vpKey, snap);
+      savedVp = snap;
+      while (state.dayChartViewports.size > 60) {
+        const oldest = state.dayChartViewports.keys().next().value;
+        state.dayChartViewports.delete(oldest);
+      }
+    }
+
+    function computePlotWidthEstimate() {
+      if (ctrl.geom && ctrl.geom.plotW >= 120) return ctrl.geom.plotW;
+      const w = ctrl.wrap ? ctrl.wrap.clientWidth : 0;
+      return Math.max(320, (w > 120 ? w : 960) - 70);
+    }
+
+    function shiftWindowIntoBounds(vS, vE, minWin, minBound, maxBound) {
+      const totalSpan = Math.max(0.001, maxBound - minBound);
+      const effMin = Math.min(totalSpan, Math.max(0.001, minWin));
+      let s = vS;
+      let e = vE;
+      if ((e - s) < effMin) {
+        const mid = (s + e) * 0.5;
+        s = mid - effMin * 0.5;
+        e = mid + effMin * 0.5;
+      }
+      if (s < minBound) {
+        e += (minBound - s);
+        s = minBound;
+      }
+      if (e > maxBound) {
+        s -= (e - maxBound);
+        e = maxBound;
+      }
+      s = Math.max(minBound, s);
+      e = Math.min(maxBound, Math.max(s + effMin, e));
+      return [s, e];
+    }
+
+    function computeTradesClusterBounds(comp, cIdx) {
+      const plotW = computePlotWidthEstimate();
+      if (comp.mode === "candles") {
+        const slots = comp.slots;
+        const total = Math.max(1, slots.length);
+        const clusters = comp.clusters || [];
+        if (!clusters.length) {
+          return computeRthOrFullBounds(comp);
+        }
+        const safeIdx = Math.max(0, Math.min(clusters.length - 1, cIdx));
+        const cl = clusters[safeIdx];
+        let cMinSlot = total;
+        let cMaxSlot = -1;
+        let maxMarkersInSlot = 1;
+        for (let i = 0; i < total; i += 1) {
+          const sl = slots[i];
+          if (sl.bMin + comp.tf > cl.minMinEt && sl.bMin <= cl.maxMinEt && sl.markers && sl.markers.length > 0) {
+            if (i < cMinSlot) cMinSlot = i;
+            if (i > cMaxSlot) cMaxSlot = i;
+            if (sl.markers.length > maxMarkersInSlot) maxMarkersInSlot = sl.markers.length;
+          }
+        }
+        if (cMaxSlot < 0) return computeRthOrFullBounds(comp);
+
+        const span = Math.max(1, cMaxSlot - cMinSlot + 1);
+        const neededPitch = Math.max(22, Math.min(130, (maxMarkersInSlot * 15) / 0.80));
+        const maxBarsForDensity = Math.max(5, Math.floor(plotW / neededPitch));
+        const tfScale = comp.tf === 1 ? 1.0 : (comp.tf === 5 ? 2.2 : 3.5);
+        let padB = Math.max(6, Math.round(Math.max(16 / tfScale, span * 0.50)));
+        let padA = Math.max(4, Math.round(Math.max(10 / tfScale, span * 0.35)));
+        const floorB = maxMarkersInSlot >= 5 ? 3 : 6;
+        const floorA = maxMarkersInSlot >= 5 ? 2 : 4;
+
+        if (span + padB + padA > maxBarsForDensity) {
+          const availPad = Math.max(floorB + floorA, maxBarsForDensity - span);
+          const totOrig = Math.max(1, padB + padA);
+          padB = Math.max(floorB, Math.round(availPad * (padB / totOrig)));
+          padA = Math.max(floorA, availPad - padB);
+        }
+
+        const rawStart = cMinSlot - padB;
+        const rawEnd = cMaxSlot + 1 + padA;
+        const minWin = Math.min(total, Math.min(maxBarsForDensity, comp.tf === 1 ? 26 : (comp.tf === 5 ? 18 : 14)));
+        return shiftWindowIntoBounds(rawStart, rawEnd, Math.max(5, minWin), 0, total);
+      }
+
+      const clusters = comp.clusters || [];
+      if (!clusters.length) {
+        return [comp.defaultMinSec, comp.defaultMaxSec];
+      }
+      const safeIdx = Math.max(0, Math.min(clusters.length - 1, cIdx));
+      const cl = clusters[safeIdx];
+      const fSpan = Math.max(16, cl.maxSec - cl.minSec);
+      const padS = Math.max(10, Math.round(fSpan * 0.20));
+      return shiftWindowIntoBounds(cl.minSec - padS, cl.maxSec + padS, 36, comp.panMinSec, comp.panMaxSec);
+    }
+
+    function computeRthOrFullBounds(comp) {
+      if (comp.mode === "candles") {
+        const slots = comp.slots;
+        const total = Math.max(1, slots.length);
+        let rLo = -1;
+        let rHi = -1;
+        for (let i = 0; i < total; i += 1) {
+          if (slots[i].bMin >= 570 && slots[i].bMin < 960) {
+            if (rLo < 0) rLo = i;
+            rHi = i;
+          }
+        }
+        if (rLo >= 0 && rHi >= rLo) return [rLo, rHi + 1];
+        return [0, total];
+      }
+      return [comp.defaultMinSec, comp.defaultMaxSec];
+    }
+
+    function computeTradeZoomBounds(comp, tid) {
+      const plotW = computePlotWidthEstimate();
+      if (comp.mode === "candles") {
+        const slots = comp.slots;
+        const total = Math.max(1, slots.length);
+        let lo = total;
+        let hi = -1;
+        let maxM = 1;
+        for (let i = 0; i < total; i += 1) {
+          const sl = slots[i];
+          const hasT = (sl.markers || []).some(function(m) { return m.tradeIds.indexOf(tid) >= 0; });
+          if (hasT) {
+            if (i < lo) lo = i;
+            if (i > hi) hi = i;
+            if (sl.markers.length > maxM) maxM = sl.markers.length;
+          }
+        }
+        if (hi < 0) return null;
+        const span = Math.max(1, hi - lo + 1);
+        const neededPitch = Math.max(32, Math.min(140, (maxM * 16) / 0.80));
+        const maxBars = Math.max(5, Math.floor(plotW / neededPitch));
+        let padB = Math.max(3, Math.round(span * 0.45));
+        let padA = Math.max(2, Math.round(span * 0.35));
+        if (span + padB + padA > maxBars) {
+          const avail = Math.max(5, maxBars - span);
+          padB = Math.max(2, Math.round(avail * 0.55));
+          padA = Math.max(2, avail - padB);
+        }
+        const minWin = Math.min(total, Math.max(6, Math.min(maxBars, 16)));
+        return shiftWindowIntoBounds(lo - padB, hi + 1 + padA, minWin, 0, total);
+      }
+
+      const tFills = (comp.fills || []).filter(function(f) { return f.trade_id === tid; });
+      if (!tFills.length) return null;
+      let loS = Infinity;
+      let hiS = -Infinity;
+      tFills.forEach(function(f) {
+        const s = Number(f.min_et) * 60 + Number(f.sec_et || 0);
+        if (s < loS) loS = s;
+        if (s > hiS) hiS = s;
+      });
+      const spanS = Math.max(12, hiS - loS);
+      const padS = Math.max(10, Math.round(spanS * 0.35));
+      return shiftWindowIntoBounds(loS - padS, hiS + padS, 30, comp.panMinSec, comp.panMaxSec);
+    }
+
+    function applyViewport(reason, opts) {
+      const comp = ctrl.computed;
+      if (!comp) return;
+      const o = opts || {};
+      cancelActiveDrag();
+
+      const total = comp.mode === "candles" ? Math.max(1, comp.slots.length) : (comp.panMaxSec - comp.panMinSec);
+      const spot = getSpotlightState();
+
+      if (reason !== "resize") {
+        ctrl.yView = null;
+      }
+
+      if (reason === "zoom_trade_on") {
+        if (!spot || !spot.tradeId) return;
+        if (!ctrl.preSpotlightVp) {
+          ctrl.preSpotlightVp = captureCurrentVpInTimeUnits();
+        }
+        const zb = computeTradeZoomBounds(comp, spot.tradeId);
+        if (zb) {
+          ctrl.viewStart = zb[0];
+          ctrl.viewEnd = zb[1];
+          ctrl.scopePreset = "custom";
+          saveViewport();
+        }
+        return;
+      }
+
+      if (reason === "zoom_trade_off") {
+        const prev = ctrl.preSpotlightVp;
+        ctrl.preSpotlightVp = null;
+        if (prev && prev.mode === comp.mode) {
+          ctrl.scopePreset = prev.scopePreset || "trades";
+          ctrl.clusterIdx = Math.max(0, Math.min(Math.max(0, (comp.clusters || []).length - 1), Number(prev.clusterIdx || 0)));
+          if (ctrl.scopePreset === "custom" && Number.isFinite(prev.startUnit) && Number.isFinite(prev.endUnit) && prev.endUnit > prev.startUnit) {
+            if (comp.mode === "candles") {
+              const sIdx = slotPosForMinEt(comp.slots, prev.startUnit, comp.tf);
+              const eIdx = slotPosForMinEt(comp.slots, prev.endUnit, comp.tf);
+              const sh = shiftWindowIntoBounds(sIdx, eIdx, 4, 0, total);
+              ctrl.viewStart = sh[0];
+              ctrl.viewEnd = sh[1];
+            } else {
+              const sh = shiftWindowIntoBounds(prev.startUnit, prev.endUnit, 10, comp.panMinSec, comp.panMaxSec);
+              ctrl.viewStart = sh[0];
+              ctrl.viewEnd = sh[1];
+            }
+            saveViewport();
+            return;
+          }
+          applyViewport("preset", { preset: ctrl.scopePreset });
+          return;
+        }
+        applyViewport("preset", { preset: "trades" });
+        return;
+      }
+
+      if (reason === "preset" || reason === "cluster" || reason === "reset") {
+        const wantPreset = o.preset || (reason === "reset" ? "trades" : ctrl.scopePreset);
+        if (o.clusterIdx !== undefined && comp.clusters && comp.clusters.length) {
+          ctrl.clusterIdx = ((Number(o.clusterIdx) % comp.clusters.length) + comp.clusters.length) % comp.clusters.length;
+        }
+        ctrl.preSpotlightVp = null;
+        if (wantPreset === "full") {
+          ctrl.scopePreset = "full";
+          if (comp.mode === "candles") {
+            ctrl.viewStart = 0;
+            ctrl.viewEnd = total;
+          } else {
+            ctrl.viewStart = comp.defaultMinSec;
+            ctrl.viewEnd = comp.defaultMaxSec;
+          }
+        } else if (wantPreset === "rth" && comp.mode === "candles") {
+          ctrl.scopePreset = "rth";
+          const rb = computeRthOrFullBounds(comp);
+          ctrl.viewStart = rb[0];
+          ctrl.viewEnd = rb[1];
+        } else {
+          ctrl.scopePreset = "trades";
+          const tb = computeTradesClusterBounds(comp, ctrl.clusterIdx);
+          ctrl.viewStart = tb[0];
+          ctrl.viewEnd = tb[1];
+        }
+        saveViewport();
+        return;
+      }
+
+      if (reason === "resize") {
+        if (ctrl.scopePreset === "custom" || (spot && spot.zoomToTrade)) return;
+        if (ctrl.scopePreset === "trades") {
+          const tb = computeTradesClusterBounds(comp, ctrl.clusterIdx);
+          ctrl.viewStart = tb[0];
+          ctrl.viewEnd = tb[1];
+        } else if (ctrl.scopePreset === "rth" && comp.mode === "candles") {
+          const rb = computeRthOrFullBounds(comp);
+          ctrl.viewStart = rb[0];
+          ctrl.viewEnd = rb[1];
+        }
+        return;
+      }
+
+      if (reason === "tf_change") {
+        if (spot && spot.zoomToTrade) {
+          const zb = computeTradeZoomBounds(comp, spot.tradeId);
+          if (zb) {
+            ctrl.viewStart = zb[0];
+            ctrl.viewEnd = zb[1];
+            saveViewport();
+            return;
+          }
+        }
+        if (ctrl.scopePreset === "custom" && o.prevTimeRange && comp.mode === "candles") {
+          const sIdx = slotPosForMinEt(comp.slots, o.prevTimeRange.startMinEt, comp.tf);
+          const eIdx = slotPosForMinEt(comp.slots, o.prevTimeRange.endMinEt, comp.tf);
+          const sh = shiftWindowIntoBounds(sIdx, eIdx, 4, 0, total);
+          ctrl.viewStart = sh[0];
+          ctrl.viewEnd = sh[1];
+          saveViewport();
+          return;
+        }
+        applyViewport("preset", { preset: ctrl.scopePreset === "custom" ? "trades" : ctrl.scopePreset });
+        return;
+      }
+
+      // "init" or "data_loaded"
+      ctrl.clusterIdx = comp.defaultClusterIdx || 0;
+      if (spot && spot.tradeId && comp.clusters && comp.clusters.length) {
+        const spClIdx = comp.clusters.findIndex(function(cl) { return cl.tradeIds.indexOf(spot.tradeId) >= 0; });
+        if (spClIdx >= 0) ctrl.clusterIdx = spClIdx;
+      }
+      if (spot && spot.zoomToTrade) {
+        const zb = computeTradeZoomBounds(comp, spot.tradeId);
+        if (zb) {
+          ctrl.viewStart = zb[0];
+          ctrl.viewEnd = zb[1];
+          ctrl.scopePreset = "custom";
+          saveViewport();
+          return;
+        }
+      }
+      if (savedVp && savedVp.mode === comp.mode) {
+        if (savedVp.scopePreset === "custom" && Number.isFinite(savedVp.startUnit) && Number.isFinite(savedVp.endUnit) && savedVp.endUnit > savedVp.startUnit) {
+          ctrl.scopePreset = "custom";
+          if (comp.mode === "candles") {
+            const sIdx = slotPosForMinEt(comp.slots, savedVp.startUnit, comp.tf);
+            const eIdx = slotPosForMinEt(comp.slots, savedVp.endUnit, comp.tf);
+            const sh = shiftWindowIntoBounds(sIdx, eIdx, 4, 0, total);
+            ctrl.viewStart = sh[0];
+            ctrl.viewEnd = sh[1];
+          } else {
+            const sh = shiftWindowIntoBounds(savedVp.startUnit, savedVp.endUnit, 10, comp.panMinSec, comp.panMaxSec);
+            ctrl.viewStart = sh[0];
+            ctrl.viewEnd = sh[1];
+          }
+          return;
+        }
+        if (savedVp.scopePreset === "rth" || savedVp.scopePreset === "full" || savedVp.scopePreset === "trades") {
+          const restoredCl = (comp.clusters && comp.clusters.length)
+            ? Math.max(0, Math.min(comp.clusters.length - 1, Number(savedVp.clusterIdx || 0)))
+            : 0;
+          ctrl.clusterIdx = restoredCl;
+          applyViewport("preset", { preset: savedVp.scopePreset });
+          return;
+        }
+      }
+      applyViewport("preset", { preset: "trades" });
+    }
+
+    function setSpotlightState(tid, zoomToTrade, opts) {
+      const prev = getSpotlightState();
+      const wasZoomed = Boolean(prev && prev.zoomToTrade);
+      const m = getBoundedSpotlightMap(ctrl.date, Boolean(tid));
+      if (!tid) {
+        m.delete(ctrl.sym);
+      } else {
+        m.set(ctrl.sym, { tradeId: tid, zoomToTrade: Boolean(zoomToTrade) });
+      }
+      syncSubTableSpotlightClasses(ctrl.idx, ctrl.sym);
+      if (tid && opts && opts.scrollRow) {
+        scrollSubTableRowIntoViewLocal(ctrl.idx, tid);
+      }
+      if (tid && zoomToTrade) {
+        applyViewport("zoom_trade_on");
+      } else if (wasZoomed && (!tid || !zoomToTrade)) {
+        applyViewport("zoom_trade_off");
+      }
+      renderToolbarAndSubtitle();
+      scheduleDraw();
+    }
+
+    function zoomByFactor(factor, relX) {
+      const comp = ctrl.computed;
+      if (!comp) return;
+      const minBound = comp.mode === "candles" ? 0 : comp.panMinSec;
+      const maxBound = comp.mode === "candles" ? Math.max(1, comp.slots.length) : comp.panMaxSec;
+      const maxSpan = Math.max(1, maxBound - minBound);
+      const minSpan = comp.mode === "candles" ? Math.min(maxSpan, 4) : Math.min(maxSpan, 10);
+      const curSpan = ctrl.viewEnd - ctrl.viewStart;
+      const rX = Math.max(0, Math.min(1, relX === undefined ? 0.5 : relX));
+      const anchor = ctrl.viewStart + rX * curSpan;
+      const nextSpan = Math.max(minSpan, Math.min(maxSpan, curSpan * factor));
+      let ns = anchor - rX * nextSpan;
+      let ne = ns + nextSpan;
+      if (ns < minBound) { ns = minBound; ne = Math.min(maxBound, ns + nextSpan); }
+      if (ne > maxBound) { ne = maxBound; ns = Math.max(minBound, ne - nextSpan); }
+      ctrl.viewStart = ns;
+      ctrl.viewEnd = ne;
+      ctrl.scopePreset = "custom";
+      saveViewport();
+      renderToolbarAndSubtitle();
+      scheduleDraw();
+    }
+
+    function computeClustersFromFills(fills) {
+      const clusters = [];
+      if (!fills || !fills.length) return { clusters: clusters, defaultClusterIdx: 0 };
+      const sorted = fills.slice().sort(function(a, b) {
+        return (Number(a.min_et) * 60 + Number(a.sec_et || 0)) - (Number(b.min_et) * 60 + Number(b.sec_et || 0));
+      });
+      let cur = null;
+      sorted.forEach(function(f) {
+        const mEt = Number(f.min_et || 0);
+        const sEt = mEt * 60 + Number(f.sec_et || 0);
+        if (!cur || (mEt - cur.maxMinEt) > 30) {
+          cur = {
+            minMinEt: mEt,
+            maxMinEt: mEt,
+            minSec: sEt,
+            maxSec: sEt,
+            fillCount: 0,
+            tradeIds: []
+          };
+          clusters.push(cur);
+        }
+        if (mEt < cur.minMinEt) cur.minMinEt = mEt;
+        if (mEt > cur.maxMinEt) cur.maxMinEt = mEt;
+        if (sEt < cur.minSec) cur.minSec = sEt;
+        if (sEt > cur.maxSec) cur.maxSec = sEt;
+        cur.fillCount += 1;
+        if (f.trade_id && cur.tradeIds.indexOf(f.trade_id) < 0) cur.tradeIds.push(f.trade_id);
+      });
+      let bestIdx = 0;
+      let bestCnt = -1;
+      clusters.forEach(function(cl, ci) {
+        if (cl.fillCount > bestCnt) {
+          bestCnt = cl.fillCount;
+          bestIdx = ci;
+        }
+      });
+      return { clusters: clusters, defaultClusterIdx: bestIdx };
+    }
+
+    function computeSeries(vpReason, vpOpts) {
+      const d = ctrl.data;
+      if (!d) {
+        ctrl.computed = null;
+        return;
+      }
+      const rawBars = Array.isArray(d.bars) ? d.bars : [];
+      const fills = Array.isArray(d.fills) ? d.fills : [];
+      const bridges = Array.isArray(d.trade_bridges) ? d.trade_bridges : [];
+      const hasVol = Boolean(d.has_volume);
+      const clInfo = computeClustersFromFills(fills);
+
+      if (rawBars.length === 0) {
+        let fMin = 9 * 3600 + 30 * 60;
+        let fMax = 16 * 3600;
+        if (fills.length > 0) {
+          fMin = Infinity;
+          fMax = -Infinity;
+          fills.forEach(function(f) {
+            const s = Number(f.min_et) * 60 + Number(f.sec_et || 0);
+            if (s < fMin) fMin = s;
+            if (s > fMax) fMax = s;
+          });
+        }
+        const panMinSec = Math.max(0, fMin - 1800);
+        const panMaxSec = Math.min(86400, fMax + 1800);
+        const fSpan = Math.max(16, fMax - fMin);
+        const padS = Math.max(10, Math.round(fSpan * 0.20));
+        const defWin = shiftWindowIntoBounds(fMin - padS, fMax + padS, 36, panMinSec, panMaxSec);
+
+        ctrl.computed = {
+          mode: "exec_map",
+          defaultMinSec: defWin[0],
+          defaultMaxSec: defWin[1],
+          panMinSec: panMinSec,
+          panMaxSec: panMaxSec,
+          fills: fills,
+          markers: buildAggregatedMarkersForFills(fills),
+          bridges: bridges,
+          clusters: clInfo.clusters,
+          defaultClusterIdx: clInfo.defaultClusterIdx,
+          hasVol: false
+        };
+        applyViewport(vpReason || "init", vpOpts);
+        return;
+      }
+
+      const vwapExtByTs = new Map();
+      const vwapRthByTs = new Map();
+      let extPV = 0;
+      let extV = 0;
+      let rthPV = 0;
+      let rthV = 0;
+      rawBars.forEach(function(b) {
+        const tp = (b.h + b.l + b.c) / 3.0;
+        const v = Number(b.v || 0);
+        if (v > 0) {
+          extPV += tp * v;
+          extV += v;
+        }
+        vwapExtByTs.set(b.ts, extV > 0 ? (extPV / extV) : null);
+        if (b.min_et >= 570) {
+          if (v > 0) {
+            rthPV += tp * v;
+            rthV += v;
+          }
+          vwapRthByTs.set(b.ts, rthV > 0 ? (rthPV / rthV) : null);
+        } else {
+          vwapRthByTs.set(b.ts, null);
+        }
+      });
+
+      const tf = state.dayChartPrefs.timeframe || 1;
+      const bucketMap = new Map();
+      rawBars.forEach(function(b) {
+        const bMin = Math.floor(b.min_et / tf) * tf;
+        let sl = bucketMap.get(bMin);
+        if (!sl) {
+          sl = {
+            bMin: bMin,
+            tEt: formatMinEtLabel(bMin),
+            hasOhlc: true,
+            o: b.o,
+            h: b.h,
+            l: b.l,
+            c: b.c,
+            v: Number(b.v || 0),
+            vwapExt: vwapExtByTs.get(b.ts),
+            vwapRth: vwapRthByTs.get(b.ts),
+            ema9: null,
+            ema20: null,
+            ohlcIdx: -1,
+            fills: [],
+            markers: []
+          };
+          bucketMap.set(bMin, sl);
+        } else {
+          if (b.h > sl.h) sl.h = b.h;
+          if (b.l < sl.l) sl.l = b.l;
+          sl.c = b.c;
+          sl.v += Number(b.v || 0);
+          sl.vwapExt = vwapExtByTs.get(b.ts);
+          sl.vwapRth = vwapRthByTs.get(b.ts);
+        }
+      });
+
+      fills.forEach(function(f) {
+        const bMin = Math.floor(Number(f.min_et) / tf) * tf;
+        let sl = bucketMap.get(bMin);
+        if (!sl) {
+          sl = {
+            bMin: bMin,
+            tEt: formatMinEtLabel(bMin),
+            hasOhlc: false,
+            o: null,
+            h: null,
+            l: null,
+            c: null,
+            v: 0,
+            vwapExt: null,
+            vwapRth: null,
+            ema9: null,
+            ema20: null,
+            ohlcIdx: -1,
+            fills: [],
+            markers: []
+          };
+          bucketMap.set(bMin, sl);
+        }
+        sl.fills.push(f);
+      });
+
+      const slots = Array.from(bucketMap.values()).sort(function(a, b) { return a.bMin - b.bMin; });
+      const slotIndexByMin = new Map();
+      const ohlcSlots = [];
+      slots.forEach(function(sl, i) {
+        slotIndexByMin.set(sl.bMin, i);
+        sl.markers = buildAggregatedMarkersForFills(sl.fills);
+        if (sl.hasOhlc) {
+          sl.ohlcIdx = ohlcSlots.length;
+          ohlcSlots.push(sl);
+        }
+      });
+
+      function applyEma(period, fieldName) {
+        if (ohlcSlots.length < period) return;
+        const k = 2.0 / (period + 1);
+        let sum = 0;
+        for (let i = 0; i < period; i += 1) sum += ohlcSlots[i].c;
+        let ema = sum / period;
+        ohlcSlots[period - 1][fieldName] = ema;
+        for (let i = period; i < ohlcSlots.length; i += 1) {
+          ema = ohlcSlots[i].c * k + ema * (1 - k);
+          ohlcSlots[i][fieldName] = ema;
+        }
+      }
+      applyEma(9, "ema9");
+      applyEma(20, "ema20");
+
+      ctrl.computed = {
+        mode: "candles",
+        tf: tf,
+        slots: slots,
+        ohlcSlots: ohlcSlots,
+        slotIndexByMin: slotIndexByMin,
+        fills: fills,
+        bridges: bridges,
+        clusters: clInfo.clusters,
+        defaultClusterIdx: clInfo.defaultClusterIdx,
+        hasVol: hasVol
+      };
+      applyViewport(vpReason || "init", vpOpts);
+    }
+
+    function renderSkeleton() {
+      ctrl.hostEl.innerHTML = ''
+        + '<div class="tk-chart-toolbar" data-role="toolbar"></div>'
+        + '<div class="tk-chart-subtitle" data-role="subtitle">'
+        +   '<span class="tk-chart-sub-msg" data-role="subMsg"></span>'
+        +   '<span style="font-size:10.5px;color:var(--text-muted);white-space:nowrap;" data-role="subHint"></span>'
+        + '</div>'
+        + '<div class="tk-chart-canvas-wrap" data-role="wrap">'
+        +   '<canvas class="tk-chart-canvas" data-role="canvas"></canvas>'
+        +   '<div class="tk-chart-overlay" data-role="overlay"></div>'
+        +   '<div class="chart-tooltip tk-chart-tip" data-role="tip"></div>'
+        + '</div>'
+        + '<div class="tk-chart-resize-grip" data-role="grip" title="Drag to resize chart height · Double-click to reset (440px)"></div>'
+        + '<input type="file" accept=".csv,.txt" style="display:none;" data-role="csvInput">';
+
+      ctrl.wrap = ctrl.hostEl.querySelector('[data-role="wrap"]');
+      ctrl.canvas = ctrl.hostEl.querySelector('[data-role="canvas"]');
+      ctrl.overlayEl = ctrl.hostEl.querySelector('[data-role="overlay"]');
+      ctrl.tip = ctrl.hostEl.querySelector('[data-role="tip"]');
+      ctrl.grip = ctrl.hostEl.querySelector('[data-role="grip"]');
+      ctrl.fileInput = ctrl.hostEl.querySelector('[data-role="csvInput"]');
+      ctrl.lastToolbarSig = "";
+      ctrl.lastOverlaySig = "";
+
+      applyHeightToWrap();
+      wireCanvasEvents();
+      wireToolbarDelegation();
+      wireResizeGrip();
+      wireCsvInput();
+    }
+
+    function renderToolbarAndSubtitle() {
+      if (ctrl.destroyed) return;
+      const tbEl = ctrl.hostEl.querySelector('[data-role="toolbar"]');
+      const overlayEl = ctrl.overlayEl;
+      const subMsgEl = ctrl.hostEl.querySelector('[data-role="subMsg"]');
+      const subHintEl = ctrl.hostEl.querySelector('[data-role="subHint"]');
+      if (!tbEl || !subMsgEl) return;
+
+      const d = ctrl.data;
+      const comp = ctrl.computed;
+      const hasBars = Boolean(d && Array.isArray(d.bars) && d.bars.length > 0);
+      const hasVol = Boolean(d && d.has_volume);
+      const canFetch = Boolean(d && d.can_fetch_api);
+      const manualFetchPaused = Boolean(d && d.manual_fetch_paused);
+      const emptyBarsCached = Boolean(d && d.empty_bars_cached);
+      const allManualLatched = Boolean(
+        d && Array.isArray(d.manual_brokers) && d.manual_brokers.length > 0
+        && d.latched_brokers
+        && d.manual_brokers.every(function(b) { return Boolean(d.latched_brokers[b]); })
+      );
+      const isToday = Boolean(d && d.is_today);
+      const autoOn = Boolean(state.autoFetchChartBars);
+      const autoEligible = Boolean(
+        autoOn && !manualFetchPaused && d && (d.auto_brokers_ready !== undefined ? d.auto_brokers_ready : d.auto_fetch_eligible)
+      );
+      const prefs = state.dayChartPrefs;
+      const spot = getSpotlightState();
+      const hasActiveSpot = Boolean(spot && spot.tradeId);
+      const tkTrades = state.currentDayTradesBySymbol.get(ctrl.sym) || [];
+      const nClusters = (comp && comp.clusters) ? comp.clusters.length : 0;
+      const hasManualY = ctrl.yView !== null;
+      const showReset = Boolean(ctrl.scopePreset === "custom" || hasManualY);
+      const isBusyOrFetching = Boolean(ctrl.fetchingApi || ctrl.busyRetryTimer || ctrl.importingCsv);
+      const splitLabel = (d && d.split_adjustment && d.split_adjustment.applied && d.split_adjustment.label)
+        ? String(d.split_adjustment.label)
+        : "";
+
+      let overlayMode = "none";
+      if (ctrl.pendingSplitCsv) {
+        overlayMode = "split_confirm";
+      } else if (!hasBars && isBusyOrFetching) {
+        overlayMode = "loading";
+      } else if (
+        !ctrl.loading && d && !hasBars && canFetch && !manualFetchPaused
+        && !emptyBarsCached && !allManualLatched && !ctrl.lastFetchFailed
+        && !state.preferTimelineWithoutBars && !hasActiveSpot
+      ) {
+        overlayMode = "optin";
+      }
+
+      applyHeightToWrap();
+
+      const spotKey = (spot && spot.tradeId) ? (spot.tradeId + ":" + (spot.zoomToTrade ? "1" : "0")) : "";
+      const tbSig = [
+        hasBars ? "1" : "0",
+        hasVol ? "1" : "0",
+        canFetch ? "1" : "0",
+        manualFetchPaused ? "1" : "0",
+        emptyBarsCached ? "1" : "0",
+        allManualLatched ? "1" : "0",
+        overlayMode,
+        state.preferTimelineWithoutBars ? "1" : "0",
+        autoLoadToggleInFlight ? "1" : "0",
+        isToday ? "1" : "0",
+        prefs.timeframe,
+        prefs.vwapMode,
+        prefs.ema9 ? "1" : "0",
+        prefs.ema20 ? "1" : "0",
+        ctrl.scopePreset,
+        ctrl.clusterIdx,
+        nClusters,
+        showReset ? "1" : "0",
+        spotKey,
+        tkTrades.length,
+        isBusyOrFetching ? "1" : "0",
+        ctrl.lastFetchFailed ? "1" : "0",
+        autoOn ? "1" : "0",
+        autoEligible ? "1" : "0",
+        splitLabel
+      ].join("|");
+
+      if (tbSig !== ctrl.lastToolbarSig) {
+        ctrl.lastToolbarSig = tbSig;
+        let leftHtml = '<div class="tk-chart-grp">';
+        if (hasBars) {
+          [1, 5, 15].forEach(function(tfv) {
+            leftHtml += '<button type="button" class="tk-chart-pill' + (prefs.timeframe === tfv ? ' active' : '') + '" data-act="tf" data-val="' + tfv + '">' + tfv + 'm</button>';
+          });
+          leftHtml += '<span class="tk-chart-sep"></span>';
+          if (hasVol) {
+            const vOn = prefs.vwapMode !== "off";
+            leftHtml += '<button type="button" class="tk-chart-pill' + (vOn ? ' vwap-on' : '') + '" data-act="vwap" title="Toggle Session VWAP (true 1m volume-weighted)">VWAP</button>';
+            if (vOn) {
+              leftHtml += '<button type="button" class="tk-chart-pill" data-act="vwap_anchor" title="Switch VWAP anchor: Extended hours vs RTH (09:30 ET)">' + (prefs.vwapMode === "rth" ? "RTH" : "Ext") + '</button>';
+            }
+          }
+          leftHtml += '<button type="button" class="tk-chart-pill' + (prefs.ema9 ? ' ema9-on' : '') + '" data-act="ema9" title="9-period EMA on active timeframe">EMA 9</button>';
+          leftHtml += '<button type="button" class="tk-chart-pill' + (prefs.ema20 ? ' ema20-on' : '') + '" data-act="ema20" title="20-period EMA on active timeframe">EMA 20</button>';
+        } else if (overlayMode !== "none") {
+          leftHtml += '<span style="font-size:11px;font-weight:700;color:var(--accent-sky);letter-spacing:0.3px;">' + esc(ctrl.sym) + ' &middot; 1M CHART</span>';
+        } else {
+          leftHtml += '<span style="font-size:11px;font-weight:700;color:var(--accent-sky);letter-spacing:0.3px;">EXECUTION TIMELINE</span>';
+        }
+        leftHtml += '</div>';
+
+        let midHtml = '<div class="tk-chart-grp">';
+        if (overlayMode === "none") {
+          if (hasBars) {
+            midHtml += '<button type="button" class="tk-chart-pill' + (ctrl.scopePreset === "trades" ? ' active' : '') + '" data-act="preset" data-val="trades" title="Auto-frame your traded bars at readable execution spacing">Trades</button>';
+            if (nClusters > 1 && ctrl.scopePreset === "trades") {
+              midHtml += '<button type="button" class="tk-chart-pill" data-act="cluster_prev" title="Previous trade cluster">&lsaquo;</button>';
+              midHtml += '<span style="font-size:10.5px;color:var(--text-muted);padding:0 2px;" class="num">' + (ctrl.clusterIdx + 1) + '/' + nClusters + '</span>';
+              midHtml += '<button type="button" class="tk-chart-pill" data-act="cluster_next" title="Next trade cluster">&rsaquo;</button>';
+            }
+            midHtml += '<button type="button" class="tk-chart-pill' + (ctrl.scopePreset === "rth" ? ' active' : '') + '" data-act="preset" data-val="rth" title="Regular Trading Hours (09:30–16:00 ET)">RTH</button>';
+            midHtml += '<button type="button" class="tk-chart-pill' + (ctrl.scopePreset === "full" ? ' active' : '') + '" data-act="preset" data-val="full" title="Full cached session (extended + RTH)">Full</button>';
+          } else if (nClusters > 1) {
+            midHtml += '<button type="button" class="tk-chart-pill" data-act="cluster_prev" title="Previous trade cluster">&lsaquo;</button>';
+            midHtml += '<span style="font-size:10.5px;color:var(--text-muted);padding:0 2px;" class="num">Cluster ' + (ctrl.clusterIdx + 1) + '/' + nClusters + '</span>';
+            midHtml += '<button type="button" class="tk-chart-pill" data-act="cluster_next" title="Next trade cluster">&rsaquo;</button>';
+          }
+          midHtml += '<span class="tk-chart-sep"></span>';
+          midHtml += '<button type="button" class="tk-chart-pill" data-act="zoom_out" title="Zoom out">&minus;</button>';
+          midHtml += '<button type="button" class="tk-chart-pill" data-act="zoom_in" title="Zoom in">+</button>';
+          if (showReset) {
+            midHtml += '<button type="button" class="tk-chart-pill" data-act="reset_zoom" title="Reset X and Y framing to Trades view">Reset</button>';
+          }
+          if (spot && spot.tradeId) {
+            const trIdx = tkTrades.findIndex(function(t) { return t.trade_id === spot.tradeId; });
+            const trObj = trIdx >= 0 ? tkTrades[trIdx] : null;
+            let spotLbl = "#" + (trIdx >= 0 ? (trIdx + 1) : "?");
+            if (trObj) {
+              spotLbl += " · " + trObj.side + " " + fmtShares(trObj.day_closed_shares) + " · " + fmtMoney(trObj.display_pnl, true);
+            }
+            midHtml += '<span class="tk-chart-sep"></span>';
+            midHtml += '<span class="tk-chart-spot-badge num">' + esc(spotLbl) + '</span>';
+            midHtml += '<button type="button" class="tk-chart-pill' + (spot.zoomToTrade ? ' active' : '') + '" data-act="zoom_trade">' + (spot.zoomToTrade ? "Back" : "Zoom Trade") + '</button>';
+            midHtml += '<button type="button" class="tk-chart-pill" data-act="clear_spot">All (' + esc(tkTrades.length) + ')</button>';
+          }
+        }
+        midHtml += '</div>';
+
+        let rightHtml = '<div class="tk-chart-grp">';
+        if (canFetch || manualFetchPaused) {
+          const alCls = autoOn ? (autoEligible ? " autoload-on" : " autoload-paused") : "";
+          const alTxt = autoOn ? (autoEligible ? "Auto-Load: ON" : "Auto-Load: ON · paused") : "Auto-Load: OFF";
+          const alTitle = autoOn
+            ? (autoEligible
+                ? "Automatically fetches 1m candlesticks when you open a chart (click to disable)"
+                : (manualFetchPaused
+                    ? "Auto-Load is ON in Settings, paused while PnL Enforcer is live (Webull)"
+                    : "Auto-Load is ON in Settings, currently paused (e.g. live PnL Enforcer or expired 30m token)"))
+            : "Opt-in: automatically load 1m candlesticks whenever you open a ticker chart";
+          rightHtml += '<button type="button" class="tk-chart-pill' + alCls + '" data-act="toggle_autoload" title="' + esc(alTitle) + '"' + (autoLoadToggleInFlight ? ' disabled' : '') + '>' + esc(alTxt) + '</button>';
+        }
+        if (canFetch && !manualFetchPaused && overlayMode === "none") {
+          const fetchLbl = isBusyOrFetching
+            ? "Fetching..."
+            : (hasBars && isToday ? "Refresh 1m" : (hasBars ? "Re-fetch 1m" : (ctrl.lastFetchFailed ? "Retry 1m Fetch" : "Fetch 1m Bars")));
+          rightHtml += '<button type="button" class="tk-chart-pill' + (!hasBars ? ' primary' : '') + '" data-act="fetch_api"' + (isBusyOrFetching ? ' disabled' : '') + '>' + esc(fetchLbl) + '</button>';
+        }
+        rightHtml += '<button type="button" class="tk-chart-pill" data-act="import_csv" title="Import local 1-minute OHLCV CSV (TradingView / thinkorswim)">Import CSV</button>';
+        rightHtml += '</div>';
+
+        tbEl.innerHTML = leftHtml + midHtml + rightHtml;
+      }
+
+      if (overlayEl) {
+        const loadingBody = ctrl.importingCsv
+          ? (ctrl.statusOverride || ("Importing 1-minute CSV candlesticks for " + ctrl.sym + "..."))
+          : (ctrl.busyRetryTimer
+              ? (ctrl.statusOverride || "Another chart fetch is finishing — retrying automatically...")
+              : ("Fetching 1-minute candlesticks for " + ctrl.sym + "..."));
+        const rawOptSub = (d && d.subtitle) ? String(d.subtitle) : "";
+        const cleanOptSub = (autoOn && rawOptSub.indexOf("Auto-Load is OFF") === 0) ? "" : rawOptSub;
+        const optBody = !autoOn
+          ? "Auto-Load is OFF by default so PnL Journal makes zero background market-data requests until you opt in."
+          : (cleanOptSub || "Click below to fetch 1-minute candlesticks for this session.");
+        const splitConfirmBody = ctrl.pendingSplitCsv
+          ? ((ctrl.pendingSplitCsv.promptMessage || "Imported CSV appears post-split adjusted relative to your fills.")
+              + " Import and normalize candlesticks to your trade-day prices?")
+          : "";
+        const ovSig = [
+          overlayMode,
+          autoOn ? "1" : "0",
+          autoLoadToggleInFlight ? "1" : "0",
+          overlayMode === "split_confirm"
+            ? splitConfirmBody
+            : (overlayMode === "loading" ? loadingBody : (overlayMode === "optin" ? optBody : ""))
+        ].join("|");
+        if (ovSig !== ctrl.lastOverlaySig) {
+          ctrl.lastOverlaySig = ovSig;
+          overlayEl.className = "tk-chart-overlay" + (overlayMode !== "none" ? " open" : "");
+          if (overlayMode === "split_confirm") {
+            overlayEl.innerHTML = ''
+              + '<div class="tk-chart-overlay-card">'
+              +   '<div class="tk-chart-overlay-title">Post-Split Prices Detected in CSV</div>'
+              +   '<div class="tk-chart-overlay-body">' + esc(splitConfirmBody) + '</div>'
+              +   '<div class="tk-chart-overlay-acts">'
+              +     '<button type="button" class="tk-chart-pill primary" data-act="confirm_split_csv">Import &amp; Normalize</button>'
+              +     '<button type="button" class="tk-chart-pill" data-act="cancel_split_csv">Cancel</button>'
+              +   '</div>'
+              + '</div>';
+          } else if (overlayMode === "loading") {
+            overlayEl.innerHTML = ''
+              + '<div class="tk-chart-overlay-card">'
+              +   '<div class="tk-chart-overlay-title">Loading 1-Minute Candlesticks&hellip;</div>'
+              +   '<div class="tk-chart-overlay-body">' + esc(loadingBody) + '</div>'
+              + '</div>';
+          } else if (overlayMode === "optin") {
+            const titleTxt = !autoOn
+              ? ("Load 1-Minute Candlesticks for " + ctrl.sym)
+              : "1-Minute Candlesticks Ready on Demand";
+            const actsHtml = !autoOn
+              ? (
+                  '<button type="button" class="tk-chart-pill primary" data-act="enable_autoload_and_fetch"' + (autoLoadToggleInFlight ? ' disabled' : '') + '>Enable Auto-Load &amp; Fetch Candles</button>'
+                  + '<button type="button" class="tk-chart-pill" data-act="fetch_api"' + (autoLoadToggleInFlight ? ' disabled' : '') + '>Load This Chart Only</button>'
+                )
+              : '<button type="button" class="tk-chart-pill primary" data-act="fetch_api"' + (autoLoadToggleInFlight ? ' disabled' : '') + '>Fetch 1m Candlesticks</button>';
+            overlayEl.innerHTML = ''
+              + '<div class="tk-chart-overlay-card">'
+              +   '<div class="tk-chart-overlay-title">' + esc(titleTxt) + '</div>'
+              +   '<div class="tk-chart-overlay-body">' + esc(optBody) + '</div>'
+              +   '<div class="tk-chart-overlay-acts">' + actsHtml + '</div>'
+              +   '<button type="button" class="tk-chart-overlay-link" data-act="show_timeline">View Fill-Only Timeline</button>'
+              + '</div>';
+          } else {
+            overlayEl.innerHTML = "";
+          }
+        }
+      }
+
+      let msgText = "";
+      let toneCls = "";
+      if (ctrl.loading) {
+        msgText = "Loading chart data...";
+      } else if (ctrl.statusOverride) {
+        msgText = ctrl.statusOverride;
+        toneCls = ctrl.statusTone || "";
+      } else if (d) {
+        if (hasBars) {
+          const dm = d.day_meta || {};
+          const srcLbl = dm.source === "csv_1m" ? "Imported 1m CSV (offline)"
+            : (dm.source === "schwab_api" ? "Cached 1m · Schwab"
+            : (dm.source === "webull_api" ? "Cached 1m · Webull" : "Cached 1m"));
+          const compTag = dm.is_complete ? " · Permanent offline cache" : (isToday ? " · Live session (partial)" : " · Partial cache");
+          const volTag = hasVol ? "" : " · No volume";
+          const splitTag = splitLabel ? (" · " + splitLabel) : "";
+          msgText = srcLbl + " (" + d.bars.length + " bars)" + compTag + volTag + splitTag;
+        } else if (overlayMode !== "none") {
+          msgText = ((d.fills || []).length) + " fills across " + tkTrades.length + (tkTrades.length === 1 ? " trade" : " trades") + " ready to plot";
+        } else if (!canFetch || manualFetchPaused || emptyBarsCached || allManualLatched || ctrl.lastFetchFailed) {
+          msgText = d.subtitle || "Offline Execution Timeline — click any marker or trade row to inspect.";
+        } else {
+          msgText = "Execution Timeline · " + ((d.fills || []).length) + " fills across " + tkTrades.length + (tkTrades.length === 1 ? " trade" : " trades");
+        }
+      }
+      subMsgEl.className = "tk-chart-sub-msg" + (toneCls ? (" " + toneCls) : "");
+      subMsgEl.textContent = msgText;
+      if (subHintEl) {
+        subHintEl.textContent = overlayMode === "none"
+          ? "Wheel to zoom · Drag plot or axes · Click marker to spotlight"
+          : "";
+      }
+    }
+
+    function handleActionClick(act, val) {
+      if (act === "tf") {
+        const nv = Number(val || 1);
+        if ([1, 5, 15].indexOf(nv) >= 0 && state.dayChartPrefs.timeframe !== nv) {
+          state.dayChartPrefs.timeframe = nv;
+          saveDayChartPrefs();
+          dayChartRegistry.forEach(function(otherCtrl) {
+            otherCtrl.onPrefsChanged(true);
+          });
+        }
+      } else if (act === "vwap") {
+        state.dayChartPrefs.vwapMode = (state.dayChartPrefs.vwapMode === "off") ? "ext" : "off";
+        saveDayChartPrefs();
+        dayChartRegistry.forEach(function(otherCtrl) { otherCtrl.onPrefsChanged(false); });
+      } else if (act === "vwap_anchor") {
+        state.dayChartPrefs.vwapMode = (state.dayChartPrefs.vwapMode === "rth") ? "ext" : "rth";
+        saveDayChartPrefs();
+        dayChartRegistry.forEach(function(otherCtrl) { otherCtrl.onPrefsChanged(false); });
+      } else if (act === "ema9") {
+        state.dayChartPrefs.ema9 = !state.dayChartPrefs.ema9;
+        saveDayChartPrefs();
+        dayChartRegistry.forEach(function(otherCtrl) { otherCtrl.onPrefsChanged(false); });
+      } else if (act === "ema20") {
+        state.dayChartPrefs.ema20 = !state.dayChartPrefs.ema20;
+        saveDayChartPrefs();
+        dayChartRegistry.forEach(function(otherCtrl) { otherCtrl.onPrefsChanged(false); });
+      } else if (act === "preset") {
+        const pVal = String(val || "trades");
+        const sp = getSpotlightState();
+        if (sp && sp.zoomToTrade) {
+          const m = getBoundedSpotlightMap(ctrl.date, true);
+          m.set(ctrl.sym, { tradeId: sp.tradeId, zoomToTrade: false });
+        }
+        applyViewport("preset", { preset: pVal });
+        renderToolbarAndSubtitle();
+        scheduleDraw();
+      } else if (act === "cluster_prev") {
+        const sp = getSpotlightState();
+        if (sp && sp.zoomToTrade) {
+          const m = getBoundedSpotlightMap(ctrl.date, true);
+          m.set(ctrl.sym, { tradeId: sp.tradeId, zoomToTrade: false });
+        }
+        applyViewport("cluster", { preset: "trades", clusterIdx: ctrl.clusterIdx - 1 });
+        renderToolbarAndSubtitle();
+        scheduleDraw();
+      } else if (act === "cluster_next") {
+        const sp = getSpotlightState();
+        if (sp && sp.zoomToTrade) {
+          const m = getBoundedSpotlightMap(ctrl.date, true);
+          m.set(ctrl.sym, { tradeId: sp.tradeId, zoomToTrade: false });
+        }
+        applyViewport("cluster", { preset: "trades", clusterIdx: ctrl.clusterIdx + 1 });
+        renderToolbarAndSubtitle();
+        scheduleDraw();
+      } else if (act === "zoom_in") {
+        zoomByFactor(0.72, 0.5);
+      } else if (act === "zoom_out") {
+        zoomByFactor(1.38, 0.5);
+      } else if (act === "zoom_trade") {
+        const sp = getSpotlightState();
+        if (sp && sp.tradeId) {
+          setSpotlightState(sp.tradeId, !sp.zoomToTrade);
+        }
+      } else if (act === "clear_spot") {
+        setSpotlightState(null, false);
+      } else if (act === "reset_zoom") {
+        const sp = getSpotlightState();
+        if (sp && sp.tradeId && sp.zoomToTrade) {
+          const m = getBoundedSpotlightMap(ctrl.date, true);
+          m.set(ctrl.sym, { tradeId: sp.tradeId, zoomToTrade: false });
+        }
+        applyViewport("reset", { preset: "trades" });
+        renderToolbarAndSubtitle();
+        scheduleDraw();
+      } else if (act === "fetch_api") {
+        triggerBrokerFetch(true);
+      } else if (act === "toggle_autoload") {
+        toggleAutoFetchChartBarsFromUi(!state.autoFetchChartBars, !state.autoFetchChartBars ? ctrl : null);
+      } else if (act === "enable_autoload_and_fetch" || act === "enable_autoload") {
+        toggleAutoFetchChartBarsFromUi(true, ctrl);
+      } else if (act === "show_timeline") {
+        state.preferTimelineWithoutBars = true;
+        dayChartRegistry.forEach(function(otherCtrl) {
+          if (otherCtrl && !otherCtrl.destroyed && typeof otherCtrl.redraw === "function") {
+            otherCtrl.redraw();
+          }
+        });
+      } else if (act === "confirm_split_csv") {
+        confirmPendingSplitCsvImport();
+      } else if (act === "cancel_split_csv") {
+        ctrl.pendingSplitCsv = null;
+        ctrl.statusOverride = "CSV import canceled — prices did not align with trade-day fills.";
+        ctrl.statusTone = "warn";
+        renderToolbarAndSubtitle();
+      } else if (act === "import_csv") {
+        if (ctrl.fileInput) {
+          ctrl.fileInput.value = "";
+          ctrl.fileInput.click();
+        }
+      }
+    }
+
+    function wireToolbarDelegation() {
+      const tbEl = ctrl.hostEl.querySelector('[data-role="toolbar"]');
+      const ovEl = ctrl.overlayEl;
+      [tbEl, ovEl].forEach(function(barEl) {
+        if (!barEl) return;
+        barEl.addEventListener("click", function(ev) {
+          const btn = ev.target.closest("button[data-act]");
+          if (!btn) return;
+          ev.stopPropagation();
+          handleActionClick(btn.getAttribute("data-act"), btn.getAttribute("data-val"));
+        });
+      });
+    }
+
+    function wireResizeGrip() {
+      const grip = ctrl.grip;
+      const wrap = ctrl.wrap;
+      if (!grip || !wrap) return;
+      grip.addEventListener("mousedown", function(ev) {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        ctrl.dragMode = "resize_h";
+        ctrl.dragStartY = ev.clientY;
+        ctrl.dragStartHeight = wrap.clientHeight || getEffectiveChartHeightPx(false);
+        grip.classList.add("dragging");
+      });
+      grip.addEventListener("dblclick", function(ev) {
+        ev.stopPropagation();
+        state.dayChartPrefs.heightPx = 440;
+        saveDayChartPrefs();
+        dayChartRegistry.forEach(function(otherCtrl) {
+          if (otherCtrl && typeof otherCtrl.applyHeight === "function") otherCtrl.applyHeight();
+        });
+      });
+    }
+
+    async function confirmPendingSplitCsvImport() {
+      const pend = ctrl.pendingSplitCsv;
+      if (!pend || ctrl.destroyed) return;
+      ctrl.pendingSplitCsv = null;
+      ctrl.importingCsv = true;
+      ctrl.statusOverride = "Importing " + pend.fileName + " (normalizing post-split prices)...";
+      ctrl.statusTone = "";
+      renderToolbarAndSubtitle();
+      try {
+        const res = await apiCall("/api/chart-bars/import-csv", "POST", Object.assign({}, pend.payload, {
+          confirm_split_adjusted: true
+        }));
+        if (ctrl.destroyed) return;
+        ctrl.data = res;
+        ctrl.lastFetchFailed = false;
+        savedVp = null;
+        ctrl.statusOverride = res.alignment_note ? res.alignment_note : "";
+        ctrl.statusTone = res.alignment_note ? "warn" : "";
+        computeSeries("data_loaded");
+      } catch (err) {
+        if (ctrl.destroyed) return;
+        ctrl.statusOverride = (err && err.message) ? err.message : "Could not import 1m CSV.";
+        ctrl.statusTone = "warn";
+      } finally {
+        ctrl.importingCsv = false;
+        if (!ctrl.destroyed) {
+          renderToolbarAndSubtitle();
+          scheduleDraw();
+        }
+      }
+    }
+
+    function wireCsvInput() {
+      if (!ctrl.fileInput) return;
+      ctrl.fileInput.addEventListener("change", async function() {
+        const files = ctrl.fileInput.files;
+        if (!files || !files.length) return;
+        const file = files[0];
+        if (file.size > 6000000) {
+          ctrl.statusOverride = "CSV file exceeds 6 MB limit — export a single-session or shorter range 1m CSV.";
+          ctrl.statusTone = "warn";
+          renderToolbarAndSubtitle();
+          return;
+        }
+        ctrl.pendingSplitCsv = null;
+        ctrl.importingCsv = true;
+        ctrl.statusOverride = "Importing " + file.name + "...";
+        ctrl.statusTone = "";
+        renderToolbarAndSubtitle();
+        try {
+          const b64 = await readBlobAsBase64(file);
+          if (ctrl.destroyed) return;
+          const payload = {
+            date: ctrl.date,
+            symbol: ctrl.sym,
+            account: (state.accountFilter && state.accountFilter !== "ALL") ? state.accountFilter : "",
+            pnl_mode: state.pnlMode,
+            file_name: file.name,
+            content_b64: b64
+          };
+          const res = await apiCall("/api/chart-bars/import-csv", "POST", payload);
+          if (ctrl.destroyed) return;
+          if (res && res.needs_split_confirm) {
+            ctrl.pendingSplitCsv = {
+              fileName: file.name,
+              payload: payload,
+              promptMessage: res.prompt_message || "",
+              splitInfo: res.split_info || null
+            };
+            ctrl.statusOverride = "";
+            ctrl.statusTone = "";
+            return;
+          }
+          ctrl.data = res;
+          ctrl.lastFetchFailed = false;
+          savedVp = null;
+          ctrl.statusOverride = res.alignment_note ? res.alignment_note : "";
+          ctrl.statusTone = res.alignment_note ? "warn" : "";
+          computeSeries("data_loaded");
+        } catch (err) {
+          if (ctrl.destroyed) return;
+          ctrl.statusOverride = (err && err.message) ? err.message : "Could not import 1m CSV.";
+          ctrl.statusTone = "warn";
+        } finally {
+          ctrl.importingCsv = false;
+          if (!ctrl.destroyed) {
+            renderToolbarAndSubtitle();
+            scheduleDraw();
+          }
+        }
+      });
+    }
+
+    function bindWindowListener(target, type, fn, opts) {
+      target.addEventListener(type, fn, opts);
+      ctrl.windowListeners.push({ target: target, type: type, fn: fn, opts: opts });
+    }
+
+    function findHitMarkerAt(lx, ly) {
+      const markers = ctrl.hitMarkers || [];
+      let best = null;
+      let bestD = Infinity;
+      for (let i = markers.length - 1; i >= 0; i -= 1) {
+        const m = markers[i];
+        const r = Math.max(15, (m.sz || 8) + 6);
+        const d = Math.hypot(lx - m.fx, ly - m.fy);
+        if (d <= r && d < bestD) {
+          bestD = d;
+          best = m;
+        }
+      }
+      return best;
+    }
+
+    function isPointInRect(px, py, rect) {
+      return Boolean(rect && px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h);
+    }
+
+    function wireCanvasEvents() {
+      const cvs = ctrl.canvas;
+      const wrap = ctrl.wrap;
+      if (!cvs || !wrap) return;
+
+      cvs.addEventListener("mousedown", function(ev) {
+        if (ev.button !== 0 || !ctrl.computed) return;
+        const rect = cvs.getBoundingClientRect();
+        const lx = ev.clientX - rect.left;
+        const ly = ev.clientY - rect.top;
+        const g = ctrl.geom;
+
+        if (!ctrl.isFocused) {
+          ctrl.isFocused = true;
+          wrap.classList.add("zoom-focused");
+        }
+
+        if (ctrl.yView !== null && isPointInRect(lx, ly, ctrl.autoYPillRect)) {
+          ev.preventDefault();
+          ctrl.yView = null;
+          renderToolbarAndSubtitle();
+          scheduleDraw();
+          return;
+        }
+
+        ctrl.dragStartX = ev.clientX;
+        ctrl.dragStartY = ev.clientY;
+        ctrl.dragStartViewStart = ctrl.viewStart;
+        ctrl.dragStartViewEnd = ctrl.viewEnd;
+
+        if (g && lx >= g.padL + g.plotW && ly >= g.padT && ly <= g.padT + g.priceH) {
+          ev.preventDefault();
+          ctrl.dragMode = "y_scale";
+          ctrl.dragStartYView = ctrl.yView ? { min: ctrl.yView.min, max: ctrl.yView.max } : (g.lastYBounds ? { min: g.lastYBounds.min, max: g.lastYBounds.max } : null);
+          return;
+        }
+        if (g && ly >= g.padT + g.totalPlotH) {
+          ev.preventDefault();
+          ctrl.dragMode = "x_scale";
+          return;
+        }
+        ctrl.dragMode = "pan_pending";
+        ctrl.dragStartYView = ctrl.yView ? { min: ctrl.yView.min, max: ctrl.yView.max } : null;
+      });
+
+      bindWindowListener(document, "mousedown", function(ev) {
+        if (ctrl.isFocused && !wrap.contains(ev.target)) {
+          // Never rebuild toolbar innerHTML here (fixes swallowed first click on toolbar buttons!)
+          ctrl.isFocused = false;
+          wrap.classList.remove("zoom-focused");
+        }
+      });
+
+      bindWindowListener(window, "mousemove", function(ev) {
+        if (!ctrl.dragMode || ctrl.destroyed) return;
+
+        if (ctrl.dragMode === "resize_h") {
+          const isExec = Boolean(ctrl.data && (!ctrl.data.bars || ctrl.data.bars.length === 0));
+          const maxBase = Math.max(300, Math.min(760, (window.innerHeight || 900) - 160));
+          const maxH = isExec ? Math.max(280, Math.min(maxBase, Math.round(760 * 0.75))) : maxBase;
+          const minH = isExec ? 280 : 300;
+          const nextH = Math.max(minH, Math.min(maxH, Math.round(ctrl.dragStartHeight + (ev.clientY - ctrl.dragStartY))));
+          wrap.style.height = nextH + "px";
+          scheduleDraw();
+          return;
+        }
+
+        const comp = ctrl.computed;
+        const g = ctrl.geom;
+        if (!comp || !g) return;
+
+        const dx = ev.clientX - ctrl.dragStartX;
+        const dy = ev.clientY - ctrl.dragStartY;
+
+        if (ctrl.dragMode === "pan_pending") {
+          if (Math.hypot(dx, dy) < 4) return;
+          ctrl.dragMode = "pan";
+          cvs.classList.add("dragging");
+          if (ctrl.tip) ctrl.tip.style.display = "none";
+          ctrl.hoveredMarkerKey = null;
+        }
+
+        if (ctrl.dragMode === "pan") {
+          const plotW = Math.max(40, g.plotW);
+          const span = ctrl.dragStartViewEnd - ctrl.dragStartViewStart;
+          const deltaUnits = -(dx / plotW) * span;
+          const minBound = comp.mode === "candles" ? 0 : comp.panMinSec;
+          const maxBound = comp.mode === "candles" ? Math.max(1, comp.slots.length) : comp.panMaxSec;
+          let ns = ctrl.dragStartViewStart + deltaUnits;
+          let ne = ctrl.dragStartViewEnd + deltaUnits;
+          if (ns < minBound) { ne += (minBound - ns); ns = minBound; }
+          if (ne > maxBound) { ns -= (ne - maxBound); ne = maxBound; }
+          ctrl.viewStart = Math.max(minBound, ns);
+          ctrl.viewEnd = Math.min(maxBound, ne);
+          ctrl.scopePreset = "custom";
+          if (ctrl.dragStartYView && g.priceH > 20) {
+            const ySpan = ctrl.dragStartYView.max - ctrl.dragStartYView.min;
+            const dPrice = (dy / g.priceH) * ySpan;
+            let nMin = ctrl.dragStartYView.min + dPrice;
+            let nMax = ctrl.dragStartYView.max + dPrice;
+            if (nMin < 0) {
+              nMax -= nMin;
+              nMin = 0;
+            }
+            ctrl.yView = { min: nMin, max: nMax };
+          }
+          saveViewport();
+          scheduleDraw();
+          return;
+        }
+
+        if (ctrl.dragMode === "x_scale") {
+          const minBound = comp.mode === "candles" ? 0 : comp.panMinSec;
+          const maxBound = comp.mode === "candles" ? Math.max(1, comp.slots.length) : comp.panMaxSec;
+          const maxSpan = Math.max(1, maxBound - minBound);
+          const minSpan = comp.mode === "candles" ? Math.min(maxSpan, 4) : Math.min(maxSpan, 10);
+          const origSpan = ctrl.dragStartViewEnd - ctrl.dragStartViewStart;
+          const center = (ctrl.dragStartViewStart + ctrl.dragStartViewEnd) * 0.5;
+          const factor = Math.exp(-dx * 0.0055);
+          const nextSpan = Math.max(minSpan, Math.min(maxSpan, origSpan * factor));
+          const sh = shiftWindowIntoBounds(center - nextSpan * 0.5, center + nextSpan * 0.5, nextSpan, minBound, maxBound);
+          ctrl.viewStart = sh[0];
+          ctrl.viewEnd = sh[1];
+          ctrl.scopePreset = "custom";
+          saveViewport();
+          scheduleDraw();
+          return;
+        }
+
+        if (ctrl.dragMode === "y_scale" && ctrl.dragStartYView) {
+          const origSpan = Math.max(0.0001, ctrl.dragStartYView.max - ctrl.dragStartYView.min);
+          const midP = (ctrl.dragStartYView.min + ctrl.dragStartYView.max) * 0.5;
+          const factor = Math.exp(dy * 0.0065);
+          const nextSpan = Math.max(origSpan * 0.12, Math.min(origSpan * 12, origSpan * factor));
+          let nMin = midP - nextSpan * 0.5;
+          let nMax = midP + nextSpan * 0.5;
+          if (nMin < 0) {
+            nMax = Math.max(nMax, nextSpan);
+            nMin = 0;
+          }
+          ctrl.yView = { min: nMin, max: nMax };
+          scheduleDraw();
+        }
+      });
+
+      bindWindowListener(window, "mouseup", function(ev) {
+        if (!ctrl.dragMode) return;
+        const prevMode = ctrl.dragMode;
+        ctrl.dragMode = null;
+        cvs.classList.remove("dragging");
+        if (ctrl.grip) ctrl.grip.classList.remove("dragging");
+
+        if (prevMode === "resize_h") {
+          const isExec = Boolean(ctrl.data && (!ctrl.data.bars || ctrl.data.bars.length === 0));
+          const curH = wrap.clientHeight || 440;
+          const storedH = isExec ? Math.round(curH / 0.75) : curH;
+          state.dayChartPrefs.heightPx = Math.max(320, Math.min(760, storedH));
+          saveDayChartPrefs();
+          dayChartRegistry.forEach(function(otherCtrl) {
+            if (otherCtrl && otherCtrl !== ctrl && typeof otherCtrl.applyHeight === "function") {
+              otherCtrl.applyHeight();
+            }
+          });
+          scheduleDraw();
+          return;
+        }
+
+        if (prevMode === "pan_pending") {
+          const rect = cvs.getBoundingClientRect();
+          const lx = ev.clientX - rect.left;
+          const ly = ev.clientY - rect.top;
+          const hit = findHitMarkerAt(lx, ly);
+          if (hit && hit.tradeIds && hit.tradeIds.length) {
+            const curSpot = getSpotlightState();
+            const curTid = curSpot ? curSpot.tradeId : null;
+            if (hit.tradeIds.length === 1) {
+              const targetTid = hit.tradeIds[0];
+              if (curTid === targetTid) {
+                setSpotlightState(null, false);
+              } else {
+                setSpotlightState(targetTid, false, { scrollRow: true });
+              }
+            } else {
+              const posInList = curTid ? hit.tradeIds.indexOf(curTid) : -1;
+              if (posInList < 0) {
+                setSpotlightState(hit.tradeIds[0], false, { scrollRow: true });
+              } else if (posInList + 1 < hit.tradeIds.length) {
+                setSpotlightState(hit.tradeIds[posInList + 1], false, { scrollRow: true });
+              } else {
+                setSpotlightState(null, false);
+              }
+            }
+          }
+          return;
+        }
+
+        renderToolbarAndSubtitle();
+      });
+
+      cvs.addEventListener("mousemove", function(ev) {
+        if (ctrl.dragMode && ctrl.dragMode !== "pan_pending") return;
+        const rect = cvs.getBoundingClientRect();
+        const lx = ev.clientX - rect.left;
+        const ly = ev.clientY - rect.top;
+        ctrl.hoverX = lx;
+        ctrl.hoverY = ly;
+
+        const nowMs = Date.now();
+        if (nowMs - lastAnyScrollMs > 180) {
+          if (!ctrl.lastAimPos || Math.hypot(ev.clientX - ctrl.lastAimPos.x, ev.clientY - ctrl.lastAimPos.y) >= 6) {
+            ctrl.lastAimPos = { x: ev.clientX, y: ev.clientY };
+            ctrl.lastPointerAimMs = nowMs;
+          }
+        }
+
+        const g = ctrl.geom;
+        if (ctrl.yView !== null && isPointInRect(lx, ly, ctrl.autoYPillRect)) {
+          cvs.style.cursor = "pointer";
+        } else if (g && lx >= g.padL + g.plotW && ly >= g.padT && ly <= g.padT + g.priceH) {
+          cvs.style.cursor = "ns-resize";
+        } else if (g && ly >= g.padT + g.totalPlotH) {
+          cvs.style.cursor = "ew-resize";
+        } else if (findHitMarkerAt(lx, ly)) {
+          cvs.style.cursor = "pointer";
+        } else {
+          cvs.style.cursor = "crosshair";
+        }
+        scheduleDraw();
+      });
+
+      cvs.addEventListener("mouseleave", function() {
+        ctrl.hoverX = null;
+        ctrl.hoverY = null;
+        ctrl.hoveredMarkerKey = null;
+        ctrl.isFocused = false;
+        wrap.classList.remove("zoom-focused");
+        cvs.style.cursor = "crosshair";
+        if (ctrl.tip) ctrl.tip.style.display = "none";
+        scheduleDraw();
+      });
+
+      cvs.addEventListener("dblclick", function(ev) {
+        if (!ctrl.computed) return;
+        const rect = cvs.getBoundingClientRect();
+        const lx = ev.clientX - rect.left;
+        const ly = ev.clientY - rect.top;
+        if (findHitMarkerAt(lx, ly)) return;
+        const g = ctrl.geom;
+        if (g && lx >= g.padL + g.plotW) {
+          ctrl.yView = null;
+          renderToolbarAndSubtitle();
+          scheduleDraw();
+          return;
+        }
+        const sp = getSpotlightState();
+        if (sp && sp.tradeId && sp.zoomToTrade) {
+          const m = getBoundedSpotlightMap(ctrl.date, true);
+          m.set(ctrl.sym, { tradeId: sp.tradeId, zoomToTrade: false });
+        }
+        applyViewport("reset", { preset: "trades" });
+        renderToolbarAndSubtitle();
+        scheduleDraw();
+      });
+
+      cvs.addEventListener("wheel", function(ev) {
+        if (!ctrl.computed) return;
+        const nowMs = Date.now();
+        const aimed = (
+          ctrl.lastPointerAimMs > lastAnyScrollMs
+          && (nowMs - lastAnyScrollMs) > 180
+          && (nowMs - ctrl.lastIgnoredWheelMs) > 300
+        );
+        if (!ev.ctrlKey && !ev.metaKey && !ctrl.isFocused && !aimed) {
+          ctrl.lastIgnoredWheelMs = nowMs;
+          return;
+        }
+        ev.preventDefault();
+
+        const rect = cvs.getBoundingClientRect();
+        const lx = ev.clientX - rect.left;
+        const ly = ev.clientY - rect.top;
+        const g = ctrl.geom;
+        const rawDelta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
+        const deltaPx = ev.deltaMode === 1 ? rawDelta * 20 : (ev.deltaMode === 2 ? rawDelta * 240 : rawDelta);
+        if (!Number.isFinite(deltaPx) || Math.abs(deltaPx) < 0.01) return;
+        const factor = Math.exp(Math.max(-140, Math.min(140, deltaPx)) * 0.0022);
+
+        if (g && lx >= g.padL + g.plotW && ly >= g.padT && ly <= g.padT + g.priceH) {
+          const curY = ctrl.yView || g.lastYBounds;
+          if (!curY) return;
+          const origSpan = Math.max(0.0001, curY.max - curY.min);
+          const relY = Math.max(0, Math.min(1, (ly - g.padT) / Math.max(20, g.priceH)));
+          const anchorP = curY.max - relY * origSpan;
+          const nextSpan = Math.max(origSpan * 0.15, Math.min(origSpan * 10, origSpan * factor));
+          let nMax = anchorP + relY * nextSpan;
+          let nMin = nMax - nextSpan;
+          if (nMin < 0) {
+            nMax -= nMin;
+            nMin = 0;
+          }
+          ctrl.yView = { min: nMin, max: nMax };
+          renderToolbarAndSubtitle();
+          scheduleDraw();
+          return;
+        }
+
+        const padL = g ? g.padL : 10;
+        const plotW = g ? g.plotW : Math.max(40, rect.width - 70);
+        const relX = Math.max(0, Math.min(1, (lx - padL) / plotW));
+        zoomByFactor(factor, relX);
+      }, { passive: false });
+
+      if (typeof ResizeObserver !== "undefined") {
+        ctrl.ro = new ResizeObserver(function() {
+          if (ctrl.destroyed) return;
+          if (wrap.clientWidth < 40 || wrap.clientHeight < 40) return;
+          if (ctrl.dragMode !== "resize_h") {
+            applyViewport("resize");
+          }
+          scheduleDraw();
+        });
+        ctrl.ro.observe(wrap);
+      } else {
+        bindWindowListener(window, "resize", function() {
+          if (!ctrl.destroyed && wrap.clientWidth >= 40 && wrap.clientHeight >= 40) {
+            applyViewport("resize");
+            scheduleDraw();
+          }
+        });
+      }
+    }
+
+    function scheduleDraw() {
+      if (ctrl.destroyed || ctrl.rafId) return;
+      ctrl.rafId = window.requestAnimationFrame(function() {
+        ctrl.rafId = 0;
+        if (!ctrl.destroyed) drawCanvas();
+      });
+    }
+
+    function drawHudStrip(ctx, g, segments) {
+      ctx.save();
+      ctx.fillStyle = "rgba(8, 14, 23, 0.92)";
+      ctx.fillRect(0, 0, g.w, g.padT - 2);
+      ctx.strokeStyle = "rgba(31, 47, 69, 0.65)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, g.padT - 2.5);
+      ctx.lineTo(g.w, g.padT - 2.5);
+      ctx.stroke();
+
+      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      let xCur = g.padL + 2;
+      const maxX = g.w - 8;
+      const yMid = Math.round((g.padT - 2) * 0.5);
+      for (let i = 0; i < segments.length; i += 1) {
+        const seg = segments[i];
+        const txt = String(seg.text || "");
+        if (!txt) continue;
+        const sw = ctx.measureText(txt).width;
+        if (i > 0 && xCur + sw > maxX) break;
+        ctx.fillStyle = seg.color || "#cbd5e1";
+        ctx.fillText(txt, xCur, yMid);
+        xCur += sw + (seg.gap !== undefined ? seg.gap : 10);
+      }
+      ctx.restore();
+    }
+
+    function drawExecutionMarker(ctx, m, isSpot, isRowHover, isDim) {
+      const sz = m.sz;
+      const cx = m.fx;
+      const cy = m.fy;
+      const dirRight = m.side === "BUY";
+      const coreCol = dirRight ? "#00e599" : "#ff4d6d";
+
+      ctx.save();
+      if (isDim) {
+        ctx.globalAlpha = 0.24;
+        ctx.beginPath();
+        if (dirRight) {
+          ctx.moveTo(cx + sz * 0.85, cy);
+          ctx.lineTo(cx - sz * 0.75, cy - sz * 0.72);
+          ctx.lineTo(cx - sz * 0.75, cy + sz * 0.72);
+        } else {
+          ctx.moveTo(cx - sz * 0.85, cy);
+          ctx.lineTo(cx + sz * 0.75, cy - sz * 0.72);
+          ctx.lineTo(cx + sz * 0.75, cy + sz * 0.72);
+        }
+        ctx.closePath();
+        ctx.fillStyle = coreCol;
+        ctx.fill();
+        ctx.restore();
+        return;
+      }
+
+      if (isSpot || isRowHover) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, sz + 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = isSpot ? "rgba(56, 189, 248, 0.24)" : "rgba(251, 191, 36, 0.22)";
+        ctx.fill();
+        ctx.strokeStyle = isSpot ? "#38bdf8" : "#fbbf24";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+
+      const tipX = dirRight ? (cx - 1.5) : (cx + 1.5);
+      ctx.beginPath();
+      if (dirRight) {
+        ctx.moveTo(tipX, cy);
+        ctx.lineTo(tipX - sz * 1.35, cy - sz * 0.80);
+        ctx.lineTo(tipX - sz * 1.35, cy + sz * 0.80);
+      } else {
+        ctx.moveTo(tipX, cy);
+        ctx.lineTo(tipX + sz * 1.35, cy - sz * 0.80);
+        ctx.lineTo(tipX + sz * 1.35, cy + sz * 0.80);
+      }
+      ctx.closePath();
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = "#050a12";
+      ctx.lineWidth = 5.0;
+      ctx.stroke();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      ctx.fillStyle = coreCol;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, 2.6, 0, Math.PI * 2);
+      ctx.fillStyle = "#ffffff";
+      ctx.fill();
+      ctx.strokeStyle = "#050a12";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      if (m.fillCount > 1) {
+        ctx.font = "bold 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+        const tag = "×" + m.fillCount;
+        const tx = dirRight ? (tipX - sz * 1.35 - 3) : (tipX + sz * 1.35 + 3);
+        ctx.textAlign = dirRight ? "right" : "left";
+        ctx.textBaseline = "middle";
+        ctx.strokeStyle = "#050a12";
+        ctx.lineWidth = 3;
+        ctx.strokeText(tag, tx, cy);
+        ctx.fillStyle = "#f8fafc";
+        ctx.fillText(tag, tx, cy);
+      }
+      ctx.restore();
+    }
+
+    function drawSpotlightCalloutLabels(ctx, g, activeTid, markersList, bridgesList) {
+      if (!activeTid || !markersList.length) return;
+      const relevant = markersList.filter(function(m) {
+        return m.tradeIds.indexOf(activeTid) >= 0 && m.fx >= g.padL + 2 && m.fx <= g.padL + g.plotW - 2;
+      });
+      if (!relevant.length) return;
+
+      const brObj = (bridgesList || []).find(function(b) { return b.trade_id === activeTid; }) || null;
+      const lastExitExecId = (brObj && Array.isArray(brObj.exit_exec_ids) && brObj.exit_exec_ids.length)
+        ? brObj.exit_exec_ids[brObj.exit_exec_ids.length - 1]
+        : null;
+
+      ctx.save();
+      ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+      const topLanes = [[], [], []];
+      const botLanes = [[], [], []];
+
+      function placeInLanes(lanes, xStart, xEnd) {
+        for (let li = 0; li < lanes.length; li += 1) {
+          const conflict = lanes[li].some(function(r) { return !(xEnd + 6 < r[0] || xStart - 6 > r[1]); });
+          if (!conflict) {
+            lanes[li].push([xStart, xEnd]);
+            return li;
+          }
+        }
+        return -1;
+      }
+
+      relevant.forEach(function(m) {
+        const isBuy = m.side === "BUY";
+        const isLastExit = Boolean(lastExitExecId && m.execIds.has(lastExitExecId) && brObj && !brObj.still_open_or_future_exit);
+        let txt = (isBuy ? "B " : "S ") + fmtShares(m.totalQty) + " @ " + fmtAxisPrice(m.price);
+        if (m.fillCount > 1) txt += " ×" + m.fillCount;
+        if (isLastExit) txt += " (" + fmtMoney(brObj.day_pnl, true) + ")";
+        const tw = ctx.measureText(txt).width + 12;
+        const th = 17;
+        const bx = Math.max(g.padL + 3, Math.min(g.padL + g.plotW - tw - 3, m.fx - tw * 0.5));
+        const useTop = !isBuy;
+        const laneIdx = placeInLanes(useTop ? topLanes : botLanes, bx, bx + tw);
+        if (laneIdx < 0) return;
+
+        const by = useTop
+          ? (g.padT + 4 + laneIdx * (th + 3))
+          : (g.padT + g.priceH - th - 4 - laneIdx * (th + 3));
+
+        ctx.strokeStyle = isBuy ? "rgba(0, 229, 153, 0.55)" : "rgba(255, 77, 109, 0.55)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        ctx.moveTo(m.fx, m.fy);
+        ctx.lineTo(bx + tw * 0.5, useTop ? (by + th) : by);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = "rgba(11, 20, 34, 0.92)";
+        ctx.strokeStyle = isBuy ? "rgba(0, 229, 153, 0.72)" : "rgba(255, 77, 109, 0.72)";
+        ctx.lineWidth = 1;
+        traceRoundRect(ctx, bx, by, tw, th, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = isBuy ? "#a7f3d0" : "#fecdd3";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(txt, bx + tw * 0.5, by + th * 0.5 + 0.5);
+      });
+      ctx.restore();
+    }
+
+    function drawCrosshairAxisPills(ctx, g, xPx, yPx, xLabel, yLabel) {
+      ctx.save();
+      ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+      if (yLabel && yPx >= g.padT && yPx <= g.padT + g.priceH) {
+        const bw = g.padR - 4;
+        const bh = 18;
+        const bx = g.padL + g.plotW + 2;
+        const by = Math.max(g.padT, Math.min(g.padT + g.priceH - bh, yPx - bh * 0.5));
+        ctx.fillStyle = "#12263f";
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 1;
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+        ctx.fillStyle = "#e0f2fe";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(yLabel, bx + 4, by + bh * 0.5 + 0.5);
+      }
+      if (xLabel && xPx >= g.padL && xPx <= g.padL + g.plotW) {
+        const tw = ctx.measureText(xLabel).width + 12;
+        const bh = 17;
+        const bx = Math.max(g.padL, Math.min(g.padL + g.plotW - tw, xPx - tw * 0.5));
+        const by = g.padT + g.totalPlotH + 3;
+        ctx.fillStyle = "#12263f";
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 1;
+        ctx.fillRect(bx, by, tw, bh);
+        ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, bh - 1);
+        ctx.fillStyle = "#e0f2fe";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(xLabel, bx + tw * 0.5, by + bh * 0.5 + 0.5);
+      }
+      ctx.restore();
+    }
+
+    function updateMarkerPopover(hitMarker) {
+      if (!ctrl.tip || !ctrl.wrap) return;
+      if (!hitMarker) {
+        if (ctrl.hoveredMarkerKey !== null) {
+          ctrl.hoveredMarkerKey = null;
+          ctrl.tip.style.display = "none";
+        }
+        return;
+      }
+      if (ctrl.hoveredMarkerKey !== hitMarker.key) {
+        ctrl.hoveredMarkerKey = hitMarker.key;
+        const tkTrades = state.currentDayTradesBySymbol.get(ctrl.sym) || [];
+        const isBuy = hitMarker.side === "BUY";
+        const fCol = isBuy ? "#00e599" : "#ff4d6d";
+        let html = '<div class="num" style="font-weight:700;color:' + fCol + ';">'
+          + (isBuy ? "&#9654; BUY " : "&#9664; SELL ")
+          + esc(fmtShares(hitMarker.totalQty) + " @ " + fmtPrice(hitMarker.price))
+          + (hitMarker.fillCount > 1 ? (' <span style="color:var(--accent-sky);">(&times;' + esc(hitMarker.fillCount) + ' fills)</span>') : '')
+          + '</div>'
+          + '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(hitMarker.time_et + " ET") + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+
+        if (hitMarker.tradeIds && hitMarker.tradeIds.length) {
+          html += '<div style="border-top:1px solid rgba(53,82,122,0.55);margin-top:4px;padding-top:4px;">';
+          hitMarker.tradeIds.forEach(function(tid) {
+            const trIdx = tkTrades.findIndex(function(t) { return t.trade_id === tid; });
+            const tr = trIdx >= 0 ? tkTrades[trIdx] : null;
+            if (tr) {
+              html += '<div class="num" style="color:var(--text-primary);">'
+                + 'Trade #' + (trIdx + 1) + ' · ' + esc(tr.side) + ' · ' + esc(fmtHold(tr.hold_seconds))
+                + ' · <span class="' + pnlClass(tr.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tr.display_pnl, true)) + '</span>'
+                + '</div>';
+            }
+          });
+          html += '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;">Click marker to spotlight trade</div></div>';
+        }
+        ctrl.tip.innerHTML = html;
+      }
+      positionAnchoredMarkerTooltip(ctrl.wrap, ctrl.tip, hitMarker.fx, hitMarker.fy, Math.max(20, (hitMarker.sz || 8) + 12));
+    }
+
+    function drawCanvas() {
+      const cvs = ctrl.canvas;
+      const wrap = ctrl.wrap;
+      if (!cvs || !wrap || !ctrl.computed) return;
+      const w = wrap.clientWidth;
+      const h = wrap.clientHeight;
+      if (w < 40 || h < 40) return;
+
+      const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+      const targetW = Math.round(w * dpr);
+      const targetH = Math.round(h * dpr);
+      if (cvs.width !== targetW || cvs.height !== targetH) {
+        cvs.width = targetW;
+        cvs.height = targetH;
+      }
+      const ctx = cvs.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const comp = ctrl.computed;
+      const padL = 10;
+      const padR = 60;
+      const padT = 30;
+      const padB = 22;
+      const plotW = Math.max(40, w - padL - padR);
+      const totalPlotH = Math.max(60, h - padT - padB);
+      const isCandle = comp.mode === "candles";
+      const priceH = isCandle ? Math.round(totalPlotH * 0.77) : totalPlotH;
+      const volGap = isCandle ? 8 : 0;
+      const volTop = padT + priceH + volGap;
+      const volH = isCandle ? Math.max(26, totalPlotH - priceH - volGap) : 0;
+
+      const g = {
+        w: w,
+        h: h,
+        padL: padL,
+        padR: padR,
+        padT: padT,
+        padB: padB,
+        plotW: plotW,
+        totalPlotH: totalPlotH,
+        priceH: priceH,
+        volTop: volTop,
+        volH: volH,
+        lastYBounds: null
+      };
+      ctrl.geom = g;
+      ctrl.autoYPillRect = null;
+      ctrl.hitMarkers = [];
+
+      const spot = getSpotlightState();
+      const spotTid = spot ? spot.tradeId : null;
+      const hoverTid = ctrl.hoverTradeId;
+      const activeLabelTid = hoverTid || spotTid;
+      const prefs = state.dayChartPrefs;
+      const tkTrades = state.currentDayTradesBySymbol.get(ctrl.sym) || [];
+
+      ctx.fillStyle = "#080e17";
+      ctx.fillRect(0, 0, w, h);
+
+      if (isCandle) {
+        const slots = comp.slots;
+        const vStart = Math.max(0, Math.min(slots.length - 1, ctrl.viewStart));
+        const vEnd = Math.max(vStart + 1, Math.min(slots.length, ctrl.viewEnd));
+        const visCount = Math.max(1, vEnd - vStart);
+        const stepX = plotW / visCount;
+        const xForIdx = function(i) { return padL + (i - vStart + 0.5) * stepX; };
+        const firstVis = Math.max(0, Math.floor(vStart));
+        const lastVis = Math.min(slots.length - 1, Math.ceil(vEnd) - 1);
+
+        for (let i = firstVis; i <= lastVis; i += 1) {
+          const sl = slots[i];
+          if (sl.bMin < 570 || sl.bMin >= 960) {
+            const bx = padL + (i - vStart) * stepX;
+            ctx.fillStyle = sl.bMin < 570 ? "rgba(251, 191, 36, 0.055)" : "rgba(249, 115, 22, 0.055)";
+            ctx.fillRect(bx, padT, Math.ceil(stepX) + 0.5, totalPlotH);
+          }
+        }
+
+        let coreMin = Infinity;
+        let coreMax = -Infinity;
+        let maxV = 0;
+        const vwapMode = comp.hasVol ? prefs.vwapMode : "off";
+        for (let i = firstVis; i <= lastVis; i += 1) {
+          const sl = slots[i];
+          if (sl.hasOhlc) {
+            if (sl.l < coreMin) coreMin = sl.l;
+            if (sl.h > coreMax) coreMax = sl.h;
+            if (sl.v > maxV) maxV = sl.v;
+          }
+          (sl.markers || []).forEach(function(m) {
+            if (m.price < coreMin) coreMin = m.price;
+            if (m.price > coreMax) coreMax = m.price;
+          });
+        }
+        if (!Number.isFinite(coreMin) || !Number.isFinite(coreMax)) {
+          coreMin = 0; coreMax = 1;
+        }
+        const coreRange = Math.max(coreMax - coreMin, Math.max(0.02, coreMax * 0.004));
+        const maxAllowedSpan = coreRange * 1.85;
+        let autoMin = coreMin;
+        let autoMax = coreMax;
+
+        function maybeExpandAutoY(val) {
+          if (val === null || val === undefined || !Number.isFinite(val)) return;
+          const nextMin = Math.min(autoMin, val);
+          const nextMax = Math.max(autoMax, val);
+          if ((nextMax - nextMin) <= maxAllowedSpan) {
+            autoMin = nextMin;
+            autoMax = nextMax;
+          }
+        }
+        for (let i = firstVis; i <= lastVis; i += 1) {
+          const sl = slots[i];
+          if (!sl.hasOhlc) continue;
+          const vw = vwapMode === "rth" ? sl.vwapRth : (vwapMode === "ext" ? sl.vwapExt : null);
+          maybeExpandAutoY(vw);
+          if (prefs.ema9) maybeExpandAutoY(sl.ema9);
+          if (prefs.ema20) maybeExpandAutoY(sl.ema20);
+        }
+        (comp.bridges || []).forEach(function(br) {
+          if (br.carried_in && !br.still_open_or_future_exit && br.exit_min_et !== null && br.entry_price > 0) {
+            const exB = Math.floor(br.exit_min_et / comp.tf) * comp.tf;
+            const exSl = comp.slotIndexByMin.get(exB);
+            if (exSl !== undefined && exSl >= firstVis && exSl <= lastVis) {
+              maybeExpandAutoY(br.entry_price);
+            }
+          }
+        });
+
+        if (autoMax <= autoMin) {
+          const bump = Math.max(0.05, autoMin * 0.01);
+          autoMin -= bump; autoMax += bump;
+        } else {
+          const extraFrac = activeLabelTid ? 0.16 : 0.09;
+          const pPad = (autoMax - autoMin) * extraFrac;
+          autoMin = Math.max(0, autoMin - pPad);
+          autoMax += pPad;
+        }
+
+        const minP = ctrl.yView ? ctrl.yView.min : autoMin;
+        const maxP = ctrl.yView ? ctrl.yView.max : autoMax;
+        g.lastYBounds = { min: minP, max: maxP };
+
+        const yForPrice = function(p) {
+          return padT + priceH - ((p - minP) / Math.max(1e-9, maxP - minP)) * priceH;
+        };
+
+        const pTicks = computeNiceTicks(minP, maxP, 6, false);
+        ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        pTicks.ticks.forEach(function(tv) {
+          if (tv < minP || tv > maxP) return;
+          const yy = Math.round(yForPrice(tv)) + 0.5;
+          ctx.strokeStyle = "rgba(31, 47, 69, 0.55)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(padL, yy);
+          ctx.lineTo(padL + plotW, yy);
+          ctx.stroke();
+          ctx.fillStyle = "#7c8fa6";
+          ctx.fillText(fmtAxisPrice(tv), padL + plotW + 5, yy);
+        });
+
+        ctx.strokeStyle = "rgba(31, 47, 69, 0.85)";
+        ctx.beginPath();
+        ctx.moveTo(padL, padT + priceH + 3.5);
+        ctx.lineTo(padL + plotW, padT + priceH + 3.5);
+        ctx.stroke();
+
+        if (stepX >= 40) {
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.075)";
+          ctx.lineWidth = 1;
+          for (let i = firstVis; i <= lastVis + 1; i += 1) {
+            const bx = Math.round(padL + (i - vStart) * stepX) + 0.5;
+            if (bx < padL || bx > padL + plotW) continue;
+            ctx.beginPath();
+            ctx.moveTo(bx, padT);
+            ctx.lineTo(bx, padT + totalPlotH);
+            ctx.stroke();
+          }
+        }
+
+        const targetTimeTicks = Math.max(3, Math.floor(plotW / 88));
+        const tickEvery = Math.max(1, Math.ceil(visCount / targetTimeTicks));
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (let i = firstVis; i <= lastVis; i += tickEvery) {
+          const xx = xForIdx(i);
+          if (xx < padL || xx > padL + plotW) continue;
+          ctx.strokeStyle = "rgba(31, 47, 69, 0.35)";
+          ctx.beginPath();
+          ctx.moveTo(Math.round(xx) + 0.5, padT);
+          ctx.lineTo(Math.round(xx) + 0.5, padT + totalPlotH);
+          ctx.stroke();
+          ctx.fillStyle = "#7c8fa6";
+          ctx.fillText(slots[i].tEt, xx, padT + totalPlotH + 5);
+        }
+        if (comp.tf === 1 && stepX >= 120) {
+          ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+          ctx.fillStyle = "rgba(124, 143, 166, 0.65)";
+          for (let i = firstVis; i <= lastVis; i += 1) {
+            const slotLeft = padL + (i - vStart) * stepX;
+            [0.25, 0.5, 0.75].forEach(function(q, qi) {
+              const qx = slotLeft + q * stepX;
+              if (qx < padL + 16 || qx > padL + plotW - 16) return;
+              if (qi === 1) return;
+              ctx.fillText(qi === 0 ? ":15" : ":45", qx, padT + totalPlotH + 6);
+            });
+          }
+        }
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, padT, plotW, priceH);
+        ctx.clip();
+
+        const bodyW = Math.max(2, Math.min(44, stepX * 0.64));
+        for (let i = firstVis; i <= lastVis; i += 1) {
+          const sl = slots[i];
+          if (!sl.hasOhlc) continue;
+          const cx = xForIdx(i);
+          const isUp = sl.c >= sl.o;
+          const col = isUp ? "#34d399" : "#f87171";
+          const yH = yForPrice(sl.h);
+          const yL = yForPrice(sl.l);
+          const yO = yForPrice(sl.o);
+          const yC = yForPrice(sl.c);
+
+          ctx.strokeStyle = col;
+          ctx.lineWidth = Math.max(1, Math.min(2, bodyW * 0.08));
+          ctx.beginPath();
+          ctx.moveTo(Math.round(cx) + 0.5, yH);
+          ctx.lineTo(Math.round(cx) + 0.5, yL);
+          ctx.stroke();
+
+          const bTop = Math.min(yO, yC);
+          const bH = Math.max(1.4, Math.abs(yC - yO));
+          ctx.fillStyle = col;
+          ctx.fillRect(cx - bodyW * 0.5, bTop, bodyW, bH);
+        }
+
+        function drawLineSeries(getter, strokeCol, lineW) {
+          ctx.save();
+          ctx.strokeStyle = strokeCol;
+          ctx.lineWidth = lineW;
+          ctx.beginPath();
+          let started = false;
+          for (let i = firstVis; i <= lastVis; i += 1) {
+            const sl = slots[i];
+            if (!sl.hasOhlc) continue;
+            const val = getter(sl);
+            if (val === null || val === undefined || !Number.isFinite(val)) {
+              started = false;
+              continue;
+            }
+            const cx = xForIdx(i);
+            const cy = yForPrice(val);
+            if (!started) { ctx.moveTo(cx, cy); started = true; }
+            else { ctx.lineTo(cx, cy); }
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (vwapMode !== "off") drawLineSeries(function(sl) { return vwapMode === "rth" ? sl.vwapRth : sl.vwapExt; }, "#fbbf24", 1.5);
+        if (prefs.ema9) drawLineSeries(function(sl) { return sl.ema9; }, "#a78bfa", 1.35);
+        if (prefs.ema20) drawLineSeries(function(sl) { return sl.ema20; }, "#38bdf8", 1.45);
+
+        // PASS 1: Unconditional Marker Layout
+        const rampT = Math.max(0, Math.min(1, (stepX - 10) / 30));
+        const usableHalf = stepX * (0.16 + 0.25 * rampT);
+        const baseSz = Math.max(6.8, Math.min(12.8, 5.2 + Math.sqrt(stepX) * 1.05));
+        const markerByExecId = new Map();
+        const laidOutMarkers = [];
+
+        for (let i = firstVis; i <= lastVis; i += 1) {
+          const sl = slots[i];
+          if (!sl.markers || !sl.markers.length) continue;
+          const cxBase = xForIdx(i);
+          const nM = sl.markers.length;
+          const minDx = rampT * Math.min(14, (usableHalf * 2) / Math.max(1.5, nM));
+          const xs = sl.markers.map(function(m) {
+            const secInBucket = (m.min_et - sl.bMin) * 60 + m.sec_et;
+            const rawFrac = Math.max(-0.5, Math.min(0.5, (secInBucket / (comp.tf * 60)) - 0.5));
+            return cxBase + rawFrac * 2 * usableHalf;
+          });
+          if (minDx > 0.5 && nM > 1) {
+            for (let k = 1; k < nM; k += 1) {
+              if (xs[k] - xs[k - 1] < minDx) xs[k] = xs[k - 1] + minDx;
+            }
+            const rightLim = cxBase + usableHalf;
+            if (xs[nM - 1] > rightLim) {
+              xs[nM - 1] = rightLim;
+              for (let k = nM - 2; k >= 0; k -= 1) {
+                if (xs[k + 1] - xs[k] < minDx) xs[k] = xs[k + 1] - minDx;
+              }
+            }
+            const leftLim = cxBase - usableHalf;
+            if (xs[0] < leftLim) {
+              const spanNeed = (nM - 1) * minDx;
+              if (spanNeed <= usableHalf * 2) {
+                xs[0] = leftLim;
+                for (let k = 1; k < nM; k += 1) {
+                  if (xs[k] - xs[k - 1] < minDx) xs[k] = xs[k - 1] + minDx;
+                }
+              } else {
+                for (let k = 0; k < nM; k += 1) {
+                  xs[k] = leftLim + (k / (nM - 1)) * (usableHalf * 2);
+                }
+              }
+            }
+          }
+          sl.markers.forEach(function(m, mi) {
+            const isSpot = Boolean(spotTid && m.tradeIds.indexOf(spotTid) >= 0);
+            const isRowH = Boolean(hoverTid && m.tradeIds.indexOf(hoverTid) >= 0);
+            m.fx = xs[mi];
+            m.fy = yForPrice(m.price);
+            m.sz = baseSz + ((isSpot || isRowH) ? 1.8 : 0);
+            m.execIds.forEach(function(eid) { markerByExecId.set(eid, m); });
+            laidOutMarkers.push(m);
+            ctrl.hitMarkers.push(m);
+          });
+        }
+
+        // PASS 2: Exact Fill-Anchored P&L Bridges
+        function resolveBridgeEndpoint(execIds, fallbackMinEt, fallbackSecEt, fallbackPrice, isCarriedIn) {
+          const uniq = [];
+          const seen = new Set();
+          (execIds || []).forEach(function(eid) {
+            const m = markerByExecId.get(eid);
+            if (m && !seen.has(m)) {
+              seen.add(m);
+              uniq.push(m);
+            }
+          });
+          if (uniq.length === 1) {
+            return { x: uniq[0].fx, y: uniq[0].fy, markers: uniq, isMulti: false, offRange: false };
+          }
+          if (uniq.length > 1) {
+            let sumX = 0;
+            uniq.forEach(function(m) { sumX += m.fx; });
+            return { x: sumX / uniq.length, y: yForPrice(fallbackPrice), markers: uniq, isMulti: true, offRange: false };
+          }
+          if (isCarriedIn || fallbackMinEt === null || fallbackMinEt === undefined) {
+            const offTop = fallbackPrice > maxP;
+            const offBot = fallbackPrice < minP;
+            const clampedY = offTop ? (padT + 10) : (offBot ? (padT + priceH - 10) : yForPrice(fallbackPrice));
+            return { x: padL + 6, y: clampedY, markers: [], isMulti: false, offRange: offTop || offBot, offTop: offTop };
+          }
+          const bMin = Math.floor(fallbackMinEt / comp.tf) * comp.tf;
+          const slIdx = comp.slotIndexByMin.get(bMin);
+          if (slIdx === undefined) return null;
+          const secInB = (fallbackMinEt - bMin) * 60 + (fallbackSecEt || 0);
+          const frac = Math.max(-0.5, Math.min(0.5, (secInB / (comp.tf * 60)) - 0.5));
+          return { x: xForIdx(slIdx) + frac * 2 * usableHalf, y: yForPrice(fallbackPrice), markers: [], isMulti: false, offRange: false };
+        }
+
+        (comp.bridges || []).forEach(function(br) {
+          if (br.still_open_or_future_exit || br.exit_price === null || br.exit_min_et === null) return;
+          const ep1 = resolveBridgeEndpoint(br.entry_exec_ids, br.entry_min_et, br.entry_sec_et, br.entry_price, br.carried_in);
+          const ep2 = resolveBridgeEndpoint(br.exit_exec_ids, br.exit_min_et, br.exit_sec_et, br.exit_price, false);
+          if (!ep1 || !ep2) return;
+          const isSpot = Boolean(spotTid && br.trade_id === spotTid);
+          const isRowH = Boolean(hoverTid && br.trade_id === hoverTid);
+          const isHi = isSpot || isRowH;
+          const alpha = spotTid ? (isHi ? 0.96 : 0.16) : (isRowH ? 0.96 : 0.62);
+          const col = br.day_pnl > 0 ? "#00e599" : (br.day_pnl < 0 ? "#ff4d6d" : "#94a3b8");
+
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.strokeStyle = col;
+          ctx.lineWidth = isHi ? 2.4 : 1.5;
+          ctx.setLineDash(isHi ? [6, 3] : [4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(ep1.x, ep1.y);
+          ctx.lineTo(ep2.x, ep2.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          [ep1, ep2].forEach(function(ep) {
+            if (ep.isMulti) {
+              if (isHi) {
+                ctx.save();
+                ctx.strokeStyle = "rgba(186, 230, 253, 0.55)";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([2, 2]);
+                ep.markers.forEach(function(m) {
+                  ctx.beginPath();
+                  ctx.moveTo(m.fx, m.fy);
+                  ctx.lineTo(ep.x, ep.y);
+                  ctx.stroke();
+                });
+                ctx.restore();
+              }
+              ctx.fillStyle = col;
+              ctx.strokeStyle = "#050a12";
+              ctx.lineWidth = 1.2;
+              ctx.beginPath();
+              ctx.moveTo(ep.x, ep.y - 3.6);
+              ctx.lineTo(ep.x + 3.6, ep.y);
+              ctx.lineTo(ep.x, ep.y + 3.6);
+              ctx.lineTo(ep.x - 3.6, ep.y);
+              ctx.closePath();
+              ctx.fill();
+              ctx.stroke();
+            }
+          });
+
+          if (br.carried_in) {
+            ctx.fillStyle = "#fbbf24";
+            ctx.beginPath();
+            ctx.arc(ep1.x, ep1.y, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+            if (ep1.offRange) {
+              ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+              ctx.textAlign = "left";
+              ctx.textBaseline = "middle";
+              ctx.fillText((ep1.offTop ? "▲ " : "▼ ") + "Carry " + fmtAxisPrice(br.entry_price), ep1.x + 7, ep1.y);
+            }
+          }
+          if (isSpot) {
+            ctx.strokeStyle = "rgba(125, 211, 252, 0.35)";
+            ctx.lineWidth = 1;
+            ctx.setLineDash([2, 4]);
+            [ep1.y, ep2.y].forEach(function(ry) {
+              ctx.beginPath();
+              ctx.moveTo(padL, ry);
+              ctx.lineTo(padL + plotW, ry);
+              ctx.stroke();
+            });
+          }
+          ctx.restore();
+        });
+
+        // PASS 3: High-Contrast Double-Halo Markers
+        const orderedDraw = laidOutMarkers.filter(function(m) {
+          return spotTid && m.tradeIds.indexOf(spotTid) < 0 && (!hoverTid || m.tradeIds.indexOf(hoverTid) < 0);
+        }).concat(laidOutMarkers.filter(function(m) {
+          return !spotTid || m.tradeIds.indexOf(spotTid) >= 0 || (hoverTid && m.tradeIds.indexOf(hoverTid) >= 0);
+        }));
+        orderedDraw.forEach(function(m) {
+          const isSpot = Boolean(spotTid && m.tradeIds.indexOf(spotTid) >= 0);
+          const isRowH = Boolean(hoverTid && m.tradeIds.indexOf(hoverTid) >= 0);
+          const isDim = Boolean(spotTid && !isSpot && !isRowH);
+          drawExecutionMarker(ctx, m, isSpot, isRowH, isDim);
+        });
+
+        if (activeLabelTid) {
+          drawSpotlightCalloutLabels(ctx, g, activeLabelTid, laidOutMarkers, comp.bridges);
+        }
+        ctx.restore();
+
+        if (maxV > 0) {
+          for (let i = firstVis; i <= lastVis; i += 1) {
+            const sl = slots[i];
+            if (!sl.hasOhlc || sl.v <= 0) continue;
+            const cx = xForIdx(i);
+            const isUp = sl.c >= sl.o;
+            const vh = Math.max(1.5, (sl.v / maxV) * volH);
+            ctx.fillStyle = isUp ? "rgba(52, 211, 153, 0.44)" : "rgba(248, 113, 113, 0.44)";
+            ctx.fillRect(cx - bodyW * 0.5, volTop + volH - vh, bodyW, vh);
+          }
+        }
+
+        const isActiveDrag = Boolean(ctrl.dragMode && ctrl.dragMode !== "pan_pending");
+        const inPlot = (
+          !isActiveDrag
+          && ctrl.hoverX !== null && ctrl.hoverY !== null
+          && ctrl.hoverX >= padL && ctrl.hoverX <= padL + plotW
+          && ctrl.hoverY >= padT && ctrl.hoverY <= padT + totalPlotH
+        );
+        let hudSlot = null;
+        let hitMarker = null;
+        if (inPlot) {
+          const hSlotIdx = Math.max(firstVis, Math.min(lastVis, Math.floor(vStart + (ctrl.hoverX - padL) / stepX)));
+          hudSlot = slots[hSlotIdx] || null;
+          hitMarker = findHitMarkerAt(ctrl.hoverX, ctrl.hoverY);
+
+          const hx = hitMarker ? Math.round(hitMarker.fx) + 0.5 : (Math.round(xForIdx(hSlotIdx)) + 0.5);
+          const hy = Math.round(ctrl.hoverY) + 0.5;
+          ctx.save();
+          ctx.strokeStyle = "rgba(125, 211, 252, 0.45)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(hx, padT);
+          ctx.lineTo(hx, padT + totalPlotH);
+          if (ctrl.hoverY <= padT + priceH) {
+            ctx.moveTo(padL, hy);
+            ctx.lineTo(padL + plotW, hy);
+          }
+          ctx.stroke();
+          ctx.restore();
+
+          const hPrice = ctrl.hoverY <= padT + priceH
+            ? (maxP - ((ctrl.hoverY - padT) / Math.max(1, priceH)) * (maxP - minP))
+            : null;
+          const xLbl = hitMarker ? hitMarker.time_et : (hudSlot ? hudSlot.tEt : "");
+          const yLbl = hPrice !== null ? fmtAxisPrice(hPrice) : "";
+          drawCrosshairAxisPills(ctx, g, hx, hy, xLbl, yLbl);
+        }
+        updateMarkerPopover(hitMarker);
+
+        if (!hudSlot) {
+          if (activeLabelTid) {
+            for (let i = firstVis; i <= lastVis; i += 1) {
+              if (slots[i].hasOhlc && (slots[i].markers || []).some(function(m) { return m.tradeIds.indexOf(activeLabelTid) >= 0; })) {
+                hudSlot = slots[i];
+                break;
+              }
+            }
+          }
+          if (!hudSlot) {
+            for (let i = lastVis; i >= firstVis; i -= 1) {
+              if (slots[i].hasOhlc) { hudSlot = slots[i]; break; }
+            }
+          }
+        }
+
+        const hudSegs = [{ text: ctrl.sym + " · " + comp.tf + "m", color: "#7dd3fc", gap: 10 }];
+        if (hudSlot) {
+          const sessTag = hudSlot.bMin < 570 ? "PRE" : (hudSlot.bMin >= 960 ? "AH" : "RTH");
+          hudSegs.push({ text: hudSlot.tEt + " ET (" + sessTag + ")", color: "#94a3b8", gap: 12 });
+          if (hudSlot.hasOhlc) {
+            const barCol = hudSlot.c >= hudSlot.o ? "#34d399" : "#f87171";
+            let pctTxt = "";
+            if (hudSlot.ohlcIdx > 0 && comp.ohlcSlots[hudSlot.ohlcIdx - 1]) {
+              const prevC = comp.ohlcSlots[hudSlot.ohlcIdx - 1].c;
+              if (prevC > 0) {
+                const pct = ((hudSlot.c - prevC) / prevC) * 100;
+                pctTxt = " (" + (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%)";
+              }
+            }
+            hudSegs.push({
+              text: "O " + fmtAxisPrice(hudSlot.o) + "  H " + fmtAxisPrice(hudSlot.h) + "  L " + fmtAxisPrice(hudSlot.l) + "  C " + fmtAxisPrice(hudSlot.c) + pctTxt,
+              color: barCol,
+              gap: 12
+            });
+            if (comp.hasVol) {
+              hudSegs.push({ text: "Vol " + fmtCompactVol(hudSlot.v), color: "#94a3b8", gap: 12 });
+            }
+            if (vwapMode !== "off") {
+              const vwVal = vwapMode === "rth" ? hudSlot.vwapRth : hudSlot.vwapExt;
+              if (vwVal !== null && vwVal !== undefined) hudSegs.push({ text: "VWAP " + fmtAxisPrice(vwVal), color: "#fbbf24", gap: 10 });
+            }
+            if (prefs.ema9 && hudSlot.ema9 !== null) {
+              hudSegs.push({ text: "EMA9 " + fmtAxisPrice(hudSlot.ema9), color: "#a78bfa", gap: 10 });
+            }
+            if (prefs.ema20 && hudSlot.ema20 !== null) {
+              hudSegs.push({ text: "EMA20 " + fmtAxisPrice(hudSlot.ema20), color: "#38bdf8", gap: 10 });
+            }
+          } else {
+            hudSegs.push({ text: "Fill-only minute (no OHLC bar)", color: "#94a3b8", gap: 10 });
+          }
+        }
+        drawHudStrip(ctx, g, hudSegs);
+
+        if (ctrl.yView !== null) {
+          const pw = 46;
+          const ph = 18;
+          const px = padL + plotW + 6;
+          const py = padT + priceH - ph - 3;
+          ctrl.autoYPillRect = { x: px, y: py, w: pw, h: ph };
+          ctx.save();
+          ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 1;
+          traceRoundRect(ctx, px, py, pw, ph, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+          ctx.fillStyle = "#e0f2fe";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("AUTO", px + pw * 0.5, py + ph * 0.5 + 0.5);
+          ctx.restore();
+        }
+      } else {
+        const vStart = ctrl.viewStart;
+        const vEnd = Math.max(vStart + 10, ctrl.viewEnd);
+        const visSec = vEnd - vStart;
+        const xForSec = function(sec) { return padL + ((sec - vStart) / visSec) * plotW; };
+
+        const preEnd = Math.min(vEnd, 570 * 60);
+        if (preEnd > vStart) {
+          ctx.fillStyle = "rgba(251, 191, 36, 0.06)";
+          ctx.fillRect(xForSec(vStart), padT, xForSec(preEnd) - xForSec(vStart), priceH);
+        }
+        const ahStart = Math.max(vStart, 960 * 60);
+        if (vEnd > ahStart) {
+          ctx.fillStyle = "rgba(249, 115, 22, 0.06)";
+          ctx.fillRect(xForSec(ahStart), padT, xForSec(vEnd) - xForSec(ahStart), priceH);
+        }
+
+        const slopS = visSec * 0.05;
+        let autoMin = Infinity;
+        let autoMax = -Infinity;
+        (comp.markers || []).forEach(function(m) {
+          const s = m.min_et * 60 + m.sec_et;
+          if (s >= vStart - slopS && s <= vEnd + slopS) {
+            if (m.price < autoMin) autoMin = m.price;
+            if (m.price > autoMax) autoMax = m.price;
+          }
+        });
+        if (!Number.isFinite(autoMin) || !Number.isFinite(autoMax)) {
+          (comp.markers || []).forEach(function(m) {
+            if (m.price < autoMin) autoMin = m.price;
+            if (m.price > autoMax) autoMax = m.price;
+          });
+        }
+        if (!Number.isFinite(autoMin) || !Number.isFinite(autoMax)) {
+          autoMin = 0; autoMax = 1;
+        }
+        const coreR = Math.max(autoMax - autoMin, Math.max(0.02, autoMax * 0.005));
+        (comp.bridges || []).forEach(function(br) {
+          if (br.carried_in && !br.still_open_or_future_exit && br.exit_min_et !== null && br.entry_price > 0) {
+            const exSec = br.exit_min_et * 60 + (br.exit_sec_et || 0);
+            if (exSec >= vStart - slopS && exSec <= vEnd + slopS) {
+              const nMin = Math.min(autoMin, br.entry_price);
+              const nMax = Math.max(autoMax, br.entry_price);
+              if ((nMax - nMin) <= coreR * 1.85) {
+                autoMin = nMin; autoMax = nMax;
+              }
+            }
+          }
+        });
+        if (autoMax <= autoMin) {
+          const bump = Math.max(0.05, autoMin * 0.015);
+          autoMin -= bump; autoMax += bump;
+        } else {
+          const pPad = (autoMax - autoMin) * 0.18;
+          autoMin = Math.max(0, autoMin - pPad);
+          autoMax += pPad;
+        }
+        const minP = ctrl.yView ? ctrl.yView.min : autoMin;
+        const maxP = ctrl.yView ? ctrl.yView.max : autoMax;
+        g.lastYBounds = { min: minP, max: maxP };
+
+        const yForPrice = function(p) {
+          return padT + priceH - ((p - minP) / Math.max(1e-9, maxP - minP)) * priceH;
+        };
+
+        const pTicks = computeNiceTicks(minP, maxP, 5, false);
+        ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        pTicks.ticks.forEach(function(tv) {
+          if (tv < minP || tv > maxP) return;
+          const yy = Math.round(yForPrice(tv)) + 0.5;
+          ctx.strokeStyle = "rgba(31, 47, 69, 0.55)";
+          ctx.beginPath();
+          ctx.moveTo(padL, yy);
+          ctx.lineTo(padL + plotW, yy);
+          ctx.stroke();
+          ctx.fillStyle = "#7c8fa6";
+          ctx.fillText(fmtAxisPrice(tv), padL + plotW + 5, yy);
+        });
+
+        const maxXTicks = Math.max(3, Math.floor(plotW / 92));
+        const secStep = pickNiceSecStep(visSec, maxXTicks);
+        const firstTick = Math.ceil(vStart / secStep) * secStep;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (let tSec = firstTick; tSec <= vEnd; tSec += secStep) {
+          const xx = xForSec(tSec);
+          if (xx < padL + 10 || xx > padL + plotW - 10) continue;
+          ctx.strokeStyle = "rgba(31, 47, 69, 0.35)";
+          ctx.beginPath();
+          ctx.moveTo(Math.round(xx) + 0.5, padT);
+          ctx.lineTo(Math.round(xx) + 0.5, padT + priceH);
+          ctx.stroke();
+          ctx.fillStyle = "#7c8fa6";
+          ctx.fillText(secStep < 60 ? fmtSecEtFull(tSec) : formatMinEtLabel(Math.floor(tSec / 60)), xx, padT + priceH + 5);
+        }
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, padT, plotW, priceH);
+        ctx.clip();
+
+        const markerByExecId = new Map();
+        const laidOut = [];
+        (comp.markers || []).forEach(function(m) {
+          const isSpot = Boolean(spotTid && m.tradeIds.indexOf(spotTid) >= 0);
+          const isRowH = Boolean(hoverTid && m.tradeIds.indexOf(hoverTid) >= 0);
+          m.fx = xForSec(m.min_et * 60 + m.sec_et);
+          m.fy = yForPrice(m.price);
+          m.sz = 9.5 + ((isSpot || isRowH) ? 2.0 : 0);
+          m.execIds.forEach(function(eid) { markerByExecId.set(eid, m); });
+          laidOut.push(m);
+          ctrl.hitMarkers.push(m);
+        });
+
+        const closedBridges = (comp.bridges || []).filter(function(br) {
+          return !br.still_open_or_future_exit && br.exit_price !== null && br.exit_min_et !== null;
+        });
+        ctx.save();
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.24)";
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([2, 4]);
+        for (let bi = 0; bi + 1 < closedBridges.length; bi += 1) {
+          const bPrev = closedBridges[bi];
+          const bNext = closedBridges[bi + 1];
+          if (bNext.carried_in || bNext.entry_min_et === null) continue;
+          const xA = xForSec(bPrev.exit_min_et * 60 + (bPrev.exit_sec_et || 0));
+          const yA = yForPrice(bPrev.exit_price);
+          const xB = xForSec(bNext.entry_min_et * 60 + (bNext.entry_sec_et || 0));
+          const yB = yForPrice(bNext.entry_price);
+          ctx.beginPath();
+          ctx.moveTo(xA, yA);
+          ctx.lineTo(xB, yB);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        const placedPills = [];
+        closedBridges.forEach(function(br, bIdx) {
+          const isSpot = Boolean(spotTid && br.trade_id === spotTid);
+          const isRowH = Boolean(hoverTid && br.trade_id === hoverTid);
+          const isHi = isSpot || isRowH;
+          const x1 = (br.carried_in || br.entry_min_et === null) ? (padL + 8) : xForSec(br.entry_min_et * 60 + (br.entry_sec_et || 0));
+          const offTop = br.carried_in && br.entry_price > maxP;
+          const offBot = br.carried_in && br.entry_price < minP;
+          const y1 = offTop ? (padT + 10) : (offBot ? (padT + priceH - 10) : yForPrice(br.entry_price));
+          const x2 = xForSec(br.exit_min_et * 60 + (br.exit_sec_et || 0));
+          const y2 = yForPrice(br.exit_price);
+          if (Math.max(x1, x2) < padL || Math.min(x1, x2) > padL + plotW) return;
+          const col = br.day_pnl > 0 ? "#00e599" : (br.day_pnl < 0 ? "#ff4d6d" : "#94a3b8");
+
+          ctx.save();
+          ctx.globalAlpha = spotTid ? (isHi ? 0.96 : 0.18) : (isRowH ? 0.96 : 0.78);
+          ctx.strokeStyle = col;
+          ctx.lineWidth = isHi ? 2.6 : 1.8;
+          ctx.setLineDash(isHi ? [6, 3] : [5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          if (br.carried_in) {
+            ctx.fillStyle = "#fbbf24";
+            ctx.beginPath();
+            ctx.arc(x1, y1, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          const midRawX = (x1 + x2) * 0.5;
+          if (midRawX >= padL - 12 && midRawX <= padL + plotW + 12) {
+            const trNum = tkTrades.findIndex(function(t) { return t.trade_id === br.trade_id; });
+            const pillTxt = "#" + (trNum >= 0 ? (trNum + 1) : (bIdx + 1)) + " " + fmtMoney(br.day_pnl, true);
+            ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+            const pw = ctx.measureText(pillTxt).width + 10;
+            const ph = 16;
+            const mx = Math.max(padL + 4, Math.min(padL + plotW - pw - 4, midRawX - pw * 0.5));
+            const my = Math.max(padT + 4, Math.min(padT + priceH - ph - 4, (y1 + y2) * 0.5 - ph - 6));
+            const hitsExisting = placedPills.some(function(r) {
+              return !(mx + pw + 4 < r.x || mx - 4 > r.x + r.w || my + ph + 3 < r.y || my - 3 > r.y + r.h);
+            });
+            if (!hitsExisting || isHi) {
+              placedPills.push({ x: mx, y: my, w: pw, h: ph });
+              ctx.fillStyle = "rgba(10, 18, 30, 0.92)";
+              ctx.strokeStyle = col;
+              ctx.lineWidth = 1;
+              traceRoundRect(ctx, mx, my, pw, ph, 4);
+              ctx.fill();
+              ctx.stroke();
+              ctx.fillStyle = br.day_pnl >= 0 ? "#a7f3d0" : "#fecdd3";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(pillTxt, mx + pw * 0.5, my + ph * 0.5 + 0.5);
+            }
+          }
+          ctx.restore();
+        });
+
+        const ordM = laidOut.filter(function(m) {
+          return spotTid && m.tradeIds.indexOf(spotTid) < 0 && (!hoverTid || m.tradeIds.indexOf(hoverTid) < 0);
+        }).concat(laidOut.filter(function(m) {
+          return !spotTid || m.tradeIds.indexOf(spotTid) >= 0 || (hoverTid && m.tradeIds.indexOf(hoverTid) >= 0);
+        }));
+        ordM.forEach(function(m) {
+          const isSpot = Boolean(spotTid && m.tradeIds.indexOf(spotTid) >= 0);
+          const isRowH = Boolean(hoverTid && m.tradeIds.indexOf(hoverTid) >= 0);
+          const isDim = Boolean(spotTid && !isSpot && !isRowH);
+          drawExecutionMarker(ctx, m, isSpot, isRowH, isDim);
+        });
+        if (activeLabelTid) {
+          drawSpotlightCalloutLabels(ctx, g, activeLabelTid, laidOut, comp.bridges);
+        }
+        ctx.restore();
+
+        const isActiveDragE = Boolean(ctrl.dragMode && ctrl.dragMode !== "pan_pending");
+        const inPlot = (
+          !isActiveDragE
+          && ctrl.hoverX !== null && ctrl.hoverY !== null
+          && ctrl.hoverX >= padL && ctrl.hoverX <= padL + plotW
+          && ctrl.hoverY >= padT && ctrl.hoverY <= padT + priceH
+        );
+        let hitMarker = null;
+        if (inPlot) {
+          hitMarker = findHitMarkerAt(ctrl.hoverX, ctrl.hoverY);
+          const hSec = vStart + ((ctrl.hoverX - padL) / plotW) * visSec;
+          const hPrice = maxP - ((ctrl.hoverY - padT) / priceH) * (maxP - minP);
+          const hx = hitMarker ? Math.round(hitMarker.fx) + 0.5 : (Math.round(ctrl.hoverX) + 0.5);
+          const hy = Math.round(ctrl.hoverY) + 0.5;
+          ctx.save();
+          ctx.strokeStyle = "rgba(125, 211, 252, 0.45)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(hx, padT);
+          ctx.lineTo(hx, padT + priceH);
+          ctx.moveTo(padL, hy);
+          ctx.lineTo(padL + plotW, hy);
+          ctx.stroke();
+          ctx.restore();
+          drawCrosshairAxisPills(ctx, g, hx, hy, hitMarker ? hitMarker.time_et : fmtSecEtFull(hSec), fmtAxisPrice(hPrice));
+        }
+        updateMarkerPopover(hitMarker);
+
+        drawHudStrip(ctx, g, [
+          { text: ctrl.sym + " · Execution Timeline", color: "#7dd3fc", gap: 12 },
+          { text: fmtSecEtFull(vStart) + " – " + fmtSecEtFull(vEnd) + " ET", color: "#94a3b8", gap: 12 },
+          { text: laidOut.length + (laidOut.length === 1 ? " fill" : " fills") + " · " + tkTrades.length + (tkTrades.length === 1 ? " trade" : " trades"), color: "#cbd5e1", gap: 10 }
+        ]);
+
+        if (ctrl.yView !== null) {
+          const pw = 46;
+          const ph = 18;
+          const px = padL + plotW + 6;
+          const py = padT + priceH - ph - 3;
+          ctrl.autoYPillRect = { x: px, y: py, w: pw, h: ph };
+          ctx.save();
+          ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 1;
+          traceRoundRect(ctx, px, py, pw, ph, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+          ctx.fillStyle = "#e0f2fe";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("AUTO", px + pw * 0.5, py + ph * 0.5 + 0.5);
+          ctx.restore();
+        }
+      }
+    }
+
+    async function triggerBrokerFetch(isManual) {
+      if (ctrl.destroyed || ctrl.fetchingApi) return;
+      clearBusyRetryTimer();
+      if (isManual) ctrl.busyRetryCount = 0;
+      ctrl.fetchingApi = true;
+      ctrl.statusOverride = isManual ? "Fetching 1m candles from broker..." : "Auto-fetching 1m candles...";
+      ctrl.statusTone = "";
+      renderToolbarAndSubtitle();
+      try {
+        const sig = ctrl.abortCtrl ? ctrl.abortCtrl.signal : null;
+        const res = await apiCall("/api/chart-bars/fetch", "POST", {
+          date: ctrl.date,
+          symbol: ctrl.sym,
+          account: (state.accountFilter && state.accountFilter !== "ALL") ? state.accountFilter : "",
+          pnl_mode: state.pnlMode,
+          manual: Boolean(isManual)
+        }, sig);
+        if (ctrl.destroyed) return;
+        ctrl.data = res;
+        if (!isManual && res && res.busy && ctrl.busyRetryCount < 3) {
+          const delays = [1500, 3000, 6000];
+          const delayMs = delays[ctrl.busyRetryCount] || 3000;
+          ctrl.busyRetryCount += 1;
+          ctrl.statusOverride = "Another chart fetch is finishing — retrying automatically...";
+          ctrl.statusTone = "";
+          ctrl.busyRetryTimer = setTimeout(function() {
+            ctrl.busyRetryTimer = null;
+            if (!ctrl.destroyed && ctrl.data && (!ctrl.data.bars || ctrl.data.bars.length === 0)) {
+              triggerBrokerFetch(false);
+            }
+          }, delayMs);
+        } else if (res.fetched) {
+          ctrl.busyRetryCount = 0;
+          ctrl.lastFetchFailed = false;
+          ctrl.statusOverride = "";
+          ctrl.statusTone = "";
+          savedVp = null;
+          if (res.auto_brokers_ready) {
+            dayChartRegistry.forEach(function(otherCtrl) {
+              if (
+                otherCtrl && otherCtrl !== ctrl && !otherCtrl.destroyed
+                && otherCtrl.data && !otherCtrl.data.auto_brokers_ready
+                && otherCtrl.data.can_fetch_api && !otherCtrl.data.manual_fetch_paused
+              ) {
+                otherCtrl.data.auto_brokers_ready = true;
+                otherCtrl.data.auto_fetch_eligible = Boolean(state.autoFetchChartBars);
+                if (String(otherCtrl.data.subtitle || "").indexOf("30-min access token expired") >= 0) {
+                  otherCtrl.data.subtitle = "1-minute candlesticks available on demand or via Import CSV.";
+                }
+                if (typeof otherCtrl.redraw === "function") otherCtrl.redraw();
+              }
+            });
+          }
+        } else if (res && (res.reason === "enforcer_live_paused" || res.manual_fetch_paused)) {
+          ctrl.busyRetryCount = 0;
+          ctrl.lastFetchFailed = false;
+          ctrl.statusOverride = res.fetch_subtitle || res.subtitle || "Webull market data paused while PnL Enforcer is live — showing Execution Timeline.";
+          ctrl.statusTone = "";
+        } else if (res && (res.reason === "no_bars_returned" || res.reason === "empty_bars" || res.empty_bars_cached)) {
+          ctrl.busyRetryCount = 0;
+          ctrl.lastFetchFailed = false;
+          ctrl.statusOverride = res.fetch_subtitle || res.subtitle || "";
+          ctrl.statusTone = "";
+        } else if (isManual && res && res.busy) {
+          ctrl.lastFetchFailed = true;
+          ctrl.statusOverride = res.fetch_subtitle || "Another chart fetch is running — wait a moment and click Retry.";
+          ctrl.statusTone = "warn";
+        } else if (isManual && res.fetch_subtitle) {
+          ctrl.lastFetchFailed = true;
+          ctrl.statusOverride = res.fetch_subtitle;
+          ctrl.statusTone = "warn";
+        } else {
+          const isErrReason = Boolean(
+            res && (res.reason === "network_error" || String(res.reason || "").indexOf("http_") === 0)
+          );
+          ctrl.lastFetchFailed = isErrReason;
+          ctrl.statusOverride = isErrReason ? (res.fetch_subtitle || res.subtitle || "Could not fetch 1m candles — click Retry 1m Fetch.") : "";
+          ctrl.statusTone = isErrReason ? "warn" : "";
+        }
+        computeSeries("data_loaded");
+      } catch (err) {
+        if (ctrl.destroyed || (err && err.isAbort)) return;
+        ctrl.lastFetchFailed = true;
+        ctrl.statusOverride = (err && err.message) ? err.message : "Could not fetch 1m candles — click Retry 1m Fetch.";
+        ctrl.statusTone = "warn";
+      } finally {
+        ctrl.fetchingApi = false;
+        if (!ctrl.destroyed) {
+          renderToolbarAndSubtitle();
+          scheduleDraw();
+        }
+      }
+    }
+
+    async function loadOffline() {
+      ctrl.loading = true;
+      renderSkeleton();
+      renderToolbarAndSubtitle();
+      if (ctrl.abortCtrl) {
+        try { ctrl.abortCtrl.abort(); } catch (_) {}
+      }
+      ctrl.abortCtrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+      const p = new URLSearchParams();
+      p.set("date", ctrl.date);
+      p.set("symbol", ctrl.sym);
+      p.set("pnl_mode", state.pnlMode);
+      if (state.accountFilter && state.accountFilter !== "ALL") {
+        p.set("account", state.accountFilter);
+      }
+      try {
+        const sig = ctrl.abortCtrl ? ctrl.abortCtrl.signal : null;
+        const res = await apiCall("/api/chart-bars?" + p.toString(), "GET", undefined, sig);
+        if (ctrl.destroyed) return;
+        ctrl.loading = false;
+        ctrl.data = res;
+        computeSeries("init");
+        if (res.should_auto_fetch) {
+          triggerBrokerFetch(false);
+        } else {
+          renderToolbarAndSubtitle();
+          scheduleDraw();
+        }
+      } catch (err) {
+        if (ctrl.destroyed || (err && err.isAbort)) return;
+        ctrl.loading = false;
+        ctrl.statusOverride = (err && err.message) ? err.message : "Could not load chart data.";
+        ctrl.statusTone = "warn";
+        renderToolbarAndSubtitle();
+      }
+    }
+
+    ctrl.triggerBrokerFetch = triggerBrokerFetch;
+
+    ctrl.applyHeight = function() {
+      if (ctrl.destroyed) return;
+      applyHeightToWrap();
+      scheduleDraw();
+    };
+
+    ctrl.onAutoFetchPrefChanged = function() {
+      if (ctrl.destroyed) return;
+      if (ctrl.data) {
+        ctrl.data.auto_fetch_chart_bars = Boolean(state.autoFetchChartBars);
+        if (ctrl.data.auto_brokers_ready !== undefined) {
+          ctrl.data.auto_fetch_eligible = Boolean(state.autoFetchChartBars && ctrl.data.auto_brokers_ready);
+        }
+        if (state.autoFetchChartBars && String(ctrl.data.subtitle || "").indexOf("Auto-Load is OFF") === 0) {
+          ctrl.data.subtitle = "";
+        }
+      }
+      renderToolbarAndSubtitle();
+    };
+
+    ctrl.setTransientNotice = function(msg, tone) {
+      if (ctrl.destroyed) return;
+      ctrl.statusOverride = String(msg || "");
+      ctrl.statusTone = String(tone || "");
+      renderToolbarAndSubtitle();
+    };
+
+    ctrl.onPrefsChanged = function(tfChanged) {
+      if (ctrl.destroyed) return;
+      if (tfChanged) {
+        let prevRange = null;
+        if (ctrl.computed && ctrl.computed.mode === "candles" && ctrl.scopePreset === "custom") {
+          prevRange = {
+            startMinEt: minEtAtSlotPos(ctrl.computed.slots, ctrl.viewStart, ctrl.computed.tf),
+            endMinEt: minEtAtSlotPos(ctrl.computed.slots, ctrl.viewEnd, ctrl.computed.tf)
+          };
+        }
+        computeSeries("tf_change", { prevTimeRange: prevRange });
+      }
+      renderToolbarAndSubtitle();
+      scheduleDraw();
+    };
+
+    ctrl.setHoverTradeId = function(tid) {
+      if (ctrl.destroyed) return;
+      const nextTid = tid || null;
+      if (ctrl.hoverTradeId === nextTid) return;
+      ctrl.hoverTradeId = nextTid;
+      scheduleDraw();
+    };
+
+    ctrl.toggleSpotlight = function(tid) {
+      const sp = getSpotlightState();
+      if (sp && sp.tradeId === tid) {
+        setSpotlightState(null, false);
+      } else {
+        setSpotlightState(tid, false);
+      }
+    };
+
+    ctrl.redraw = function() {
+      renderToolbarAndSubtitle();
+      scheduleDraw();
+    };
+
+    ctrl.destroy = function() {
+      ctrl.destroyed = true;
+      clearBusyRetryTimer();
+      cancelActiveDrag();
+      if (ctrl.rafId) {
+        window.cancelAnimationFrame(ctrl.rafId);
+        ctrl.rafId = 0;
+      }
+      if (ctrl.ro) {
+        try { ctrl.ro.disconnect(); } catch (_) {}
+        ctrl.ro = null;
+      }
+      if (ctrl.abortCtrl) {
+        try { ctrl.abortCtrl.abort(); } catch (_) {}
+        ctrl.abortCtrl = null;
+      }
+      ctrl.windowListeners.forEach(function(item) {
+        try { item.target.removeEventListener(item.type, item.fn, item.opts); } catch (_) {}
+      });
+      ctrl.windowListeners = [];
+      if (ctrl.hostEl) ctrl.hostEl.innerHTML = "";
+    };
+
+    loadOffline();
+    return ctrl;
+  }
+
+  function setTickerChartOpen(idx, sym, wantOpen, tradeCount) {
+    const tBody = document.getElementById("dayTickersBody");
+    const panelEl = document.getElementById("day-tk-chart-panel-" + idx);
+    const rowEl = findElByAttr(tBody, "tr.ticker-row", "data-tk-idx", String(idx));
+    if (!panelEl || !rowEl) return;
+    const isOpen = Boolean(wantOpen);
+    const openChartsSet = getBoundedDateSet(state.openDayChartsByDate, state.selectedDate, isOpen);
+    if (isOpen) {
+      openChartsSet.add(sym);
+      setTickerTradesOpen(idx, sym, true, tradeCount);
+      panelEl.classList.add("open");
+    } else {
+      openChartsSet.delete(sym);
+      panelEl.classList.remove("open");
+      destroyDayChart(sym);
+    }
+    const cBtn = rowEl.querySelector(".tk-chart-btn");
+    if (cBtn) {
+      cBtn.classList.toggle("active", isOpen);
+      cBtn.setAttribute("aria-pressed", isOpen ? "true" : "false");
+    }
+    syncDrillSplitChartClass();
+    if (isOpen) {
+      if (!dayChartRegistry.has(sym)) {
+        dayChartRegistry.set(sym, createIntradayTickerChart(panelEl, idx, sym, state.selectedDate, state.navActionSeq));
+      } else {
+        dayChartRegistry.get(sym).redraw();
+      }
+    }
+  }
+
   function formatTickerExpAriaLabel(sym, count, isOpen) {
     const verb = isOpen ? "Collapse " : "Expand ";
     if (count > 0) {
@@ -13560,6 +17898,30 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       openSet.delete(sym);
     }
     syncDayTickersExpandAllBtn();
+    syncDrillSplitChartClass();
+    if (isOpen) {
+      const openChartsSet = getBoundedDateSet(state.openDayChartsByDate, state.selectedDate, false);
+      if (openChartsSet.has(sym)) {
+        const panelEl = document.getElementById("day-tk-chart-panel-" + idx);
+        if (panelEl) panelEl.classList.add("open");
+        const cBtn = rowEl.querySelector(".tk-chart-btn");
+        if (cBtn) {
+          cBtn.classList.add("active");
+          cBtn.setAttribute("aria-pressed", "true");
+        }
+        if (dayChartRegistry.has(sym)) {
+          dayChartRegistry.get(sym).redraw();
+        } else if (panelEl) {
+          dayChartRegistry.set(sym, createIntradayTickerChart(panelEl, idx, sym, state.selectedDate, state.navActionSeq));
+        }
+      }
+    } else {
+      const cBtn = rowEl.querySelector(".tk-chart-btn");
+      if (cBtn) {
+        cBtn.classList.remove("active");
+        cBtn.setAttribute("aria-pressed", "false");
+      }
+    }
   }
 
   function setTradeFillsOpen(tid, wantOpen) {
@@ -13663,14 +18025,28 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!tradesBySymbol.has(tr.symbol)) tradesBySymbol.set(tr.symbol, []);
       tradesBySymbol.get(tr.symbol).push(tr);
     });
+    state.currentDayTradesBySymbol = tradesBySymbol;
 
+    // Reconcile stale spotlight trade_ids after deletions / FIFO rebuilds
+    const spotMapNow = getBoundedSpotlightMap(data.date, false);
+    spotMapNow.forEach(function(spVal, spSym) {
+      const symTrs = tradesBySymbol.get(spSym) || [];
+      if (!symTrs.some(function(t) { return t.trade_id === spVal.tradeId; })) {
+        spotMapNow.delete(spSym);
+      }
+    });
+
+    destroyAllDayCharts();
     const tBody = document.getElementById("dayTickersBody");
     state.currentDayExpandableSymbols = [];
+    const chartsToMount = [];
     if (!data.tickers || data.tickers.length === 0) {
       tBody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px;">No realized trades on this date.</td></tr>';
       syncDayTickersExpandAllBtn();
+      syncDrillSplitChartClass();
     } else {
       const openTickersSet = getBoundedDateSet(state.expandedDayTickersByDate, data.date, false);
+      const openChartsSet = getBoundedDateSet(state.openDayChartsByDate, data.date, false);
       let tickerRowsHtml = "";
       data.tickers.forEach(function(tk, idx) {
         const tkTrades = tradesBySymbol.get(tk.symbol) || [];
@@ -13704,13 +18080,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         state.currentDayExpandableSymbols.push({ symbol: tk.symbol, idx: idx, count: tkTrades.length });
         const isOpen = openTickersSet.has(tk.symbol);
+        const isChartOpen = isOpen && openChartsSet.has(tk.symbol);
         const expAria = formatTickerExpAriaLabel(tk.symbol, tkTrades.length, isOpen);
+        const spotObj = spotMapNow.get(tk.symbol);
+        const spotTid = spotObj ? spotObj.tradeId : null;
 
         tickerRowsHtml += '<tr class="ticker-row expandable' + (isOpen ? ' open' : '') + '" data-tk-idx="' + idx + '" data-sym="' + esc(tk.symbol) + '">'
           + '<td class="chev" style="padding-right:0;">'
           + '<button type="button" class="tk-exp-btn" data-tk-idx="' + idx + '" aria-expanded="' + (isOpen ? 'true' : 'false') + '" aria-controls="day-tk-trades-' + idx + '" aria-label="' + esc(expAria) + '">' + (isOpen ? '&#9662;' : '&#9656;') + '</button>'
           + '</td>'
-          + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + '</td>'
+          + '<td><div class="tk-sym-cell"><span style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + '</span>'
+          + '<button type="button" class="tk-chart-btn' + (isChartOpen ? ' active' : '') + '" data-tk-idx="' + idx + '" data-sym="' + esc(tk.symbol) + '" aria-pressed="' + (isChartOpen ? 'true' : 'false') + '" title="Toggle intraday execution chart for ' + esc(tk.symbol) + '">'
+          + '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><line x1="4" y1="2" x2="4" y2="14"/><rect x="2.5" y="5" width="3" height="5" fill="currentColor"/><line x1="11.5" y1="2" x2="11.5" y2="14"/><rect x="10" y="3.5" width="3" height="6" fill="currentColor"/></svg>'
+          + '<span>Chart</span></button></div></td>'
           + '<td class="r num">' + esc(tk.trades) + '</td>'
           + '<td class="r num">' + esc(tk.win_rate.toFixed(1)) + '%</td>'
           + '<td class="r num">' + esc(fmtShares(tk.volume)) + '</td>'
@@ -13731,8 +18113,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const partialBadge = tr.is_partial_multiday ? ' <span style="font-size:10.5px;color:var(--amber-fg);" title="Multi-day / partial exit realized on this date">(partial)</span>' : '';
           const hasNote = hasNonEmptyTradeNoteOrTags(tr.notes, tr.tags);
           const noteDot = ' <span class="tr-note-dot" data-tid="' + esc(tr.trade_id) + '" style="color:var(--accent-sky);' + (hasNote ? '' : 'display:none;') + '" title="Has trade note">&#9998;</span>';
-          const rowTitle = tr.account ? (' title="Account: ' + esc(tr.account) + '"') : '';
-          return '<tr data-tid="' + esc(tr.trade_id) + '"' + rowTitle + '>'
+          const rowTitle = tr.account
+            ? (' title="Click to spotlight on chart · Account: ' + esc(tr.account) + '"')
+            : ' title="Click to spotlight this trade on the chart"';
+          const isSpotRow = Boolean(spotTid && spotTid === tr.trade_id);
+          return '<tr class="tk-sub-trade-row' + (isSpotRow ? ' spotlight' : '') + '" data-tid="' + esc(tr.trade_id) + '" data-tk-idx="' + idx + '" data-sym="' + esc(tk.symbol) + '" tabindex="0" aria-selected="' + (isSpotRow ? 'true' : 'false') + '"' + rowTitle + '>'
             + '<td><span class="side-pill ' + sideCls + '">' + esc(tr.side) + '</span>' + partialBadge + noteDot + '</td>'
             + '<td class="num">' + esc(fmtDayTime(tr.entry_time_et, data.date)) + '</td>'
             + '<td class="num">' + esc(tr.exit_time_et ? fmtDayTime(tr.exit_time_et, data.date) : "OPEN") + '</td>'
@@ -13747,6 +18132,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         tickerRowsHtml += '<tr class="ticker-trades-row' + (isOpen ? ' open' : '') + '" id="day-tk-trades-' + idx + '">'
           + '<td colspan="7"><div class="ticker-trades-box">'
+          + '<div class="tk-chart-panel' + (isChartOpen ? ' open' : '') + '" id="day-tk-chart-panel-' + idx + '"></div>'
+          + '<div class="ticker-trades-subscroll">'
           + multiAcctCaption
           + '<table class="tk-sub-table"><thead><tr>'
           + '<th>Side</th>'
@@ -13759,10 +18146,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           + '<th class="r">P&amp;L</th>'
           + '<th class="r" style="width:58px;"></th>'
           + '</tr></thead><tbody>' + subRowsHtml + '</tbody></table>'
+          + '</div>'
           + '</div></td></tr>';
+
+        if (isChartOpen) {
+          chartsToMount.push({ idx: idx, sym: tk.symbol });
+        }
       });
       tBody.innerHTML = tickerRowsHtml;
       syncDayTickersExpandAllBtn();
+      syncDrillSplitChartClass();
+      chartsToMount.forEach(function(item) {
+        const pEl = document.getElementById("day-tk-chart-panel-" + item.idx);
+        if (pEl) {
+          dayChartRegistry.set(item.sym, createIntradayTickerChart(pEl, item.idx, item.sym, data.date, seq));
+        }
+      });
     }
 
     const dn = data.daily_note || {};
@@ -14338,6 +18737,24 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   function formatHourAxisLabel(lbl) {
     const m = /^0(\d):(\d\d)$/.exec(String(lbl || ""));
     return m ? (m[1] + ":" + m[2]) : String(lbl || "");
+  }
+
+  function positionAnchoredMarkerTooltip(hostEl, tipEl, anchorX, anchorY, clearance) {
+    const padClear = Number(clearance || 20);
+    const hostW = hostEl.clientWidth || 320;
+    const hostH = hostEl.clientHeight || 240;
+    tipEl.style.display = "block";
+    const tipW = tipEl.offsetWidth || 210;
+    const tipH = tipEl.offsetHeight || 64;
+    let left = anchorX - tipW * 0.5;
+    left = Math.max(6, Math.min(Math.max(6, hostW - tipW - 6), left));
+    let top = anchorY - tipH - padClear;
+    if (top < 32) {
+      top = anchorY + padClear;
+    }
+    top = Math.max(32, Math.min(Math.max(32, hostH - tipH - 6), top));
+    tipEl.style.left = left.toFixed(0) + "px";
+    tipEl.style.top = top.toFixed(0) + "px";
   }
 
   function positionChartTooltip(hostEl, tipEl, clientX, clientY) {
@@ -15356,6 +19773,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.latestTradeDate = boot.latest_trade_date;
     state.activeDates = boot.active_dates || [];
     state.hasTrades = Boolean(boot.has_trades);
+    state.autoFetchChartBars = Boolean(boot.auto_fetch_chart_bars);
     state.defaultTosFolder = boot.default_tos_folder || "";
     const emptyCard = document.getElementById("emptyCsvOnboardingCard");
     if (emptyCard) {
@@ -15628,12 +20046,52 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
   });
 
+  function handleSubTradeRowSpotlight(subRow) {
+    if (!subRow) return;
+    const tid = subRow.getAttribute("data-tid") || "";
+    const idx = Number(subRow.getAttribute("data-tk-idx"));
+    const sym = subRow.getAttribute("data-sym") || "";
+    if (!tid || !sym) return;
+    const openCharts = getBoundedDateSet(state.openDayChartsByDate, state.selectedDate, false);
+    const meta = (state.currentDayExpandableSymbols || []).find(function(x) { return x.idx === idx; });
+    if (!openCharts.has(sym)) {
+      const m = getBoundedSpotlightMap(state.selectedDate, true);
+      m.set(sym, { tradeId: tid, zoomToTrade: false });
+      syncSubTableSpotlightClasses(idx, sym);
+      setTickerChartOpen(idx, sym, true, meta ? meta.count : 0);
+      return;
+    }
+    const ctrl = dayChartRegistry.get(sym);
+    if (ctrl) {
+      ctrl.toggleSpotlight(tid);
+    }
+  }
+
   document.getElementById("dayTickersBody").addEventListener("click", function(ev) {
     const jumpBtn = ev.target.closest(".tk-jump-btn");
     if (jumpBtn) {
       ev.stopPropagation();
       const tid = jumpBtn.getAttribute("data-tid");
       jumpToDayTradeFills(tid);
+      return;
+    }
+    const chartBtn = ev.target.closest(".tk-chart-btn");
+    if (chartBtn) {
+      ev.stopPropagation();
+      const cIdx = Number(chartBtn.getAttribute("data-tk-idx"));
+      const cSym = chartBtn.getAttribute("data-sym") || "";
+      const openCharts = getBoundedDateSet(state.openDayChartsByDate, state.selectedDate, false);
+      const openTickers = getBoundedDateSet(state.expandedDayTickersByDate, state.selectedDate, false);
+      const isVisiblyOpen = openCharts.has(cSym) && openTickers.has(cSym);
+      const cMeta = (state.currentDayExpandableSymbols || []).find(function(x) { return x.idx === cIdx; });
+      setTickerChartOpen(cIdx, cSym, !isVisiblyOpen, cMeta ? cMeta.count : 0);
+      return;
+    }
+    const subRow = ev.target.closest("tr.tk-sub-trade-row");
+    if (subRow) {
+      const sel = window.getSelection ? String(window.getSelection() || "") : "";
+      if (sel.trim().length > 0) return;
+      handleSubTradeRowSpotlight(subRow);
       return;
     }
     if (ev.target.closest("tr.ticker-trades-row")) return;
@@ -15645,6 +20103,41 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (!drawerEl) return;
     const meta = (state.currentDayExpandableSymbols || []).find(function(x) { return x.idx === idx; });
     setTickerTradesOpen(idx, sym, !drawerEl.classList.contains("open"), meta ? meta.count : 0);
+  });
+
+  document.getElementById("dayTickersBody").addEventListener("keydown", function(ev) {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    if (ev.target.closest("button, input, a")) return;
+    const subRow = ev.target.closest("tr.tk-sub-trade-row");
+    if (!subRow) return;
+    ev.preventDefault();
+    handleSubTradeRowSpotlight(subRow);
+  });
+
+  document.getElementById("dayTickersBody").addEventListener("mouseover", function(ev) {
+    const subRow = ev.target.closest("tr.tk-sub-trade-row");
+    if (!subRow) return;
+    if (ev.relatedTarget && subRow.contains(ev.relatedTarget)) return;
+    const sym = subRow.getAttribute("data-sym") || "";
+    const tid = subRow.getAttribute("data-tid") || "";
+    const ctrl = dayChartRegistry.get(sym);
+    if (ctrl && typeof ctrl.setHoverTradeId === "function") {
+      ctrl.setHoverTradeId(tid || null);
+    }
+  });
+
+  document.getElementById("dayTickersBody").addEventListener("mouseout", function(ev) {
+    const subRow = ev.target.closest("tr.tk-sub-trade-row");
+    if (!subRow) return;
+    if (ev.relatedTarget && subRow.contains(ev.relatedTarget)) return;
+    const sym = subRow.getAttribute("data-sym") || "";
+    const ctrl = dayChartRegistry.get(sym);
+    if (ctrl && typeof ctrl.setHoverTradeId === "function") {
+      const nextRow = ev.relatedTarget && ev.relatedTarget.closest ? ev.relatedTarget.closest("tr.tk-sub-trade-row") : null;
+      if (!nextRow || nextRow.getAttribute("data-sym") !== sym) {
+        ctrl.setHoverTradeId(null);
+      }
+    }
   });
 
   // Account filter (persisted in localStorage so refreshing keeps active account selected)
@@ -17017,6 +21510,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const autoUpdChk = document.getElementById("autoCheckUpdatesChk");
     if (autoUpdChk) autoUpdChk.checked = Boolean(prefs.auto_check_updates);
+    state.autoFetchChartBars = Boolean(prefs.auto_fetch_chart_bars);
+    const autoBarsChk = document.getElementById("autoFetchChartBarsChk");
+    if (autoBarsChk) autoBarsChk.checked = state.autoFetchChartBars;
     const optInHint = document.getElementById("genUpdateOptInHint");
     if (optInHint) {
       optInHint.style.display = (!prefs.auto_check_updates && !prefs.dismissed_update_optin_hint) ? "block" : "none";
@@ -17706,6 +22202,30 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       setSettingsModalMsg(
         desired ? "Enabled background GitHub Release checks." : "Disabled automatic GitHub Release checks.",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  document.getElementById("autoFetchChartBarsChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      await apiCall("/api/settings/preferences", "POST", { auto_fetch_chart_bars: desired });
+      state.autoFetchChartBars = desired;
+      dayChartRegistry.forEach(function(c) {
+        if (c && typeof c.onAutoFetchPrefChanged === "function") c.onAutoFetchPrefChanged();
+      });
+      setSettingsModalMsg(
+        desired
+          ? "Enabled automatic 1-minute candle fetching when opening Session Review charts."
+          : "Disabled automatic chart bar fetching (manual Fetch 1m Bars and Import 1m CSV remain available).",
         "ok"
       );
     } catch (e) {
