@@ -15,6 +15,7 @@ import datetime as dt
 import decimal
 from decimal import Decimal, ROUND_HALF_UP
 import errno
+import functools
 import hashlib
 import json
 import math
@@ -3593,17 +3594,96 @@ def _parse_sc_tx_source_key(source_key: str) -> Optional[Tuple[str, str, str, st
     return parts[0], parts[1], parts[2], parts[3]
 
 
+VALID_OHLCV_INTERVALS: Tuple[int, ...] = (1, 5, 15)
+
+
+def is_csv_ohlcv_source(source: Any) -> bool:
+    """Returns True when an `ohlcv_days`/`ohlcv_bars` source tag represents a user-imported CSV."""
+    return str(source or "").strip().lower().startswith("csv_")
+
+
+def infer_ohlcv_interval_min(
+    source: Any = "",
+    bars: Optional[Sequence[Dict[str, Any]]] = None,
+) -> int:
+    """Infers canonical OHLCV base bar interval in minutes (`1`, `5`, or `15`) from the
+    `source` tag first, falling back to strict grid-aligned spacing inspection across `bars`
+    (never treating sparse/off-grid 1-minute bars as 5m/15m)."""
+    src = str(source or "").strip().lower()
+    if src.endswith("_15m"):
+        return 15
+    if src.endswith("_5m"):
+        return 5
+    if src.endswith("_1m") or src in ("schwab_api", "webull_api", "csv_1m"):
+        return 1
+
+    if bars:
+        ts_set: set[int] = set()
+        for b in bars:
+            if not isinstance(b, dict):
+                continue
+            raw_t = b.get("bar_ts_utc") if b.get("bar_ts_utc") is not None else b.get("ts")
+            if raw_t is None:
+                continue
+            try:
+                ts_set.add((int(raw_t) // 60) * 60)
+            except (TypeError, ValueError):
+                continue
+        if len(ts_set) >= 2:
+            ts_list = sorted(ts_set)
+            deltas = [
+                ts_list[i] - ts_list[i - 1]
+                for i in range(1, len(ts_list))
+                if 0 < (ts_list[i] - ts_list[i - 1]) <= 3600
+            ]
+            if deltas:
+                med_d = int(round(statistics.median(deltas)))
+                if med_d == 900 and all((t % 900) == 0 for t in ts_list):
+                    return 15
+                if med_d == 300 and all((t % 300) == 0 for t in ts_list):
+                    return 5
+    return 1
+
+
+def _count_covered_fill_buckets(
+    bar_ts_iter: Iterable[int],
+    fills: Optional[Sequence[Dict[str, Any]]],
+    interval_min: int,
+) -> Tuple[int, int]:
+    """Counts `(covered_1m_fill_minutes, total_1m_fill_minutes)` using a common, interval-invariant
+    1-minute fill denominator so coverage of `1m`, `5m`, and `15m` bar sets can be compared directly."""
+    step_sec = max(1, int(interval_min)) * 60
+    bar_buckets = {(int(t) // step_sec) * step_sec for t in bar_ts_iter}
+    fill_1m_buckets: set[int] = set()
+    for f in (fills or ()):
+        if not isinstance(f, dict) or f.get("exec_ts_utc") is None:
+            continue
+        try:
+            fill_1m_buckets.add((int(f["exec_ts_utc"]) // 60) * 60)
+        except (TypeError, ValueError):
+            continue
+    covered = sum(1 for m_ts in fill_1m_buckets if ((m_ts // step_sec) * step_sec) in bar_buckets)
+    return covered, len(fill_1m_buckets)
+
+
 def normalize_bars_for_post_trade_split(
     bars: Sequence[Dict[str, Any]],
     fills: Sequence[Dict[str, Any]],
+    bar_interval_min: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Read-time post-trade corporate split normalizer (reverse & forward splits).
-    Compares 1-minute OHLCV bars against unadjusted trade-day execution prices strictly on exact
-    matching minutes, scores rational `N / D` split factors by exact zero-tolerance containment
-    first (preventing loose-tolerance tie-break errors such as `17` vs `17.5`), scales only
-    `O/H/L/C` by `1 / factor`, and keeps `volume` unadjusted (VWAP is scale-invariant and Schwab
-    leaves historical intraday 1m share volume in trade-day shares)."""
+    Compares intraday OHLCV bars (`1m`, `5m`, or `15m`) against unadjusted trade-day execution
+    prices strictly on matching interval buckets, scores rational `N / D` split factors by exact
+    zero-tolerance containment first, scales only `O/H/L/C` by `1 / factor`, and keeps `volume`
+    unadjusted (VWAP is scale-invariant and Schwab leaves historical intraday volume in trade-day
+    shares). Flags `ambiguous=True` when wide `5m`/`15m` bars admit multiple distinct tied ratios."""
     raw_bars = list(bars or ())
+    eff_iv = (
+        int(bar_interval_min)
+        if bar_interval_min in VALID_OHLCV_INTERVALS
+        else infer_ohlcv_interval_min("", raw_bars)
+    )
+    step_sec = eff_iv * 60
     no_op = {
         "applied": False,
         "bars": raw_bars,
@@ -3613,12 +3693,13 @@ def normalize_bars_for_post_trade_split(
         "direction": "",
         "ratio_label": "",
         "label": "",
+        "ambiguous": False,
+        "bar_interval_min": eff_iv,
     }
     if not raw_bars or not fills:
         return no_op
 
     short_keys = ("o" in raw_bars[0]) and ("h" in raw_bars[0]) and ("l" in raw_bars[0]) and ("c" in raw_bars[0])
-    k_ts = "ts" if "ts" in raw_bars[0] else "bar_ts_utc"
     k_o = "o" if short_keys else "open"
     k_h = "h" if short_keys else "high"
     k_l = "l" if short_keys else "low"
@@ -3628,17 +3709,21 @@ def normalize_bars_for_post_trade_split(
     for b in raw_bars:
         if not isinstance(b, dict):
             continue
-        raw_t = b.get(k_ts)
+        raw_t = b.get("bar_ts_utc") if b.get("bar_ts_utc") is not None else b.get("ts")
         if raw_t is None:
             continue
         try:
-            ts_m = (int(raw_t) // 60) * 60
+            ts_b = (int(raw_t) // step_sec) * step_sec
             b_lo = float(b[k_l])
             b_hi = float(b[k_h])
         except (KeyError, TypeError, ValueError):
             continue
         if math.isfinite(b_lo) and math.isfinite(b_hi) and b_lo > 0.0 and b_hi >= b_lo:
-            bar_by_ts[ts_m] = (b_lo, b_hi)
+            prev_b = bar_by_ts.get(ts_b)
+            if prev_b is None:
+                bar_by_ts[ts_b] = (b_lo, b_hi)
+            else:
+                bar_by_ts[ts_b] = (min(prev_b[0], b_lo), max(prev_b[1], b_hi))
 
     if not bar_by_ts:
         return no_op
@@ -3652,13 +3737,13 @@ def normalize_bars_for_post_trade_split(
         if raw_ft is None or raw_fp is None:
             continue
         try:
-            f_min = (int(raw_ft) // 60) * 60
+            f_bucket = (int(raw_ft) // step_sec) * step_sec
             f_p = float(raw_fp)
         except (TypeError, ValueError):
             continue
         if not math.isfinite(f_p) or f_p <= 0.0:
             continue
-        b_hit = bar_by_ts.get(f_min)
+        b_hit = bar_by_ts.get(f_bucket)
         if b_hit is not None:
             pairs.append((f_p, b_hit[0], b_hit[1]))
 
@@ -3748,6 +3833,8 @@ def normalize_bars_for_post_trade_split(
 
     best_rank: Optional[Tuple[int, float, int, float]] = None
     best_frac: Optional[Tuple[int, int]] = None
+    best_hits: Tuple[int, int] = (0, 0)
+    passing_cands: List[Tuple[Tuple[int, int], int, int]] = []
 
     for num_c, den_c in cand_fracs:
         cand = num_c / den_c
@@ -3781,18 +3868,29 @@ def normalize_bars_for_post_trade_split(
         if (loose_hits / n_pairs) < min_loose_rate or (exact_hits / n_pairs) < min_exact_rate:
             continue
 
+        passing_cands.append(((num_c, den_c), exact_hits, loose_hits))
         rel_res = rel_res_sum / n_pairs
         simplicity = den_c if is_reverse else num_c
         rk = (-exact_hits, round(rel_res, 5), simplicity, abs(cand - r_med))
         if best_rank is None or rk < best_rank:
             best_rank = rk
             best_frac = (num_c, den_c)
+            best_hits = (exact_hits, loose_hits)
 
     if best_frac is None:
         return no_op
 
     b_num, b_den = best_frac
     factor = b_num / b_den
+    ambiguous = False
+    if eff_iv > 1:
+        for (o_num, o_den), o_ex, o_lo in passing_cands:
+            if o_ex == best_hits[0] and o_lo == best_hits[1]:
+                o_factor = o_num / o_den
+                if abs(o_factor - factor) / max(1e-9, factor) > 0.03:
+                    ambiguous = True
+                    break
+
     scaled_bars: List[Dict[str, Any]] = []
     for b in raw_bars:
         nb = dict(b)
@@ -3829,6 +3927,9 @@ def normalize_bars_for_post_trade_split(
         direction = "forward"
         label = f"Normalized to trade-day prices (later {ratio_s} forward split)"
 
+    if ambiguous:
+        label += f" (estimated on {eff_iv}m bars — verify ratio)"
+
     return {
         "applied": True,
         "bars": scaled_bars,
@@ -3838,6 +3939,8 @@ def normalize_bars_for_post_trade_split(
         "direction": direction,
         "ratio_label": ratio_s,
         "label": label,
+        "ambiguous": ambiguous,
+        "bar_interval_min": eff_iv,
     }
 
 
@@ -4014,22 +4117,44 @@ def parse_ohlcv_1m_csv_bytes(
 
     day_bars = [day_map[k] for k in sorted(day_map.keys())]
 
-    # Reject non-1m files (median intra-session spacing != 60s)
+    # Classify validated 1m (including sparse 1m), 5m, or 15m spacing — NEVER floor-snap sparse 1m!
     deltas = [
         day_bars[i]["bar_ts_utc"] - day_bars[i - 1]["bar_ts_utc"]
         for i in range(1, len(day_bars))
         if 0 < (day_bars[i]["bar_ts_utc"] - day_bars[i - 1]["bar_ts_utc"]) <= 3600
     ]
+    bar_interval_min = 1
+    if len(day_bars) >= 2 and not deltas:
+        raise ValueError(
+            f"{safe_name}: Expected 1m, 5m, or 15m bars, but detected >1-hour bar spacing — export 1m/5m/15m candles and re-import."
+        )
     if len(deltas) >= 2:
         med_delta = int(round(statistics.median(deltas)))
-        if med_delta != 60:
+        gcd_delta = functools.reduce(math.gcd, deltas)
+        if med_delta in (60, 300, 900) and all((b["bar_ts_utc"] % med_delta) == 0 for b in day_bars):
+            bar_interval_min = med_delta // 60
+        elif gcd_delta == 60 or (
+            med_delta in (300, 900) and not all((b["bar_ts_utc"] % med_delta) == 0 for b in day_bars)
+        ):
+            # Sparse / illiquid 1m data with off-grid minutes — keep intact as 1m (zero collapsing)
+            bar_interval_min = 1
+        elif (
+            gcd_delta in (300, 900)
+            and min(deltas) == gcd_delta
+            and all((b["bar_ts_utc"] % gcd_delta) == 0 for b in day_bars)
+        ):
+            # Sparse grid-aligned 5m or 15m CSV with missing quiet intervals
+            bar_interval_min = gcd_delta // 60
+        else:
             if med_delta % 60 == 0:
                 lbl = f"{med_delta // 60}-minute"
             else:
                 lbl = f"{med_delta}-second"
             raise ValueError(
-                f"{safe_name}: Expected 1-minute bars, but detected {lbl} bar spacing — export 1m candles and re-import."
+                f"{safe_name}: Expected 1m, 5m, or 15m bars, but detected {lbl} bar spacing — export 1m/5m/15m candles and re-import."
             )
+
+    step_sec = bar_interval_min * 60
 
     # Odd-lot-safe fill-alignment sanity gate (max($0.05, 3% of fill price))
     alignment_note = ""
@@ -4042,12 +4167,12 @@ def parse_ohlcv_1m_csv_bytes(
         matched_excesses: List[float] = []
         fill_prices: List[float] = []
         for f in valid_fills:
-            f_min_ts = (int(f["exec_ts_utc"]) // 60) * 60
+            f_bucket_ts = (int(f["exec_ts_utc"]) // step_sec) * step_sec
             f_price = float(f["price"])
             if f_price <= 0.0:
                 continue
             fill_prices.append(f_price)
-            bar_hit = day_map.get(f_min_ts)
+            bar_hit = day_map.get(f_bucket_ts)
             if bar_hit is None:
                 continue
             if bar_hit["low"] <= f_price <= bar_hit["high"]:
@@ -4058,14 +4183,16 @@ def parse_ohlcv_1m_csv_bytes(
             matched_excesses.append(max(0.0, dev - tol))
 
         if not matched_excesses:
-            alignment_note = "Imported bars do not overlap execution minutes (e.g., RTH-only CSV vs extended-hours fills)."
+            alignment_note = "Imported bars do not overlap execution intervals (e.g., RTH-only CSV vs extended-hours fills)."
         elif statistics.median(matched_excesses) > 0.0:
             bar_lo = min(b["low"] for b in day_bars)
             bar_hi = max(b["high"] for b in day_bars)
             f_lo = min(fill_prices) if fill_prices else 0.0
             f_hi = max(fill_prices) if fill_prices else 0.0
 
-            split_chk = normalize_bars_for_post_trade_split(day_bars, valid_fills)
+            split_chk = normalize_bars_for_post_trade_split(
+                day_bars, valid_fills, bar_interval_min=bar_interval_min
+            )
             if split_chk["applied"]:
                 if not allow_split_adjusted:
                     split_msg = (
@@ -4079,6 +4206,8 @@ def parse_ohlcv_1m_csv_bytes(
                             "ratio_label": split_chk["ratio_label"],
                             "direction": split_chk["direction"],
                             "label": split_chk["label"],
+                            "ambiguous": bool(split_chk.get("ambiguous")),
+                            "bar_interval_min": bar_interval_min,
                             "bar_range": f"${bar_lo:.2f}–${bar_hi:.2f}",
                             "fill_range": f"${f_lo:.2f}–${f_hi:.2f}",
                         },
@@ -4091,9 +4220,9 @@ def parse_ohlcv_1m_csv_bytes(
                         shift_sec = shift_h * 3600
                         sh_ex: List[float] = []
                         for f in valid_fills:
-                            f_min_ts = (int(f["exec_ts_utc"]) // 60) * 60
+                            f_bucket_ts = (int(f["exec_ts_utc"]) // step_sec) * step_sec
                             f_price = float(f["price"])
-                            b_sh = all_by_ts.get(f_min_ts - shift_sec)
+                            b_sh = all_by_ts.get(f_bucket_ts - shift_sec)
                             if b_sh is None:
                                 continue
                             dev_s = 0.0 if (b_sh["low"] <= f_price <= b_sh["high"]) else min(
@@ -4113,12 +4242,13 @@ def parse_ohlcv_1m_csv_bytes(
 
     has_volume = bool(vol_idx is not None and any(b["volume"] > 0.0 for b in day_bars))
     max_min_et = max(b["min_et"] for b in day_bars)
-    is_complete = bool(max_min_et >= (15 * 60 + 59) or target_date_et < now_et_date_str())
+    is_complete = bool((max_min_et + bar_interval_min) >= (16 * 60) or target_date_et < now_et_date_str())
 
     return {
         "symbol": sym_target,
         "trade_date_et": target_date_et,
         "bars": day_bars,
+        "bar_interval_min": bar_interval_min,
         "has_volume": has_volume,
         "is_complete": is_complete,
         "skipped_rows": skipped_bad_rows,
@@ -9337,13 +9467,24 @@ class JournalDB:
         has_volume: bool = True,
         is_complete: bool = False,
         protect_csv: bool = True,
+        bar_interval_min: Optional[int] = None,
+        session_fills: Optional[Sequence[Dict[str, Any]]] = None,
+        allow_stale_partial_replace: bool = False,
         lock_timeout_sec: float = 1.5,
     ) -> Dict[str, Any]:
-        """Permanently caches valid 1-minute OHLCV bars for `(symbol, trade_date_et)` inside
-        `ohlcv_bars` / `ohlcv_days` (`WITHOUT ROWID`). Never writes empty/negative tombstones."""
+        """Permanently caches valid `1m`, `5m`, or `15m` OHLCV bars for `(symbol, trade_date_et)`
+        inside `ohlcv_bars` / `ohlcv_days` (`WITHOUT ROWID`). Enforces strict grid alignment on
+        `5m`/`15m` (zero floor-snapping), never writes empty/negative tombstones, protects CSV and
+        finer-resolution caches against unintended API overwrites/downgrades, and runs a clean-slate
+        day-range `DELETE` whenever interval or source family changes so bar intervals never mix."""
         sym = normalize_chart_symbol(symbol)
         start_utc, end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
         src_clean = re.sub(r"[^a-z0-9_.-]", "_", str(source or "unknown").strip().lower())[:24] or "unknown"
+        new_iv = int(bar_interval_min) if bar_interval_min is not None else infer_ohlcv_interval_min(src_clean)
+        if new_iv not in VALID_OHLCV_INTERVALS:
+            raise ValueError(f"Unsupported OHLCV bar interval: {new_iv}m (expected 1, 5, or 15).")
+        step_sec = new_iv * 60
+        new_is_csv = is_csv_ohlcv_source(src_clean)
 
         valid_by_ts: Dict[int, Tuple[float, float, float, float, float]] = {}
         for raw_b in (bars or ()):
@@ -9355,7 +9496,7 @@ class JournalDB:
             if raw_ts is None:
                 continue
             try:
-                ts_i = (int(raw_ts) // 60) * 60
+                raw_ts_i = int(raw_ts)
                 o_f = float(raw_b.get("open") if "open" in raw_b else raw_b.get("o"))
                 h_f = float(raw_b.get("high") if "high" in raw_b else raw_b.get("h"))
                 l_f = float(raw_b.get("low") if "low" in raw_b else raw_b.get("l"))
@@ -9364,8 +9505,20 @@ class JournalDB:
                 v_f = float(v_raw if v_raw is not None else 0.0)
             except (TypeError, ValueError):
                 continue
-            if ts_i < start_utc or ts_i >= end_utc_excl:
+            ts_m = (raw_ts_i // 60) * 60
+            if ts_m < start_utc or ts_m >= end_utc_excl:
                 continue
+            if new_iv > 1:
+                if (raw_ts_i % 60) != 0 or (ts_m % step_sec) != 0:
+                    return {
+                        "saved": 0,
+                        "bar_count": 0,
+                        "skipped_csv_protected": False,
+                        "skipped_finer_resolution": False,
+                        "skipped_misaligned": True,
+                        "bar_interval_min": new_iv,
+                    }
+            ts_i = ts_m
             if not (math.isfinite(o_f) and math.isfinite(h_f) and math.isfinite(l_f) and math.isfinite(c_f)):
                 continue
             if o_f <= 0.0 or h_f <= 0.0 or l_f <= 0.0 or c_f <= 0.0:
@@ -9378,7 +9531,14 @@ class JournalDB:
 
         # Strict zero-tombstone guarantee: never write ohlcv_bars or ohlcv_days when 0 valid bars
         if not valid_by_ts:
-            return {"saved": 0, "bar_count": 0, "skipped_csv_protected": False}
+            return {
+                "saved": 0,
+                "bar_count": 0,
+                "skipped_csv_protected": False,
+                "skipped_finer_resolution": False,
+                "skipped_misaligned": False,
+                "bar_interval_min": new_iv,
+            }
 
         fetched_at = now_utc_iso()
         acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
@@ -9399,14 +9559,91 @@ class JournalDB:
                     raise
 
                 existing = conn.execute(
-                    "SELECT source, has_volume, is_complete FROM ohlcv_days WHERE symbol = ? AND trade_date_et = ?",
+                    "SELECT source, bar_count, has_volume, is_complete FROM ohlcv_days WHERE symbol = ? AND trade_date_et = ?",
                     (sym, trade_date_et),
                 ).fetchone()
-                if protect_csv and existing is not None and str(existing["source"]) == "csv_1m":
-                    conn.execute("ROLLBACK;")
-                    return {"saved": 0, "bar_count": 0, "skipped_csv_protected": True}
+                orphan_row = None
+                if existing is None:
+                    orphan_row = conn.execute(
+                        "SELECT source FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ? LIMIT 1",
+                        (sym, start_utc, end_utc_excl),
+                    ).fetchone()
 
-                if src_clean == "csv_1m":
+                existing_src = (
+                    str(existing["source"])
+                    if existing is not None
+                    else (str(orphan_row["source"]) if orphan_row is not None else "")
+                )
+                existing_is_csv = is_csv_ohlcv_source(existing_src)
+                existing_iv = infer_ohlcv_interval_min(existing_src) if existing_src else 0
+                existing_complete = bool(existing is not None and int(existing["is_complete"] or 0) == 1)
+                existing_cnt = int(existing["bar_count"] or 0) if existing is not None else 0
+
+                # H2: API fetches may NEVER overwrite CSV at equal/coarser resolution (nor any CSV when protect_csv=True)
+                if not new_is_csv and existing_is_csv:
+                    if protect_csv or new_iv >= existing_iv:
+                        conn.execute("ROLLBACK;")
+                        return {
+                            "saved": 0,
+                            "bar_count": existing_cnt,
+                            "skipped_csv_protected": True,
+                            "skipped_finer_resolution": False,
+                            "skipped_misaligned": False,
+                            "bar_interval_min": existing_iv or 1,
+                        }
+
+                # B1/H1: API fetches may NEVER downgrade a finer cached resolution, except replacing an
+                # incomplete partial day past the finer cliff that misses traded fills with strictly better coverage
+                if not new_is_csv and existing_src and not existing_is_csv and new_iv > existing_iv:
+                    allow_downgrade = False
+                    if allow_stale_partial_replace and not existing_complete and session_fills:
+                        old_ts_rows = conn.execute(
+                            "SELECT bar_ts_utc FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                            (sym, start_utc, end_utc_excl),
+                        ).fetchall()
+                        old_ts_list = [int(r[0]) for r in old_ts_rows]
+                        old_cov, old_tot = _count_covered_fill_buckets(old_ts_list, session_fills, existing_iv)
+                        new_cov, new_tot = _count_covered_fill_buckets(valid_by_ts.keys(), session_fills, new_iv)
+                        if old_tot > 0 and old_cov < old_tot and new_tot > 0 and new_cov > old_cov:
+                            allow_downgrade = True
+                    if not allow_downgrade:
+                        conn.execute("ROLLBACK;")
+                        return {
+                            "saved": 0,
+                            "bar_count": existing_cnt,
+                            "skipped_csv_protected": False,
+                            "skipped_finer_resolution": True,
+                            "skipped_misaligned": False,
+                            "bar_interval_min": existing_iv or 1,
+                        }
+
+                # L4: When API upgrades coarser -> finer, ensure incoming bars cover at least as many traded fill buckets
+                if not new_is_csv and existing_src and new_iv < existing_iv and session_fills:
+                    old_ts_rows = conn.execute(
+                        "SELECT bar_ts_utc FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                        (sym, start_utc, end_utc_excl),
+                    ).fetchall()
+                    old_ts_list = [int(r[0]) for r in old_ts_rows]
+                    old_cov, old_tot = _count_covered_fill_buckets(old_ts_list, session_fills, existing_iv)
+                    new_cov, _ = _count_covered_fill_buckets(valid_by_ts.keys(), session_fills, new_iv)
+                    if old_tot > 0 and new_cov < old_cov:
+                        conn.execute("ROLLBACK;")
+                        return {
+                            "saved": 0,
+                            "bar_count": existing_cnt or len(old_ts_list),
+                            "skipped_csv_protected": False,
+                            "skipped_finer_resolution": False,
+                            "skipped_incomplete_upgrade": True,
+                            "skipped_misaligned": False,
+                            "bar_interval_min": existing_iv or 1,
+                        }
+
+                # Clean-slate DELETE whenever importing CSV or switching interval/source family (prevents interval interleaving)
+                did_clean_delete = bool(
+                    new_is_csv
+                    or (existing_src and (existing_iv != new_iv or existing_is_csv != new_is_csv))
+                )
+                if did_clean_delete:
                     conn.execute(
                         "DELETE FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
                         (sym, start_utc, end_utc_excl),
@@ -9437,11 +9674,12 @@ class JournalDB:
                 ).fetchone()
                 bar_cnt = int(cnt_row["c"] if cnt_row else len(rows_to_insert))
                 eff_has_vol = 1 if (has_volume and float((cnt_row["max_v"] if cnt_row else 0.0) or 0.0) > 0.0) else (
-                    1 if (has_volume and src_clean != "csv_1m") else 0
+                    1 if (has_volume and not new_is_csv) else 0
                 )
+                # H2: Never inherit `is_complete` across a clean-slate DELETE!
                 eff_complete = 1 if (
                     bool(is_complete)
-                    or (src_clean != "csv_1m" and existing is not None and int(existing["is_complete"] or 0) == 1)
+                    or (not did_clean_delete and not new_is_csv and existing_complete)
                 ) else 0
 
                 conn.execute(
@@ -9463,7 +9701,10 @@ class JournalDB:
                     "bar_count": bar_cnt,
                     "has_volume": bool(eff_has_vol),
                     "is_complete": bool(eff_complete),
+                    "bar_interval_min": new_iv,
                     "skipped_csv_protected": False,
+                    "skipped_finer_resolution": False,
+                    "skipped_misaligned": False,
                 }
             except Exception:
                 try:
@@ -9477,10 +9718,46 @@ class JournalDB:
         finally:
             self._write_lock.release()
 
+    def finalize_ohlcv_day_complete(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        *,
+        lock_timeout_sec: float = 1.0,
+    ) -> bool:
+        """Marks an existing partial `ohlcv_days` row complete (`is_complete = 1`) once its finer
+        tier has aged past broker retention and the cached bars already cover every traded fill."""
+        sym = normalize_chart_symbol(symbol)
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            return False
+        try:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cur = conn.execute(
+                    "UPDATE ohlcv_days SET is_complete = 1 WHERE symbol = ? AND trade_date_et = ? AND is_complete = 0",
+                    (sym, trade_date_et),
+                )
+                changed = cur.rowcount > 0
+                conn.execute("COMMIT;")
+                return changed
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                return False
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
     def get_ohlcv_day_bars(self, symbol: str, trade_date_et: str) -> Dict[str, Any]:
-        """Reads cached 1-minute OHLCV bars for `(symbol, trade_date_et)` via a primary-key
-        range scan on `ohlcv_bars` (`WITHOUT ROWID`), computing canonical US Eastern `min_et`
-        and `t_et` (`HH:MM`) server-side via `utc_naive_to_et`."""
+        """Reads cached intraday OHLCV bars (`1m`, `5m`, or `15m`) for `(symbol, trade_date_et)`
+        via a primary-key range scan on `ohlcv_bars` (`WITHOUT ROWID`), computing canonical US
+        Eastern `min_et` and `t_et` (`HH:MM`) server-side via `utc_naive_to_et`."""
         sym = normalize_chart_symbol(symbol)
         start_utc, end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
 
@@ -9533,17 +9810,24 @@ class JournalDB:
             )
 
         day_meta: Optional[Dict[str, Any]] = None
+        iv_min = 1
         if day_row is not None and bars_out:
+            src_s = str(day_row["source"])
+            iv_min = infer_ohlcv_interval_min(src_s, bars_out)
             day_meta = {
-                "source": str(day_row["source"]),
+                "source": src_s,
+                "bar_interval_min": iv_min,
                 "bar_count": len(bars_out),
-                "has_volume": bool(int(day_row["has_volume"] or 0) and any_pos_vol) if str(day_row["source"]) == "csv_1m" else bool(int(day_row["has_volume"] or 0)),
+                "has_volume": bool(int(day_row["has_volume"] or 0) and any_pos_vol) if is_csv_ohlcv_source(src_s) else bool(int(day_row["has_volume"] or 0)),
                 "fetched_at_utc": str(day_row["fetched_at_utc"]),
                 "is_complete": bool(int(day_row["is_complete"] or 0)),
             }
         elif bars_out:
+            src_s = first_src or "cached"
+            iv_min = infer_ohlcv_interval_min(src_s, bars_out)
             day_meta = {
-                "source": first_src or "cached",
+                "source": src_s,
+                "bar_interval_min": iv_min,
                 "bar_count": len(bars_out),
                 "has_volume": any_pos_vol,
                 "fetched_at_utc": "",
@@ -9553,6 +9837,7 @@ class JournalDB:
         return {
             "symbol": sym,
             "date": trade_date_et,
+            "bar_interval_min": iv_min,
             "bars": bars_out,
             "day_meta": day_meta,
         }

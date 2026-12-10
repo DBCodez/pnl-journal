@@ -300,6 +300,7 @@ try:
         SplitAdjustedCSVConfirmationRequired,
         TradeOverrideOpenTradeError,
         _UNSET,
+        _count_covered_fill_buckets,
         _paths_point_to_same_target_hardened,
         canonicalize_account,
         commit_legacy_migration,
@@ -307,6 +308,8 @@ try:
         et_date_utc_bounds,
         format_home_relative_display_path,
         has_pending_legacy_migration,
+        infer_ohlcv_interval_min,
+        is_csv_ohlcv_source,
         is_equity_chart_symbol,
         is_migration_lock_held,
         migration_lock_scope,
@@ -6303,30 +6306,69 @@ class JournalAppContext:
         with self._md_lock:
             self._md_circuit_breaker.pop(b_up, None)
 
-    def _is_md_empty_memo_active(self, broker: str, symbol: str, trade_date_et: str) -> bool:
+    @staticmethod
+    def _session_age_days(trade_date_et: str, today_et: Optional[str] = None) -> int:
+        try:
+            t_d = dt.date.fromisoformat(str(today_et or now_et_date_str()))
+            s_d = dt.date.fromisoformat(str(trade_date_et))
+            return max(0, (t_d - s_d).days)
+        except ValueError:
+            return 0
+
+    def _is_md_empty_memo_active(
+        self,
+        broker: str,
+        symbol: str,
+        trade_date_et: str,
+        required_interval: Optional[int] = None,
+    ) -> bool:
         key = (str(broker).upper(), str(symbol).upper(), str(trade_date_et))
+        req_iv = int(required_interval) if required_interval is not None else (
+            1 if trade_date_et == now_et_date_str() else 15
+        )
         now_m = time.monotonic()
         with self._md_lock:
-            exp = self._md_empty_memo.get(key)
-            if exp is None:
+            entry = self._md_empty_memo.get(key)
+            if entry is None:
                 return False
+            if isinstance(entry, tuple):
+                exp, max_iv = float(entry[0]), int(entry[1])
+            else:
+                exp, max_iv = float(entry), 15
             if now_m >= exp:
                 self._md_empty_memo.pop(key, None)
                 return False
-            return True
+            return max_iv >= req_iv
 
-    def _set_md_empty_memo(self, broker: str, symbol: str, trade_date_et: str) -> None:
+    def _set_md_empty_memo(
+        self,
+        broker: str,
+        symbol: str,
+        trade_date_et: str,
+        max_probed_interval: int = 15,
+    ) -> None:
         key = (str(broker).upper(), str(symbol).upper(), str(trade_date_et))
         ttl = 90.0 if trade_date_et == now_et_date_str() else 900.0
+        now_m = time.monotonic()
+        eff_iv = max(1, int(max_probed_interval))
         with self._md_lock:
             if len(self._md_empty_memo) > 256:
-                now_m = time.monotonic()
-                expired_ks = [k for k, v in self._md_empty_memo.items() if now_m >= v]
+                expired_ks = [
+                    k
+                    for k, v in self._md_empty_memo.items()
+                    if now_m >= (float(v[0]) if isinstance(v, tuple) else float(v))
+                ]
                 for ek in expired_ks:
                     self._md_empty_memo.pop(ek, None)
                 if len(self._md_empty_memo) > 256:
                     self._md_empty_memo.clear()
-            self._md_empty_memo[key] = time.monotonic() + ttl
+            prev = self._md_empty_memo.get(key)
+            if prev is not None:
+                prev_exp = float(prev[0]) if isinstance(prev, tuple) else float(prev)
+                prev_iv = int(prev[1]) if isinstance(prev, tuple) else 15
+                if now_m < prev_exp:
+                    eff_iv = max(eff_iv, prev_iv)
+            self._md_empty_memo[key] = (now_m + ttl, eff_iv)
 
     def clear_md_empty_memo_for_day(self, symbol: str, trade_date_et: str) -> None:
         sym_u = str(symbol).upper()
@@ -6377,6 +6419,7 @@ class JournalAppContext:
         configured_brokers: List[str] = []
         disabled_only_brokers: List[str] = []
         enforcer_paused_wb = False
+        has_temporarily_paused_broker = False
         manual_brokers: List[str] = []
         auto_brokers: List[str] = []
         latched_brokers: Dict[str, Dict[str, Any]] = {}
@@ -6398,6 +6441,7 @@ class JournalAppContext:
             enf_open = bool(st_doc.get("enforcer_running"))
             if b_tag == "WEBULL" and enf_open:
                 enforcer_paused_wb = True
+                has_temporarily_paused_broker = True
                 continue
 
             latch = self._get_active_md_latch(b_tag)
@@ -6406,6 +6450,8 @@ class JournalAppContext:
                     "reason": latch.get("reason", ""),
                     "subtitle": latch.get("subtitle", ""),
                 }
+                if latch.get("reason") == "rate_limited":
+                    has_temporarily_paused_broker = True
 
             # Keep manual Fetch visible & clickable even when latched so portal upgrades can be re-tested
             if st_doc.get("ready") or st_code in ("ready", "ready_auto_refresh", "token_expired"):
@@ -6418,6 +6464,8 @@ class JournalAppContext:
                 # Require `st_code == "ready"` (exclude `ready_auto_refresh` with expired 30-min token!) for auto-fetch
                 if st_doc.get("ready") and st_code == "ready" and latch is None and not sc_shared_live:
                     auto_brokers.append(b_tag)
+                elif latch is None and (sc_shared_live or st_code in ("ready_auto_refresh", "token_expired")):
+                    has_temporarily_paused_broker = True
             else:
                 not_ready_msgs.append(str(st_doc.get("message") or f"{b_tag.title()} credentials not ready."))
 
@@ -6446,6 +6494,7 @@ class JournalAppContext:
             "auto_fetch_eligible": bool(auto_pref and auto_brokers),
             "manual_fetch_paused": bool(enforcer_paused_wb and not manual_brokers),
             "enforcer_paused_webull": bool(enforcer_paused_wb),
+            "has_temporarily_paused_broker": bool(has_temporarily_paused_broker),
             "manual_brokers": manual_brokers,
             "auto_brokers": auto_brokers,
             "latched_brokers": latched_brokers,
@@ -6468,6 +6517,11 @@ class JournalAppContext:
 
         day_meta = bar_data.get("day_meta")
         bars_list = bar_data.get("bars") or []
+        base_iv = int(
+            (day_meta.get("bar_interval_min") if isinstance(day_meta, dict) else None)
+            or bar_data.get("bar_interval_min")
+            or 1
+        )
         split_adj: Optional[Dict[str, Any]] = None
         if bars_list:
             acct_filtered = bool(account and str(account).strip().upper() != "ALL")
@@ -6477,7 +6531,9 @@ class JournalAppContext:
                 else session_ctx["fills"]
             )
             if ref_fills:
-                split_res = normalize_bars_for_post_trade_split(bars_list, ref_fills)
+                split_res = normalize_bars_for_post_trade_split(
+                    bars_list, ref_fills, bar_interval_min=base_iv
+                )
                 if split_res["applied"]:
                     bars_list = split_res["bars"]
                     split_adj = {
@@ -6486,9 +6542,12 @@ class JournalAppContext:
                         "ratio_label": split_res["ratio_label"],
                         "direction": split_res["direction"],
                         "label": split_res["label"],
+                        "ambiguous": bool(split_res.get("ambiguous")),
                     }
 
-        is_today = bool(trade_date_et == now_et_date_str())
+        today_et_s = now_et_date_str()
+        is_today = bool(trade_date_et == today_et_s)
+        age_days = self._session_age_days(trade_date_et, today_et_s)
         cache_complete = bool(day_meta and day_meta.get("is_complete"))
         source_s = str(day_meta.get("source") or "") if day_meta else ""
         has_volume = bool(day_meta.get("has_volume")) if day_meta else False
@@ -6496,21 +6555,41 @@ class JournalAppContext:
             b for b in broker_st["manual_brokers"]
             if b not in broker_st["latched_brokers"]
         ]
+        empty_req_iv = 1 if is_today else 15
         empty_bars_cached = bool(
             not bars_list
             and unlatched_manual
             and all(
-                self._is_md_empty_memo_active(b, sym, trade_date_et)
+                self._is_md_empty_memo_active(b, sym, trade_date_et, required_interval=empty_req_iv)
                 for b in unlatched_manual
             )
         )
+        auto_base_ladder = (
+            [1]
+            if is_today
+            else ([15] if age_days >= 220 else ([5, 15] if age_days >= 60 else [1, 5, 15]))
+        )
+        if not bars_list:
+            probe_tiers = auto_base_ladder
+        elif not cache_complete and not is_csv_ohlcv_source(source_s):
+            if base_iv > 1:
+                probe_tiers = [iv for iv in auto_base_ladder if iv < base_iv]
+            elif age_days >= 50:
+                probe_tiers = auto_base_ladder
+            else:
+                probe_tiers = [1]
+        else:
+            probe_tiers = []
+        req_memo_iv = max(probe_tiers) if probe_tiers else 0
+
         should_auto_fetch = bool(
             broker_st["auto_fetch_eligible"]
             and session_ctx["traded"]
-            and source_s != "csv_1m"
+            and not is_csv_ohlcv_source(source_s)
             and not cache_complete
+            and bool(probe_tiers)
             and any(
-                not self._is_md_empty_memo_active(b, sym, trade_date_et)
+                not self._is_md_empty_memo_active(b, sym, trade_date_et, required_interval=req_memo_iv)
                 for b in broker_st["auto_brokers"]
             )
         )
@@ -6526,7 +6605,7 @@ class JournalAppContext:
         eff_subtitle = ""
         if not bars_list:
             if empty_bars_cached:
-                eff_subtitle = "No 1-minute bars returned by broker for this session (e.g., outside lookback window) — showing Execution Timeline."
+                eff_subtitle = "No intraday bars returned by broker for this session (e.g., outside lookback window) — showing Execution Timeline."
             else:
                 eff_subtitle = broker_st["subtitle"]
 
@@ -6537,6 +6616,7 @@ class JournalAppContext:
             "traded": session_ctx["traded"],
             "asset_type": session_ctx["asset_type"],
             "is_today": is_today,
+            "bar_interval_min": base_iv,
             "bars": bars_list,
             "day_meta": day_meta,
             "has_volume": has_volume,
@@ -6565,7 +6645,8 @@ class JournalAppContext:
         pnl_mode: str = "net",
         manual: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
-        """Coordinated, consent-enforced, circuit-broken intraday 1m bar fetcher for `POST /api/chart-bars/fetch`."""
+        """Coordinated, consent-enforced, circuit-broken intraday bar fetcher for
+        `POST /api/chart-bars/fetch` with breadth-first `1m -> 5m -> 15m` fallback on past sessions."""
         sym = normalize_chart_symbol(symbol)
         et_date_utc_bounds(trade_date_et)
 
@@ -6594,7 +6675,7 @@ class JournalAppContext:
         cur_bars = self.db.get_ohlcv_day_bars(sym, trade_date_et)
         cur_meta = cur_bars.get("day_meta")
         if not manual and cur_bars["bars"] and cur_meta:
-            if cur_meta.get("source") == "csv_1m" or cur_meta.get("is_complete"):
+            if is_csv_ohlcv_source(cur_meta.get("source")) or cur_meta.get("is_complete"):
                 snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
                 snap.update({"fetched": False, "reason": "cache_hit"})
                 return 200, snap
@@ -6630,13 +6711,81 @@ class JournalAppContext:
             return 200, snap
 
         try:
-            # Re-check SQLite cache after acquiring `_chart_fetch_lock` to avoid duplicate concurrent auto-fetches
-            if not manual:
-                re_bars = self.db.get_ohlcv_day_bars(sym, trade_date_et)
-                re_meta = re_bars.get("day_meta")
-                if re_bars["bars"] and re_meta and (re_meta.get("source") == "csv_1m" or re_meta.get("is_complete")):
+            # M2: Re-read SQLite cache inside `_chart_fetch_lock` on BOTH auto and manual fetches
+            re_bars = self.db.get_ohlcv_day_bars(sym, trade_date_et)
+            re_meta = re_bars.get("day_meta")
+            if not manual and re_bars["bars"] and re_meta and (
+                is_csv_ohlcv_source(re_meta.get("source")) or re_meta.get("is_complete")
+            ):
+                snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                snap.update({"fetched": False, "reason": "cache_hit"})
+                return 200, snap
+
+            today_s = now_et_date_str()
+            is_today = bool(trade_date_et == today_s)
+            age_days = self._session_age_days(trade_date_et, today_s)
+
+            has_existing = bool(re_bars["bars"] and re_meta)
+            existing_src = str(re_meta.get("source") or "") if re_meta else ""
+            existing_is_csv = is_csv_ohlcv_source(existing_src)
+            existing_iv = int(re_meta.get("bar_interval_min") or 1) if re_meta else 0
+            existing_complete = bool(re_meta and re_meta.get("is_complete"))
+
+            # Build interval ladder (`1m -> 5m -> 15m` on past days; strictly `[1]` on today's live session)
+            if is_today:
+                raw_ladder = [1]
+            elif manual:
+                raw_ladder = [1, 5, 15]
+            else:
+                if age_days >= 220:
+                    raw_ladder = [15]
+                elif age_days >= 60:
+                    raw_ladder = [5, 15]
+                else:
+                    raw_ladder = [1, 5, 15]
+
+            allow_stale_1m_downgrade = bool(
+                age_days >= 50 and has_existing and not existing_is_csv and not existing_complete and existing_iv == 1
+            )
+
+            if has_existing:
+                if existing_is_csv:
+                    # H2: API manual re-fetch may only upgrade CSV to a strictly finer interval
+                    raw_ladder = [iv for iv in raw_ladder if iv < existing_iv]
+                    if not raw_ladder:
+                        snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                        keep_msg = f"Keeping imported {existing_iv}m CSV bars (import a new CSV to replace)."
+                        snap.update({"fetched": False, "reason": "csv_protected", "fetch_subtitle": keep_msg})
+                        return 200, snap
+                elif not manual and not existing_complete and existing_iv > 1:
+                    # B1: Non-final coarse cache only auto-probes strictly finer tiers
+                    raw_ladder = [iv for iv in raw_ladder if iv < existing_iv]
+                elif not allow_stale_1m_downgrade:
+                    # H2/M2: Never probe coarser tiers that upsert would reject (applies to complete & <50d partial API caches)
+                    raw_ladder = [iv for iv in raw_ladder if iv <= existing_iv]
+
+            if not raw_ladder:
+                snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                snap.update({"fetched": False, "reason": "cache_hit", "fetch_subtitle": ""})
+                return 200, snap
+
+            # H1: If an auto-fetch on an old (>=60d) partial 1m day already skipped 1m and covers 100% of fills, finalize now
+            if (
+                not manual
+                and 1 not in raw_ladder
+                and age_days >= 50
+                and has_existing
+                and not existing_is_csv
+                and existing_iv == 1
+                and not existing_complete
+            ):
+                cov_f, tot_f = _count_covered_fill_buckets(
+                    [int(b["ts"]) for b in re_bars["bars"]], auth_ctx["fills"], 1
+                )
+                if tot_f == 0 or cov_f >= tot_f:
+                    self.db.finalize_ohlcv_day_complete(sym, trade_date_et)
                     snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
-                    snap.update({"fetched": False, "reason": "cache_hit"})
+                    snap.update({"fetched": False, "reason": "partial_finalized", "fetch_subtitle": ""})
                     return 200, snap
 
             disabled_set = set(pref_b["preferences"]["disabled_sync_accounts"])
@@ -6645,117 +6794,227 @@ class JournalAppContext:
             fetched_broker = ""
             last_reason = "no_bars_returned"
             last_subtitle = ""
+            active_candidates = list(candidates)
+            max_probed_by_broker: Dict[str, int] = {}
+            max_empty_by_broker: Dict[str, int] = {}
 
-            for b_tag in candidates:
-                if not manual:
-                    if self._get_active_md_latch(b_tag) is not None:
-                        continue
-                    if self._is_md_empty_memo_active(b_tag, sym, trade_date_et):
-                        continue
-                else:
-                    # Manual retry bypasses 401/403 latches, only honoring active 429 rate-limit cooldown
-                    cur_l = self._get_active_md_latch(b_tag)
-                    if cur_l is not None and cur_l.get("reason") == "rate_limited" and cur_l.get("cooldown_until_mono"):
-                        last_reason = "rate_limited"
-                        last_subtitle = str(cur_l.get("subtitle") or "")
-                        continue
-
-                if self.chart_fetch_pace_sec > 0.0:
-                    elapsed_since = time.monotonic() - self._last_chart_fetch_mono
-                    if elapsed_since < self.chart_fetch_pace_sec:
-                        time.sleep(self.chart_fetch_pace_sec - elapsed_since)
-                self._last_chart_fetch_mono = time.monotonic()
-
-                adapter = self.schwab_adapter if b_tag == "SCHWAB" else self.webull_adapter
-                auth_known = self.known_sync_account_keys_for_broker(b_tag, adapter.get_status(), disc_cache_f)
-                res = dict(
-                    adapter.fetch_intraday_1m_bars(  # type: ignore[attr-defined]
-                        sym,
-                        trade_date_et,
-                        manual=manual,
-                        disabled_accounts=disabled_set,
-                        known_accounts=auth_known,
-                    )
+            for iv_min in raw_ladder:
+                if not active_candidates:
+                    break
+                # M1: Prioritize SCHWAB ahead of WEBULL on coarse tiers (Schwab reaches ~6.5m–9m in 1 call)
+                tier_candidates = (
+                    sorted(active_candidates, key=lambda b: 0 if b == "SCHWAB" else 1)
+                    if iv_min > 1
+                    else list(active_candidates)
                 )
-                auth_diag = res.pop("auth_diagnostics", None)
-                last_reason = str(res.get("reason") or "no_bars_returned")
-                if res.get("subtitle"):
-                    last_subtitle = str(res["subtitle"])
+                definitive_empty_at_tier: List[str] = []
+                # B1: Block auto-descent if a sibling broker is temporarily paused/expired inside the 1m window
+                non_latched_skipped_or_errored = bool(
+                    not manual and iv_min == 1 and age_days < 60 and broker_st.get("has_temporarily_paused_broker")
+                )
 
-                # Guard #1: Evict active broker latch on ANY valid non-error HTTP 200 (even 0 bars)
-                if res.get("entitlement_ok") is True and int(res.get("http_status") or 0) == 200:
-                    self._evict_md_latch(b_tag)
-                    trans_r = int(res.get("transient_retries") or 0)
-                    if trans_r > 0:
+                for b_tag in tier_candidates:
+                    if not manual:
+                        cur_l = self._get_active_md_latch(b_tag)
+                        if cur_l is not None:
+                            if cur_l.get("reason") == "rate_limited":
+                                non_latched_skipped_or_errored = True
+                            continue
+                        if self._is_md_empty_memo_active(b_tag, sym, trade_date_et, required_interval=iv_min):
+                            definitive_empty_at_tier.append(b_tag)
+                            continue
+                    else:
+                        # Manual retry bypasses 401/403 latches, only honoring active 429 rate-limit cooldown
+                        cur_l = self._get_active_md_latch(b_tag)
+                        if cur_l is not None and cur_l.get("reason") == "rate_limited" and cur_l.get("cooldown_until_mono"):
+                            last_reason = "rate_limited"
+                            last_subtitle = str(cur_l.get("subtitle") or "")
+                            non_latched_skipped_or_errored = True
+                            continue
+
+                    if self.chart_fetch_pace_sec > 0.0:
+                        elapsed_since = time.monotonic() - self._last_chart_fetch_mono
+                        if elapsed_since < self.chart_fetch_pace_sec:
+                            time.sleep(self.chart_fetch_pace_sec - elapsed_since)
+                    self._last_chart_fetch_mono = time.monotonic()
+
+                    adapter = self.schwab_adapter if b_tag == "SCHWAB" else self.webull_adapter
+                    auth_known = self.known_sync_account_keys_for_broker(b_tag, adapter.get_status(), disc_cache_f)
+                    res = dict(
+                        adapter.fetch_intraday_1m_bars(  # type: ignore[attr-defined]
+                            sym,
+                            trade_date_et,
+                            manual=manual,
+                            disabled_accounts=disabled_set,
+                            known_accounts=auth_known,
+                            interval_min=iv_min,
+                        )
+                    )
+                    auth_diag = res.pop("auth_diagnostics", None)
+                    last_reason = str(res.get("reason") or "no_bars_returned")
+                    if res.get("subtitle"):
+                        last_subtitle = str(res["subtitle"])
+
+                    # Guard #1: Evict active broker latch on ANY valid non-error HTTP 200 (even 0 bars)
+                    if res.get("entitlement_ok") is True and int(res.get("http_status") or 0) == 200:
+                        self._evict_md_latch(b_tag)
+                        trans_r = int(res.get("transient_retries") or 0)
+                        if trans_r > 0:
+                            self.diagnostics.record(
+                                "INFO",
+                                "chart_bars",
+                                "marketdata_transient_recovered",
+                                {
+                                    "broker": b_tag,
+                                    "interval_min": iv_min,
+                                    "retries": trans_r,
+                                    "first_error": str(res.get("first_transient_error") or ""),
+                                },
+                            )
+                        if res.get("reason") == "misaligned_bars":
+                            non_latched_skipped_or_errored = True
+                            self.diagnostics.record(
+                                "INFO",
+                                "chart_bars",
+                                "marketdata_fetch_issue",
+                                {"broker": b_tag, "reason": "misaligned_bars", "interval_min": iv_min, "http_status": 200},
+                            )
+                            continue
+
+                        max_probed_by_broker[b_tag] = max(max_probed_by_broker.get(b_tag, 0), iv_min)
+                        got_bars = res.get("bars") or []
+                        if got_bars:
+                            base_complete = bool(res.get("is_complete"))
+                            if iv_min == 1:
+                                eff_complete = base_complete
+                            elif iv_min == 5:
+                                eff_complete = bool(base_complete and age_days >= 50)
+                            else:
+                                eff_complete = bool(base_complete and age_days >= 205)
+
+                            src_tag = f"{b_tag.lower()}_api" if iv_min == 1 else f"{b_tag.lower()}_api_{iv_min}m"
+                            up_res = self.db.upsert_ohlcv_day_bars(
+                                sym,
+                                trade_date_et,
+                                got_bars,
+                                source=src_tag,
+                                has_volume=bool(res.get("has_volume", True)),
+                                is_complete=eff_complete,
+                                protect_csv=not manual,
+                                bar_interval_min=iv_min,
+                                session_fills=auth_ctx["fills"],
+                                allow_stale_partial_replace=allow_stale_1m_downgrade,
+                            )
+                            if int(up_res.get("saved") or 0) > 0:
+                                saved_count = int(up_res["saved"])
+                                fetched_broker = b_tag
+                                self.clear_md_empty_memo_for_day(sym, trade_date_et)
+                                # Preserve finer-tier empty memos when saving a non-final coarse fallback (<50d 5m / <205d 15m)
+                                if not eff_complete and iv_min > 1:
+                                    for b_e, e_iv in max_empty_by_broker.items():
+                                        if e_iv < iv_min:
+                                            self._set_md_empty_memo(b_e, sym, trade_date_et, max_probed_interval=e_iv)
+                                break
+                            if up_res.get("skipped_finer_resolution"):
+                                last_reason = "already_finer_cached"
+                                last_subtitle = f"Keeping cached {existing_iv}m bars ({b_tag.title()} only returned {iv_min}m historical bars)."
+                                continue
+                            if up_res.get("skipped_csv_protected"):
+                                last_reason = "csv_protected"
+                                last_subtitle = f"Keeping imported {existing_iv}m CSV bars."
+                                continue
+                            if up_res.get("skipped_incomplete_upgrade"):
+                                non_latched_skipped_or_errored = True
+                                last_reason = "incomplete_upgrade_skipped"
+                                last_subtitle = f"Skipped partial {iv_min}m response (fewer covered fills than cached {existing_iv}m bars)."
+                                continue
+                            continue
+                        else:
+                            max_empty_by_broker[b_tag] = max(max_empty_by_broker.get(b_tag, 0), iv_min)
+                            definitive_empty_at_tier.append(b_tag)
+                            continue
+
+                    if int(res.get("http_status") or 0) == 429:
+                        non_latched_skipped_or_errored = True
+                        raw_ra = res.get("retry_after_sec")
+                        cd_s = max(30.0, float(raw_ra)) if isinstance(raw_ra, (int, float)) else 30.0
+                        self._latch_md_broker(
+                            b_tag,
+                            identity_hash="",
+                            latch_kind="rate_limit",
+                            reason="rate_limited",
+                            subtitle=last_subtitle or f"{b_tag.title()} market-data rate limited (HTTP 429).",
+                            cooldown_sec=cd_s,
+                        )
+                        continue
+
+                    if res.get("latch_eligible") and res.get("latch_identity"):
+                        self._latch_md_broker(
+                            b_tag,
+                            identity_hash=str(res["latch_identity"]),
+                            latch_kind=str(res.get("latch_kind") or "entitlement"),
+                            reason=last_reason,
+                            subtitle=last_subtitle or f"{b_tag.title()} market-data unavailable.",
+                            auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
+                        )
+                        continue
+
+                    # Any non-entitlement error/skip (network, 5xx, enforcer pause, expired token) blocks auto-descent
+                    non_latched_skipped_or_errored = True
+                    if last_reason not in ("enforcer_live_paused", "enforcer_live_shared_skip", "not_configured", "missing_token"):
+                        issue_det: Dict[str, Any] = {
+                            "broker": b_tag,
+                            "interval_min": iv_min,
+                            "reason": last_reason,
+                            "http_status": int(res.get("http_status") or 0),
+                        }
+                        if res.get("error_detail"):
+                            issue_det["error_detail"] = str(res["error_detail"])
+                        if int(res.get("transient_retries") or 0) > 0:
+                            issue_det["transient_retries"] = int(res["transient_retries"])
                         self.diagnostics.record(
                             "INFO",
                             "chart_bars",
-                            "marketdata_transient_recovered",
-                            {
-                                "broker": b_tag,
-                                "retries": trans_r,
-                                "first_error": str(res.get("first_transient_error") or ""),
-                            },
+                            "marketdata_fetch_issue",
+                            issue_det,
                         )
-                    got_bars = res.get("bars") or []
-                    if got_bars:
-                        up_res = self.db.upsert_ohlcv_day_bars(
-                            sym,
-                            trade_date_et,
-                            got_bars,
-                            source=f"{b_tag.lower()}_api",
-                            has_volume=bool(res.get("has_volume", True)),
-                            is_complete=bool(res.get("is_complete")),
-                            protect_csv=not manual,
-                        )
-                        saved_count = int(up_res.get("saved") or 0)
-                        fetched_broker = b_tag
-                        self.clear_md_empty_memo_for_day(sym, trade_date_et)
+
+                if saved_count > 0:
+                    break
+
+                # H1: After 1m returns definitive empty past the 50d cliff on a partial 1m cache, finalize if 100% fills covered
+                if (
+                    iv_min == 1
+                    and age_days >= 50
+                    and has_existing
+                    and not existing_is_csv
+                    and existing_iv == 1
+                    and not existing_complete
+                    and definitive_empty_at_tier
+                    and not non_latched_skipped_or_errored
+                ):
+                    cov_f, tot_f = _count_covered_fill_buckets(
+                        [int(b["ts"]) for b in re_bars["bars"]], auth_ctx["fills"], 1
+                    )
+                    if tot_f == 0 or cov_f >= tot_f:
+                        self.db.finalize_ohlcv_day_complete(sym, trade_date_et)
+                        last_reason = "partial_finalized"
+                        last_subtitle = ""
                         break
-                    else:
-                        self._set_md_empty_memo(b_tag, sym, trade_date_et)
-                        continue
 
-                if int(res.get("http_status") or 0) == 429:
-                    raw_ra = res.get("retry_after_sec")
-                    cd_s = max(30.0, float(raw_ra)) if isinstance(raw_ra, (int, float)) else 30.0
-                    self._latch_md_broker(
-                        b_tag,
-                        identity_hash="",
-                        latch_kind="rate_limit",
-                        reason="rate_limited",
-                        subtitle=last_subtitle or f"{b_tag.title()} market-data rate limited (HTTP 429).",
-                        cooldown_sec=cd_s,
-                    )
-                    continue
+                active_candidates = definitive_empty_at_tier
+                if not active_candidates:
+                    break
+                # B1: On auto-fetch, never descend to coarser tier while any sibling broker failed/paused transiently
+                if not manual and non_latched_skipped_or_errored:
+                    break
 
-                if res.get("latch_eligible") and res.get("latch_identity"):
-                    self._latch_md_broker(
-                        b_tag,
-                        identity_hash=str(res["latch_identity"]),
-                        latch_kind=str(res.get("latch_kind") or "entitlement"),
-                        reason=last_reason,
-                        subtitle=last_subtitle or f"{b_tag.title()} market-data unavailable.",
-                        auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
-                    )
-                    continue
-
-                if last_reason not in ("enforcer_live_paused", "enforcer_live_shared_skip", "not_configured", "missing_token"):
-                    issue_det: Dict[str, Any] = {
-                        "broker": b_tag,
-                        "reason": last_reason,
-                        "http_status": int(res.get("http_status") or 0),
-                    }
-                    if res.get("error_detail"):
-                        issue_det["error_detail"] = str(res["error_detail"])
-                    if int(res.get("transient_retries") or 0) > 0:
-                        issue_det["transient_retries"] = int(res["transient_retries"])
-                    self.diagnostics.record(
-                        "INFO",
-                        "chart_bars",
-                        "marketdata_fetch_issue",
-                        issue_det,
-                    )
+            if saved_count == 0:
+                for b_probed, max_iv in max_probed_by_broker.items():
+                    self._set_md_empty_memo(b_probed, sym, trade_date_et, max_probed_interval=max_iv)
+                if has_existing and last_reason in ("no_bars_returned", "webull_lookback_exceeded"):
+                    max_p = max(max_probed_by_broker.values(), default=existing_iv or 1)
+                    last_subtitle = f"No newer {max_p}m bars returned (keeping cached {existing_iv}m bars)."
 
             snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
             if not snap["bars"] and last_subtitle:
@@ -6766,7 +7025,7 @@ class JournalAppContext:
                     "fetched_count": saved_count,
                     "fetched_broker": fetched_broker,
                     "reason": "ok" if saved_count > 0 else last_reason,
-                    "fetch_subtitle": "" if saved_count > 0 else last_subtitle,
+                    "fetch_subtitle": "" if (saved_count > 0 or last_reason == "partial_finalized") else last_subtitle,
                 }
             )
             return 200, snap
@@ -8062,14 +8321,16 @@ def make_request_handler(ctx: JournalAppContext):
                         )
                         return
                     try:
+                        csv_iv = int(parsed_csv.get("bar_interval_min") or 1)
                         up_res = ctx.db.upsert_ohlcv_day_bars(
                             sym_norm,
                             date_s,
                             parsed_csv["bars"],
-                            source="csv_1m",
+                            source=f"csv_{csv_iv}m",
                             has_volume=parsed_csv["has_volume"],
                             is_complete=parsed_csv["is_complete"],
                             protect_csv=False,
+                            bar_interval_min=csv_iv,
                         )
                     except JournalDBBusyError as busy_err:
                         self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
@@ -15415,6 +15676,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return { clusters: clusters, defaultClusterIdx: bestIdx };
     }
 
+    function getBaseIntervalMin() {
+      const d = ctrl.data;
+      const raw = Number((d && d.bar_interval_min) || (d && d.day_meta && d.day_meta.bar_interval_min) || 1);
+      return (raw === 5 || raw === 15) ? raw : 1;
+    }
+
+    function getEffectiveTimeframe() {
+      return Math.max(getBaseIntervalMin(), Number(state.dayChartPrefs.timeframe || 1));
+    }
+
     function computeSeries(vpReason, vpOpts) {
       const d = ctrl.data;
       if (!d) {
@@ -15487,7 +15758,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       });
 
-      const tf = state.dayChartPrefs.timeframe || 1;
+      const tf = getEffectiveTimeframe();
       const bucketMap = new Map();
       rawBars.forEach(function(b) {
         const bMin = Math.floor(b.min_et / tf) * tf;
@@ -15646,6 +15917,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         autoOn && !manualFetchPaused && d && (d.auto_brokers_ready !== undefined ? d.auto_brokers_ready : d.auto_fetch_eligible)
       );
       const prefs = state.dayChartPrefs;
+      const baseTf = getBaseIntervalMin();
+      const effTf = getEffectiveTimeframe();
       const spot = getSpotlightState();
       const hasActiveSpot = Boolean(spot && spot.tradeId);
       const tkTrades = state.currentDayTradesBySymbol.get(ctrl.sym) || [];
@@ -15684,6 +15957,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         state.preferTimelineWithoutBars ? "1" : "0",
         autoLoadToggleInFlight ? "1" : "0",
         isToday ? "1" : "0",
+        baseTf,
+        effTf,
         prefs.timeframe,
         prefs.vwapMode,
         prefs.ema9 ? "1" : "0",
@@ -15706,12 +15981,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         let leftHtml = '<div class="tk-chart-grp">';
         if (hasBars) {
           [1, 5, 15].forEach(function(tfv) {
-            leftHtml += '<button type="button" class="tk-chart-pill' + (prefs.timeframe === tfv ? ' active' : '') + '" data-act="tf" data-val="' + tfv + '">' + tfv + 'm</button>';
+            const isDis = tfv < baseTf;
+            const isAct = !isDis && (effTf === tfv);
+            const tfTitle = isDis
+              ? (tfv + "m bars unavailable for this historical session (showing " + baseTf + "m candles — use Import CSV for " + tfv + "m)")
+              : ("View " + tfv + "-minute candlesticks");
+            leftHtml += '<button type="button" class="tk-chart-pill' + (isAct ? ' active' : '') + '" data-act="tf" data-val="' + tfv + '" title="' + esc(tfTitle) + '"' + (isDis ? ' disabled' : '') + '>' + tfv + 'm</button>';
           });
           leftHtml += '<span class="tk-chart-sep"></span>';
           if (hasVol) {
             const vOn = prefs.vwapMode !== "off";
-            leftHtml += '<button type="button" class="tk-chart-pill' + (vOn ? ' vwap-on' : '') + '" data-act="vwap" title="Toggle Session VWAP (true 1m volume-weighted)">VWAP</button>';
+            leftHtml += '<button type="button" class="tk-chart-pill' + (vOn ? ' vwap-on' : '') + '" data-act="vwap" title="Toggle Session VWAP (volume-weighted)">VWAP</button>';
             if (vOn) {
               leftHtml += '<button type="button" class="tk-chart-pill" data-act="vwap_anchor" title="Switch VWAP anchor: Extended hours vs RTH (09:30 ET)">' + (prefs.vwapMode === "rth" ? "RTH" : "Ext") + '</button>';
             }
@@ -15719,7 +15999,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           leftHtml += '<button type="button" class="tk-chart-pill' + (prefs.ema9 ? ' ema9-on' : '') + '" data-act="ema9" title="9-period EMA on active timeframe">EMA 9</button>';
           leftHtml += '<button type="button" class="tk-chart-pill' + (prefs.ema20 ? ' ema20-on' : '') + '" data-act="ema20" title="20-period EMA on active timeframe">EMA 20</button>';
         } else if (overlayMode !== "none") {
-          leftHtml += '<span style="font-size:11px;font-weight:700;color:var(--accent-sky);letter-spacing:0.3px;">' + esc(ctrl.sym) + ' &middot; 1M CHART</span>';
+          leftHtml += '<span style="font-size:11px;font-weight:700;color:var(--accent-sky);letter-spacing:0.3px;">' + esc(ctrl.sym) + ' &middot; INTRADAY CHART</span>';
         } else {
           leftHtml += '<span style="font-size:11px;font-weight:700;color:var(--accent-sky);letter-spacing:0.3px;">EXECUTION TIMELINE</span>';
         }
@@ -15778,10 +16058,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (canFetch && !manualFetchPaused && overlayMode === "none") {
           const fetchLbl = isBusyOrFetching
             ? "Fetching..."
-            : (hasBars && isToday ? "Refresh 1m" : (hasBars ? "Re-fetch 1m" : (ctrl.lastFetchFailed ? "Retry 1m Fetch" : "Fetch 1m Bars")));
+            : (hasBars && isToday ? "Refresh 1m" : (hasBars ? (baseTf > 1 ? "Re-fetch" : "Re-fetch 1m") : (ctrl.lastFetchFailed ? "Retry Fetch" : "Fetch Bars")));
           rightHtml += '<button type="button" class="tk-chart-pill' + (!hasBars ? ' primary' : '') + '" data-act="fetch_api"' + (isBusyOrFetching ? ' disabled' : '') + '>' + esc(fetchLbl) + '</button>';
         }
-        rightHtml += '<button type="button" class="tk-chart-pill" data-act="import_csv" title="Import local 1-minute OHLCV CSV (TradingView / thinkorswim)">Import CSV</button>';
+        rightHtml += '<button type="button" class="tk-chart-pill" data-act="import_csv" title="Import local 1m, 5m, or 15m OHLCV CSV (TradingView / thinkorswim)">Import CSV</button>';
         rightHtml += '</div>';
 
         tbEl.innerHTML = leftHtml + midHtml + rightHtml;
@@ -15789,15 +16069,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       if (overlayEl) {
         const loadingBody = ctrl.importingCsv
-          ? (ctrl.statusOverride || ("Importing 1-minute CSV candlesticks for " + ctrl.sym + "..."))
+          ? (ctrl.statusOverride || ("Importing CSV candlesticks for " + ctrl.sym + "..."))
           : (ctrl.busyRetryTimer
               ? (ctrl.statusOverride || "Another chart fetch is finishing — retrying automatically...")
-              : ("Fetching 1-minute candlesticks for " + ctrl.sym + "..."));
+              : ("Fetching intraday candlesticks for " + ctrl.sym + "..."));
         const rawOptSub = (d && d.subtitle) ? String(d.subtitle) : "";
         const cleanOptSub = (autoOn && rawOptSub.indexOf("Auto-Load is OFF") === 0) ? "" : rawOptSub;
         const optBody = !autoOn
           ? "Auto-Load is OFF by default so PnL Journal makes zero background market-data requests until you opt in."
-          : (cleanOptSub || "Click below to fetch 1-minute candlesticks for this session.");
+          : (cleanOptSub || "Click below to fetch intraday candlesticks for this session.");
         const splitConfirmBody = ctrl.pendingSplitCsv
           ? ((ctrl.pendingSplitCsv.promptMessage || "Imported CSV appears post-split adjusted relative to your fills.")
               + " Import and normalize candlesticks to your trade-day prices?")
@@ -15826,19 +16106,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           } else if (overlayMode === "loading") {
             overlayEl.innerHTML = ''
               + '<div class="tk-chart-overlay-card">'
-              +   '<div class="tk-chart-overlay-title">Loading 1-Minute Candlesticks&hellip;</div>'
+              +   '<div class="tk-chart-overlay-title">Loading Candlesticks&hellip;</div>'
               +   '<div class="tk-chart-overlay-body">' + esc(loadingBody) + '</div>'
               + '</div>';
           } else if (overlayMode === "optin") {
             const titleTxt = !autoOn
-              ? ("Load 1-Minute Candlesticks for " + ctrl.sym)
-              : "1-Minute Candlesticks Ready on Demand";
+              ? ("Load Candlesticks for " + ctrl.sym)
+              : "Intraday Candlesticks Ready on Demand";
             const actsHtml = !autoOn
               ? (
                   '<button type="button" class="tk-chart-pill primary" data-act="enable_autoload_and_fetch"' + (autoLoadToggleInFlight ? ' disabled' : '') + '>Enable Auto-Load &amp; Fetch Candles</button>'
                   + '<button type="button" class="tk-chart-pill" data-act="fetch_api"' + (autoLoadToggleInFlight ? ' disabled' : '') + '>Load This Chart Only</button>'
                 )
-              : '<button type="button" class="tk-chart-pill primary" data-act="fetch_api"' + (autoLoadToggleInFlight ? ' disabled' : '') + '>Fetch 1m Candlesticks</button>';
+              : '<button type="button" class="tk-chart-pill primary" data-act="fetch_api"' + (autoLoadToggleInFlight ? ' disabled' : '') + '>Fetch Candlesticks</button>';
             overlayEl.innerHTML = ''
               + '<div class="tk-chart-overlay-card">'
               +   '<div class="tk-chart-overlay-title">' + esc(titleTxt) + '</div>'
@@ -15862,9 +16142,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       } else if (d) {
         if (hasBars) {
           const dm = d.day_meta || {};
-          const srcLbl = dm.source === "csv_1m" ? "Imported 1m CSV (offline)"
-            : (dm.source === "schwab_api" ? "Cached 1m · Schwab"
-            : (dm.source === "webull_api" ? "Cached 1m · Webull" : "Cached 1m"));
+          const srcRaw = String(dm.source || "");
+          const isCsvSrc = srcRaw.indexOf("csv_") === 0;
+          const isScSrc = srcRaw.indexOf("schwab_api") === 0;
+          const isWbSrc = srcRaw.indexOf("webull_api") === 0;
+          const unavailNote = (!isCsvSrc && baseTf > 1) ? " · 1m unavailable" : "";
+          const srcLbl = isCsvSrc
+            ? ("Imported " + baseTf + "m CSV (offline)")
+            : (isScSrc
+                ? ("Cached " + baseTf + "m · Schwab" + unavailNote)
+                : (isWbSrc ? ("Cached " + baseTf + "m · Webull" + unavailNote) : ("Cached " + baseTf + "m")));
           const compTag = dm.is_complete ? " · Permanent offline cache" : (isToday ? " · Live session (partial)" : " · Partial cache");
           const volTag = hasVol ? "" : " · No volume";
           const splitTag = splitLabel ? (" · " + splitLabel) : "";
@@ -15889,7 +16176,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     function handleActionClick(act, val) {
       if (act === "tf") {
         const nv = Number(val || 1);
-        if ([1, 5, 15].indexOf(nv) >= 0 && state.dayChartPrefs.timeframe !== nv) {
+        const baseTf = getBaseIntervalMin();
+        const effTf = getEffectiveTimeframe();
+        if ([1, 5, 15].indexOf(nv) >= 0 && nv >= baseTf && nv !== effTf) {
           state.dayChartPrefs.timeframe = nv;
           saveDayChartPrefs();
           dayChartRegistry.forEach(function(otherCtrl) {
@@ -17294,7 +17583,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               hudSegs.push({ text: "EMA20 " + fmtAxisPrice(hudSlot.ema20), color: "#38bdf8", gap: 10 });
             }
           } else {
-            hudSegs.push({ text: "Fill-only minute (no OHLC bar)", color: "#94a3b8", gap: 10 });
+            hudSegs.push({ text: "Fill-only interval (no OHLC bar)", color: "#94a3b8", gap: 10 });
           }
         }
         drawHudStrip(ctx, g, hudSegs);
@@ -17597,7 +17886,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       clearBusyRetryTimer();
       if (isManual) ctrl.busyRetryCount = 0;
       ctrl.fetchingApi = true;
-      ctrl.statusOverride = isManual ? "Fetching 1m candles from broker..." : "Auto-fetching 1m candles...";
+      ctrl.statusOverride = isManual ? "Fetching intraday candles from broker..." : "Auto-fetching intraday candles...";
       ctrl.statusTone = "";
       renderToolbarAndSubtitle();
       try {
@@ -17650,10 +17939,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctrl.lastFetchFailed = false;
           ctrl.statusOverride = res.fetch_subtitle || res.subtitle || "Webull market data paused while PnL Enforcer is live — showing Execution Timeline.";
           ctrl.statusTone = "";
-        } else if (res && (res.reason === "no_bars_returned" || res.reason === "empty_bars" || res.empty_bars_cached)) {
+        } else if (res && (res.reason === "no_bars_returned" || res.reason === "webull_lookback_exceeded" || res.reason === "empty_bars" || res.reason === "partial_finalized" || res.empty_bars_cached)) {
           ctrl.busyRetryCount = 0;
           ctrl.lastFetchFailed = false;
-          ctrl.statusOverride = res.fetch_subtitle || res.subtitle || "";
+          ctrl.statusOverride = res.fetch_subtitle || (res.bars && res.bars.length ? "" : (res.subtitle || ""));
+          ctrl.statusTone = "";
+        } else if (res && (res.reason === "already_finer_cached" || res.reason === "csv_protected")) {
+          ctrl.busyRetryCount = 0;
+          ctrl.lastFetchFailed = false;
+          ctrl.statusOverride = res.fetch_subtitle || "";
           ctrl.statusTone = "";
         } else if (isManual && res && res.busy) {
           ctrl.lastFetchFailed = true;

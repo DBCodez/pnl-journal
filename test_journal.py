@@ -13512,14 +13512,34 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         self.assertEqual(len(res_tos["bars"]), 3)
 
         # 3. Reject 5-minute spacing
+        # 3. Grid-aligned 5m CSV now succeeds with `bar_interval_min == 5`, while unsupported 30m / 2m spacings fail
         csv_5m = (
             "time,open,high,low,close,volume\n"
             f"{t0930},140.00,140.80,139.90,140.60,1000\n"
             f"{t0930 + 300},140.60,141.40,140.50,141.20,1000\n"
             f"{t0930 + 600},141.20,141.60,140.90,141.00,1000\n"
         ).encode("utf-8")
-        with self.assertRaisesRegex(ValueError, "5-minute"):
-            jdb.parse_ohlcv_1m_csv_bytes(csv_5m, "NVDA", "2026-12-09", session_fills=fills)
+        res_5m = jdb.parse_ohlcv_1m_csv_bytes(csv_5m, "NVDA", "2026-12-09", session_fills=fills)
+        self.assertEqual(res_5m["bar_interval_min"], 5)
+        self.assertEqual(len(res_5m["bars"]), 3)
+
+        csv_30m = (
+            "time,open,high,low,close,volume\n"
+            f"{t0930},140.00,140.80,139.90,140.60,1000\n"
+            f"{t0930 + 1800},140.60,141.40,140.50,141.20,1000\n"
+            f"{t0930 + 3600},141.20,141.60,140.90,141.00,1000\n"
+        ).encode("utf-8")
+        with self.assertRaisesRegex(ValueError, "30-minute"):
+            jdb.parse_ohlcv_1m_csv_bytes(csv_30m, "NVDA", "2026-12-09", session_fills=fills)
+
+        csv_2m = (
+            "time,open,high,low,close,volume\n"
+            f"{t0930},140.00,140.80,139.90,140.60,1000\n"
+            f"{t0930 + 120},140.60,141.40,140.50,141.20,1000\n"
+            f"{t0930 + 240},141.20,141.60,140.90,141.00,1000\n"
+        ).encode("utf-8")
+        with self.assertRaisesRegex(ValueError, "2-minute"):
+            jdb.parse_ohlcv_1m_csv_bytes(csv_2m, "NVDA", "2026-12-09", session_fills=fills)
 
         # 4. Tight low-priced ($2.00) fill-alignment gate catches $0.30 mismatch (15% > max($0.05, 3%))
         cheap_fills = [{"exec_ts_utc": t0930 + 10, "price": 2.00}]
@@ -14767,6 +14787,551 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         snap_dual = ctx_dual.get_chart_bars_snapshot("TWG", "2026-12-08")
         self.assertTrue(snap_dual["empty_bars_cached"])
         self.assertFalse(snap_dual["should_auto_fetch"])
+
+    def test_tiered_5m_15m_fallback_cache_guards_sparse_csv_and_split_ambiguity(self) -> None:
+        """Council regression suite covering tiered `1m -> 5m -> 15m` historical fallback,
+        B1 non-final coarse cache & dual-broker paused non-descent, B2 sparse-1m CSV preservation
+        & misaligned-bar rejection, H1 stranded partial-1m recovery, H2 CSV equal-interval
+        protection, M3 same-day 5m CSV completeness, and H3 wide-bar split ambiguity."""
+        import urllib.parse
+        import journal_db as jdb
+        from journal_server import JournalAppContext
+
+        def _et_utc(date_s: str, hour: int, minute: int) -> int:
+            d_obj = dt.date.fromisoformat(date_s)
+            utc_naive = jdb.et_naive_to_utc(dt.datetime(d_obj.year, d_obj.month, d_obj.day, hour, minute))
+            return int(utc_naive.replace(tzinfo=dt.timezone.utc).timestamp())
+
+        today_s = jdb.now_et_date_str()
+        today_d = dt.date.fromisoformat(today_s)
+
+        def _past_day(days_ago: int) -> str:
+            d = today_d - dt.timedelta(days=days_ago)
+            return d.isoformat()
+
+        d_55 = _past_day(55)     # > 50d -> 5m fallback finalized (`is_complete=True`)
+        d_230 = _past_day(230)   # >= 220d -> 15m fallback finalized + auto skips 1m/5m
+        d_10 = _past_day(10)     # < 50d -> 5m fallback stays `is_complete=False` for 1m upgrade
+        d_12 = _past_day(12)     # dual-broker paused non-descent
+        d_56 = _past_day(56)     # H1 partial 1m covering 100% fills -> finalize
+        d_57 = _past_day(57)     # H1 partial 1m with 3 morning fills missing afternoon fill -> replace with 5m
+        d_11 = _past_day(11)     # < 50d partial 1m cache clamped ladder + L4 incomplete 1m upgrade guard
+
+        execs = []
+        seq = 1
+        for sym, ds, times in (
+            ("SPHL", d_55, ("09:46:10", "09:48:20")),
+            ("OLDX", d_230, ("09:50:10", "09:55:20")),
+            ("RECN", d_10, ("09:31:10", "09:32:20")),
+            ("DUAL", d_12, ("09:35:10", "09:36:20")),
+            ("PRTF", d_56, ("09:31:10", "09:32:20")),
+            ("CSVK", d_55, ("09:35:10", "09:40:20")),
+            ("SAME", today_s, ("09:31:10", "09:32:20")),
+            ("L4UP", d_11, ("09:31:10", "09:32:20")),
+        ):
+            execs.append(
+                self._mk_exec(
+                    exec_id=f"e_{sym}_1",
+                    account="SCHWAB_101",
+                    symbol=sym,
+                    exec_time_et=f"{ds} {times[0]}",
+                    side="BUY",
+                    qty="100",
+                    price="5.00",
+                    source_seq=seq,
+                )
+            )
+            seq += 1
+            execs.append(
+                self._mk_exec(
+                    exec_id=f"e_{sym}_2",
+                    account="SCHWAB_101",
+                    symbol=sym,
+                    exec_time_et=f"{ds} {times[1]}",
+                    side="SELL",
+                    qty="100",
+                    price="5.20",
+                    source_seq=seq,
+                )
+            )
+            seq += 1
+        # PRTM: 3 morning fills inside 09:30-09:34 (09:31, 09:32, 09:34) + 1 afternoon fill (14:32)
+        # Exercises cross-interval denominator parity (3 morning 1m vs 4 covered 1m minutes under 2 5m bars!)
+        for idx_pm, (t_pm, s_pm) in enumerate(
+            (("09:31:10", "BUY"), ("09:32:10", "SELL"), ("09:34:10", "BUY"), ("14:32:20", "SELL")), start=1
+        ):
+            execs.append(
+                self._mk_exec(
+                    exec_id=f"e_PRTM_{idx_pm}",
+                    account="SCHWAB_101",
+                    symbol="PRTM",
+                    exec_time_et=f"{d_57} {t_pm}",
+                    side=s_pm,
+                    qty="100",
+                    price="5.00" if s_pm == "BUY" else "5.20",
+                    source_seq=seq,
+                )
+            )
+            seq += 1
+        # L4UP extra afternoon fill at 14:32 (total 3 distinct 1m fill buckets: 09:31, 09:32, 14:32)
+        for idx_l4, (t_l4, s_l4) in enumerate((("14:31:10", "BUY"), ("14:32:20", "SELL")), start=3):
+            execs.append(
+                self._mk_exec(
+                    exec_id=f"e_L4UP_{idx_l4}",
+                    account="SCHWAB_101",
+                    symbol="L4UP",
+                    exec_time_et=f"{d_11} {t_l4}",
+                    side=s_l4,
+                    qty="100",
+                    price="5.00" if s_l4 == "BUY" else "5.20",
+                    source_seq=seq,
+                )
+            )
+            seq += 1
+        self.db.ingest_executions(execs)
+
+        sc_tok = self.tmp_path / "tier_sc_tok.json"
+        sc_tok.write_text(
+            json.dumps({
+                "creation_timestamp": 1796000000,
+                "token": {"access_token": "TIER_TOK", "refresh_token": "TIER_REF", "expires_at": int(time.time()) + 3600},
+            }),
+            encoding="utf-8",
+        )
+        sc_cfg = self.tmp_path / "tier_sc_cfg.json"
+        sc_cfg.write_text(json.dumps({"brokers": {"SCHWAB": {"app_key": "K1", "app_secret": "S1"}}}), encoding="utf-8")
+        j_cfg = self.tmp_path / "tier_j_cfg.json"
+        j_cfg.write_text(
+            json.dumps({
+                "use_enforcer_credentials": False,
+                "auto_fetch_chart_bars": True,
+                "brokers": {"SCHWAB": {"app_key": "K1", "app_secret": "S1"}},
+            }),
+            encoding="utf-8",
+        )
+
+        sc_calls: List[Tuple[str, int]] = []
+        mode_state = {"recn_1m_ready": False, "csvk_1m_ready": False, "misalign_5m": False}
+
+        def _fake_sc_get(url: str, _token: str):
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            sym_q = (q.get("symbol") or [""])[0]
+            freq_q = int((q.get("frequency") or ["1"])[0])
+            sc_calls.append((sym_q, freq_q))
+            if sym_q == "SPHL":
+                if freq_q == 1:
+                    return 200, {"candles": []}
+                if freq_q == 5:
+                    t945 = _et_utc(d_55, 9, 45)
+                    return 200, {
+                        "candles": [
+                            {"datetime": t945 * 1000, "open": 4.95, "high": 5.30, "low": 4.90, "close": 5.25, "volume": 12000},
+                            {"datetime": (t945 + 300) * 1000, "open": 5.25, "high": 5.40, "low": 5.10, "close": 5.20, "volume": 9000},
+                        ]
+                    }
+            if sym_q == "OLDX":
+                if freq_q in (1, 5):
+                    return 200, {"candles": []}
+                if freq_q == 15:
+                    t945 = _et_utc(d_230, 9, 45)
+                    return 200, {
+                        "candles": [
+                            {"datetime": t945 * 1000, "open": 4.90, "high": 5.35, "low": 4.85, "close": 5.20, "volume": 45000},
+                        ]
+                    }
+            if sym_q == "RECN":
+                t930 = _et_utc(d_10, 9, 30)
+                if freq_q == 1:
+                    if not mode_state["recn_1m_ready"]:
+                        return 200, {"candles": []}
+                    return 200, {
+                        "candles": [
+                            {"datetime": (t930 + 60) * 1000, "open": 4.98, "high": 5.08, "low": 4.96, "close": 5.05, "volume": 3000},
+                            {"datetime": (t930 + 120) * 1000, "open": 5.05, "high": 5.25, "low": 5.04, "close": 5.20, "volume": 4000},
+                        ]
+                    }
+                if freq_q == 5:
+                    if mode_state["misalign_5m"]:
+                        return 200, {
+                            "candles": [
+                                {"datetime": (t930 + 60) * 1000, "open": 4.98, "high": 5.25, "low": 4.95, "close": 5.20, "volume": 7000},
+                            ]
+                        }
+                    return 200, {
+                        "candles": [
+                            {"datetime": t930 * 1000, "open": 4.95, "high": 5.25, "low": 4.94, "close": 5.20, "volume": 7000},
+                            {"datetime": (t930 + 300) * 1000, "open": 5.20, "high": 5.30, "low": 5.15, "close": 5.25, "volume": 6000},
+                        ]
+                    }
+            if sym_q == "DUAL":
+                if freq_q == 1:
+                    return 200, {"candles": []}
+                if freq_q == 5:
+                    t935 = _et_utc(d_12, 9, 35)
+                    return 200, {
+                        "candles": [{"datetime": t935 * 1000, "open": 4.95, "high": 5.25, "low": 4.94, "close": 5.20, "volume": 5000}]
+                    }
+            if sym_q == "PRTF":
+                return 200, {"candles": []}
+            if sym_q == "PRTM":
+                if freq_q == 1:
+                    return 200, {"candles": []}
+                if freq_q == 5:
+                    t930 = _et_utc(d_57, 9, 30)
+                    t1430 = _et_utc(d_57, 14, 30)
+                    return 200, {
+                        "candles": [
+                            {"datetime": t930 * 1000, "open": 4.95, "high": 5.10, "low": 4.90, "close": 5.05, "volume": 5000},
+                            {"datetime": t1430 * 1000, "open": 5.10, "high": 5.28, "low": 5.08, "close": 5.22, "volume": 6000},
+                        ]
+                    }
+            if sym_q == "CSVK":
+                t930 = _et_utc(d_55, 9, 30)
+                if freq_q == 1 and mode_state["csvk_1m_ready"]:
+                    return 200, {
+                        "candles": [
+                            {"datetime": (t930 + 300) * 1000, "open": 4.99, "high": 5.05, "low": 4.98, "close": 5.02, "volume": 1000},
+                            {"datetime": (t930 + 600) * 1000, "open": 5.15, "high": 5.25, "low": 5.14, "close": 5.22, "volume": 1200},
+                        ]
+                    }
+                if freq_q == 15:
+                    return 200, {
+                        "candles": [
+                            {"datetime": t930 * 1000, "open": 9.99, "high": 9.99, "low": 9.99, "close": 9.99, "volume": 999},
+                        ]
+                    }
+                return 200, {"candles": []}
+            if sym_q == "L4UP":
+                # Truncated morning-only 1m response (drops afternoon 14:31/14:32 fills!)
+                if freq_q == 1:
+                    t930 = _et_utc(d_11, 9, 30)
+                    return 200, {
+                        "candles": [
+                            {"datetime": (t930 + 60) * 1000, "open": 4.98, "high": 5.08, "low": 4.96, "close": 5.05, "volume": 3000},
+                            {"datetime": (t930 + 120) * 1000, "open": 5.05, "high": 5.25, "low": 5.04, "close": 5.20, "volume": 4000},
+                        ]
+                    }
+                return 200, {"candles": []}
+            return 200, {"candles": []}
+
+        ad_sc = SchwabSyncAdapter(
+            token_path=str(sc_tok),
+            config_path=str(sc_cfg),
+            http_get_fn=_fake_sc_get,
+            owns_token=True,
+            enforcer_running_fn=lambda: False,
+        )
+        ad_wb_none = WebullSyncAdapter(
+            config_path=str(self.tmp_path / "missing_wb_cfg.json"),
+            standalone_mode=True,
+            enforcer_running_fn=lambda: False,
+        )
+        ctx = JournalAppContext(
+            db=self.db,
+            schwab_adapter=ad_sc,
+            webull_adapter=ad_wb_none,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(sc_tok),
+            diagnostics_path=str(self.tmp_path / "tier_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "tier_bugs.json"),
+            sync_cooldown_sec=0.0,
+        )
+        ctx.chart_fetch_pace_sec = 0.0
+
+        # (a) 55d-old SPHL falls back 1m -> 5m and marks finalized (`is_complete=True`)
+        sc_calls.clear()
+        st_5, res_5 = ctx.fetch_chart_bars_coordinated("SPHL", d_55, manual=False)
+        self.assertEqual(st_5, 200)
+        self.assertTrue(res_5["fetched"])
+        self.assertEqual(res_5["bar_interval_min"], 5)
+        self.assertEqual(res_5["day_meta"]["source"], "schwab_api_5m")
+        self.assertTrue(res_5["day_meta"]["is_complete"])
+        self.assertEqual(sc_calls, [("SPHL", 1), ("SPHL", 5)])
+
+        # (a2) >=220d-old OLDX auto-fetch skips straight to 15m (`is_complete=True`)
+        sc_calls.clear()
+        st_15, res_15 = ctx.fetch_chart_bars_coordinated("OLDX", d_230, manual=False)
+        self.assertEqual(st_15, 200)
+        self.assertTrue(res_15["fetched"])
+        self.assertEqual(res_15["bar_interval_min"], 15)
+        self.assertEqual(res_15["day_meta"]["source"], "schwab_api_15m")
+        self.assertTrue(res_15["day_meta"]["is_complete"])
+        self.assertEqual(sc_calls, [("OLDX", 15)])
+
+        # (b) Transient-empty 1m inside <50 days stores 5m as NON-FINAL (`is_complete=False`), retains 1m empty memo
+        # so immediate chart reopen does NOT spam redundant 1m fetches, then cleanly upgrades 5m -> 1m once memo expires!
+        sc_calls.clear()
+        st_r1, res_r1 = ctx.fetch_chart_bars_coordinated("RECN", d_10, manual=False)
+        self.assertEqual(st_r1, 200)
+        self.assertTrue(res_r1["fetched"])
+        self.assertEqual(res_r1["bar_interval_min"], 5)
+        self.assertFalse(res_r1["day_meta"]["is_complete"])
+        # Finding #4: immediate reopen must see 1m memo still active -> `should_auto_fetch=False`
+        self.assertFalse(ctx.get_chart_bars_snapshot("RECN", d_10)["should_auto_fetch"])
+        # Now 1m recovers & memo expires -> clean-slate DELETE leaves zero stale 5m-only rows (t930+300 removed!)
+        mode_state["recn_1m_ready"] = True
+        ctx.clear_md_empty_memo_for_day("RECN", d_10)
+        snap_r_pre = ctx.get_chart_bars_snapshot("RECN", d_10)
+        self.assertTrue(snap_r_pre["should_auto_fetch"])
+        sc_calls.clear()
+        st_r2, res_r2 = ctx.fetch_chart_bars_coordinated("RECN", d_10, manual=False)
+        self.assertEqual(st_r2, 200)
+        self.assertTrue(res_r2["fetched"])
+        self.assertEqual(res_r2["bar_interval_min"], 1)
+        self.assertEqual(res_r2["day_meta"]["source"], "schwab_api")
+        self.assertTrue(res_r2["day_meta"]["is_complete"])
+        self.assertEqual(len(res_r2["bars"]), 2)
+        self.assertEqual(sc_calls, [("RECN", 1)])
+
+        # (b2) Finding #1 (L4) + Finding #3: Complete 5m cache covering 09:30 & 14:30 MUST reject truncated morning-only 1m
+        # upgrade (only 2/4 fill minutes covered vs 4/4 under 5m!), AND manual re-fetch on non-complete 5m never probes 15m!
+        self.db.upsert_ohlcv_day_bars(
+            "L4UP",
+            d_11,
+            [
+                {"bar_ts_utc": _et_utc(d_11, 9, 30), "open": 4.95, "high": 5.25, "low": 4.94, "close": 5.20, "volume": 8000},
+                {"bar_ts_utc": _et_utc(d_11, 14, 30), "open": 4.95, "high": 5.25, "low": 4.94, "close": 5.20, "volume": 8000},
+            ],
+            source="schwab_api_5m",
+            bar_interval_min=5,
+            is_complete=False,
+        )
+        sc_calls.clear()
+        st_l4, res_l4 = ctx.fetch_chart_bars_coordinated("L4UP", d_11, manual=True)
+        self.assertEqual(st_l4, 200)
+        self.assertFalse(res_l4["fetched"])
+        self.assertEqual(res_l4["bar_interval_min"], 5)
+        self.assertEqual(len(res_l4["bars"]), 2)
+        self.assertNotIn(("L4UP", 15), sc_calls)
+
+        # (d1) Cached 1m survives coarser 5m API upsert (`skipped_finer_resolution=True`)
+        u_down = self.db.upsert_ohlcv_day_bars(
+            "RECN",
+            d_10,
+            [{"bar_ts_utc": _et_utc(d_10, 9, 30), "open": 9.0, "high": 9.5, "low": 8.9, "close": 9.2, "volume": 100}],
+            source="schwab_api_5m",
+            bar_interval_min=5,
+            protect_csv=False,
+        )
+        self.assertTrue(u_down["skipped_finer_resolution"])
+        self.assertEqual(u_down["saved"], 0)
+        self.assertEqual(self.db.get_ohlcv_day_bars("RECN", d_10)["bar_interval_min"], 1)
+
+        # (c) Dual-broker paused sibling (`WEBULL` paused by live Enforcer) blocks auto-descent from 1m -> 5m
+        wb_cfg = self.tmp_path / "tier_wb_cfg.json"
+        wb_cfg.write_text(
+            json.dumps({
+                "brokers": {
+                    "WEBULL": {
+                        "app_key": "wbk_1234567890",
+                        "app_secret": "wbs_1234567890",
+                        "accounts": [{"account": "WEBULL_777", "account_id": "acc_777"}],
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        ad_wb_paused = WebullSyncAdapter(
+            config_path=str(wb_cfg),
+            standalone_mode=True,
+            http_get_fn=lambda _u, _p, _h: (200, {"result": []}),
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+        )
+        ctx_dual = JournalAppContext(
+            db=self.db,
+            schwab_adapter=ad_sc,
+            webull_adapter=ad_wb_paused,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(sc_tok),
+            diagnostics_path=str(self.tmp_path / "tier_dual_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "tier_dual_bugs.json"),
+            sync_cooldown_sec=0.0,
+        )
+        ctx_dual.chart_fetch_pace_sec = 0.0
+        sc_calls.clear()
+        st_du, res_du = ctx_dual.fetch_chart_bars_coordinated("DUAL", d_12, manual=False)
+        self.assertEqual(st_du, 200)
+        self.assertFalse(res_du["fetched"])
+        self.assertEqual(sc_calls, [("DUAL", 1)])  # Did NOT descend to Schwab 5m while Webull was paused!
+
+        # (d2) H2: `csv_15m` survives equal-interval manual API re-fetch, while strictly finer 1m manual API upgrades cleanly
+        t_c930 = _et_utc(d_55, 9, 30)
+        self.db.upsert_ohlcv_day_bars(
+            "CSVK",
+            d_55,
+            [{"bar_ts_utc": t_c930, "open": 5.00, "high": 5.25, "low": 4.95, "close": 5.20, "volume": 1000}],
+            source="csv_15m",
+            bar_interval_min=15,
+            is_complete=True,
+            protect_csv=False,
+        )
+        # Direct equal-interval API upsert with protect_csv=False is still blocked by H2
+        u_csv_eq = self.db.upsert_ohlcv_day_bars(
+            "CSVK",
+            d_55,
+            [{"bar_ts_utc": t_c930, "open": 9.99, "high": 9.99, "low": 9.99, "close": 9.99, "volume": 999}],
+            source="schwab_api_15m",
+            bar_interval_min=15,
+            protect_csv=False,
+        )
+        self.assertTrue(u_csv_eq["skipped_csv_protected"])
+        self.assertEqual(self.db.get_ohlcv_day_bars("CSVK", d_55)["bars"][0]["o"], 5.00)
+        # Manual coordinator re-fetch never probes 15m over `csv_15m` (only probes < 15: 1m and 5m)
+        sc_calls.clear()
+        st_ck1, res_ck1 = ctx.fetch_chart_bars_coordinated("CSVK", d_55, manual=True)
+        self.assertEqual(st_ck1, 200)
+        self.assertFalse(res_ck1["fetched"])
+        self.assertEqual(sc_calls, [("CSVK", 1), ("CSVK", 5)])
+        self.assertEqual(res_ck1["day_meta"]["source"], "csv_15m")
+        # When 1m becomes available on manual re-fetch, strictly finer 1m upgrades `csv_15m` cleanly!
+        mode_state["csvk_1m_ready"] = True
+        st_ck2, res_ck2 = ctx.fetch_chart_bars_coordinated("CSVK", d_55, manual=True)
+        self.assertEqual(st_ck2, 200)
+        self.assertTrue(res_ck2["fetched"])
+        self.assertEqual(res_ck2["day_meta"]["source"], "schwab_api")
+        self.assertEqual(res_ck2["bar_interval_min"], 1)
+
+        # (e) H1: Stranded partial 1m covering 100% of fills past 50d auto-finalizes; partial 1m with 3 morning fills
+        # missing the afternoon 14:32 fill upgrades cleanly to complete 5m (4/4 1m fill minutes > 3/4!)
+        self.db.upsert_ohlcv_day_bars(
+            "PRTF",
+            d_56,
+            [
+                {"bar_ts_utc": _et_utc(d_56, 9, 31), "open": 4.98, "high": 5.05, "low": 4.97, "close": 5.02, "volume": 500},
+                {"bar_ts_utc": _et_utc(d_56, 9, 32), "open": 5.02, "high": 5.22, "low": 5.01, "close": 5.20, "volume": 600},
+            ],
+            source="schwab_api",
+            is_complete=False,
+        )
+        st_pf, res_pf = ctx.fetch_chart_bars_coordinated("PRTF", d_56, manual=False)
+        self.assertEqual(st_pf, 200)
+        self.assertEqual(res_pf["reason"], "partial_finalized")
+        self.assertTrue(res_pf["day_meta"]["is_complete"])
+        self.assertEqual(res_pf["bar_interval_min"], 1)
+
+        self.db.upsert_ohlcv_day_bars(
+            "PRTM",
+            d_57,
+            [
+                {"bar_ts_utc": _et_utc(d_57, 9, 31), "open": 4.98, "high": 5.05, "low": 4.97, "close": 5.02, "volume": 500},
+                {"bar_ts_utc": _et_utc(d_57, 9, 32), "open": 5.02, "high": 5.22, "low": 5.01, "close": 5.20, "volume": 600},
+                {"bar_ts_utc": _et_utc(d_57, 9, 34), "open": 4.99, "high": 5.04, "low": 4.96, "close": 5.01, "volume": 400},
+            ],
+            source="schwab_api",
+            is_complete=False,
+        )
+        st_pm, res_pm = ctx.fetch_chart_bars_coordinated("PRTM", d_57, manual=False)
+        self.assertEqual(st_pm, 200)
+        self.assertTrue(res_pm["fetched"])
+        self.assertEqual(res_pm["bar_interval_min"], 5)
+        self.assertEqual(res_pm["day_meta"]["source"], "schwab_api_5m")
+        self.assertTrue(res_pm["day_meta"]["is_complete"])
+
+        # (f) B2 + Finding #2: Sparse 1m CSV stays 1m (zero collapsing); sparse 5m CSV stays 5m;
+        # extended-hours 60m CSV (with 09:00->09:30 RTH 30m step) is rejected; misaligned 5m rejected
+        t_sp1 = _et_utc(today_s, 9, 31)  # 09:31 (off 5m grid!)
+        sparse_1m_csv = (
+            "time,open,high,low,close,volume\n"
+            f"{t_sp1},4.95,5.05,4.94,5.02,100\n"
+            f"{t_sp1 + 300},5.02,5.12,5.00,5.10,120\n"
+            f"{t_sp1 + 600},5.10,5.25,5.08,5.20,150\n"
+        ).encode("utf-8")
+        res_sparse = jdb.parse_ohlcv_1m_csv_bytes(
+            sparse_1m_csv,
+            "SAME",
+            today_s,
+            session_fills=[{"exec_ts_utc": t_sp1 + 10, "price": 5.00}],
+        )
+        self.assertEqual(res_sparse["bar_interval_min"], 1)
+        self.assertEqual([b["bar_ts_utc"] for b in res_sparse["bars"]], [t_sp1, t_sp1 + 300, t_sp1 + 600])
+
+        t_930_s = _et_utc(today_s, 9, 30)
+        sparse_5m_csv = (
+            "time,open,high,low,close,volume\n"
+            f"{t_930_s},4.95,5.25,4.90,5.20,1000\n"
+            f"{t_930_s + 300},5.20,5.30,5.10,5.25,1000\n"
+            f"{t_930_s + 900},5.15,5.25,5.10,5.20,1000\n"
+            f"{t_930_s + 1500},5.10,5.20,5.05,5.15,1000\n"
+        ).encode("utf-8")
+        res_sparse_5m = jdb.parse_ohlcv_1m_csv_bytes(
+            sparse_5m_csv,
+            "SAME",
+            today_s,
+            session_fills=[{"exec_ts_utc": t_930_s + 70, "price": 5.00}],
+        )
+        self.assertEqual(res_sparse_5m["bar_interval_min"], 5)
+
+        ext_60m_csv = (
+            "time,open,high,low,close,volume\n"
+            f"{_et_utc(today_s, 4, 0)},4.90,5.10,4.85,5.00,500\n"
+            f"{_et_utc(today_s, 5, 0)},5.00,5.15,4.95,5.05,500\n"
+            f"{_et_utc(today_s, 8, 0)},5.00,5.15,4.95,5.05,500\n"
+            f"{_et_utc(today_s, 9, 0)},5.00,5.20,4.95,5.10,500\n"
+            f"{_et_utc(today_s, 9, 30)},4.95,5.25,4.90,5.20,2000\n"
+            f"{_et_utc(today_s, 10, 30)},5.20,5.30,5.10,5.25,2000\n"
+            f"{_et_utc(today_s, 15, 30)},5.15,5.25,5.10,5.20,2000\n"
+            f"{_et_utc(today_s, 16, 0)},5.15,5.25,5.10,5.20,500\n"
+        ).encode("utf-8")
+        with self.assertRaisesRegex(ValueError, "60-minute"):
+            jdb.parse_ohlcv_1m_csv_bytes(ext_60m_csv, "SAME", today_s)
+
+        u_mis = self.db.upsert_ohlcv_day_bars(
+            "SAME",
+            today_s,
+            [{"bar_ts_utc": t_sp1, "open": 5.0, "high": 5.1, "low": 4.9, "close": 5.05, "volume": 100}],
+            source="schwab_api_5m",
+            bar_interval_min=5,
+        )
+        self.assertTrue(u_mis["skipped_misaligned"])
+        self.assertEqual(u_mis["saved"], 0)
+        self.assertEqual(len(self.db.get_ohlcv_day_bars("SAME", today_s)["bars"]), 0)
+
+        mode_state["misalign_5m"] = True
+        mis_ad = ad_sc.fetch_intraday_1m_bars("RECN", d_10, manual=True, interval_min=5)
+        self.assertFalse(mis_ad["ok"])
+        self.assertEqual(mis_ad["reason"], "misaligned_bars")
+        mode_state["misalign_5m"] = False
+
+        # (g) M3: Same-day 5m CSV ending at 15:55 ET (`min_et=955`) marks `is_complete=True`
+        t_1555_s = _et_utc(today_s, 15, 55)
+        same_5m_csv = (
+            "time,open,high,low,close,volume\n"
+            f"{t_930_s},4.95,5.25,4.90,5.20,1000\n"
+            f"{t_930_s + 300},5.20,5.30,5.10,5.25,1000\n"
+            f"{t_1555_s - 300},5.10,5.20,5.08,5.15,1000\n"
+            f"{t_1555_s},5.15,5.25,5.10,5.20,1000\n"
+        ).encode("utf-8")
+        res_same_5m = jdb.parse_ohlcv_1m_csv_bytes(
+            same_5m_csv,
+            "SAME",
+            today_s,
+            session_fills=[{"exec_ts_utc": t_930_s + 70, "price": 5.00}],
+        )
+        self.assertEqual(res_same_5m["bar_interval_min"], 5)
+        self.assertTrue(res_same_5m["is_complete"])
+
+        # (h) H3: Split normalization on 5m buckets matches off-grid fill minute + wide 15m candle flags `ambiguous=True`
+        t_b5 = _et_utc("2026-11-05", 9, 45)  # 09:45
+        bars_5m_split = [
+            {"ts": t_b5, "o": 17.50, "h": 17.85, "l": 17.15, "c": 17.60, "v": 20000.0},
+            {"ts": t_b5 + 300, "o": 17.60, "h": 18.00, "l": 17.40, "c": 17.85, "v": 18000.0},
+        ]
+        fills_5m_split = [
+            {"exec_ts_utc": t_b5 + 82, "price": 1.00},    # 09:46:22 -> buckets into 09:45!
+            {"exec_ts_utc": t_b5 + 425, "price": 1.015},  # 09:52:05 -> buckets into 09:50!
+        ]
+        sp_5m = jdb.normalize_bars_for_post_trade_split(bars_5m_split, fills_5m_split, bar_interval_min=5)
+        self.assertTrue(sp_5m["applied"])
+        self.assertAlmostEqual(sp_5m["factor"], 17.5, places=4)
+        self.assertFalse(sp_5m["ambiguous"])
+
+        wide_15m_bar = [{"ts": t_b5, "o": 8.10, "h": 10.60, "l": 7.90, "c": 9.80, "v": 90000.0}]
+        wide_15m_fill = [{"exec_ts_utc": t_b5 + 180, "price": 1.00}]
+        sp_15m = jdb.normalize_bars_for_post_trade_split(wide_15m_bar, wide_15m_fill, bar_interval_min=15)
+        self.assertTrue(sp_15m["applied"])
+        self.assertTrue(sp_15m["ambiguous"])
+        self.assertIn("estimated on 15m bars", sp_15m["label"])
 
 
 if __name__ == "__main__":

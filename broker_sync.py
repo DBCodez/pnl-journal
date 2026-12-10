@@ -4007,14 +4007,21 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         manual: bool = False,
         disabled_accounts: Optional[Iterable[str]] = None,
         known_accounts: Optional[Iterable[str]] = None,
+        interval_min: int = 1,
     ) -> Dict[str, Any]:
-        """Fetches 1-minute equity/ETF OHLCV bars from Schwab `/marketdata/v1/pricehistory`.
+        """Fetches intraday (`1m`, `5m`, or `15m`) equity/ETF OHLCV bars from Schwab
+        `/marketdata/v1/pricehistory`.
         Safety guarantees:
           - NEVER calls `_refresh_access_token_on_401` (`force_refresh=True`) on market-data 401/403.
           - Auto-fetch (`manual=False`) serves cache-only while live PnL Enforcer runs in shared mode,
             and uses non-blocking `_load_readonly_credentials(allow_enforcer_wait=False)`.
           - Only manual clicks may invoke `_ensure_*_access_token(force_refresh=False)` when locally expired.
-          - On 401, re-reads token file once read-only and retries only if on-disk `access_token` changed."""
+          - On 401, re-reads token file once read-only and retries only if on-disk `access_token` changed.
+          - For `interval_min > 1`, validates strict grid alignment (`ts % (interval_min*60) == 0`)
+            and fails closed rather than floor-snapping misaligned bars."""
+        iv_min = int(interval_min)
+        if iv_min not in (1, 5, 15):
+            raise ValueError(f"Unsupported Schwab bar interval_min={interval_min!r} (expected 1, 5, or 15).")
         sym = normalize_chart_symbol(symbol)
         if not is_equity_chart_symbol(sym):
             return {
@@ -4125,7 +4132,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 ("symbol", sym),
                 ("periodType", "day"),
                 ("frequencyType", "minute"),
-                ("frequency", "1"),
+                ("frequency", str(iv_min)),
                 ("startDate", str(start_utc * 1000)),
                 ("endDate", str(end_utc_excl * 1000 - 1)),
                 ("needExtendedHoursData", "true"),
@@ -4253,6 +4260,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             }
 
         raw_candles = payload.get("candles")
+        step_sec = iv_min * 60
         bars_out: List[Dict[str, Any]] = []
         if isinstance(raw_candles, list):
             for c in raw_candles:
@@ -4262,7 +4270,8 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 if dt_ms is None:
                     continue
                 try:
-                    ts_sec = (int(float(dt_ms) // 1000) // 60) * 60
+                    raw_sec = int(float(dt_ms) // 1000)
+                    ts_sec = (raw_sec // 60) * 60
                     o_f = float(c["open"])
                     h_f = float(c["high"])
                     l_f = float(c["low"])
@@ -4272,6 +4281,26 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                     continue
                 if ts_sec < start_utc or ts_sec >= end_utc_excl:
                     continue
+                if iv_min > 1 and ((raw_sec % 60) != 0 or (ts_sec % step_sec) != 0):
+                    return {
+                        "ok": False,
+                        "entitlement_ok": True,
+                        "broker": self.broker_name,
+                        "bar_interval_min": iv_min,
+                        "http_status": 200,
+                        "reason": "misaligned_bars",
+                        "transient_retries": total_trans_retries,
+                        "first_transient_error": first_trans_err,
+                        "enforcer_running": enforcer_open,
+                        "bars": [],
+                        "is_complete": False,
+                        "latch_eligible": False,
+                        "latch_identity": latch_id,
+                        "retry_after_sec": None,
+                        "subtitle": (
+                            f"Schwab returned misaligned {iv_min}m bar timestamps — skipped to prevent chart corruption."
+                        ),
+                    }
                 if not (math.isfinite(o_f) and math.isfinite(h_f) and math.isfinite(l_f) and math.isfinite(c_f)):
                     continue
                 if o_f <= 0.0 or h_f <= 0.0 or l_f <= 0.0 or c_f <= 0.0:
@@ -4290,10 +4319,26 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 )
 
         if not bars_out:
+            if iv_min == 1:
+                empty_sub = (
+                    "No 1m bars returned by Schwab (date may be outside Schwab's ~48-day 1m window) — "
+                    "use Import CSV to load historical candles."
+                )
+            elif iv_min == 5:
+                empty_sub = (
+                    "No 1m/5m bars returned by Schwab (date may be outside Schwab's ~6.5-month 5m window) — "
+                    "use Import CSV to load historical candles."
+                )
+            else:
+                empty_sub = (
+                    "No intraday bars returned by Schwab (date is outside Schwab's ~9-month intraday retention window) — "
+                    "use Import CSV (1m/5m/15m) to load historical candles."
+                )
             return {
                 "ok": True,
                 "entitlement_ok": True,
                 "broker": self.broker_name,
+                "bar_interval_min": iv_min,
                 "http_status": 200,
                 "reason": "no_bars_returned",
                 "transient_retries": total_trans_retries,
@@ -4304,16 +4349,14 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 "latch_eligible": False,
                 "latch_identity": latch_id,
                 "retry_after_sec": None,
-                "subtitle": (
-                    "No 1m bars returned by Schwab (date may be outside Schwab's 1m retention window) — "
-                    "use Import 1m CSV to load historical candles."
-                ),
+                "subtitle": empty_sub,
             }
 
         return {
             "ok": True,
             "entitlement_ok": True,
             "broker": self.broker_name,
+            "bar_interval_min": iv_min,
             "http_status": 200,
             "reason": "ok",
             "transient_retries": total_trans_retries,
@@ -6996,16 +7039,25 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         manual: bool = False,
         disabled_accounts: Optional[Iterable[str]] = None,
         known_accounts: Optional[Iterable[str]] = None,
+        interval_min: int = 1,
     ) -> Dict[str, Any]:
-        """Fetches 1-minute US equity/ETF bars via Webull OpenAPI v3 `GET /market-data/stocks/bars/get`.
+        """Fetches intraday (`1m`, `5m`, or `15m`) US equity/ETF bars via Webull OpenAPI v3
+        `GET /market-data/stocks/bars/get`.
         Safety guarantees:
           - Hard live PnL Enforcer guard checked BEFORE any HTTP call and BEFORE page 2.
           - Fresh isolated per-call `token_ctx` (never mutates trade-sync state).
           - Accepts both ISO-8601 (`+0000` / `Z`) and Unix `s`/`ms` timestamps + string OHLCV numbers.
           - Picks page-2 `last_time` from the chronologically oldest bar (`min(epoch_us)`) verbatim.
+          - For `interval_min > 1`, validates strict grid alignment (`ts % (interval_min*60) == 0`)
+            and fails closed rather than floor-snapping misaligned bars.
           - Discards all bars outside `trade_date_et`, and only marks `is_complete = True` when the
             day is past `20:05 ET` AND pagination actually reached `start_utc` (or the final page
             returned fewer than `count` bars)."""
+        iv_min = int(interval_min)
+        if iv_min not in (1, 5, 15):
+            raise ValueError(f"Unsupported Webull bar interval_min={interval_min!r} (expected 1, 5, or 15).")
+        wb_interval, bar_count_limit = {1: ("M1", 1650), 5: ("M5", 1200), 15: ("M15", 1200)}[iv_min]
+        step_sec = iv_min * 60
         if self._is_enforcer_open():
             return {
                 "ok": False,
@@ -7091,7 +7143,6 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         token_ctx = self._init_token_context(app_key, extra_secrets)
         ent_hash, tok_401_hash = self.get_marketdata_latch_identities()
 
-        bar_count_limit = 1650
         max_pages = 2
         should_pace = (self._http_get_fn is None) or (self._sleep_fn is not time.sleep)
         day_bars_by_ts: Dict[int, Dict[str, Any]] = {}
@@ -7127,7 +7178,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             q_params: Dict[str, Any] = {
                 "symbol": sym,
                 "category": "US_STOCK",
-                "interval": "M1",
+                "interval": wb_interval,
                 "count": str(bar_count_limit),
                 "real_time_required": "true",
                 "trading_sessions": "PRE,RTH,ATH",
@@ -7376,6 +7427,28 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 if not math.isfinite(v_f) or v_f < 0.0:
                     v_f = 0.0
                 bar_ts = (ts_sec // 60) * 60
+                if start_utc <= bar_ts < end_utc_excl and iv_min > 1:
+                    if (ts_sec % 60) != 0 or (bar_ts % step_sec) != 0:
+                        return {
+                            "ok": False,
+                            "entitlement_ok": True,
+                            "broker": self.broker_name,
+                            "bar_interval_min": iv_min,
+                            "http_status": 200,
+                            "reason": "misaligned_bars",
+                            "transient_retries": total_trans_retries,
+                            "first_transient_error": first_trans_err,
+                            "enforcer_running": False,
+                            "bars": [],
+                            "is_complete": False,
+                            "latch_eligible": False,
+                            "latch_kind": "",
+                            "latch_identity": "",
+                            "retry_after_sec": None,
+                            "subtitle": (
+                                f"Webull returned misaligned {iv_min}m bar timestamps — skipped to prevent chart corruption."
+                            ),
+                        }
                 raw_time_str = str(raw_t).strip()
                 parsed_page.append(
                     {
@@ -7424,6 +7497,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     "ok": True,
                     "entitlement_ok": True,
                     "broker": self.broker_name,
+                    "bar_interval_min": iv_min,
                     "http_status": 200,
                     "reason": "webull_lookback_exceeded",
                     "transient_retries": total_trans_retries,
@@ -7436,14 +7510,15 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     "latch_identity": "",
                     "retry_after_sec": None,
                     "subtitle": (
-                        "Date is older than Webull's recent 1m bar window — "
-                        "use Import 1m CSV to load historical candles."
+                        f"Date is older than Webull's recent {iv_min}m bar window — "
+                        "use Import CSV (1m/5m/15m) to load historical candles."
                     ),
                 }
             return {
                 "ok": True,
                 "entitlement_ok": True,
                 "broker": self.broker_name,
+                "bar_interval_min": iv_min,
                 "http_status": 200,
                 "reason": "no_bars_returned",
                 "transient_retries": total_trans_retries,
@@ -7455,7 +7530,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "latch_kind": "",
                 "latch_identity": "",
                 "retry_after_sec": None,
-                "subtitle": "No 1m bars returned by Webull for this date — use Import 1m CSV to load candles.",
+                "subtitle": f"No {iv_min}m bars returned by Webull for this date — use Import CSV (1m/5m/15m) to load candles.",
             }
 
         # Prevent locking in a mid-day truncated session when page 2 terminated partway through target_date_et
@@ -7467,6 +7542,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "ok": True,
             "entitlement_ok": True,
             "broker": self.broker_name,
+            "bar_interval_min": iv_min,
             "http_status": 200,
             "reason": "ok",
             "transient_retries": total_trans_retries,
