@@ -341,7 +341,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.5.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"

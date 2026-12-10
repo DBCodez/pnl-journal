@@ -9,7 +9,7 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
-## [Unreleased]
+## [2.5.2] - 2026-12-10
 
 ### Friendly Summary
 - **Bulletproof High-Volume Schwab & Webull Syncing (Zero Silent Truncation or Half-Sliced Days):** Schwab 30-day / 58-day backfills now automatically chunk `/transactions` along clean ET-midnight boundaries, detect Schwab's raw 3,000-row / payload-size ceilings before filtering, adaptively split busy days, remember your smaller chunk size for fast routine syncs, and pull `/orders` only for the trailing 7 days (cutting API pressure in half alongside PnL Enforcer). Both Schwab and Webull now assemble every chunk/page in memory first and withhold any incomplete day/window rather than slicing an open position in half — and Webull backfills now chunk newest-first in 7-day slices with continuous per-account pagination so recent weeks commit cleanly even if an older week hits a rate limit or safety budget.
