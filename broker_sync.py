@@ -2053,6 +2053,82 @@ class _WebullEnforcerLiveAbort(Exception):
     """Internal signal raised when PnL Enforcer becomes live before a Webull transient retry."""
 
 
+class _SchwabResponseTooLarge(ValueError):
+    """Raised when a Schwab API JSON payload exceeds `max_bytes`, signaling adaptive window bisection."""
+
+
+def _et_dates_overlapping_utc_range(start_utc: dt.datetime, end_utc: dt.datetime) -> set[str]:
+    """Returns all ET calendar dates (`YYYY-MM-DD`) overlapping `[start_utc, end_utc)` (DST-safe)."""
+    s_naive = start_utc.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    eff_end = (end_utc - dt.timedelta(seconds=1)) if end_utc > start_utc else start_utc
+    e_naive = eff_end.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    s_d = utc_naive_to_et(s_naive).date()
+    e_d = utc_naive_to_et(e_naive).date()
+    if e_d < s_d:
+        s_d, e_d = e_d, s_d
+    out: set[str] = set()
+    cur = s_d
+    while cur <= e_d:
+        out.add(cur.isoformat())
+        cur += dt.timedelta(days=1)
+    return out
+
+
+def _build_schwab_et_windows(
+    start_et_d: dt.date,
+    today_et_d: dt.date,
+    end_utc: dt.datetime,
+    span_days: int,
+) -> List[Tuple[dt.datetime, dt.datetime]]:
+    """Splits `[start_et_d .. today_et_d]` into chronological ET-midnight-aligned UTC windows of at most `span_days`."""
+    eff_span = max(1, int(span_days))
+    total_days = (today_et_d - start_et_d).days + 1
+    if total_days <= eff_span:
+        return [(_et_midnight_to_utc(start_et_d), end_utc)]
+    windows: List[Tuple[dt.datetime, dt.datetime]] = []
+    d_cur = start_et_d
+    while d_cur <= today_et_d:
+        w_start = _et_midnight_to_utc(d_cur)
+        d_next = d_cur + dt.timedelta(days=eff_span)
+        if d_next > today_et_d:
+            windows.append((w_start, end_utc))
+            break
+        windows.append((w_start, _et_midnight_to_utc(d_next)))
+        d_cur = d_next
+    return windows
+
+
+def _rechunk_schwab_stack_by_span(
+    stack: List[Tuple[dt.datetime, dt.datetime]],
+    target_span_days: int,
+) -> List[Tuple[dt.datetime, dt.datetime]]:
+    """Re-chunks any remaining multi-day slices on `stack` wider than `target_span_days` along ET midnights."""
+    eff_span = max(1, int(target_span_days))
+    rebuilt: List[Tuple[dt.datetime, dt.datetime]] = []
+    for w_s, w_e in stack:
+        s_d = utc_naive_to_et(w_s.astimezone(dt.timezone.utc).replace(tzinfo=None)).date()
+        eff_e = (w_e - dt.timedelta(seconds=1)) if w_e > w_s else w_s
+        e_d = utc_naive_to_et(eff_e.astimezone(dt.timezone.utc).replace(tzinfo=None)).date()
+        if (e_d - s_d).days + 1 <= eff_span:
+            rebuilt.append((w_s, w_e))
+            continue
+        cur_s = w_s
+        d_cur = s_d
+        while d_cur <= e_d:
+            d_next = d_cur + dt.timedelta(days=eff_span)
+            if d_next > e_d:
+                rebuilt.append((cur_s, w_e))
+                break
+            nxt_utc = _et_midnight_to_utc(d_next)
+            if nxt_utc <= cur_s or nxt_utc >= w_e:
+                rebuilt.append((cur_s, w_e))
+                break
+            rebuilt.append((cur_s, nxt_utc))
+            cur_s = nxt_utc
+            d_cur = d_next
+    return rebuilt
+
+
 _TRANSIENT_NET_ERRNOS = frozenset(
     e
     for e in (
@@ -2271,6 +2347,7 @@ class BrokerSyncAdapter(abc.ABC):
         db: JournalDB,
         lookback_days: int = 7,
         disabled_accounts: Optional[Iterable[str]] = None,
+        abort_check_fn: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Pulls recent executions read-only and ingests them into `db`."""
 
@@ -2281,6 +2358,17 @@ class BrokerSyncAdapter(abc.ABC):
 
 class SchwabSyncAdapter(BrokerSyncAdapter):
     broker_name = "SCHWAB"
+    ORDERS_MAX_RESULTS = 3000
+    TX_CAP_THRESHOLD = 2800
+    ORDERS_CAP_THRESHOLD = 2800
+    PRECHUNK_THRESHOLD_DAYS = 7
+    PRECHUNK_SPAN_DAYS = 7
+    ORDERS_LOOKBACK_CAP_DAYS = 7
+    MIN_SLICE_SECONDS = 60
+    BOUNDARY_OVERLAP_SECONDS = 2
+    MAX_CHUNKS_IDLE = 80
+    MAX_CHUNKS_ENFORCER = 40
+    CHUNK_MAX_BYTES = 24 * 1024 * 1024
 
     def __init__(
         self,
@@ -2336,6 +2424,8 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         self._sleep_fn = sleep_fn or time.sleep
         self._last_diag_meta: Dict[str, Any] = {}
         self._last_refresh_outcome: Optional[Dict[str, Any]] = None
+        self._span_lock = threading.Lock()
+        self._learned_tx_span_days: Dict[str, int] = {}
 
     @property
     def _forbidden_paths(self) -> Tuple[str, ...]:
@@ -3621,7 +3711,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                     status = int(getattr(resp, "status", 200))
                     raw_b = resp.read(max_bytes + 1)
                     if len(raw_b) > max_bytes:
-                        raise ValueError("Schwab API response exceeded size limit.")
+                        raise _SchwabResponseTooLarge("Schwab API response exceeded size limit.")
                     body = raw_b.decode("utf-8", errors="replace")
                     payload = json.loads(body) if body.strip() else None
                     return status, payload, None
@@ -3693,6 +3783,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         db: JournalDB,
         lookback_days: int = 7,
         disabled_accounts: Optional[Iterable[str]] = None,
+        abort_check_fn: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         disabled_set = set(normalize_disabled_sync_accounts(disabled_accounts))
         can_auto_refresh = bool(
@@ -3929,13 +4020,33 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         # Anchor lookback window strictly to ET midnight (`00:00:00 ET` -> UTC) so the oldest day is NEVER partial
         now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         days_clamped = max(1, min(58, int(lookback_days or 7)))
-        today_et_d = dt.date.fromisoformat(now_et_date_str())
+        today_et_str = now_et_date_str()
+        today_et_d = dt.date.fromisoformat(today_et_str)
+        yesterday_et_str = (today_et_d - dt.timedelta(days=1)).isoformat()
         start_et_d = today_et_d - dt.timedelta(days=days_clamped - 1)
-        start_utc = _et_midnight_to_utc(start_et_d)
+        start_et_str = start_et_d.isoformat()
+        global_start_utc = _et_midnight_to_utc(start_et_d)
         end_utc = now_utc + dt.timedelta(minutes=5)
 
-        start_iso = start_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        end_iso = end_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        # Decouple `/orders` lookback to trailing <= 7 ET days (B2): `/orders` filters on entry time
+        # and only adds value for unsettled/recent fills; historical settled days live in `/transactions`.
+        ord_days = min(days_clamped, max(1, int(self.ORDERS_LOOKBACK_CAP_DAYS)))
+        ord_start_et_d = today_et_d - dt.timedelta(days=ord_days - 1)
+        ord_global_start_utc = _et_midnight_to_utc(ord_start_et_d)
+
+        enforcer_open = bool(creds["enforcer_running"])
+        should_pace = (self._http_get_fn is None) or (self._sleep_fn is not time.sleep)
+        pace_sec = 1.0 if enforcer_open else 0.2
+        max_chunks_per_ep = int(self.MAX_CHUNKS_ENFORCER if enforcer_open else self.MAX_CHUNKS_IDLE)
+        overlap_td = dt.timedelta(seconds=max(0, int(self.BOUNDARY_OVERLAP_SECONDS)))
+
+        token_state: Dict[str, Any] = {
+            "access_token": access_token,
+            "did_retry_401": did_retry_401,
+            "did_readonly_reread_401": False,
+            "write_error_code": write_error_code,
+            "reauth_abort": None,
+        }
 
         all_execs: List[Dict[str, Any]] = []
         all_quarantined: List[Dict[str, Any]] = []
@@ -3944,202 +4055,637 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         accounts_succeeded = 0
         tx_http_last = 0
         ord_http_last = 0
+        chunks_fetched = 0
+        cap_splits = 0
+        oversize_splits = 0
+        max_raw_tx_rows = 0
+        max_raw_order_rows = 0
+        out_of_window_rows = 0
+        skipped_incomplete_days_total = 0
+        rate_limited = False
+        abort_all_accounts = False
+        partial_reasons: List[str] = []
+        partial_reason_codes: List[str] = []
+        synced_accounts_clean: List[str] = []
+        skipped_accounts_keys: List[str] = []
+        http_calls_made = 0
 
-        for acct_hash in target_hashes:
-            canon_acct = hash_to_canon.get(acct_hash, "SCHWAB_DEFAULT")
-            covered_order_ids: set[str] = set()
-            acct_tx_execs: List[Dict[str, Any]] = []
-            acct_ok_any = False
+        def _add_sc_partial_code(acct_ord: str, code: str) -> None:
+            tag = f"{acct_ord}:{code}" if acct_ord else code
+            if tag not in partial_reason_codes and len(partial_reason_codes) < 20:
+                partial_reason_codes.append(tag)
 
-            if self._http_get_fn is None:
-                time.sleep(0.2)
-            tx_q = urllib.parse.urlencode({"startDate": start_iso, "endDate": end_iso, "types": "TRADE"})
-            tx_url = f"{SCHWAB_API_BASE}/accounts/{acct_hash}/transactions?{tx_q}"
+        def _raw_item_dedup_key(item: Dict[str, Any], endpoint: str) -> str:
+            if endpoint == "transactions":
+                k_val = str(item.get("activityId") or item.get("transactionId") or "").strip()
+                if k_val:
+                    return f"tx:{k_val}"
+            else:
+                k_val = str(item.get("orderId") or "").strip()
+                if k_val:
+                    return f"ord:{k_val}"
             try:
-                st_tx, tx_payload = self._http_get_json(tx_url, access_token)
-            except Exception as exc:
-                warnings.append(f"Schwab transactions network error: {_redact_sensitive(str(exc), extra_secrets)}")
-                st_tx, tx_payload = 0, None
+                blob = json.dumps(item, sort_keys=True, separators=(",", ":"), default=str)
+            except Exception:
+                blob = repr(item)
+            return f"h:{hashlib.sha256(blob.encode('utf-8', errors='replace')).hexdigest()}"
 
-            if st_tx == 401 and can_auto_refresh and not did_retry_401:
-                did_retry_401 = True
-                ref_tx = self._refresh_access_token_on_401(access_token)
-                if ref_tx.get("ready") and ref_tx.get("access_token"):
-                    access_token = str(ref_tx["access_token"])
-                    extra_secrets.append(access_token)
-                    if ref_tx.get("warning"):
-                        warnings.append(str(ref_tx["warning"]))
-                    if ref_tx.get("write_warning_code"):
-                        write_error_code = str(ref_tx["write_warning_code"])
+        def _fetch_endpoint_chunked(
+            *,
+            acct_hash: str,
+            canon_acct: str,
+            acct_ord: str,
+            endpoint: str,
+            initial_windows: List[Tuple[dt.datetime, dt.datetime]],
+            ep_global_start: dt.datetime,
+            cap_threshold: int,
+        ) -> Dict[str, Any]:
+            nonlocal chunks_fetched, cap_splits, oversize_splits, rate_limited, abort_all_accounts, http_calls_made
+            nonlocal max_raw_tx_rows, max_raw_order_rows, tx_http_last, ord_http_last
+
+            raw_items: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
+            incomplete_days: set[str] = set()
+            stack: List[Tuple[dt.datetime, dt.datetime]] = list(initial_windows)
+            ep_chunks = 0
+            ep_cap_splits = 0
+            ep_oversize_splits = 0
+            ep_max_rows = 0
+            ep_any_200 = False
+            ep_aborted = False
+            budget_warned = False
+            ep_prefix = "tx" if endpoint == "transactions" else "orders"
+
+            def _record_budget_exhausted() -> None:
+                nonlocal budget_warned
+                if not budget_warned:
+                    budget_warned = True
+                    partial_reasons.append(f"Schwab {endpoint} hit {max_chunks_per_ep}-chunk safety budget")
+                    warnings.append(
+                        f"Schwab {endpoint} hit {max_chunks_per_ep}-chunk safety budget; withheld incomplete day(s) — export a TOS CSV for ultra-high-volume backfill."
+                    )
+                    _add_sc_partial_code(acct_ord, f"{ep_prefix}_chunk_budget")
+
+            while stack:
+                if abort_check_fn is not None:
                     try:
-                        st_tx, tx_payload = self._http_get_json(tx_url, access_token)
-                    except Exception as exc:
-                        warnings.append(
-                            f"Schwab transactions network error: {_redact_sensitive(str(exc), extra_secrets)}"
+                        if abort_check_fn():
+                            ep_aborted = True
+                            abort_all_accounts = True
+                            for rem_s, rem_e in stack:
+                                incomplete_days.update(_et_dates_overlapping_utc_range(rem_s, rem_e))
+                            stack.clear()
+                            _add_sc_partial_code(acct_ord, f"{ep_prefix}_aborted")
+                            partial_reasons.append(f"Schwab {endpoint} sync aborted during shutdown")
+                            break
+                    except Exception:
+                        pass
+
+                # Hard cap check BEFORE popping/requesting so learned-span rechunking or pre-chunking
+                # can NEVER exceed `max_chunks_per_ep` (HIGH #1).
+                if ep_chunks >= max_chunks_per_ep:
+                    for rem_s, rem_e in stack:
+                        incomplete_days.update(_et_dates_overlapping_utc_range(rem_s, rem_e))
+                    stack.clear()
+                    _record_budget_exhausted()
+                    break
+
+                win_s, win_e = stack.pop()
+                if should_pace and http_calls_made > 0:
+                    self._sleep_fn(pace_sec)
+
+                q_s = max(ep_global_start, win_s - overlap_td)
+                q_e = min(end_utc, win_e + overlap_td)
+                q_s_iso = q_s.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+                q_e_iso = q_e.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+                if endpoint == "transactions":
+                    q_str = urllib.parse.urlencode({"startDate": q_s_iso, "endDate": q_e_iso, "types": "TRADE"})
+                else:
+                    q_str = urllib.parse.urlencode(
+                        {
+                            "fromEnteredTime": q_s_iso,
+                            "toEnteredTime": q_e_iso,
+                            "maxResults": int(self.ORDERS_MAX_RESULTS),
+                        }
+                    )
+                req_url = f"{SCHWAB_API_BASE}/accounts/{acct_hash}/{endpoint}?{q_str}"
+
+                ep_chunks += 1
+                chunks_fetched += 1
+                http_calls_made += 1
+
+                def _call_once() -> Tuple[int, Any, bool, Optional[Exception]]:
+                    try:
+                        st_c, pay_c = self._http_get_json(
+                            req_url,
+                            token_state["access_token"],
+                            max_bytes=int(self.CHUNK_MAX_BYTES),
                         )
-                        st_tx, tx_payload = 0, None
+                        return int(st_c or 0), pay_c, False, None
+                    except _SchwabResponseTooLarge as sz_exc:
+                        return 0, None, True, sz_exc
+                    except Exception as g_exc:
+                        return 0, None, False, g_exc
+
+                st_code, payload, is_oversize, call_exc = _call_once()
+
+                if st_code == 401 and not is_oversize:
+                    if can_auto_refresh and not token_state["did_retry_401"]:
+                        token_state["did_retry_401"] = True
+                        ref_res = self._refresh_access_token_on_401(token_state["access_token"])
+                        if ref_res.get("ready") and ref_res.get("access_token"):
+                            token_state["access_token"] = str(ref_res["access_token"])
+                            extra_secrets.append(token_state["access_token"])
+                            if ref_res.get("warning"):
+                                warnings.append(str(ref_res["warning"]))
+                            if ref_res.get("write_warning_code"):
+                                token_state["write_error_code"] = str(ref_res["write_warning_code"])
+                            st_code, payload, is_oversize, call_exc = _call_once()
+                        else:
+                            abort_doc: Dict[str, Any] = {
+                                "ok": False,
+                                "broker": self.broker_name,
+                                "status": str(ref_res.get("status") or "reauth_required"),
+                                "enforcer_running": enforcer_open,
+                                "message": str(ref_res.get("message") or "Schwab session expired — re-authenticate."),
+                                "new_fills": 0,
+                                "skipped_fills": 0,
+                                "upgraded_fills": 0,
+                            }
+                            if isinstance(self._last_refresh_outcome, dict):
+                                abort_doc["refresh_outcome"] = dict(self._last_refresh_outcome)
+                            token_state["reauth_abort"] = abort_doc
+                            return {
+                                "raw_items": raw_items,
+                                "incomplete_days": incomplete_days,
+                                "any_200": ep_any_200,
+                                "max_rows": ep_max_rows,
+                                "cap_splits": ep_cap_splits,
+                                "oversize_splits": ep_oversize_splits,
+                                "aborted": True,
+                            }
+                    elif (not can_auto_refresh) and (not token_state["did_readonly_reread_401"]):
+                        token_state["did_readonly_reread_401"] = True
+                        re_creds = self._load_readonly_credentials(allow_enforcer_wait=False)
+                        new_disk_tok = str(re_creds.get("access_token") or "").strip()
+                        if re_creds.get("ready") and new_disk_tok and new_disk_tok != token_state["access_token"]:
+                            token_state["access_token"] = new_disk_tok
+                            extra_secrets.append(new_disk_tok)
+                            st_code, payload, is_oversize, call_exc = _call_once()
+
+                if endpoint == "transactions":
+                    tx_http_last = int(st_code or 0)
                 else:
-                    return {
-                        "ok": False,
-                        "broker": self.broker_name,
-                        "status": str(ref_tx.get("status") or "reauth_required"),
-                        "enforcer_running": creds["enforcer_running"],
-                        "message": str(ref_tx.get("message") or "Schwab session expired — re-authenticate."),
-                        "new_fills": 0,
-                        "skipped_fills": 0,
-                        "upgraded_fills": 0,
-                    }
+                    ord_http_last = int(st_code or 0)
 
-            tx_http_last = int(st_tx or 0)
-            if st_tx == 200 and isinstance(tx_payload, list):
-                acct_ok_any = True
-                tx_execs, tx_quar, covered_order_ids, tx_warns = _parse_schwab_transactions(tx_payload, canon_acct)
-                acct_tx_execs = tx_execs
-                tx_fills_parsed += len(tx_execs)
-                all_execs.extend(tx_execs)
-                all_quarantined.extend(tx_quar)
-                warnings.extend(tx_warns)
-            elif st_tx not in (0, 200):
-                warnings.append(f"Schwab transactions endpoint returned HTTP {st_tx}")
-
-            if self._http_get_fn is None:
-                time.sleep(0.2)
-            ord_q = urllib.parse.urlencode(
-                {"fromEnteredTime": start_iso, "toEnteredTime": end_iso, "maxResults": 1000}
-            )
-            ord_url = f"{SCHWAB_API_BASE}/accounts/{acct_hash}/orders?{ord_q}"
-            try:
-                st_ord, ord_payload = self._http_get_json(ord_url, access_token)
-            except Exception as exc:
-                warnings.append(f"Schwab orders network error: {_redact_sensitive(str(exc), extra_secrets)}")
-                st_ord, ord_payload = 0, None
-
-            if st_ord == 401 and can_auto_refresh and not did_retry_401:
-                did_retry_401 = True
-                ref_ord = self._refresh_access_token_on_401(access_token)
-                if ref_ord.get("ready") and ref_ord.get("access_token"):
-                    access_token = str(ref_ord["access_token"])
-                    extra_secrets.append(access_token)
-                    if ref_ord.get("warning"):
-                        warnings.append(str(ref_ord["warning"]))
-                    if ref_ord.get("write_warning_code"):
-                        write_error_code = str(ref_ord["write_warning_code"])
-                    try:
-                        st_ord, ord_payload = self._http_get_json(ord_url, access_token)
-                    except Exception as exc:
-                        warnings.append(f"Schwab orders network error: {_redact_sensitive(str(exc), extra_secrets)}")
-                        st_ord, ord_payload = 0, None
-                else:
-                    return {
-                        "ok": False,
-                        "broker": self.broker_name,
-                        "status": str(ref_ord.get("status") or "reauth_required"),
-                        "enforcer_running": creds["enforcer_running"],
-                        "message": str(ref_ord.get("message") or "Schwab session expired — re-authenticate."),
-                        "new_fills": 0,
-                        "skipped_fills": 0,
-                        "upgraded_fills": 0,
-                    }
-
-            ord_http_last = int(st_ord or 0)
-            if st_ord == 200 and isinstance(ord_payload, list):
-                acct_ok_any = True
-                ord_execs, ord_quar, ord_warns = _parse_schwab_orders(
-                    ord_payload,
-                    canon_acct,
-                    skip_order_ids=covered_order_ids,
+                hit_raw_cap = (
+                    (not is_oversize)
+                    and st_code == 200
+                    and isinstance(payload, list)
+                    and len(payload) >= int(cap_threshold)
                 )
-                ord_deduped = _dedup_orders_against_transactions(ord_execs, acct_tx_execs)
-                order_fills_parsed += len(ord_deduped)
-                all_execs.extend(ord_deduped)
-                all_quarantined.extend(ord_quar)
-                warnings.extend(ord_warns)
-            elif st_ord not in (0, 200):
-                warnings.append(f"Schwab orders endpoint returned HTTP {st_ord}")
-            if acct_ok_any:
-                accounts_succeeded += 1
+                if st_code == 200 and isinstance(payload, list):
+                    ep_max_rows = max(ep_max_rows, len(payload))
+                    if endpoint == "transactions":
+                        max_raw_tx_rows = max(max_raw_tx_rows, len(payload))
+                    else:
+                        max_raw_order_rows = max(max_raw_order_rows, len(payload))
+
+                if is_oversize or hit_raw_cap:
+                    # Never ingest a potentially truncated/oversized slice — bisect on ET midnight first, then UTC seconds
+                    s_et_d = utc_naive_to_et(win_s.astimezone(dt.timezone.utc).replace(tzinfo=None)).date()
+                    eff_end_u = (win_e - dt.timedelta(seconds=1)) if win_e > win_s else win_s
+                    e_et_d = utc_naive_to_et(eff_end_u.astimezone(dt.timezone.utc).replace(tzinfo=None)).date()
+                    span_days_cur = (e_et_d - s_et_d).days + 1
+                    mid_utc: Optional[dt.datetime] = None
+                    new_learned_span: Optional[int] = None
+
+                    if span_days_cur > 1:
+                        half_d = max(1, span_days_cur // 2)
+                        cand_mid = _et_midnight_to_utc(s_et_d + dt.timedelta(days=half_d))
+                        if win_s < cand_mid < win_e:
+                            mid_utc = cand_mid
+                            new_learned_span = half_d
+                    if mid_utc is None:
+                        span_sec = int((win_e - win_s).total_seconds())
+                        if span_sec > int(self.MIN_SLICE_SECONDS):
+                            cand_mid = win_s + dt.timedelta(seconds=span_sec // 2)
+                            if win_s < cand_mid < win_e:
+                                mid_utc = cand_mid
+
+                    if mid_utc is not None and (ep_chunks + 2) <= max_chunks_per_ep:
+                        if is_oversize:
+                            oversize_splits += 1
+                            ep_oversize_splits += 1
+                        else:
+                            cap_splits += 1
+                            ep_cap_splits += 1
+                        if endpoint == "transactions" and new_learned_span is not None:
+                            with self._span_lock:
+                                prev_sp = self._learned_tx_span_days.get(canon_acct, int(self.PRECHUNK_SPAN_DAYS))
+                                eff_learned = max(1, min(prev_sp, new_learned_span))
+                                self._learned_tx_span_days[canon_acct] = eff_learned
+                            if stack:
+                                stack = _rechunk_schwab_stack_by_span(stack, eff_learned)
+                        # Push older half first so LIFO pops newer half first
+                        stack.append((win_s, mid_utc))
+                        stack.append((mid_utc, win_e))
+                        continue
+
+                    # Irreducible cap/oversize or chunk budget exhausted -> withhold overlapping ET days
+                    incomplete_days.update(_et_dates_overlapping_utc_range(win_s, win_e))
+                    if mid_utc is not None:
+                        for rem_s, rem_e in stack:
+                            incomplete_days.update(_et_dates_overlapping_utc_range(rem_s, rem_e))
+                        stack.clear()
+                        _record_budget_exhausted()
+                        break
+                    elif is_oversize:
+                        code_tag = f"{ep_prefix}_irreducible_oversize"
+                        partial_reasons.append(f"Schwab {endpoint} irreducible payload size cap")
+                        warnings.append(
+                            f"Schwab {endpoint} exceeded payload size limit on minimum window; withheld incomplete day(s)."
+                        )
+                        _add_sc_partial_code(acct_ord, code_tag)
+                    else:
+                        code_tag = f"{ep_prefix}_irreducible_cap"
+                        partial_reasons.append(f"Schwab {endpoint} irreducible cap")
+                        warnings.append(
+                            f"Schwab {endpoint} hit irreducible cap on minimum {self.MIN_SLICE_SECONDS}s window; withheld incomplete day(s)."
+                        )
+                        _add_sc_partial_code(acct_ord, code_tag)
+                    continue
+
+                if st_code == 200 and isinstance(payload, list):
+                    ep_any_200 = True
+                    for item in payload:
+                        if isinstance(item, dict):
+                            raw_items[_raw_item_dedup_key(item, endpoint)] = item
+                    continue
+
+                # Non-200 or transport error -> withhold overlapping ET days
+                incomplete_days.update(_et_dates_overlapping_utc_range(win_s, win_e))
+                if st_code == 429:
+                    rate_limited = True
+                    for rem_s, rem_e in stack:
+                        incomplete_days.update(_et_dates_overlapping_utc_range(rem_s, rem_e))
+                    stack.clear()
+                    _add_sc_partial_code(acct_ord, f"{ep_prefix}_rate_limited")
+                    rl_sfx = " to protect live PnL Enforcer" if enforcer_open else ""
+                    partial_reasons.append(f"Schwab {endpoint} HTTP 429 rate limit")
+                    warnings.append(
+                        f"Schwab {endpoint} rate limit reached (HTTP 429); stopped remaining chunks{rl_sfx}."
+                    )
+                    break
+                if call_exc is not None:
+                    _add_sc_partial_code(acct_ord, f"{ep_prefix}_network_error")
+                    partial_reasons.append(f"Schwab {endpoint} network error")
+                    warnings.append(
+                        f"Schwab {endpoint} network error: {_redact_sensitive(str(call_exc), extra_secrets)}"
+                    )
+                else:
+                    _add_sc_partial_code(acct_ord, f"{ep_prefix}_http_{st_code}")
+                    partial_reasons.append(f"Schwab {endpoint} HTTP {st_code}")
+                    warnings.append(f"Schwab {endpoint} endpoint returned HTTP {st_code}")
+                    if st_code in (401, 403):
+                        ep_aborted = True
+                        abort_all_accounts = True
+                        for rem_s, rem_e in stack:
+                            incomplete_days.update(_et_dates_overlapping_utc_range(rem_s, rem_e))
+                        stack.clear()
+                        break
+
+            return {
+                "raw_items": raw_items,
+                "incomplete_days": incomplete_days,
+                "any_200": ep_any_200,
+                "max_rows": ep_max_rows,
+                "cap_splits": ep_cap_splits,
+                "oversize_splits": ep_oversize_splits,
+                "aborted": ep_aborted,
+            }
+
+        requested_et_days = {
+            (start_et_d + dt.timedelta(days=off)).isoformat() for off in range(days_clamped)
+        }
+
+        for acct_idx, acct_hash in enumerate(target_hashes):
+            acct_ord = f"acct_{acct_idx + 1}"
+            if rate_limited or abort_all_accounts:
+                for rem_off, rem_h in enumerate(target_hashes[acct_idx:]):
+                    rem_ord = f"acct_{acct_idx + rem_off + 1}"
+                    rem_c = hash_to_canon.get(rem_h, "SCHWAB_DEFAULT")
+                    if rem_c not in skipped_accounts_keys:
+                        skipped_accounts_keys.append(rem_c)
+                    _add_sc_partial_code(rem_ord, "rate_limited_skipped" if rate_limited else "aborted_remaining")
+                break
+            canon_acct = hash_to_canon.get(acct_hash, "SCHWAB_DEFAULT")
+
+            with self._span_lock:
+                learned_span = self._learned_tx_span_days.get(canon_acct)
+            if learned_span is not None and learned_span < days_clamped:
+                init_tx_span = max(1, int(learned_span))
+            elif days_clamped <= int(self.PRECHUNK_THRESHOLD_DAYS):
+                init_tx_span = days_clamped
+            else:
+                init_tx_span = max(1, int(self.PRECHUNK_SPAN_DAYS))
+
+            tx_windows = _build_schwab_et_windows(start_et_d, today_et_d, end_utc, init_tx_span)
+            tx_res = _fetch_endpoint_chunked(
+                acct_hash=acct_hash,
+                canon_acct=canon_acct,
+                acct_ord=acct_ord,
+                endpoint="transactions",
+                initial_windows=tx_windows,
+                ep_global_start=global_start_utc,
+                cap_threshold=int(self.TX_CAP_THRESHOLD),
+            )
+            if token_state["reauth_abort"] is not None:
+                return token_state["reauth_abort"]
+
+            # Gradually relax learned span if this full sync stayed well below cap
+            if (
+                tx_res["any_200"]
+                and not tx_res["incomplete_days"]
+                and tx_res["cap_splits"] == 0
+                and tx_res["oversize_splits"] == 0
+                and tx_res["max_rows"] < max(1, int(self.TX_CAP_THRESHOLD) // 3)
+            ):
+                with self._span_lock:
+                    cur_l = self._learned_tx_span_days.get(canon_acct)
+                    if cur_l is not None and days_clamped >= cur_l:
+                        nxt_l = cur_l + 1
+                        if nxt_l >= int(self.PRECHUNK_SPAN_DAYS):
+                            self._learned_tx_span_days.pop(canon_acct, None)
+                        else:
+                            self._learned_tx_span_days[canon_acct] = nxt_l
+
+            ord_windows = [(ord_global_start_utc, end_utc)]
+            if not rate_limited and not abort_all_accounts and not tx_res["aborted"]:
+                ord_res = _fetch_endpoint_chunked(
+                    acct_hash=acct_hash,
+                    canon_acct=canon_acct,
+                    acct_ord=acct_ord,
+                    endpoint="orders",
+                    initial_windows=ord_windows,
+                    ep_global_start=ord_global_start_utc,
+                    cap_threshold=int(self.ORDERS_CAP_THRESHOLD),
+                )
+                if token_state["reauth_abort"] is not None:
+                    return token_state["reauth_abort"]
+            else:
+                ord_res = {
+                    "raw_items": collections.OrderedDict(),
+                    "incomplete_days": _et_dates_overlapping_utc_range(ord_global_start_utc, end_utc),
+                    "any_200": False,
+                    "max_rows": 0,
+                    "cap_splits": 0,
+                    "oversize_splits": 0,
+                    "aborted": bool(tx_res["aborted"] or abort_all_accounts),
+                }
+
+            tx_incomplete_days: set[str] = set(tx_res["incomplete_days"])
+            ord_incomplete_days: set[str] = set(ord_res["incomplete_days"])
+
+            # Option B whole-day completeness gate:
+            #  - Any day with incomplete `/transactions` is ALWAYS withheld (both tx & orders).
+            #  - Any day with incomplete `/orders` is withheld if >= yesterday ET (unsettled window),
+            #    while older settled historical days drop only `/orders` and preserve complete `/transactions`.
+            skipped_full_days: set[str] = set(tx_incomplete_days)
+            for d_ord in ord_incomplete_days:
+                if d_ord >= yesterday_et_str:
+                    skipped_full_days.add(d_ord)
+
+            tx_execs_raw, tx_quar_raw, covered_order_ids, tx_warns = _parse_schwab_transactions(
+                list(tx_res["raw_items"].values()), canon_acct
+            )
+            warnings.extend(tx_warns)
+
+            # Secondary post-parse dedup on `(source, source_key)` so no duplicate can inflate `cand_total_qty`
+            seen_tx_keys: set[Tuple[str, str]] = set()
+            acct_tx_execs: List[Dict[str, Any]] = []
+            actually_withheld_days: set[str] = set()
+            for te in tx_execs_raw:
+                d_et = str(te.get("trade_date_et") or "")
+                if d_et < start_et_str or d_et > today_et_str:
+                    out_of_window_rows += 1
+                if d_et in skipped_full_days:
+                    actually_withheld_days.add(d_et)
+                    continue
+                sk_pair = (str(te.get("source") or "schwab_tx"), str(te["source_key"]))
+                if sk_pair in seen_tx_keys:
+                    continue
+                seen_tx_keys.add(sk_pair)
+                acct_tx_execs.append(te)
+
+            acct_tx_quar = [q for q in tx_quar_raw if str(q.get("trade_date_et") or "") not in skipped_full_days]
+
+            ord_execs_raw, ord_quar_raw, ord_warns = _parse_schwab_orders(
+                list(ord_res["raw_items"].values()),
+                canon_acct,
+                skip_order_ids=covered_order_ids,
+            )
+            warnings.extend(ord_warns)
+
+            drop_ord_days = skipped_full_days | ord_incomplete_days
+            seen_ord_keys: set[Tuple[str, str]] = set()
+            acct_ord_filtered: List[Dict[str, Any]] = []
+            for oe in ord_execs_raw:
+                d_oe = str(oe.get("trade_date_et") or "")
+                if d_oe in drop_ord_days:
+                    if d_oe in skipped_full_days:
+                        actually_withheld_days.add(d_oe)
+                    continue
+                sk_pair = (str(oe.get("source") or "schwab_orders"), str(oe["source_key"]))
+                if sk_pair in seen_ord_keys:
+                    continue
+                seen_ord_keys.add(sk_pair)
+                acct_ord_filtered.append(oe)
+
+            acct_ord_quar = [q for q in ord_quar_raw if str(q.get("trade_date_et") or "") not in drop_ord_days]
+            ord_deduped = _dedup_orders_against_transactions(acct_ord_filtered, acct_tx_execs)
+
+            all_req_skipped = requested_et_days.issubset(skipped_full_days)
+            acct_ingestible_fills = len(acct_tx_execs) + len(ord_deduped)
+            if (not tx_res["any_200"] and not ord_res["any_200"]) or (
+                all_req_skipped and acct_ingestible_fills == 0
+            ):
+                if canon_acct not in skipped_accounts_keys:
+                    skipped_accounts_keys.append(canon_acct)
+                skipped_incomplete_days_total += len(skipped_full_days)
+                continue
+
+            accounts_succeeded += 1
+            if not skipped_full_days and not ord_incomplete_days:
+                synced_accounts_clean.append(canon_acct)
+
+            tx_fills_parsed += len(acct_tx_execs)
+            order_fills_parsed += len(ord_deduped)
+            all_execs.extend(acct_tx_execs)
+            all_execs.extend(ord_deduped)
+            all_quarantined.extend(acct_tx_quar)
+            all_quarantined.extend(acct_ord_quar)
+
+            if skipped_full_days:
+                skipped_incomplete_days_total += len(skipped_full_days)
+            if actually_withheld_days:
+                sorted_sk = sorted(actually_withheld_days)
+                shown_sk = ", ".join(sorted_sk[:4])
+                more_sk = f" (+{len(sorted_sk) - 4} more)" if len(sorted_sk) > 4 else ""
+                warnings.append(
+                    f"Schwab sync withheld {len(sorted_sk)} incomplete day(s) ({shown_sk}{more_sk}) to prevent partial-day position splits."
+                )
+
+        did_retry_401 = bool(token_state["did_retry_401"])
+        write_error_code = token_state["write_error_code"]
+
+        clean_partial_reasons: List[str] = []
+        for pr in partial_reasons:
+            clean_pr = _redact_sensitive(pr, extra_secrets).strip()
+            if clean_pr and clean_pr not in clean_partial_reasons:
+                clean_partial_reasons.append(clean_pr)
+
+        sc_sync_stats: Dict[str, Any] = {
+            "accounts_attempted": len(target_hashes),
+            "accounts_succeeded": accounts_succeeded,
+            "tx_fills_parsed": tx_fills_parsed,
+            "order_fills_parsed": order_fills_parsed,
+            "tx_http_last": tx_http_last,
+            "orders_http_last": ord_http_last,
+            "did_retry_401": bool(did_retry_401),
+            "chunks_fetched": chunks_fetched,
+            "cap_splits": cap_splits,
+            "oversize_splits": oversize_splits,
+            "max_raw_tx_rows": max_raw_tx_rows,
+            "max_raw_order_rows": max_raw_order_rows,
+            "out_of_window_rows": out_of_window_rows,
+            "skipped_incomplete_days": skipped_incomplete_days_total,
+            "partial_history": bool(skipped_incomplete_days_total > 0 or rate_limited or partial_reason_codes),
+            "superseded_days_count": 0,
+            "refresh_expiry_bucket": _bucket_remaining_seconds(creds.get("refresh_seconds_remaining")),
+        }
+
+        if accounts_succeeded == 0:
+            fail_status = "rate_limited" if rate_limited else "sync_failed"
+            fail_msg = warnings[0] if warnings else "Schwab sync failed (no HTTP 200 responses)."
+            fail_res: Dict[str, Any] = {
+                "ok": False,
+                "broker": self.broker_name,
+                "status": fail_status,
+                "enforcer_running": enforcer_open,
+                "lookback_days": days_clamped,
+                "discovered_accounts": discovered_public,
+                "synced_accounts": [],
+                "skipped_accounts": skipped_accounts_keys,
+                "partial_reasons": clean_partial_reasons,
+                "partial_reason_codes": list(partial_reason_codes),
+                "sync_stats": sc_sync_stats,
+                "warnings": warnings,
+                "warnings_count": len(warnings),
+                "message": fail_msg,
+                "new_fills": 0,
+                "skipped_fills": 0,
+                "upgraded_fills": 0,
+            }
+            if write_error_code:
+                fail_res["write_error_code"] = write_error_code
+            if isinstance(self._last_refresh_outcome, dict):
+                fail_res["refresh_outcome"] = dict(self._last_refresh_outcome)
+            self._record_diag_cache_from_creds(creds)
+            return fail_res
 
         all_execs.sort(key=lambda e: e.get("_sort_key") or (0, 0, 0, 0))
 
         # Bidirectional day-granularity reconciliation against existing `tos_csv` / DB rows
+        # Hold `db._write_lock` (RLock) across reconcile -> ingest -> verify -> snapshots -> rebuild -> log
+        # so no concurrent DB writer can mutate the same day between snapshot and `pre_delete_exec_ids` (MEDIUM #4).
         day_candidates: Dict[Tuple[str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
         for ex in all_execs:
             day_candidates[(ex["account"], ex["trade_date_et"])].append(ex)
 
-        (
-            chosen_execs,
-            pre_skipped,
-            pre_upgraded,
-            superseded_days,
-            expected_supersede,
-            rec_warnings,
-        ) = db.reconcile_schwab_days(day_candidates=day_candidates, window_sec=15)
-        warnings.extend(rec_warnings)
+        with db._write_lock:
+            deferred_delete_eids: List[str] = []
+            (
+                chosen_execs,
+                pre_skipped,
+                pre_upgraded,
+                superseded_days,
+                expected_supersede,
+                rec_warnings,
+            ) = db.reconcile_schwab_days(
+                day_candidates=day_candidates,
+                window_sec=15,
+                defer_deletes_out=deferred_delete_eids,
+            )
+            warnings.extend(rec_warnings)
 
-        summary = db.ingest_executions(
-            executions=chosen_execs,
-            quarantined=all_quarantined,
-            source_label="schwab_api",
-            target_ref=f"schwab_sync_{days_clamped}d",
-            files_scanned=0,
-            warnings=warnings,
-            defer_rebuild=True,
-            skip_import_log=True,
-        )
+            summary = db.ingest_executions(
+                executions=chosen_execs,
+                quarantined=all_quarantined,
+                source_label="schwab_api",
+                target_ref=f"schwab_sync_{days_clamped}d",
+                files_scanned=0,
+                warnings=warnings,
+                defer_rebuild=True,
+                skip_import_log=True,
+                pre_delete_exec_ids=deferred_delete_eids,
+            )
 
-        if expected_supersede:
-            post_warns: List[str] = []
-            db._verify_superseded_day_totals(expected_supersede, post_warns)
-            if post_warns:
-                summary["warnings"].extend(post_warns)
-                summary["warnings_count"] += len(post_warns)
+            if expected_supersede:
+                post_warns: List[str] = []
+                db._verify_superseded_day_totals(expected_supersede, post_warns)
+                if post_warns:
+                    summary["warnings"].extend(post_warns)
+                    summary["warnings_count"] += len(post_warns)
 
-        if day_candidates:
-            db._refresh_tos_day_snapshots(day_candidates.keys())
+            if day_candidates:
+                db._refresh_tos_day_snapshots(day_candidates.keys())
 
-        did_change = (
-            summary["new_fills"] > 0
-            or summary["upgraded_fills"] > 0
-            or summary.get("price_upgraded_fills", 0) > 0
-            or pre_upgraded > 0
-            or bool(superseded_days)
-        )
-        if did_change:
-            rb = db.rebuild_trades()
-            summary["trades_built"] = rb["closed_trades"]
-            summary["open_trades"] = rb["open_trades"]
-            summary["orphan_closes"] = rb["orphan_closes"]
+            did_change = (
+                summary["new_fills"] > 0
+                or summary["upgraded_fills"] > 0
+                or summary.get("price_upgraded_fills", 0) > 0
+                or pre_upgraded > 0
+                or bool(superseded_days)
+            )
+            if did_change:
+                rb = db.rebuild_trades()
+                summary["trades_built"] = rb["closed_trades"]
+                summary["open_trades"] = rb["open_trades"]
+                summary["orphan_closes"] = rb["orphan_closes"]
 
-        summary["skipped_fills"] += pre_skipped
-        summary["upgraded_fills"] += pre_upgraded
-        summary["superseded_days"] = superseded_days
-        db.record_import_log(summary, target_ref=f"schwab_sync_{days_clamped}d")
+            summary["skipped_fills"] += pre_skipped
+            summary["upgraded_fills"] += pre_upgraded
+            summary["superseded_days"] = superseded_days
+            sc_sync_stats["superseded_days_count"] = len(superseded_days)
+            db.record_import_log(summary, target_ref=f"schwab_sync_{days_clamped}d")
 
+        partial_history = bool(sc_sync_stats["partial_history"])
+        status_code = "partial_rate_limited" if rate_limited else ("partial_synced" if partial_history else "synced")
         sup_sfx = f" ({len(superseded_days)} partial day(s) upgraded)" if superseded_days else ""
+        part_sfx = (
+            f" [partial history: {'; '.join(clean_partial_reasons[:2])}]"
+            if (partial_history and clean_partial_reasons)
+            else (" [partial history — see warnings]" if partial_history else "")
+        )
         warn_sfx = f" [{len(summary['warnings'])} warning(s)]" if summary["warnings"] else ""
         out_res: Dict[str, Any] = {
             "ok": True,
             "broker": self.broker_name,
-            "status": "synced",
-            "enforcer_running": creds["enforcer_running"],
+            "status": status_code,
+            "enforcer_running": enforcer_open,
             "lookback_days": days_clamped,
+            "partial_history": partial_history,
             "discovered_accounts": discovered_public,
-            "synced_accounts": [hash_to_canon[h] for h in target_hashes if h in hash_to_canon],
-            "sync_stats": {
-                "accounts_attempted": len(target_hashes),
-                "accounts_succeeded": accounts_succeeded,
-                "tx_fills_parsed": tx_fills_parsed,
-                "order_fills_parsed": order_fills_parsed,
-                "tx_http_last": tx_http_last,
-                "orders_http_last": ord_http_last,
-                "did_retry_401": bool(did_retry_401),
-                "superseded_days_count": len(superseded_days),
-                "refresh_expiry_bucket": _bucket_remaining_seconds(creds.get("refresh_seconds_remaining")),
-            },
+            "synced_accounts": synced_accounts_clean if partial_history else [hash_to_canon[h] for h in target_hashes if h in hash_to_canon],
+            "skipped_accounts": skipped_accounts_keys,
+            "partial_reasons": clean_partial_reasons,
+            "partial_reason_codes": list(partial_reason_codes),
+            "sync_stats": sc_sync_stats,
             "message": (
                 f"Schwab sync complete ({days_clamped}d window): "
                 f"{summary['new_fills']} new fills, {summary['upgraded_fills']} fee-upgraded, "
-                f"{summary['skipped_fills']} duplicates skipped{sup_sfx}.{warn_sfx}"
+                f"{summary['skipped_fills']} duplicates skipped{sup_sfx}.{part_sfx}{warn_sfx}"
             ),
             **summary,
         }
@@ -4564,19 +5110,18 @@ def _dedup_orders_against_transactions(
     window_sec: int = 15,
 ) -> List[Dict[str, Any]]:
     """Removes any provisional `schwab_orders` leg already represented in `schwab_tx`
-    even when `orderId` was omitted from `/transactions`, preventing in-batch double counting."""
+    even when `orderId` was omitted from `/transactions`, preventing in-batch double counting.
+    Indexed by `(symbol, asset_type, side, qty_s)` so large 58-day batches run in near-linear time."""
     if not ord_execs or not tx_execs:
         return list(ord_execs)
 
-    tx_pool: List[Dict[str, Any]] = []
+    tx_buckets: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
     for i, tx in enumerate(tx_execs):
-        tx_pool.append(
+        q_s = dec_str(tx["qty"], QTY_QUANT) or "0"
+        key = (tx["symbol"], tx["asset_type"], tx["side"], q_s)
+        tx_buckets[key].append(
             {
                 "idx": i,
-                "symbol": tx["symbol"],
-                "asset_type": tx["asset_type"],
-                "side": tx["side"],
-                "qty_s": dec_str(tx["qty"], QTY_QUANT) or "0",
                 "price_s": dec_str(tx["price"], PRICE_QUANT) or "0",
                 "dt": dt.datetime.strptime(tx["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ"),
             }
@@ -4586,20 +5131,18 @@ def _dedup_orders_against_transactions(
 
     for oe in ord_execs:
         o_qty = dec_str(oe["qty"], QTY_QUANT) or "0"
+        cands = tx_buckets.get((oe["symbol"], oe["asset_type"], oe["side"], o_qty))
+        if not cands:
+            kept.append(oe)
+            continue
         o_prc = dec_str(oe["price"], PRICE_QUANT) or "0"
         o_dt = dt.datetime.strptime(oe["exec_time_utc"], "%Y-%m-%dT%H:%M:%SZ")
         matched_idx: Optional[int] = None
         best_diff: Optional[float] = None
-        for tm in tx_pool:
+        for tm in cands:
             if tm["idx"] in claimed_tx:
                 continue
-            if (
-                tm["symbol"] == oe["symbol"]
-                and tm["asset_type"] == oe["asset_type"]
-                and tm["side"] == oe["side"]
-                and tm["qty_s"] == o_qty
-                and (tm["price_s"] == o_prc or _prices_match_ulp(tm["price_s"], o_prc, min_scale=4))
-            ):
+            if tm["price_s"] == o_prc or _prices_match_ulp(tm["price_s"], o_prc, min_scale=4):
                 diff = abs((tm["dt"] - o_dt).total_seconds())
                 if diff <= window_sec and (best_diff is None or diff < best_diff):
                     best_diff = diff
@@ -5891,8 +6434,10 @@ def _format_transport_exc(exc: Exception, extra_secrets: Sequence[str] = ()) -> 
 
 class WebullSyncAdapter(BrokerSyncAdapter):
     broker_name = "WEBULL"
-    MAX_PAGES_PER_WINDOW = 25
-    WINDOW_DAYS = 30
+    MAX_TOTAL_PAGES_IDLE = 60
+    MAX_TOTAL_PAGES_ENFORCER = 30
+    WINDOW_DAYS = 7
+    SINGLE_WINDOW_MAX_DAYS = 8
 
     def __init__(
         self,
@@ -6656,6 +7201,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         db: JournalDB,
         lookback_days: int = 7,
         disabled_accounts: Optional[Iterable[str]] = None,
+        abort_check_fn: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         disabled_set = set(normalize_disabled_sync_accounts(disabled_accounts))
         creds = self._load_readonly_credentials()
@@ -6810,16 +7356,24 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         end_query_d = max(today_et_d, now_utc_d)
         start_et_d = today_et_d - dt.timedelta(days=days_clamped - 1)
 
-        # Build <= 30-day inclusive windows from start_et_d .. end_query_d
-        # (using `max(today_et_d, now_utc_d)` so 7:00 PM - 11:59 PM EST evening fills at 00:00Z+ next UTC date are never cut off,
-        # and expanding any single-day `w_cur == w_end` slice back 1 day so Webull v2 never returns HTTP 417 on start_date == end_date)
+        # Build newest-first <= 7-day inclusive windows from end_query_d back to start_et_d,
+        # while keeping routine <= 8-day spans (e.g. 7d auto-sync + post-7pm EST UTC rollover) as 1 window,
+        # and expanding any single-day `w_start == w_end` slice back 1 day so Webull v2 never returns HTTP 417.
         windows: List[Tuple[str, str]] = []
-        w_cur = start_et_d
-        while w_cur <= end_query_d:
-            w_end = min(end_query_d, w_cur + dt.timedelta(days=self.WINDOW_DAYS - 1))
-            w_start = (w_end - dt.timedelta(days=1)) if w_cur == w_end else w_cur
-            windows.append((w_start.strftime("%Y-%m-%d"), w_end.strftime("%Y-%m-%d")))
-            w_cur = w_end + dt.timedelta(days=1)
+        span_utc_days = (end_query_d - start_et_d).days + 1
+        if span_utc_days <= int(self.SINGLE_WINDOW_MAX_DAYS):
+            w_start = (end_query_d - dt.timedelta(days=1)) if start_et_d == end_query_d else start_et_d
+            windows.append((w_start.strftime("%Y-%m-%d"), end_query_d.strftime("%Y-%m-%d")))
+        else:
+            w_end = end_query_d
+            while w_end >= start_et_d:
+                w_start = max(start_et_d, w_end - dt.timedelta(days=max(2, int(self.WINDOW_DAYS)) - 1))
+                if w_start == w_end:
+                    w_start = w_end - dt.timedelta(days=1)
+                windows.append((w_start.strftime("%Y-%m-%d"), w_end.strftime("%Y-%m-%d")))
+                if w_start <= start_et_d:
+                    break
+                w_end = w_start - dt.timedelta(days=1)
 
         all_execs: List[Dict[str, Any]] = []
         all_quarantined: List[Dict[str, Any]] = []
@@ -6848,6 +7402,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         stale_400_404_candidates: List[Tuple[str, int, str]] = []
         total_pages_fetched = 0
         total_orders_fetched = 0
+        skipped_incomplete_windows = 0
+        skipped_incomplete_days_wb = 0
+        max_acct_pages = int(self.MAX_TOTAL_PAGES_ENFORCER if enforcer_open else self.MAX_TOTAL_PAGES_IDLE)
 
         def _add_partial_code(acct_ord: str, reason_code: str) -> None:
             tag = f"{acct_ord}:{reason_code}" if acct_ord else reason_code
@@ -6887,15 +7444,48 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             acct_had_200 = False
             acct_completed_cleanly = True
             acct_non200_code: Optional[int] = None
+            acct_pages_used = 0
+            acct_budget_exhausted = False
+            incomplete_win_ranges: List[Tuple[str, str]] = []
 
-            for win_start, win_end in windows:
-                if rate_limited or acct_failed_auth or abort_all_accounts:
+            for win_idx, (win_start, win_end) in enumerate(windows):
+                if rate_limited or acct_failed_auth or abort_all_accounts or acct_budget_exhausted:
+                    for rem_ws, rem_we in windows[win_idx:]:
+                        incomplete_win_ranges.append((rem_ws, rem_we))
+                        skipped_incomplete_windows += 1
                     break
+
+                win_orders: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
+                win_complete = False
                 cursor: Optional[str] = None
                 seen_cursors: set[str] = set()
                 page_idx = 0
 
-                while page_idx < self.MAX_PAGES_PER_WINDOW:
+                while True:
+                    if abort_check_fn is not None:
+                        try:
+                            if abort_check_fn():
+                                partial_history = True
+                                acct_completed_cleanly = False
+                                abort_all_accounts = True
+                                partial_reasons.append(f"{acct_label} sync aborted")
+                                _add_partial_code(acct_ord, "aborted")
+                                break
+                        except Exception:
+                            pass
+
+                    if acct_pages_used >= max_acct_pages:
+                        acct_budget_exhausted = True
+                        partial_history = True
+                        acct_completed_cleanly = False
+                        partial_reasons.append(f"{acct_label} hit {max_acct_pages}-page budget")
+                        _add_partial_code(acct_ord, "page_cap")
+                        warnings.append(
+                            f"Webull window {win_start}..{win_end} on {acct_label} hit {max_acct_pages}-page safety budget; "
+                            "withheld incomplete window(s) — export a Webull CSV for ultra-high-frequency backfill."
+                        )
+                        break
+
                     if should_pace and next_wait > 0.0:
                         self._sleep_fn(next_wait)
                     next_wait = pace_sec
@@ -7026,6 +7616,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
 
                     any_http_200 = True
                     acct_had_200 = True
+                    acct_pages_used += 1
                     total_pages_fetched += 1
                     if confirmed_api_ver is None:
                         confirmed_api_ver = api_ver
@@ -7037,28 +7628,44 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             continue
                         oid_k = _extract_webull_container_key_or_cursor(ord_obj)
                         if oid_k:
-                            raw_orders_by_key[oid_k] = ord_obj
+                            win_orders[oid_k] = ord_obj
                         else:
                             anon_idx += 1
-                            raw_orders_by_key[f"_anon_{anon_idx}"] = ord_obj
+                            win_orders[f"_anon_{anon_idx}"] = ord_obj
 
                     page_idx += 1
-                    if not has_more or not next_cursor or next_cursor in seen_cursors:
+                    if not has_more:
+                        win_complete = True
+                        break
+                    if not next_cursor:
+                        partial_history = True
+                        acct_completed_cleanly = False
+                        partial_reasons.append(f"{acct_label} missing pagination cursor")
+                        _add_partial_code(acct_ord, "missing_cursor")
+                        warnings.append(
+                            f"Webull window {win_start}..{win_end} on {acct_label} reported more pages with no cursor; withheld incomplete window."
+                        )
+                        break
+                    if next_cursor in seen_cursors:
+                        partial_history = True
+                        acct_completed_cleanly = False
+                        partial_reasons.append(f"{acct_label} pagination cursor loop")
+                        _add_partial_code(acct_ord, "cursor_loop")
+                        warnings.append(
+                            f"Webull window {win_start}..{win_end} on {acct_label} returned a repeated pagination cursor; withheld incomplete window."
+                        )
                         break
                     seen_cursors.add(next_cursor)
                     cursor = next_cursor
-                else:
-                    # Reached MAX_PAGES_PER_WINDOW while `has_more` remained True
-                    partial_history = True
-                    acct_completed_cleanly = False
-                    partial_reasons.append(f"{acct_label} hit {self.MAX_PAGES_PER_WINDOW}-page cap")
-                    _add_partial_code(acct_ord, "page_cap")
-                    warnings.append(
-                        f"Webull window {win_start}..{win_end} on {acct_label} hit {self.MAX_PAGES_PER_WINDOW}-page safety cap; "
-                        "export a Webull CSV for high-frequency backfill beyond 2,500 orders per 30-day slice."
-                    )
 
-            total_orders_fetched += len(raw_orders_by_key)
+                if win_complete:
+                    for wk, wv in win_orders.items():
+                        raw_orders_by_key[wk] = wv
+                else:
+                    # Never ingest half-paginated orders from an incomplete/capped/errored window
+                    skipped_incomplete_windows += 1
+                    incomplete_win_ranges.append((win_start, win_end))
+
             if acct_failed_auth:
                 if canon_acct not in skipped_account_keys:
                     skipped_account_keys.append(canon_acct)
@@ -7076,6 +7683,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     _add_partial_code(acct_ord, f"http_{acct_non200_code}")
                 continue
 
+            total_orders_fetched += len(raw_orders_by_key)
             succeeded_accounts += 1
             if acct_non200_code is not None:
                 partial_reasons.append(f"{acct_label} returned HTTP {acct_non200_code}")
@@ -7087,6 +7695,41 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 min_trade_date_et=None,
                 today_et_str=today_et_str,
             )
+
+            # Exclude ET dates overlapping any incomplete UTC window `[ws - 1d .. we]` so 00:00Z prior-evening
+            # fills split across a failed window boundary never ingest a half-sliced day.
+            wb_incomplete_et_days: set[str] = set()
+            for ws_s, we_s in incomplete_win_ranges:
+                try:
+                    d_lo = dt.date.fromisoformat(ws_s) - dt.timedelta(days=1)
+                    d_hi = dt.date.fromisoformat(we_s)
+                    cur_d = d_lo
+                    while cur_d <= d_hi:
+                        wb_incomplete_et_days.add(cur_d.isoformat())
+                        cur_d += dt.timedelta(days=1)
+                except ValueError:
+                    pass
+
+            if wb_incomplete_et_days:
+                withheld_et_days = {
+                    str(e.get("trade_date_et") or "")
+                    for e in parsed_execs
+                    if str(e.get("trade_date_et") or "") in wb_incomplete_et_days
+                }
+                if withheld_et_days:
+                    skipped_incomplete_days_wb += len(withheld_et_days)
+                    sorted_wd = sorted(withheld_et_days)
+                    shown_wd = ", ".join(sorted_wd[:4])
+                    more_wd = f" (+{len(sorted_wd) - 4} more)" if len(sorted_wd) > 4 else ""
+                    warnings.append(
+                        f"Webull sync withheld {len(sorted_wd)} boundary incomplete day(s) on {acct_label} ({shown_wd}{more_wd}) to prevent partial-day position splits."
+                    )
+                parsed_execs = [e for e in parsed_execs if str(e.get("trade_date_et") or "") not in wb_incomplete_et_days]
+                parsed_quar = [q for q in parsed_quar if str(q.get("trade_date_et") or "") not in wb_incomplete_et_days]
+                parsed_partials = [
+                    p for p in parsed_partials if str(p.get("trade_date_et") or "") not in wb_incomplete_et_days
+                ]
+
             if had_ord_err:
                 partial_history = True
                 partial_reasons.append(f"{acct_label} skipped malformed order(s)")
@@ -7105,6 +7748,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "orders_fetched": total_orders_fetched,
             "pages_fetched": total_pages_fetched,
             "windows_count": len(windows),
+            "skipped_incomplete_windows": skipped_incomplete_windows,
+            "skipped_incomplete_days": skipped_incomplete_days_wb,
             "api_version": str(confirmed_api_ver or "unknown"),
             "rate_limited": bool(rate_limited),
             "partial_history": bool(partial_history),
@@ -7885,7 +8530,7 @@ def _extract_webull_orders_page(
         if len(orders) < page_size:
             return orders, None, False
         last_c = _extract_webull_container_key_or_cursor(orders[-1], for_cursor=True)
-        return orders, (last_c or None), bool(last_c)
+        return orders, (last_c or None), True
 
     if not isinstance(payload, dict):
         return [], None, False
@@ -7924,7 +8569,11 @@ def _extract_webull_orders_page(
             or payload.get("next_pagination_key")
             or ""
         ).strip()
-        return orders, (p_key or None), bool(p_key)
+        if p_key:
+            return orders, p_key, True
+        if has_next_flag is True:
+            return orders, None, True
+        return orders, None, False
 
     explicit_cursor = str(
         inner.get("last_client_order_id")
@@ -7939,7 +8588,11 @@ def _extract_webull_orders_page(
         return orders, None, False
 
     tail_cursor = _extract_webull_container_key_or_cursor(orders[-1], for_cursor=True)
-    return orders, (tail_cursor or None), bool(tail_cursor)
+    if tail_cursor:
+        return orders, tail_cursor, True
+    if has_next_flag is True or len(orders) >= page_size:
+        return orders, None, True
+    return orders, None, False
 
 
 def _parse_webull_api_timestamp(raw_ts: Any) -> Tuple[str, str, str, int]:

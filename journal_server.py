@@ -4321,6 +4321,14 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
         "orders_fetched",
         "pages_fetched",
         "windows_count",
+        "chunks_fetched",
+        "cap_splits",
+        "oversize_splits",
+        "max_raw_tx_rows",
+        "max_raw_order_rows",
+        "out_of_window_rows",
+        "skipped_incomplete_days",
+        "skipped_incomplete_windows",
         "tx_fills_parsed",
         "order_fills_parsed",
         "tx_http_last",
@@ -8965,15 +8973,18 @@ def make_request_handler(ctx: JournalAppContext):
                                     "skipped_fills": 0,
                                     "upgraded_fills": 0,
                                 }
-                            res_sc = dict(
-                                ctx.schwab_adapter.sync_recent(
-                                    ctx.db, lookback_days=lookback, disabled_accounts=disabled_sc
-                                )
-                            )
+                            sc_kwargs: Dict[str, Any] = {
+                                "lookback_days": lookback,
+                                "disabled_accounts": disabled_sc,
+                            }
+                            if getattr(ctx.schwab_adapter.sync_recent, "__func__", None) is SchwabSyncAdapter.sync_recent:
+                                sc_kwargs["abort_check_fn"] = ctx.jobs.is_closing
+                            res_sc = dict(ctx.schwab_adapter.sync_recent(ctx.db, **sc_kwargs))
                             if isinstance(res_sc.get("discovered_accounts"), list) and res_sc["discovered_accounts"]:
                                 ctx.persist_discovered_broker_accounts("SCHWAB", res_sc["discovered_accounts"])
                             sc_stats = res_sc.pop("sync_stats", None)
                             sc_ref_out = res_sc.pop("refresh_outcome", None)
+                            sc_partial_rc = res_sc.pop("partial_reason_codes", None)
                             sc_st_tag = str(res_sc.get("status") or ("synced" if res_sc.get("ok") else "sync_failed"))
                             sc_det: Dict[str, Any] = {
                                 "broker": "schwab",
@@ -8981,6 +8992,7 @@ def make_request_handler(ctx: JournalAppContext):
                                 "ok": bool(res_sc.get("ok")),
                                 "auto": False,
                                 "lookback_days": lookback,
+                                "partial_history": bool(res_sc.get("partial_history")),
                                 "enforcer_running": bool(res_sc.get("enforcer_running")),
                                 "new_fills": int(res_sc.get("new_fills") or 0),
                                 "upgraded_fills": int(res_sc.get("upgraded_fills") or 0),
@@ -8992,6 +9004,8 @@ def make_request_handler(ctx: JournalAppContext):
                                 sc_det["sync_stats"] = sc_stats
                             if isinstance(sc_ref_out, dict):
                                 sc_det["refresh_outcome"] = sc_ref_out
+                            if isinstance(sc_partial_rc, list) and sc_partial_rc:
+                                sc_det["partial_reason_codes"] = list(sc_partial_rc)[:20]
                             ctx.record_sync_outcome_throttled(
                                 broker="SCHWAB",
                                 status=sc_st_tag,
@@ -9157,11 +9171,16 @@ def make_request_handler(ctx: JournalAppContext):
                                         "upgraded_fills": 0,
                                     }
                                 else:
-                                    res = dict(
-                                        adapter.sync_recent(
-                                            ctx.db, lookback_days=lookback, disabled_accounts=cur_disabled_set
-                                        )
-                                    )
+                                    ad_kwargs: Dict[str, Any] = {
+                                        "lookback_days": lookback,
+                                        "disabled_accounts": cur_disabled_set,
+                                    }
+                                    if getattr(adapter.sync_recent, "__func__", None) in (
+                                        SchwabSyncAdapter.sync_recent,
+                                        WebullSyncAdapter.sync_recent,
+                                    ):
+                                        ad_kwargs["abort_check_fn"] = ctx.jobs.is_closing
+                                    res = dict(adapter.sync_recent(ctx.db, **ad_kwargs))
                                     if isinstance(res.get("discovered_accounts"), list) and res["discovered_accounts"]:
                                         ctx.persist_discovered_broker_accounts(b_name, res["discovered_accounts"])
                                 auth_diag = res.pop("auth_diagnostics", None)

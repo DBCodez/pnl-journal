@@ -5410,6 +5410,7 @@ class JournalDB:
         cross_source_window_sec: int = 15,
         defer_rebuild: bool = False,
         skip_import_log: bool = False,
+        pre_delete_exec_ids: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Ingests normalized execution dicts atomically using a two-pass batch matcher:
           Pass 1: Exact `(source, source_key)` deduplication + exact-price cross-source alias merge
@@ -5432,6 +5433,10 @@ class JournalDB:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE;")
+
+                if pre_delete_exec_ids:
+                    for eid_del in pre_delete_exec_ids:
+                        conn.execute("DELETE FROM executions WHERE exec_id = ?", (str(eid_del),))
 
                 row_seq = conn.execute("SELECT COALESCE(MAX(source_seq), 0) AS m FROM executions").fetchone()
                 next_seq = int(row_seq["m"] if row_seq else 0) + 1
@@ -6113,27 +6118,123 @@ class JournalDB:
         finally:
             conn_u.close()
 
+    def _harvest_schwab_tx_fees_onto_provisional_day(
+        self,
+        db_rows: Sequence[sqlite3.Row],
+        inc_list: Sequence[Dict[str, Any]],
+        paired_db: set[int],
+        paired_inc: set[int],
+    ) -> int:
+        """Harvests settled `schwab_tx` commission/fees pro-rata onto unpaired provisional DB rows
+        when DB already holds equal-or-finer granularity with identical per-`(symbol, asset_type, side)`
+        volume and price-ULP notional agreement (`0.0001 * ss_qty`). Preserves existing finer fills,
+        timestamps, Gross P&L parity, and `exec_id` bindings without deleting DB rows."""
+        unp_db_by_key: Dict[Tuple[str, str, str], List[sqlite3.Row]] = collections.defaultdict(list)
+        unp_inc_by_key: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+
+        for d_idx, r in enumerate(db_rows):
+            if d_idx not in paired_db:
+                unp_db_by_key[(str(r["symbol"]), str(r["asset_type"]), str(r["side"]))].append(r)
+        for i_idx, e in enumerate(inc_list):
+            if i_idx not in paired_inc:
+                unp_inc_by_key[(str(e["symbol"]), str(e["asset_type"]), str(e["side"]))].append(e)
+
+        updates: List[Tuple[str, str, str]] = []
+        for ss_key, db_grp in unp_db_by_key.items():
+            prov_rows = [r for r in db_grp if str(r["fees_status"] or "") != "final"]
+            if not prov_rows:
+                continue
+            inc_grp = unp_inc_by_key.get(ss_key) or []
+            if not inc_grp:
+                continue
+
+            db_qty = sum((Decimal(r["qty"]) for r in db_grp), DEC_ZERO)
+            inc_qty = sum((to_decimal(e["qty"], DEC_ZERO) or DEC_ZERO for e in inc_grp), DEC_ZERO)
+            if db_qty <= DEC_ZERO or db_qty != inc_qty:
+                continue
+
+            db_notional = sum((Decimal(r["qty"]) * Decimal(r["price"]) for r in db_grp), DEC_ZERO)
+            inc_notional = sum(
+                ((to_decimal(e["qty"], DEC_ZERO) or DEC_ZERO) * (to_decimal(e["price"], DEC_ZERO) or DEC_ZERO) for e in inc_grp),
+                DEC_ZERO,
+            )
+            # Volume-scaled 1-ULP tolerance for 4-decimal rounded aggregated average prices
+            notional_tol = Decimal("0.0001") * db_qty
+            if abs(db_notional - inc_notional) > notional_tol:
+                continue
+
+            inc_comm = sum((abs(to_decimal(e.get("commission"), DEC_ZERO) or DEC_ZERO) for e in inc_grp), DEC_ZERO)
+            inc_fees = sum((abs(to_decimal(e.get("fees"), DEC_ZERO) or DEC_ZERO) for e in inc_grp), DEC_ZERO)
+            existing_final_comm = sum(
+                (abs(to_decimal(r["commission"], DEC_ZERO) or DEC_ZERO) for r in db_grp if str(r["fees_status"] or "") == "final"),
+                DEC_ZERO,
+            )
+            existing_final_fees = sum(
+                (abs(to_decimal(r["fees"], DEC_ZERO) or DEC_ZERO) for r in db_grp if str(r["fees_status"] or "") == "final"),
+                DEC_ZERO,
+            )
+            rem_comm = max(DEC_ZERO, inc_comm - existing_final_comm)
+            rem_fees = max(DEC_ZERO, inc_fees - existing_final_fees)
+
+            prov_qtys = [Decimal(r["qty"]) for r in prov_rows]
+            comm_alloc = allocate_pro_rata(rem_comm, prov_qtys, FEE_QUANT)
+            fees_alloc = allocate_pro_rata(rem_fees, prov_qtys, FEE_QUANT)
+            for pr, c_val, f_val in zip(prov_rows, comm_alloc, fees_alloc):
+                updates.append(
+                    (
+                        dec_str(c_val, FEE_QUANT) or "0",
+                        dec_str(f_val, FEE_QUANT) or "0",
+                        str(pr["exec_id"]),
+                    )
+                )
+
+        if not updates:
+            return 0
+
+        conn_u = self._connect()
+        try:
+            conn_u.execute("BEGIN IMMEDIATE;")
+            for comm_s, fees_s, eid_u in updates:
+                conn_u.execute(
+                    "UPDATE executions SET commission = ?, fees = ?, fees_status = 'final' WHERE exec_id = ?",
+                    (comm_s, fees_s, eid_u),
+                )
+            conn_u.execute("COMMIT;")
+            return len(updates)
+        except Exception:
+            try:
+                conn_u.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn_u.close()
+
     def reconcile_schwab_days(
         self,
         day_candidates: Dict[Tuple[str, str], List[Dict[str, Any]]],
         batch_cb_entries: Optional[Dict[Tuple[str, str], List[Tuple[str, str, str, str, str, str, Decimal, Decimal]]]] = None,
         window_sec: int = 15,
+        defer_deletes_out: Optional[List[str]] = None,
     ) -> Tuple[List[Dict[str, Any]], int, int, List[str], List[Tuple[Tuple[str, str], Dict[Tuple[str, str], Decimal]]], List[str]]:
         """Source-agnostic bidirectional Schwab/TOS day-granularity reconciler per `(account, trade_date_et)`:
           - Runs a two-pass 1:1 pairing dry-run (exact, then ±1 ULP sub-penny) against existing DB rows.
           - If every DB row pairs 1:1 (same granularity): passes all incoming rows for normal alias/insert.
-          - Else if `cand_total_qty <= db_total_qty` (day already complete at another granularity, e.g.
-            By-Order TOS vs Individual-Fills Schwab API in EITHER order): passes only 1:1 paired rows
-            for fee upgrades and skips unpaired rows so collapsed and individual fills NEVER stack!
+          - Else if `cand_total_qty <= db_total_qty` (day already complete at equal-or-finer granularity, e.g.
+            By-Order TOS vs Individual-Fills Schwab API in EITHER order): harvests Cash Balance or settled
+            `schwab_tx` fees onto unpaired provisional DB rows when eligible, passes only 1:1 paired rows for
+            fee upgrades, and skips unpaired rows so collapsed and individual fills NEVER stack!
           - Else (`cand_total_qty > db_total_qty`, e.g. incomplete mid-day By-Order CSV superseded by
-            fuller afternoon sync/export): verifies per-(symbol, side) incoming >= DB, deletes only
-            unpaired collapsed DB rows, keeps 1:1 paired rows intact, and schedules post-ingest verification."""
+            fuller afternoon sync/export): verifies per-(symbol, side) incoming >= DB, marks unpaired DB rows
+            for deletion (atomic via `defer_deletes_out` when supplied), keeps 1:1 paired rows intact, and
+            schedules post-ingest verification."""
         chosen_execs: List[Dict[str, Any]] = []
         pre_skipped = 0
         pre_upgraded = 0
         superseded_days: List[str] = []
         expected_after_supersede: List[Tuple[Tuple[str, str], Dict[Tuple[str, str], Decimal]]] = []
         rec_warnings: List[str] = []
+        today_et = now_et_date_str()
 
         with self._write_lock:
             for day_key in sorted(day_candidates.keys()):
@@ -6146,7 +6247,8 @@ class JournalDB:
                 try:
                     db_rows = conn.execute(
                         """
-                        SELECT exec_id, exec_time_utc, symbol, asset_type, side, qty, price, fees_status
+                        SELECT exec_id, exec_time_utc, symbol, asset_type, side, qty, price,
+                               commission, fees, fees_status
                           FROM executions
                          WHERE account = ? AND trade_date_et = ?
                          ORDER BY exec_time_utc ASC, source_seq ASC, exec_id ASC
@@ -6320,6 +6422,19 @@ class JournalDB:
                 if cand_total_qty < db_total_qty or (cand_total_qty == db_total_qty and not finer_equal_vol_upgrade):
                     if pooled_cb:
                         pre_upgraded += self._harvest_cb_onto_db_provisional_day(acct, d_et, pooled_cb)
+                    elif (
+                        cand_total_qty == db_total_qty
+                        and d_et < today_et
+                        and all(e.get("fees_status") == "final" and e.get("source") == "schwab_tx" for e in inc_list)
+                        and any(
+                            str(db_rows[i]["fees_status"] or "") != "final"
+                            for i in range(len(db_rows))
+                            if i not in paired_db
+                        )
+                    ):
+                        pre_upgraded += self._harvest_schwab_tx_fees_onto_provisional_day(
+                            db_rows, inc_list, paired_db, paired_inc
+                        )
                     for i_idx in sorted(paired_inc):
                         chosen_execs.append(inc_list[i_idx])
                     pre_skipped += len(inc_list) - len(paired_inc)
@@ -6348,22 +6463,25 @@ class JournalDB:
                     continue
 
                 unpaired_eids = [
-                    db_rows[d_idx]["exec_id"] for d_idx in range(len(db_rows)) if d_idx not in paired_db
+                    str(db_rows[d_idx]["exec_id"]) for d_idx in range(len(db_rows)) if d_idx not in paired_db
                 ]
-                conn_del = self._connect()
-                try:
-                    conn_del.execute("BEGIN IMMEDIATE;")
-                    for eid_u in unpaired_eids:
-                        conn_del.execute("DELETE FROM executions WHERE exec_id = ?", (eid_u,))
-                    conn_del.execute("COMMIT;")
-                except Exception:
+                if defer_deletes_out is not None:
+                    defer_deletes_out.extend(unpaired_eids)
+                elif unpaired_eids:
+                    conn_del = self._connect()
                     try:
-                        conn_del.execute("ROLLBACK;")
+                        conn_del.execute("BEGIN IMMEDIATE;")
+                        for eid_u in unpaired_eids:
+                            conn_del.execute("DELETE FROM executions WHERE exec_id = ?", (eid_u,))
+                        conn_del.execute("COMMIT;")
                     except Exception:
-                        pass
-                    raise
-                finally:
-                    conn_del.close()
+                        try:
+                            conn_del.execute("ROLLBACK;")
+                        except Exception:
+                            pass
+                        raise
+                    finally:
+                        conn_del.close()
 
                 superseded_days.append(d_et)
                 expected_after_supersede.append((day_key, dict(cand_ss_qty)))
@@ -6553,6 +6671,7 @@ class JournalDB:
                     self._apply_cb_entries_to_provisional_execs(best_list, pooled_cb)
                 best_tos_by_day[day_key] = best_list
 
+            deferred_delete_eids: List[str] = []
             (
                 chosen_tos_execs,
                 rec_skipped,
@@ -6564,6 +6683,7 @@ class JournalDB:
                 day_candidates=best_tos_by_day,
                 batch_cb_entries=tos_cb_entries,
                 window_sec=15,
+                defer_deletes_out=deferred_delete_eids,
             )
             pre_skipped_fills += rec_skipped
             all_warnings.extend(rec_warnings)
@@ -6589,6 +6709,7 @@ class JournalDB:
                 file_hashes_to_record=hashes_to_record,
                 defer_rebuild=True,
                 skip_import_log=True,
+                pre_delete_exec_ids=deferred_delete_eids,
             )
 
             if expected_supersede:
@@ -11993,6 +12114,20 @@ def classify_import_warning_code(raw_warning: Any) -> str:
         return "invalid_fill_price"
     if "qty" in low or "quantity" in low:
         return "invalid_fill_quantity"
+    if "rate limit" in low or "http 429" in low:
+        return "broker_rate_limited"
+    if (
+        "safety budget" in low
+        or "payload size limit" in low
+        or "irreducible cap" in low
+        or "safety cap" in low
+        or "chunk budget" in low
+        or "page budget" in low
+        or "cursor" in low
+    ):
+        return "broker_cap_truncation"
+    if "incomplete day" in low or "incomplete window" in low or "withheld" in low or "skipped incomplete" in low:
+        return "incomplete_day_skipped"
     if "supersede" in low or "total qty" in low or "reconcil" in low:
         return "day_reconciliation_notice"
     return "csv_parse_warning"

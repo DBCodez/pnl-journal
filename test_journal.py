@@ -8686,18 +8686,37 @@ class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
         for s_d, e_d in seen_windows:
             self.assertLess(s_d, e_d, f"Webull v2 rejects start_date == end_date ({s_d}, {e_d})")
 
-        # 2. Evening rollover: today_et=2026-12-08, utc=2026-12-09 with lookback_days=30 -> 31-day span (30d + 1d tail!)
-        seen_windows.clear()
+        # 2. Evening rollover: today_et=2026-12-08, utc=2026-12-09
+        #    (a) Routine lookback_days=7 -> 8-day UTC span stays 1 single window (<= SINGLE_WINDOW_MAX_DAYS=8)
+        #    (b) lookback_days=14 -> 15-day UTC span chunks newest-first in 7d slices (7+7+1d tail expanded so start_date < end_date!)
+        #    (c) lookback_days=30 -> 31-day UTC span chunks newest-first into 5 slices, all with start_date < end_date
         fake_now_utc = dt.datetime(2026, 12, 9, 1, 15, 0, tzinfo=dt.timezone.utc)
         with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-08"):
             with mock.patch("broker_sync.dt.datetime") as m_dt:
                 m_dt.now.return_value = fake_now_utc
                 m_dt.strptime = dt.datetime.strptime
+
+                seen_windows.clear()
+                res7 = adapter.sync_recent(self.db, lookback_days=7)
+                self.assertTrue(res7["ok"])
+                self.assertEqual(len(seen_windows), 1)
+                self.assertLess(seen_windows[0][0], seen_windows[0][1])
+
+                seen_windows.clear()
+                res14 = adapter.sync_recent(self.db, lookback_days=14)
+                self.assertTrue(res14["ok"])
+                self.assertEqual(len(seen_windows), 3)
+                # Newest-first order + 1-day oldest tail expanded so start_date < end_date
+                self.assertGreater(seen_windows[0][1], seen_windows[-1][1])
+                for s_d, e_d in seen_windows:
+                    self.assertLess(s_d, e_d, f"Tail window must never send start_date == end_date ({s_d}, {e_d})")
+
+                seen_windows.clear()
                 res30 = adapter.sync_recent(self.db, lookback_days=30)
-        self.assertTrue(res30["ok"])
-        self.assertEqual(len(seen_windows), 2)
-        for s_d, e_d in seen_windows:
-            self.assertLess(s_d, e_d, f"Tail window must never send start_date == end_date ({s_d}, {e_d})")
+                self.assertTrue(res30["ok"])
+                self.assertEqual(len(seen_windows), 5)
+                for s_d, e_d in seen_windows:
+                    self.assertLess(s_d, e_d, f"Window must never send start_date == end_date ({s_d}, {e_d})")
 
     def test_tokenless_retry_error_preservation_and_multi_account_partial_success(self) -> None:
         cfg_file = self.tmp_path / "enforcer_config.json"
@@ -15955,6 +15974,699 @@ class TestDiagnosticsSupportBundleAndOpenLogsFolder(SandboxedJournalTestCase):
         finally:
             srv_on.shutdown()
             srv_on.server_close()
+
+
+class TestChunkedAdaptiveBrokerSyncAndSelfHeal(SandboxedJournalTestCase):
+    """Tests Schwab adaptive chunked syncing (Guards #1-#5, B1-B5, Tweak 1),
+    full November self-heal + DST boundary, and Webull 7d newest-first pre-squash (B4, Tweak 2)."""
+
+    def _make_schwab_files(self, suffix: str = ""):
+        tok = self.tmp_path / f"sc_tok{suffix}.json"
+        cfg = self.tmp_path / f"sc_cfg{suffix}.json"
+        tok.write_text(
+            json.dumps({"token": {"access_token": "tok_chunk_1", "expires_at": int(time.time()) + 1800}}),
+            encoding="utf-8",
+        )
+        cfg.write_text(json.dumps({"brokers": {"SCHWAB": {"selected_account_id": "H901"}}}), encoding="utf-8")
+        return tok, cfg
+
+    @staticmethod
+    def _mk_tx(act_id: int, ts_iso: str, sym: str, amt: int, price: float, fee: float = 0.05, oid: int = 0) -> dict:
+        items = [
+            {
+                "instrument": {"assetType": "EQUITY", "symbol": sym},
+                "amount": amt,
+                "price": price,
+                "positionEffect": "OPENING" if amt > 0 else "CLOSING",
+            }
+        ]
+        if fee > 0:
+            items.insert(0, {"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -fee})
+        out = {"activityId": act_id, "type": "TRADE", "time": ts_iso, "transferItems": items}
+        if oid:
+            out["orderId"] = oid
+        return out
+
+    def test_schwab_raw_cap_bisection_oversize_learned_span_and_decoupled_orders(self) -> None:
+        from broker_sync import _SchwabResponseTooLarge
+
+        tok, cfg = self._make_schwab_files("_cap")
+        # Build synthetic trades across Nov 6, Nov 13, Nov 24, Nov 25, Dec 8 plus non-TRADE noise rows
+        # that push a multi-day slice over a small test TX_CAP_THRESHOLD=4!
+        all_tx = [
+            self._mk_tx(1001, "2026-11-06T14:35:00+0000", "AAA", 100, 10.00, 0.00),
+            self._mk_tx(1002, "2026-11-06T14:36:00+0000", "AAA", -100, 11.00, 0.05),
+            self._mk_tx(1003, "2026-11-13T14:35:00+0000", "BBB", 100, 20.00, 0.00),
+            self._mk_tx(1004, "2026-11-13T14:36:00+0000", "BBB", -100, 22.00, 0.05),
+            self._mk_tx(1005, "2026-11-25T14:30:00+0000", "CCC", 200, 5.00, 0.00),
+            self._mk_tx(1006, "2026-11-25T16:35:00+0000", "CCC", -200, 6.00, 0.10),
+            self._mk_tx(1007, "2026-12-08T14:31:00+0000", "DDD", 100, 15.00, 0.00),
+            self._mk_tx(1008, "2026-12-08T14:32:00+0000", "DDD", -100, 16.00, 0.05),
+            # Non-trade rows consuming raw HTTP array cap on Nov 25!
+            {"activityId": 9001, "type": "JOURNAL", "time": "2026-11-25T15:00:00+0000", "transferItems": []},
+            {"activityId": 9002, "type": "JOURNAL", "time": "2026-11-25T15:05:00+0000", "transferItems": []},
+        ]
+        seen_tx_calls: list[tuple[str, str]] = []
+        seen_ord_calls: list[dict] = []
+        oversize_fired = {"done": False}
+
+        def _parse_iso_utc(s: str) -> dt.datetime:
+            return dt.datetime.strptime(s.replace(".000Z", "Z"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+
+        def _mock_http(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888901", "hashValue": "H901"}]
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            if "/transactions?" in url:
+                s_u = _parse_iso_utc(q["startDate"][0])
+                e_u = _parse_iso_utc(q["endDate"][0])
+                seen_tx_calls.append((q["startDate"][0], q["endDate"][0]))
+                # Trigger one typed oversize split on the Nov 13 window
+                if (
+                    not oversize_fired["done"]
+                    and s_u <= dt.datetime(2026, 11, 13, 14, 35, tzinfo=dt.timezone.utc) <= e_u
+                    and (e_u - s_u).total_seconds() > 3600
+                ):
+                    oversize_fired["done"] = True
+                    raise _SchwabResponseTooLarge("oversize test")
+                hits = [
+                    x for x in all_tx
+                    if s_u <= dt.datetime.strptime(x["time"], "%Y-%m-%dT%H:%M:%S+0000").replace(tzinfo=dt.timezone.utc) <= e_u
+                ]
+                # Simulate Schwab silent cap at 4 raw items when slice has >= 4 items (newest-first)
+                return 200, hits[-4:]
+            if "/orders?" in url:
+                seen_ord_calls.append(q)
+                return 200, []
+            return 404, None
+
+        adapter = SchwabSyncAdapter(
+            token_path=str(tok),
+            config_path=str(cfg),
+            http_get_fn=_mock_http,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        adapter.TX_CAP_THRESHOLD = 4
+
+        fake_now = dt.datetime(2026, 12, 10, 15, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res = adapter.sync_recent(self.db, lookback_days=58)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "synced")
+        self.assertEqual(res["new_fills"], 8)
+        # B2: `/orders` decoupled to <= 7d and raised to maxResults=3000 (1 call total even on 58d backfill!)
+        self.assertEqual(len(seen_ord_calls), 1)
+        self.assertEqual(seen_ord_calls[0]["maxResults"][0], "3000")
+        ord_span_d = (_parse_iso_utc(seen_ord_calls[0]["toEnteredTime"][0]) - _parse_iso_utc(seen_ord_calls[0]["fromEnteredTime"][0])).days
+        self.assertLessEqual(ord_span_d, 8)
+        # Guard #1 + B3 + Guard #5: both cap_splits (Nov 25 raw 4 incl JOURNAL) and oversize_splits (Nov 13) recorded!
+        st = res["sync_stats"]
+        self.assertGreaterEqual(st["cap_splits"], 1)
+        self.assertEqual(st["oversize_splits"], 1)
+        self.assertGreater(st["chunks_fetched"], 9)
+        self.assertEqual(st["skipped_incomplete_days"], 0)
+        # Verify all 4 historical days reconstructed cleanly (including Nov 1 DST boundary covered in 58d window!)
+        self.assertAlmostEqual(self.db.get_day_detail("2026-11-06")["summary"]["gross_pnl"], 100.00, places=2)
+        self.assertAlmostEqual(self.db.get_day_detail("2026-11-13")["summary"]["gross_pnl"], 200.00, places=2)
+        self.assertAlmostEqual(self.db.get_day_detail("2026-11-25")["summary"]["gross_pnl"], 200.00, places=2)
+        self.assertAlmostEqual(self.db.get_day_detail("2026-12-08")["summary"]["gross_pnl"], 100.00, places=2)
+
+        # B5: Learned span hint should make a subsequent 7d sync pre-chunk at the smaller learned span!
+        seen_tx_calls.clear()
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res_next = adapter.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_next["ok"])
+        self.assertGreater(len(seen_tx_calls), 1, "Learned span hint must pre-chunk next 7d sync below 7d")
+
+    def test_schwab_completeness_gate_option_b_withholds_incomplete_day_and_prevents_half_slice(self) -> None:
+        tok, cfg = self._make_schwab_files("_gate")
+        # Day 1 (2026-11-25, settled historical): `/transactions` hits irreducible cap on 60s slice -> MUST withhold!
+        # Day 2 (2026-12-07, settled historical): `/transactions` succeeds cleanly; `/orders` returns 500 -> Option B KEEPS Dec 7 tx!
+        # Day 3 (2026-12-10, today): `/transactions` returns [] (unsettled), `/orders` returns 500 -> Option B WITHHOLDS today!
+        def _parse_iso_utc(s: str) -> dt.datetime:
+            return dt.datetime.strptime(s.replace(".000Z", "Z"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+
+        def _mock_http(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888901", "hashValue": "H901"}]
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            if "/transactions?" in url:
+                s_u = _parse_iso_utc(q["startDate"][0])
+                e_u = _parse_iso_utc(q["endDate"][0])
+                # Always return >= cap on Nov 25 14:30Z even at <= 60s -> irreducible cap!
+                t_nov25 = dt.datetime(2026, 11, 25, 14, 30, 0, tzinfo=dt.timezone.utc)
+                if s_u <= t_nov25 <= e_u:
+                    return 200, [
+                        self._mk_tx(2001, "2026-11-25T14:30:00+0000", "HALF", -500, 1.18, 0.05),
+                        self._mk_tx(2002, "2026-11-25T14:30:01+0000", "HALF", -500, 1.17, 0.05),
+                        {"activityId": 2003, "type": "JOURNAL", "time": "2026-11-25T14:30:02+0000", "transferItems": []},
+                    ]
+                t_dec7 = dt.datetime(2026, 12, 7, 15, 0, 0, tzinfo=dt.timezone.utc)
+                if s_u <= t_dec7 <= e_u:
+                    return 200, [
+                        self._mk_tx(3001, "2026-12-07T15:00:00+0000", "GOOD", 100, 10.00, 0.00),
+                        self._mk_tx(3002, "2026-12-07T15:05:00+0000", "GOOD", -100, 12.00, 0.05),
+                    ]
+                return 200, []
+            if "/orders?" in url:
+                return 500, {"error": "orders outage"}
+            return 404, None
+
+        adapter = SchwabSyncAdapter(
+            token_path=str(tok),
+            config_path=str(cfg),
+            http_get_fn=_mock_http,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        adapter.TX_CAP_THRESHOLD = 3
+        adapter.MIN_SLICE_SECONDS = 3600  # speed up irreducible test
+
+        fake_now = dt.datetime(2026, 12, 10, 15, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res = adapter.sync_recent(self.db, lookback_days=20)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "partial_synced")
+        self.assertTrue(res["partial_history"])
+        self.assertGreaterEqual(res["sync_stats"]["skipped_incomplete_days"], 1)
+        self.assertTrue(any("tx_irreducible_cap" in c for c in res["partial_reason_codes"]))
+        self.assertTrue(any("orders_http_500" in c for c in res["partial_reason_codes"]))
+        # Nov 25 half-sliced orphan SELLs MUST NOT be ingested!
+        self.assertEqual(self.db.get_day_detail("2026-11-25")["summary"]["total_trades"], 0)
+        self.assertEqual(self.db.get_diagnostic_db_health()["quarantined_count"], 0)
+        # Dec 7 settled `/transactions` survived `/orders` 500 cleanly (Option B)!
+        self.assertAlmostEqual(self.db.get_day_detail("2026-12-07")["summary"]["gross_pnl"], 200.00, places=2)
+
+    def test_november_self_heal_fee_harvest_preserves_finer_fills_and_clears_nov25_orphans(self) -> None:
+        tok, cfg = self._make_schwab_files("_heal")
+        # 1. Seed Nov 11 as provisional finer-fill TOS CSV (2 partial buys + 2 partial sells, fees=0 provisional)
+        #    and annotate the trade so we verify zero exec_id churn / annotation preservation!
+        nov11_tos = _build_tos_csv(
+            "*****901SCHW",
+            "since 11/11/26 through 11/11/26",
+            cb_rows=[],
+            ath_rows_newest_first=[
+                ',11/11/26 09:35:04,STOCK,SELL,-600,TO CLOSE,NVDA,10.2000,,,STOCK,10.2000,LMT',
+                ',11/11/26 09:35:00,STOCK,SELL,-400,TO CLOSE,NVDA,10.1000,,,STOCK,10.1000,LMT',
+                ',11/11/26 09:31:02,STOCK,BUY,+600,TO OPEN,NVDA,10.0000,,,STOCK,10.0000,LMT',
+                ',11/11/26 09:31:00,STOCK,BUY,+400,TO OPEN,NVDA,10.0000,,,STOCK,10.0000,LMT',
+            ],
+        ).encode("utf-8")
+        # 2. Seed Nov 24 as partial morning TOS CSV (1 trade at 09:31)
+        nov24_tos = _build_tos_csv(
+            "*****901SCHW",
+            "since 11/24/26 through 11/24/26",
+            cb_rows=[
+                '11/24/26,09:31:00,TRD,="1",BOT +100 AMZN @50.00,,,-5000.00,10000.00',
+                '11/24/26,09:32:00,TRD,="2",SOLD -100 AMZN @51.00,-0.05,,5100.00,10000.00',
+            ],
+            ath_rows_newest_first=[
+                ',11/24/26 09:32:00,STOCK,SELL,-100,TO CLOSE,AMZN,51.00,,,STOCK,51.00,LMT',
+                ',11/24/26 09:31:00,STOCK,BUY,+100,TO OPEN,AMZN,50.00,,,STOCK,50.00,LMT',
+            ],
+        ).encode("utf-8")
+        self.db.import_csv_files([("2026-11-11-AccountStatement.csv", nov11_tos), ("2026-11-24-AccountStatement.csv", nov24_tos)])
+        d11_before = self.db.get_day_detail("2026-11-11")
+        self.assertEqual(d11_before["trades"][0]["fees_status"], "provisional")
+        tid_11 = d11_before["trades"][0]["trade_id"]
+        self.db.save_trade_annotation(tid_11, notes="Keep this Nov 11 note", tags=["A+"])
+
+        # 3. Seed Nov 25 as half-sliced `schwab_orders` creating 1 closed trade + 1 orphan close in `quarantined_fills`!
+        self.db.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_901",
+                    "exec_time_utc": "2026-11-25T16:35:43Z",
+                    "exec_time_et": "2026-11-25 11:35:43",
+                    "trade_date_et": "2026-11-25",
+                    "symbol": "BGLC",
+                    "underlying": "BGLC",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("500"),
+                    "price": Decimal("1.35"),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("0"),
+                    "fees_status": "provisional",
+                    "source": "schwab_orders",
+                    "source_key": "sc_ord1|SCHWAB_901|555|1|0",
+                    "raw_ref": "schwab_orders:555",
+                },
+                {
+                    "account": "SCHWAB_901",
+                    "exec_time_utc": "2026-11-25T16:35:47Z",
+                    "exec_time_et": "2026-11-25 11:35:47",
+                    "trade_date_et": "2026-11-25",
+                    "symbol": "BGLC",
+                    "underlying": "BGLC",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": Decimal("500"),
+                    "price": Decimal("1.27"),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("0"),
+                    "fees_status": "provisional",
+                    "source": "schwab_orders",
+                    "source_key": "sc_ord1|SCHWAB_901|556|1|0",
+                    "raw_ref": "schwab_orders:556",
+                },
+                {
+                    "account": "SCHWAB_901",
+                    "exec_time_utc": "2026-11-25T16:41:02Z",
+                    "exec_time_et": "2026-11-25 11:41:02",
+                    "trade_date_et": "2026-11-25",
+                    "symbol": "BGLC",
+                    "underlying": "BGLC",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": Decimal("500"),
+                    "price": Decimal("1.18"),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("0"),
+                    "fees_status": "provisional",
+                    "source": "schwab_orders",
+                    "source_key": "sc_ord1|SCHWAB_901|557|1|0",
+                    "raw_ref": "schwab_orders:557",
+                },
+            ],
+            source_label="schwab_api",
+        )
+        self.assertEqual(self.db.get_diagnostic_db_health()["quarantined_count"], 1)
+
+        # 4. Run 58d Schwab self-heal backfill:
+        #    - Nov 11: coarser aggregated settled schwab_tx (2 rows vs 4 DB rows) with rounded avg sell price 10.1600
+        #      (exact notional match) + $1.25 fees -> Tweak 1 MUST harvest fees onto the 4 finer TOS rows without deleting!
+        #    - Nov 24: full day with AMZN + afternoon META trade -> supersedes partial CSV atomically!
+        #    - Nov 25: full day with prior 500-sh BGLC buy at 11:20 + all sells -> supersedes & clears orphan quarantine!
+        heal_tx = [
+            # Nov 11 coarser settled schwab_tx (1000 buy @ 10.0000, 1000 sell @ 10.1600, fee=1.25)
+            self._mk_tx(4001, "2026-11-11T14:31:02+0000", "NVDA", 1000, 10.0000, 0.00),
+            self._mk_tx(4002, "2026-11-11T14:35:04+0000", "NVDA", -1000, 10.1600, 1.25),
+            # Nov 24 full day
+            self._mk_tx(4011, "2026-11-24T14:31:00+0000", "AMZN", 100, 50.00, 0.00),
+            self._mk_tx(4012, "2026-11-24T14:32:00+0000", "AMZN", -100, 51.00, 0.05),
+            self._mk_tx(4013, "2026-11-24T16:10:00+0000", "META", 100, 40.00, 0.00),
+            self._mk_tx(4014, "2026-11-24T16:15:00+0000", "META", -100, 42.00, 0.10),
+            # Nov 25 full day (includes earlier 500-sh buy that was previously truncated!)
+            self._mk_tx(4021, "2026-11-25T16:20:00+0000", "BGLC", 500, 1.30, 0.00),
+            self._mk_tx(4022, "2026-11-25T16:35:43+0000", "BGLC", 500, 1.35, 0.00),
+            self._mk_tx(4023, "2026-11-25T16:35:47+0000", "BGLC", -500, 1.27, 0.05),
+            self._mk_tx(4024, "2026-11-25T16:41:02+0000", "BGLC", -500, 1.18, 0.05),
+        ]
+
+        def _mock_heal(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888901", "hashValue": "H901"}]
+            if "/transactions?" in url:
+                return 200, heal_tx
+            if "/orders?" in url:
+                return 200, []
+            return 404, None
+
+        adapter = SchwabSyncAdapter(str(tok), str(cfg), _mock_heal, lambda: False, sleep_fn=lambda _s: None)
+        fake_now = dt.datetime(2026, 12, 10, 15, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res = adapter.sync_recent(self.db, lookback_days=58)
+
+        self.assertTrue(res["ok"])
+        # Nov 11: preserved all 4 finer TOS executions, upgraded to `final` with $1.25 fees, note intact!
+        d11_after = self.db.get_day_detail("2026-11-11")
+        self.assertEqual(len(d11_after["trades"][0]["executions"]), 4)
+        self.assertEqual(d11_after["trades"][0]["fees_status"], "final")
+        self.assertAlmostEqual(d11_after["trades"][0]["gross_pnl"], 160.00, places=2)
+        self.assertAlmostEqual(d11_after["trades"][0]["fees"], 1.25, places=2)
+        self.assertAlmostEqual(d11_after["trades"][0]["net_pnl"], 158.75, places=2)
+        self.assertEqual(d11_after["trades"][0]["notes"], "Keep this Nov 11 note")
+        # Nov 24: both morning AMZN and afternoon META present!
+        d24_after = self.db.get_day_detail("2026-11-24")
+        self.assertEqual(d24_after["summary"]["total_trades"], 2)
+        self.assertAlmostEqual(d24_after["summary"]["gross_pnl"], 300.00, places=2)
+        # Nov 25: full 1000-sh BGLC trade reconstructed and stale orphan quarantine cleared!
+        d25_after = self.db.get_day_detail("2026-11-25")
+        self.assertEqual(d25_after["summary"]["total_trades"], 1)
+        self.assertEqual(d25_after["trades"][0]["total_shares"], 1000.0)
+        self.assertEqual(self.db.get_diagnostic_db_health()["quarantined_count"], 0)
+
+    def test_webull_7d_newest_first_staging_gate_cursor_anomaly_and_bundle_allowlist(self) -> None:
+        cfg_file = self.tmp_path / "wb_gate_cfg.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "us.wbtest99",
+                            "app_secret": "wbsecret99",
+                            "selected_account_id": "WB_GATE_1",
+                            "cached_accounts": [{"id": "WB_GATE_1", "label": "Webull CASH (...9911)"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Simulate 30d backfill with 7d newest-first windows:
+        #  - Window 1 (newest week, 2026-12-04..2026-12-10): 2 pages clean -> COMMITTED!
+        #  - Window 2 (2026-11-27..2026-12-03): page 1 returns an order + has_next=True with repeated cursor -> DISCARDED!
+        #  - Also an order dated 2026-12-03 (inside Window 2's [ws-1..we] boundary) returned in Window 1 -> WITHHELD!
+        seen_wins: list[tuple[str, str]] = []
+
+        def _ord(oid: str, sym: str, side: str, ts: str, prc: str) -> dict:
+            return {
+                "order_id": oid,
+                "client_order_id": oid,
+                "symbol": sym,
+                "instrument_type": "EQUITY",
+                "side": side,
+                "status": "FILLED",
+                "filled_qty": "10",
+                "filled_price": prc,
+                "filled_time": ts,
+                "fee": "0.00",
+            }
+
+        def _fake_wb(uri: str, params: dict, _hdrs: dict):
+            w_pair = (params.get("start_date"), params.get("end_date"))
+            if not params.get("last_client_order_id"):
+                seen_wins.append(w_pair)
+            if w_pair == seen_wins[0]:
+                if not params.get("last_client_order_id"):
+                    return 200, {
+                        "has_next": True,
+                        "last_client_order_id": "CUR_P1",
+                        "data": [
+                            _ord("WB_OK_1", "AAPL", "BUY", "2026-12-08T15:00:00Z", "200.00"),
+                            _ord("WB_OK_2", "AAPL", "SELL", "2026-12-08T15:05:00Z", "205.00"),
+                            # Boundary day fill on 2026-12-03 (overlaps failed Window 2!)
+                            _ord("WB_BND_1", "MSFT", "BUY", "2026-12-03T18:00:00Z", "400.00"),
+                        ],
+                    }
+                return 200, {"has_next": False, "data": []}
+            if len(seen_wins) == 2:
+                # Page 1 returns cursor LOOP_C, Page 2 repeats LOOP_C -> cursor_loop must discard entire Window 2!
+                if not params.get("last_client_order_id"):
+                    return 200, {
+                        "has_next": True,
+                        "last_client_order_id": "LOOP_C",
+                        "data": [_ord("WB_HALF_1", "TSLA", "SELL", "2026-11-30T15:00:00Z", "300.00")],
+                    }
+                return 200, {
+                    "has_next": True,
+                    "last_client_order_id": "LOOP_C",
+                    "data": [_ord("WB_HALF_2", "TSLA", "SELL", "2026-11-30T15:01:00Z", "301.00")],
+                }
+            return 200, {"has_next": False, "data": []}
+
+        ad = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=_fake_wb,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        fake_now = dt.datetime(2026, 12, 10, 15, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res = ad.sync_recent(self.db, lookback_days=30)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "partial_synced")
+        self.assertTrue(res["partial_history"])
+        self.assertEqual(res["sync_stats"]["skipped_incomplete_windows"], 1)
+        self.assertEqual(res["sync_stats"]["skipped_incomplete_days"], 1)
+        self.assertTrue(any("cursor_loop" in c for c in res["partial_reason_codes"]))
+        # Newest-first Window 1 clean day (2026-12-08) persisted; Window 2 half-paginated TSLA & boundary MSFT withheld!
+        self.assertEqual(self.db.get_day_detail("2026-12-08")["summary"]["total_trades"], 1)
+        self.assertEqual(self.db.get_day_detail("2026-11-30")["summary"]["total_trades"], 0)
+        self.assertEqual(self.db.get_day_detail("2026-12-03")["summary"]["total_trades"], 0)
+        self.assertEqual(self.db.get_diagnostic_db_health()["quarantined_count"], 0)
+
+        # Verify Support Bundle sanitizer allowlists all new Schwab/Webull sync_stats keys with 0 redactions
+        from journal_server import _sanitize_support_bundle_event
+
+        raw_evt = {
+            "ts_utc": "2026-12-10T15:00:00Z",
+            "level": "INFO",
+            "category": "broker_sync",
+            "event": "sync_completed",
+            "detail": {
+                "broker": "schwab",
+                "status": "partial_synced",
+                "sync_stats": {
+                    "chunks_fetched": 12,
+                    "cap_splits": 2,
+                    "oversize_splits": 1,
+                    "max_raw_tx_rows": 2950,
+                    "max_raw_order_rows": 420,
+                    "out_of_window_rows": 0,
+                    "skipped_incomplete_days": 1,
+                    "skipped_incomplete_windows": 1,
+                    "partial_history": True,
+                },
+            },
+        }
+        clean_evt, red_cnt = _sanitize_support_bundle_event(raw_evt, {}, [])
+        self.assertEqual(red_cnt, 0)
+        self.assertEqual(clean_evt["detail"]["sync_stats"]["chunks_fetched"], 12)
+        self.assertEqual(clean_evt["detail"]["sync_stats"]["cap_splits"], 2)
+        self.assertEqual(clean_evt["detail"]["sync_stats"]["oversize_splits"], 1)
+        self.assertEqual(clean_evt["detail"]["sync_stats"]["skipped_incomplete_windows"], 1)
+
+    def test_webull_enforcer_page_budget_and_v3_missing_cursor_discard_incomplete_window(self) -> None:
+        cfg_file = self.tmp_path / "wb_budget_cfg.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "us.wbbudget1",
+                            "app_secret": "wbbudgetsec",
+                            "selected_account_id": "WB_BUD_1",
+                            "cached_accounts": [{"id": "WB_BUD_1", "label": "Webull CASH (...7777)"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def _ord(oid: str, sym: str, side: str, ts: str, prc: str) -> dict:
+            return {
+                "order_id": oid,
+                "client_order_id": oid,
+                "symbol": sym,
+                "instrument_type": "EQUITY",
+                "side": side,
+                "status": "FILLED",
+                "filled_qty": "10",
+                "filled_price": prc,
+                "filled_time": ts,
+                "fee": "0.00",
+            }
+
+        # 1. Enforcer open with tiny test budget=2:
+        #    Window 1 (newest 7d) finishes in 1 page -> COMMITTED.
+        #    Window 2 (older 7d) uses page 2 with has_next=True -> hits budget before page 3 -> DISCARDED!
+        win_calls: list[tuple[str, str]] = []
+
+        def _fake_budget(uri: str, params: dict, _hdrs: dict):
+            wp = (params.get("start_date"), params.get("end_date"))
+            win_calls.append(wp)
+            if len(win_calls) == 1:
+                return 200, {
+                    "has_next": False,
+                    "data": [
+                        _ord("WB_B1", "NVDA", "BUY", "2026-12-09T15:00:00Z", "100.00"),
+                        _ord("WB_B2", "NVDA", "SELL", "2026-12-09T15:05:00Z", "105.00"),
+                    ],
+                }
+            return 200, {
+                "has_next": True,
+                "last_client_order_id": f"C_{len(win_calls)}",
+                "data": [_ord(f"WB_DROP_{len(win_calls)}", "AMD", "SELL", "2026-11-29T15:00:00Z", "150.00")],
+            }
+
+        ad_b = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=_fake_budget,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+        )
+        ad_b.MAX_TOTAL_PAGES_ENFORCER = 2
+        fake_now = dt.datetime(2026, 12, 10, 15, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res_b = ad_b.sync_recent(self.db, lookback_days=21)
+
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(res_b["status"], "partial_synced")
+        self.assertEqual(res_b["sync_stats"]["pages_fetched"], 2)
+        self.assertGreaterEqual(res_b["sync_stats"]["skipped_incomplete_windows"], 1)
+        self.assertTrue(any("page_cap" in c for c in res_b["partial_reason_codes"]))
+        # Newer week NVDA committed, older capped week AMD discarded!
+        self.assertEqual(self.db.get_day_detail("2026-12-09")["summary"]["total_trades"], 1)
+        self.assertEqual(self.db.get_day_detail("2026-11-29")["summary"]["total_trades"], 0)
+        self.assertEqual(self.db.get_diagnostic_db_health()["quarantined_count"], 0)
+
+        # 2. v3 fallback with has_next=True and empty pagination_key -> MUST mark missing_cursor & discard!
+        def _fake_v3_missing(uri: str, params: dict, _hdrs: dict):
+            if "start_date" in params:
+                return 404, {"message": "use v3"}
+            return 200, {
+                "has_next": True,
+                "pagination_key": "",
+                "data": [_ord("WB_V3_DROP", "SPY", "SELL", "2026-12-08T15:00:00Z", "500.00")],
+            }
+
+        ad_v3 = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=_fake_v3_missing,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res_v3 = ad_v3.sync_recent(self.db, lookback_days=7)
+
+        self.assertTrue(res_v3["ok"])
+        self.assertEqual(res_v3["status"], "partial_synced")
+        self.assertEqual(res_v3["sync_stats"]["api_version"], "v3")
+        self.assertEqual(res_v3["sync_stats"]["orders_fetched"], 0)
+        self.assertEqual(res_v3["sync_stats"]["skipped_incomplete_windows"], 1)
+        self.assertTrue(any("missing_cursor" in c for c in res_v3["partial_reason_codes"]))
+        self.assertEqual(self.db.get_day_detail("2026-12-08")["summary"]["total_trades"], 0)
+
+    def test_cold_audit_chunk_budget_hard_cap_multi_acct_429_total_tx_fail_and_warning_codes(self) -> None:
+        from journal_db import classify_import_warning_code
+
+        tok, cfg = self._make_schwab_files("_aud")
+        fake_now = dt.datetime(2026, 12, 10, 15, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        # 1. HIGH #1: Enforcer-live 58d sync with learned_tx_span=1 MUST NEVER exceed MAX_CHUNKS_ENFORCER!
+        tx_hits = [0]
+
+        def _mock_budget(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888901", "hashValue": "H901"}]
+            if "/transactions?" in url:
+                tx_hits[0] += 1
+                return 200, []
+            if "/orders?" in url:
+                return 200, []
+            return 404, None
+
+        ad_cap = SchwabSyncAdapter(str(tok), str(cfg), _mock_budget, lambda: True, sleep_fn=lambda _s: None)
+        ad_cap.MAX_CHUNKS_ENFORCER = 4
+        ad_cap._learned_tx_span_days["SCHWAB_901"] = 1
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res_cap = ad_cap.sync_recent(self.db, lookback_days=20)
+        self.assertEqual(tx_hits[0], 4, "Must strictly enforce MAX_CHUNKS_ENFORCER at loop top")
+        self.assertTrue(any("tx_chunk_budget" in c for c in res_cap["partial_reason_codes"]))
+
+        # 2. HIGH #2: Multi-account HTTP 429 on Account 1 MUST stop immediately without calling Account 2!
+        seen_hashes: list[str] = []
+
+        def _mock_429_multi(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [
+                    {"accountNumber": "88888901", "hashValue": "H901"},
+                    {"accountNumber": "88888902", "hashValue": "H902"},
+                ]
+            if "/H901/" in url:
+                seen_hashes.append("H901")
+                return 429, {"error": "rate limit"}
+            if "/H902/" in url:
+                seen_hashes.append("H902")
+                return 200, []
+            return 404, None
+
+        ad_429 = SchwabSyncAdapter(str(tok), str(cfg), _mock_429_multi, lambda: True, sleep_fn=lambda _s: None)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res_429 = ad_429.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_429["ok"])
+        self.assertEqual(res_429["status"], "rate_limited")
+        self.assertNotIn("H902", seen_hashes)
+        self.assertTrue(any("acct_2:rate_limited_skipped" in c for c in res_429["partial_reason_codes"]))
+
+        # 3. MEDIUM #3: Total `/transactions` HTTP 500 with `/orders` 200 (all requested days withheld) -> ok=False!
+        def _mock_tx500_ord200(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888901", "hashValue": "H901"}]
+            if "/transactions?" in url:
+                return 500, {"error": "server err"}
+            if "/orders?" in url:
+                return 200, []
+            return 404, None
+
+        ad_m3 = SchwabSyncAdapter(str(tok), str(cfg), _mock_tx500_ord200, lambda: False, sleep_fn=lambda _s: None)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"):
+            with mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res_m3 = ad_m3.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_m3["ok"])
+        self.assertEqual(res_m3["status"], "sync_failed")
+        self.assertEqual(res_m3["sync_stats"]["accounts_succeeded"], 0)
+
+        # 4. LOW #5: Warning classifier prioritizes broker_cap_truncation over incomplete_day_skipped!
+        self.assertEqual(
+            classify_import_warning_code(
+                "Schwab transactions hit 40-chunk safety budget; withheld incomplete day(s)."
+            ),
+            "broker_cap_truncation",
+        )
+        self.assertEqual(
+            classify_import_warning_code(
+                "Schwab sync withheld 2 incomplete day(s) (2026-11-25) to prevent partial-day position splits."
+            ),
+            "incomplete_day_skipped",
+        )
 
 
 if __name__ == "__main__":
