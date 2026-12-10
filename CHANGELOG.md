@@ -9,7 +9,7 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
-## [2.5.0] - 2026-12-10
+## [2.5.1] - 2026-12-10
 
 ### Friendly Summary
 - **Tradervue-Style Intraday Execution Charts Inside Session Review (`Tickers Traded`):** Click **`Chart`** on any ticker row to widen the panel and open a tall (`440px`, drag-resizable), zero-dependency HTML5 `<canvas>` candlestick + volume chart right above that ticker's round-trip trade rows — auto-zoomed straight to your actual traded bars (`Trades` | `RTH` | `Full`) with high-contrast double-outlined buy (`▶`) and sell (`◀`) markers while keeping SQLite `trades` and stats 100% flat-to-flat.
@@ -19,6 +19,8 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
 - **Automatic Post-Trade Split Chart Normalization & Schwab Post-Settlement Dedup Fix:** Historical charts on tickers that later underwent a reverse or forward split (e.g., `1-for-17.5`) automatically normalize candles back to your exact trade-day fill prices on read without distorting share volume, and Schwab transaction sync now keys legs by stable security-leg index (`sc_tx2`) with a verified-backup startup self-heal that automatically cleans up any prior post-settlement shifted-index duplicate fills and bogus `(partial)` multi-day round-trips.
 
 ### Detailed Summary
+- **Headless DOM Guard for Node.js Dashboard Helper Harness (`journal_server.py`):**
+  - Wrapped the top-level capture-phase scroll listener (`document.addEventListener("scroll", ...)`) in `typeof document !== "undefined" && typeof document.addEventListener === "function"` so `TestDayTickersExpandableTrades.test_dashboard_day_tickers_expandable_markup_and_js_helpers` executes cleanly under Node.js on `ubuntu-latest` CI runners.
 - **Rollback-Safe `WITHOUT ROWID` SQLite Bar Cache, Dedicated Chart Fills Query & 1m CSV Importer (`journal_db.py`):**
   - Added additive `ohlcv_bars` (`PRIMARY KEY (symbol, bar_ts_utc) WITHOUT ROWID`, zero secondary indexes) and `ohlcv_days` (`PRIMARY KEY (symbol, trade_date_et) WITHOUT ROWID`) while keeping `SCHEMA_VERSION = 2` for full `.prev` rollback compatibility, with DST-exact half-open ET UTC bounds (`et_date_utc_bounds()`), strict zero-tombstone upserts (`upsert_ohlcv_day_bars()`), `csv_1m` overwrite protection, and post-`20:05 ET` completeness gating.
   - Added `get_chart_session_context()` and `verify_symbol_traded_on_date()` querying `trade_executions JOIN trades JOIN executions` + `lot_matches` with exact symbol/asset-type matching, 3-case account filter parity (`ALL`, `SCHWAB`/`WEBULL`, exact key), dynamic `B4` overnight-open swing exclusion (`tid not in lot_tids`), `entry_exec_ids` / `exit_exec_ids` bridge anchors, carried-in multi-day day-exit VWAP bridges, still-open context fills, and position-flip shared `exec_id` preservation.
