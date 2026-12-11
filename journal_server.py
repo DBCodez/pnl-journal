@@ -8411,12 +8411,16 @@ def make_request_handler(ctx: JournalAppContext):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "no-store")
 
-        def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+        def _send_json(self, status: int, payload: Dict[str, Any], *, close_connection: bool = False) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if close_connection:
+                self.close_connection = True
             self.send_response(status)
             self._send_security_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            if close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -11837,29 +11841,44 @@ def make_request_handler(ctx: JournalAppContext):
                 return False
             return True
 
-        def _drain_binary_body_bounded(self, remaining_bytes: int, max_drain: int = 2 * 1024 * 1024) -> None:
+        def _drain_binary_body_bounded(
+            self,
+            content_len: int,
+            bytes_consumed: int = 0,
+            max_drain: int = 2 * 1024 * 1024,
+        ) -> int:
             """Drains bounded unread binary POST bodies before sending an early error response so
-            Windows Winsock closes cleanly without TCP RST (`WinError 10054`)."""
-            rem = max(0, int(remaining_bytes or 0))
-            if rem == 0:
-                return
+            Windows Winsock closes cleanly without TCP RST (`WinError 10054`). Tracks exact
+            `bytes_consumed` against `content_len` and NEVER calls `rfile.read()` once
+            `content_len` bytes have already been consumed (preventing blocking keep-alive reads)."""
+            total_len = max(0, int(content_len or 0))
+            consumed = max(0, int(bytes_consumed or 0))
+            rem = total_len - consumed
+            if rem <= 0:
+                return consumed
             if rem <= max_drain:
                 try:
                     self.connection.settimeout(1.5)
                     while rem > 0:
                         blk = self.rfile.read(min(PNLBAK_CHUNK_BYTES, rem))
                         if not blk:
+                            self.close_connection = True
                             break
-                        rem -= len(blk)
+                        got = len(blk)
+                        consumed += got
+                        rem -= got
                 except Exception:
                     self.close_connection = True
             else:
                 self.close_connection = True
                 try:
                     self.connection.settimeout(0.5)
-                    self.rfile.read(min(65_536, rem))
+                    blk = self.rfile.read(min(65_536, rem))
+                    if blk:
+                        consumed += len(blk)
                 except Exception:
                     pass
+            return consumed
 
         @staticmethod
         def _maintenance_busy_message(reason: str) -> str:
@@ -11913,7 +11932,21 @@ def make_request_handler(ctx: JournalAppContext):
                 return
 
             export_dir = ""
+            maintenance_released = False
             headers_sent = False
+
+            def _cleanup_export_dir() -> None:
+                nonlocal export_dir
+                if export_dir:
+                    shutil.rmtree(export_dir, ignore_errors=True)
+                    export_dir = ""
+
+            def _release_export_maintenance() -> None:
+                nonlocal maintenance_released
+                if not maintenance_released:
+                    maintenance_released = True
+                    ctx.jobs.finish_maintenance()
+
             try:
                 if not ctx.db.db_path or ctx.db.db_path == ":memory:":
                     raise BackupValidationError("db_not_file", "In-memory databases cannot be exported.", 400)
@@ -11966,6 +11999,15 @@ def make_request_handler(ctx: JournalAppContext):
                 )
                 dl_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d_%H%M%S")
                 dl_name = f"pnl_journal_backup_{dl_ts}.pnlbak"
+                # Release maintenance (and clean up temp staging dir for <= 4 MB backups) BEFORE
+                # sending response bytes so a sequential client request never races `finally:`.
+                buffered_payload: Optional[bytes] = None
+                if wire_bytes <= 4 * 1024 * 1024:
+                    with open(export_file, "rb") as efh:
+                        buffered_payload = efh.read()
+                    _cleanup_export_dir()
+                _release_export_maintenance()
+
                 self.send_response(200)
                 self._send_security_headers()
                 self.send_header("Content-Type", "application/octet-stream")
@@ -11976,15 +12018,20 @@ def make_request_handler(ctx: JournalAppContext):
                 self.send_header("X-Backup-Config-Status", str(meta["config_status"]))
                 self.end_headers()
                 headers_sent = True
-                with open(export_file, "rb") as efh:
-                    while True:
-                        blk = efh.read(PNLBAK_CHUNK_BYTES)
-                        if not blk:
-                            break
-                        self.wfile.write(blk)
+                if buffered_payload is not None:
+                    self.wfile.write(buffered_payload)
+                else:
+                    with open(export_file, "rb") as efh:
+                        while True:
+                            blk = efh.read(PNLBAK_CHUNK_BYTES)
+                            if not blk:
+                                break
+                            self.wfile.write(blk)
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
+                _cleanup_export_dir()
+                _release_export_maintenance()
             except BackupValidationError as bve:
                 ctx.diagnostics.record(
                     "WARN",
@@ -11992,6 +12039,8 @@ def make_request_handler(ctx: JournalAppContext):
                     "backup_export_failed",
                     {"error_code": bve.code, "http_status": bve.http_status},
                 )
+                _cleanup_export_dir()
+                _release_export_maintenance()
                 if not headers_sent:
                     self._send_json(bve.http_status, {"ok": False, "code": bve.code, "error": bve.user_message})
             except Exception as exc:
@@ -12002,12 +12051,13 @@ def make_request_handler(ctx: JournalAppContext):
                     {"error_code": "unexpected_error", "exc_type": type(exc).__name__},
                     tb_text=traceback.format_exc(),
                 )
+                _cleanup_export_dir()
+                _release_export_maintenance()
                 if not headers_sent:
                     self._send_json(500, {"ok": False, "code": "backup_export_failed", "error": f"Backup export failed ({type(exc).__name__})."})
             finally:
-                if export_dir:
-                    shutil.rmtree(export_dir, ignore_errors=True)
-                ctx.jobs.finish_maintenance()
+                _cleanup_export_dir()
+                _release_export_maintenance()
 
         def _handle_backup_preflight_post(self, body: Dict[str, Any]) -> None:
             cur_job = ctx.jobs.get_state()
@@ -12072,14 +12122,22 @@ def make_request_handler(ctx: JournalAppContext):
             try:
                 content_len = int(raw_len_s)
             except ValueError:
-                self._send_json(400, {"ok": False, "code": "invalid_content_length", "error": "Invalid Content-Length header."})
+                self._send_json(
+                    400,
+                    {"ok": False, "code": "invalid_content_length", "error": "Invalid Content-Length header."},
+                    close_connection=True,
+                )
                 return
             if content_len <= 0:
-                self._send_json(400, {"ok": False, "code": "empty_upload", "error": "Backup file upload is empty."})
+                self._send_json(
+                    400,
+                    {"ok": False, "code": "empty_upload", "error": "Backup file upload is empty."},
+                    close_connection=True,
+                )
                 return
+            bytes_consumed = 0
             if content_len > MAX_PNLBAK_WIRE_BYTES:
-                self._drain_binary_body_bounded(content_len, max_drain=65_536)
-                self.close_connection = True
+                bytes_consumed = self._drain_binary_body_bounded(content_len, bytes_consumed, max_drain=65_536)
                 self._send_json(
                     413,
                     {
@@ -12087,12 +12145,13 @@ def make_request_handler(ctx: JournalAppContext):
                         "code": "backup_too_large",
                         "error": f"Backup file exceeds the {MAX_PNLBAK_WIRE_BYTES // (1024 * 1024)} MB maximum size limit.",
                     },
+                    close_connection=True,
                 )
                 return
 
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/octet-stream":
-                self._drain_binary_body_bounded(content_len)
+                bytes_consumed = self._drain_binary_body_bounded(content_len, bytes_consumed)
                 self._send_json(
                     415,
                     {
@@ -12100,6 +12159,7 @@ def make_request_handler(ctx: JournalAppContext):
                         "code": "invalid_content_type",
                         "error": "Expected Content-Type: application/octet-stream for backup restore.",
                     },
+                    close_connection=True,
                 )
                 return
 
@@ -12107,14 +12167,22 @@ def make_request_handler(ctx: JournalAppContext):
             passphrase = ""
             if raw_pw_b64:
                 if len(raw_pw_b64) > 8_192:
-                    self._drain_binary_body_bounded(content_len)
-                    self._send_json(400, {"ok": False, "code": "passphrase_too_long", "error": "Passphrase header exceeds maximum allowed size."})
+                    bytes_consumed = self._drain_binary_body_bounded(content_len, bytes_consumed)
+                    self._send_json(
+                        400,
+                        {"ok": False, "code": "passphrase_too_long", "error": "Passphrase header exceeds maximum allowed size."},
+                        close_connection=True,
+                    )
                     return
                 try:
                     passphrase = base64.b64decode(raw_pw_b64.encode("ascii"), validate=True).decode("utf-8")
                 except Exception:
-                    self._drain_binary_body_bounded(content_len)
-                    self._send_json(400, {"ok": False, "code": "invalid_passphrase", "error": "Invalid X-Backup-Passphrase-B64 header encoding."})
+                    bytes_consumed = self._drain_binary_body_bounded(content_len, bytes_consumed)
+                    self._send_json(
+                        400,
+                        {"ok": False, "code": "invalid_passphrase", "error": "Invalid X-Backup-Passphrase-B64 header encoding."},
+                        close_connection=True,
+                    )
                     return
 
             raw_pres = (self.headers.get("X-Backup-Preserve-Local-Secrets") or "").strip().lower()
@@ -12123,13 +12191,17 @@ def make_request_handler(ctx: JournalAppContext):
             elif raw_pres in ("false", "0"):
                 preserve_local_secrets = False
             else:
-                self._drain_binary_body_bounded(content_len)
-                self._send_json(400, {"ok": False, "code": "invalid_options", "error": "Invalid X-Backup-Preserve-Local-Secrets header."})
+                bytes_consumed = self._drain_binary_body_bounded(content_len, bytes_consumed)
+                self._send_json(
+                    400,
+                    {"ok": False, "code": "invalid_options", "error": "Invalid X-Backup-Preserve-Local-Secrets header."},
+                    close_connection=True,
+                )
                 return
 
             acquired, acq_reason, job_snap = ctx.jobs.begin_maintenance("backup_restore")
             if not acquired:
-                self._drain_binary_body_bounded(content_len)
+                bytes_consumed = self._drain_binary_body_bounded(content_len, bytes_consumed)
                 self._send_json(
                     409,
                     {
@@ -12138,12 +12210,30 @@ def make_request_handler(ctx: JournalAppContext):
                         "error": self._maintenance_busy_message(acq_reason),
                         "job": job_snap,
                     },
+                    close_connection=True,
                 )
                 return
 
             stage_dir = ""
             tmp_cfg_path = ""
-            bytes_read = 0
+            eof_reached = False
+            maintenance_released = False
+
+            def _cleanup_and_release_import() -> None:
+                nonlocal tmp_cfg_path, stage_dir, maintenance_released
+                if tmp_cfg_path and os.path.exists(tmp_cfg_path):
+                    try:
+                        os.remove(tmp_cfg_path)
+                    except OSError:
+                        pass
+                    tmp_cfg_path = ""
+                if stage_dir:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    stage_dir = ""
+                if not maintenance_released:
+                    maintenance_released = True
+                    ctx.jobs.finish_maintenance()
+
             try:
                 if not ctx.db.db_path or ctx.db.db_path == ":memory:":
                     raise BackupValidationError("db_not_file", "Cannot restore onto an in-memory database.", 400)
@@ -12175,18 +12265,17 @@ def make_request_handler(ctx: JournalAppContext):
                     pass
                 up_fd = os.open(upload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(up_fd, "wb") as ufh:
-                    rem = content_len
-                    while rem > 0:
-                        blk = self.rfile.read(min(PNLBAK_CHUNK_BYTES, rem))
+                    while bytes_consumed < content_len:
+                        blk = self.rfile.read(min(PNLBAK_CHUNK_BYTES, content_len - bytes_consumed))
                         if not blk:
+                            eof_reached = True
                             raise BackupValidationError(
                                 "truncated_upload",
                                 "Backup upload ended unexpectedly before all bytes were received.",
                                 400,
                             )
                         ufh.write(blk)
-                        bytes_read += len(blk)
-                        rem -= len(blk)
+                        bytes_consumed += len(blk)
                     ufh.flush()
                     os.fsync(ufh.fileno())
 
@@ -12315,19 +12404,18 @@ def make_request_handler(ctx: JournalAppContext):
                         "size_bucket": self._bucket_backup_size(content_len),
                     },
                 )
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "message": "Journal backup restored successfully.",
-                        "data_epoch": ctx.data_epoch,
-                        "counts": staged["counts"],
-                        "pre_restore_backup": swap_res["pre_restore_db_name"],
-                        "config_restored": merged_cfg is not None,
-                        "notices": notices,
-                        "settings": settings_snap,
-                    },
-                )
+                resp_payload = {
+                    "ok": True,
+                    "message": "Journal backup restored successfully.",
+                    "data_epoch": ctx.data_epoch,
+                    "counts": staged["counts"],
+                    "pre_restore_backup": swap_res["pre_restore_db_name"],
+                    "config_restored": merged_cfg is not None,
+                    "notices": notices,
+                    "settings": settings_snap,
+                }
+                _cleanup_and_release_import()
+                self._send_json(200, resp_payload)
             except (BrokenPipeError, ConnectionResetError, socket.timeout) as net_exc:
                 self.close_connection = True
                 ctx.diagnostics.record(
@@ -12336,34 +12424,49 @@ def make_request_handler(ctx: JournalAppContext):
                     "backup_restore_failed",
                     {"error_code": "upload_interrupted", "exc_type": type(net_exc).__name__},
                 )
+                _cleanup_and_release_import()
                 if isinstance(net_exc, socket.timeout):
                     try:
-                        self._send_json(408, {"ok": False, "code": "upload_timeout", "error": "Backup upload timed out."})
+                        self._send_json(
+                            408,
+                            {"ok": False, "code": "upload_timeout", "error": "Backup upload timed out."},
+                            close_connection=True,
+                        )
                     except Exception:
                         pass
             except JournalDBBusyError as busy_err:
-                if bytes_read < content_len:
-                    self._drain_binary_body_bounded(content_len - bytes_read)
+                if not eof_reached and bytes_consumed < content_len:
+                    bytes_consumed = self._drain_binary_body_bounded(content_len, bytes_consumed)
                 ctx.diagnostics.record(
                     "WARN",
                     "backup",
                     "backup_restore_failed",
                     {"error_code": "db_busy", "http_status": 409},
                 )
-                self._send_json(409, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+                _cleanup_and_release_import()
+                self._send_json(
+                    409,
+                    {"ok": False, "code": "db_busy", "error": str(busy_err)},
+                    close_connection=True,
+                )
             except BackupValidationError as bve:
-                if bytes_read < content_len:
-                    self._drain_binary_body_bounded(content_len - bytes_read)
+                if not eof_reached and bytes_consumed < content_len:
+                    bytes_consumed = self._drain_binary_body_bounded(content_len, bytes_consumed)
                 ctx.diagnostics.record(
                     "WARN",
                     "backup",
                     "backup_restore_failed",
                     {"error_code": bve.code, "http_status": bve.http_status},
                 )
-                self._send_json(bve.http_status, {"ok": False, "code": bve.code, "error": bve.user_message})
+                _cleanup_and_release_import()
+                self._send_json(
+                    bve.http_status,
+                    {"ok": False, "code": bve.code, "error": bve.user_message},
+                    close_connection=True,
+                )
             except Exception as exc:
-                if bytes_read < content_len:
-                    self._drain_binary_body_bounded(content_len - bytes_read)
+                if not eof_reached and bytes_consumed < content_len:
+                    bytes_consumed = self._drain_binary_body_bounded(content_len, bytes_consumed)
                 ctx.diagnostics.record(
                     "ERROR",
                     "backup",
@@ -12371,16 +12474,14 @@ def make_request_handler(ctx: JournalAppContext):
                     {"error_code": "unexpected_error", "exc_type": type(exc).__name__},
                     tb_text=traceback.format_exc(),
                 )
-                self._send_json(500, {"ok": False, "code": "backup_restore_failed", "error": f"Backup restore failed ({type(exc).__name__})."})
+                _cleanup_and_release_import()
+                self._send_json(
+                    500,
+                    {"ok": False, "code": "backup_restore_failed", "error": f"Backup restore failed ({type(exc).__name__})."},
+                    close_connection=True,
+                )
             finally:
-                if tmp_cfg_path and os.path.exists(tmp_cfg_path):
-                    try:
-                        os.remove(tmp_cfg_path)
-                    except OSError:
-                        pass
-                if stage_dir:
-                    shutil.rmtree(stage_dir, ignore_errors=True)
-                ctx.jobs.finish_maintenance()
+                _cleanup_and_release_import()
 
         def _handle_bootstrap(self, account: Optional[str] = None) -> None:
             mode_info = ctx.reload_adapters()

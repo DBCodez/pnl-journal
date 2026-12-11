@@ -17493,16 +17493,36 @@ class TestDataBackupAndRestorePnlbak(SandboxedJournalTestCase):
         imp = db.import_csv_files([("C:\\Users\\SecretTraderJoe\\Downloads\\tos_20260310.csv", csv_text.encode("utf-8"))])
         self.assertGreaterEqual(imp["trades_built"], 1)
 
-        # Inject an explicit raw host path row in import_log to confirm snapshot scrubbing
+        # Inject explicit raw Windows, POSIX, and dynamic expanduser("~") paths in import_log
+        # to confirm cross-platform snapshot scrubbing (without relying on host OS username)
+        dyn_home_drop = os.path.join(os.path.expanduser("~"), "SandboxCSVDrop")
         conn = db._connect()
         try:
+            raw_refs = [str(r["raw_ref"] or "") for r in conn.execute("SELECT raw_ref FROM executions").fetchall()]
+            self.assertTrue(all("SecretTraderJoe" not in r for r in raw_refs))
             conn.execute(
                 "INSERT INTO import_log (timestamp_utc, source, target_ref, summary_json) VALUES (?, ?, ?, ?)",
                 (
                     "2026-03-10T15:00:00Z",
                     "tos_csv",
                     "C:\\Users\\SecretTraderJoe\\Downloads\\TOS_Archive",
-                    json.dumps({"folder_path": "C:\\Users\\SecretTraderJoe\\Downloads\\TOS_Archive", "ok": True}),
+                    json.dumps(
+                        {
+                            "folder_path": "C:\\Users\\SecretTraderJoe\\Downloads\\TOS_Archive",
+                            "posix_path": "/home/SecretTraderJoe/Downloads/TOS_Posix",
+                            "dyn_home_path": dyn_home_drop,
+                            "ok": True,
+                        }
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO import_log (timestamp_utc, source, target_ref, summary_json) VALUES (?, ?, ?, ?)",
+                (
+                    "2026-03-10T15:01:00Z",
+                    "tos_csv",
+                    dyn_home_drop,
+                    json.dumps({"folder_path": dyn_home_drop, "ok": True}),
                 ),
             )
             tr_row = conn.execute("SELECT trade_id FROM trades WHERE status = 'CLOSED' LIMIT 1").fetchone()
@@ -17654,12 +17674,14 @@ class TestDataBackupAndRestorePnlbak(SandboxedJournalTestCase):
             self.assertIn(".pnlbak", hdrs_exp.get("content-disposition", ""))
             self.assertTrue(pnlbak_bytes.startswith(PNLBAK_MAGIC))
 
-            # 3. Canary scan: ZERO secrets or OS username paths in wire OR decompressed inner payload!
+            # 3. Canary scan: ZERO secrets, synthetic OS usernames, or dynamic sandbox home paths
+            # in wire OR decompressed inner payload (never asserts on generic CI host usernames like 'runner').
             hdr_obj, _, hdr_len = parse_pnlbak_outer_header(pnlbak_bytes)
             self.assertFalse(hdr_obj["encrypted"])
             self.assertFalse(hdr_obj["includes_secrets"])
             inner_plain = zlib.decompress(pnlbak_bytes[12 + hdr_len : -32])
-            for forbidden in (
+            dyn_home_norm = os.path.abspath(os.path.expanduser("~")).rstrip("\\/")
+            forbidden_list = [
                 sc_secret.encode(),
                 wb_secret.encode(),
                 ai_secret.encode(),
@@ -17668,7 +17690,11 @@ class TestDataBackupAndRestorePnlbak(SandboxedJournalTestCase):
                 b"HASH_CANARY_ACCT_777777",
                 relay_url.encode(),
                 b"SecretTraderJoe",
-            ):
+            ]
+            if len(dyn_home_norm) >= 6:
+                forbidden_list.append(dyn_home_norm.encode("utf-8"))
+                forbidden_list.append(dyn_home_norm.replace("\\", "/").encode("utf-8"))
+            for forbidden in forbidden_list:
                 self.assertNotIn(forbidden, pnlbak_bytes)
                 self.assertNotIn(forbidden, inner_plain)
         finally:
@@ -17677,8 +17703,8 @@ class TestDataBackupAndRestorePnlbak(SandboxedJournalTestCase):
         # 4. Restore onto a brand-new empty target server
         srv_dst, ctx_dst, t_dst, _ = self._start_test_server("bak_dst")
         try:
-            # Unexpected passphrase on unencrypted backup -> 400 unexpected_passphrase
-            st_upw, _, raw_upw = self._http_req(
+            # Unexpected passphrase on unencrypted backup -> 400 unexpected_passphrase + Connection: close
+            st_upw, hdrs_upw, raw_upw = self._http_req(
                 ctx_dst.bound_port,
                 "POST",
                 "/api/settings/backup/import",
@@ -17691,6 +17717,7 @@ class TestDataBackupAndRestorePnlbak(SandboxedJournalTestCase):
             )
             self.assertEqual(st_upw, 400)
             self.assertEqual(json.loads(raw_upw)["code"], "unexpected_passphrase")
+            self.assertEqual(hdrs_upw.get("connection", "").lower(), "close")
 
             # Preflight -> 200
             st_pre, _, raw_pre = self._http_req(

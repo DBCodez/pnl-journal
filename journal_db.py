@@ -2642,11 +2642,19 @@ def _decode_csv_bytes_strict(raw_bytes: bytes, file_name: str) -> str:
         return raw_bytes.decode("latin-1")
 
 
+def _safe_csv_basename(raw_name: Any, default: str) -> str:
+    """Extracts a cross-platform basename from Windows or POSIX CSV paths (preventing
+    `C:\\Users\\...\\file.csv` from surviving verbatim on POSIX hosts)."""
+    raw = str(raw_name or "").strip().replace("\\", "/")
+    base = os.path.basename(raw).strip()
+    return base or default
+
+
 def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.csv") -> Dict[str, Any]:
     """Parses a single TOS Account Statement .csv byte buffer.
     Returns dict with:
       is_tos_statement (bool), account (str), executions (list), quarantined (list), warnings (list)."""
-    safe_name = os.path.basename(str(file_name or "tos_statement.csv"))
+    safe_name = _safe_csv_basename(file_name, "tos_statement.csv")
     text = _decode_csv_bytes_strict(raw_bytes, safe_name)
     lines = text.splitlines()
     if not lines:
@@ -3246,7 +3254,7 @@ def parse_webull_orders_csv_bytes(
     """Parses a Webull Order Records CSV byte buffer (equities + OCC options),
     handling terminal partial-fill-then-cancel rows (`Status=Cancelled` with `Filled > 0`),
     10-decimal `Avg Price`, mutable `Name` exclusion, and fail-closed quarantine."""
-    safe_name = os.path.basename(str(file_name or "Webull_Orders_Records.csv"))
+    safe_name = _safe_csv_basename(file_name, "Webull_Orders_Records.csv")
     canon_acct = canonicalize_webull_account(account)
     text = _decode_csv_bytes_strict(raw_bytes, safe_name)
     lines = text.splitlines()
@@ -4001,7 +4009,7 @@ def parse_ohlcv_1m_csv_bytes(
     odd-lot-safe fill-alignment sanity gate (`max($0.05, 3% * price)`)."""
     sym_target = normalize_chart_symbol(target_symbol)
     start_utc, end_utc_excl, _ = et_date_utc_bounds(target_date_et)
-    safe_name = os.path.basename(str(file_name or "bars.csv"))
+    safe_name = _safe_csv_basename(file_name, "bars.csv")
     text = _decode_csv_bytes_strict(raw_bytes, safe_name)
     lines = text.splitlines()
     if not lines:
@@ -7058,7 +7066,7 @@ class JournalDB:
         canon_wb_acct = canonicalize_webull_account(webull_account)
 
         for raw_name, raw_bytes in files:
-            safe_name = os.path.basename(str(raw_name or "upload.csv").strip() or "upload.csv")
+            safe_name = _safe_csv_basename(raw_name, "upload.csv")
             files_scanned += 1
             f_sha = hashlib.sha256(raw_bytes).hexdigest()
             if f_sha in known_hashes:
@@ -13156,18 +13164,33 @@ def parse_pnlbak_outer_header(
 
 
 def _scrub_host_paths_in_text(text: str) -> str:
-    """Scrubs local OS home directories and user-profile path prefixes from backup metadata text."""
+    """Scrubs local OS home directories (including dynamic `expanduser('~')` and realpath
+    variants) and cross-platform Windows/POSIX user-profile prefixes from backup metadata text."""
     s = str(text or "")
     if not s:
         return s
-    for home_cand in (os.path.expanduser("~"), USER_HOME):
-        if not home_cand or len(home_cand) < 3:
+    home_roots: List[str] = []
+    seen_roots: set[str] = set()
+    for raw_cand in (os.path.expanduser("~"), USER_HOME):
+        if not raw_cand or len(raw_cand) < 3:
             continue
-        norm_home = os.path.abspath(home_cand).rstrip("\\/")
-        if len(norm_home) >= 3:
-            for variant in (norm_home, norm_home.replace("\\", "/"), norm_home.replace("/", "\\")):
-                if variant and variant in s:
-                    s = s.replace(variant, "~")
+        for cand in (os.path.abspath(raw_cand), os.path.realpath(raw_cand)):
+            norm_home = cand.rstrip("\\/")
+            if len(norm_home) >= 3 and norm_home not in seen_roots:
+                seen_roots.add(norm_home)
+                home_roots.append(norm_home)
+    home_roots.sort(key=len, reverse=True)
+    for norm_home in home_roots:
+        fwd = norm_home.replace("\\", "/")
+        bwd = norm_home.replace("/", "\\")
+        variants = [norm_home, fwd, bwd]
+        if "\\" in bwd:
+            variants.append(bwd.replace("\\", "\\\\"))
+        for variant in dict.fromkeys(v for v in variants if v):
+            if os.name == "nt" or (len(variant) >= 2 and variant[1] == ":"):
+                s = re.sub(re.escape(variant), "~", s, flags=re.IGNORECASE)
+            elif variant in s:
+                s = s.replace(variant, "~")
     s = _PNLBAK_WIN_USER_HOME_RE.sub("~", s)
     s = _PNLBAK_POSIX_USER_HOME_RE.sub("~", s)
     return s
@@ -13184,7 +13207,8 @@ def _scrub_json_host_paths_recursive(val: Any) -> Any:
 
 
 def _scrub_snapshot_db_paths(snap_conn: sqlite3.Connection) -> None:
-    """Scrubs any raw host paths from `import_log` and `import_files` on a backup snapshot copy."""
+    """Scrubs any raw host paths from `import_log`, `import_files`, `executions.raw_ref`,
+    and `quarantined_fills.raw_ref` on a backup snapshot copy."""
     has_imp_log = snap_conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_log'"
     ).fetchone()
@@ -13211,10 +13235,29 @@ def _scrub_snapshot_db_paths(snap_conn: sqlite3.Connection) -> None:
         for f_sha, f_name in f_rows:
             fn_s = str(f_name or "")
             if "/" in fn_s or "\\" in fn_s:
-                base_fn = os.path.basename(fn_s.replace("\\", "/")) or "imported.csv"
+                base_fn = _safe_csv_basename(fn_s, "imported.csv")
                 snap_conn.execute(
                     "UPDATE import_files SET file_name = ? WHERE file_sha256 = ?",
                     (base_fn, f_sha),
+                )
+    for tbl_name, pk_col in (("executions", "exec_id"), ("quarantined_fills", "quarantine_id")):
+        has_tbl = snap_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (tbl_name,),
+        ).fetchone()
+        if not has_tbl:
+            continue
+        r_rows = snap_conn.execute(
+            f"SELECT {pk_col}, raw_ref FROM {tbl_name} "
+            "WHERE raw_ref IS NOT NULL AND (instr(raw_ref, '/') > 0 OR instr(raw_ref, '\\') > 0)"
+        ).fetchall()
+        for pk_val, raw_ref in r_rows:
+            r_s = str(raw_ref or "")
+            clean_r = _scrub_host_paths_in_text(_safe_csv_basename(r_s, "imported.csv"))
+            if clean_r != r_s:
+                snap_conn.execute(
+                    f"UPDATE {tbl_name} SET raw_ref = ? WHERE {pk_col} = ?",
+                    (clean_r, pk_val),
                 )
 
 
