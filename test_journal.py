@@ -41,6 +41,7 @@ import shutil
 import sqlite3
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,7 @@ from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 # CRITICAL SANDBOX GUARD: Capture the real OS user home FIRST, then point USERPROFILE & HOME
 # to an isolated session temp directory BEFORE importing any application modules (inherited by
@@ -125,7 +127,9 @@ def setUpModule() -> None:
 
 def tearDownModule() -> None:
     broker_sync.default_schwab_oauth_post = _ORIG_DEFAULT_SCHWAB_OAUTH_POST
+import journal_db
 from journal_db import (
+    BackupValidationError,
     DEFAULT_DB_PATH,
     Decimal,
     JOURNAL_BACKUPS_DIR_NAME,
@@ -133,13 +137,17 @@ from journal_db import (
     JOURNAL_DB_FILENAME,
     JournalDB,
     JournalDBBusyError,
+    MAX_PNLBAK_WIRE_BYTES,
     MIGRATION_MARKER_FILENAME,
+    PNLBAK_INNER_MAGIC,
+    PNLBAK_MAGIC,
     SCHEMA_VERSION,
     _MigrationFileLock,
     _decimate_trade_curve,
     _is_path_same_or_under_dir,
     _prices_match_ulp,
     allocate_pro_rata,
+    apply_staged_db_restore,
     canonicalize_account,
     canonicalize_webull_account,
     classify_fill_price_span,
@@ -153,6 +161,12 @@ from journal_db import (
     et_naive_to_utc,
     et_str_to_utc_iso,
     format_home_relative_display_path,
+    parse_pnlbak_outer_header,
+    sanitize_and_merge_restored_config,
+    sanitize_config_for_backup_export,
+    stage_journal_backup_restore,
+    sweep_orphan_pnlbak_staging_dirs,
+    write_journal_backup_file,
     is_migration_lock_held,
     now_et_date_str,
     parse_iso_to_utc_and_et,
@@ -4096,6 +4110,7 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 "journal_server.py.prev",
                 ".update_state.json",
                 "private_statement.csv",
+                "journal_backup.pnlbak",
             )
             for ign_target in must_ignore:
                 res_ign = subprocess.run(
@@ -6254,7 +6269,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.5.3")
+        self.assertEqual(APP_VERSION, "2.6.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -17455,6 +17470,931 @@ class TestWebullCrossSourceHealIntradayWindow0AndBundleEnums(SandboxedJournalTes
             self.assertEqual(eb_k.get("[ACCT]"), 4)
         finally:
             srv.server_close()
+
+
+class TestDataBackupAndRestorePnlbak(SandboxedJournalTestCase):
+    """Comprehensive sandboxed tests for `.pnlbak` backup/restore crypto, staging,
+    cross-machine config sanitization, Enforcer isolation, Windows WAL online swap,
+    single-flight maintenance latch, `data_epoch` concurrency guard, and UI integrity."""
+
+    def _seed_rich_source_db(self, db: JournalDB) -> Dict[str, Any]:
+        csv_text = _build_tos_csv(
+            banner_acct="12345678",
+            date_range="since 3/10/26 through 3/10/26",
+            cb_rows=[
+                '3/10/26,09:35:00,TRD,1001,"BOT +100 NVDA @100.00","-0.02","-0.65","-10,000.00","50,000.00"',
+                '3/10/26,09:42:00,TRD,1002,"SOLD -100 NVDA @102.50","-0.04","-0.65","10,250.00","60,248.64"',
+            ],
+            ath_rows_newest_first=[
+                ",3/10/26 09:42:00,STOCK,SELL,-100,TO CLOSE,NVDA,102.50,,,STOCK,102.50,LMT",
+                ",3/10/26 09:35:00,STOCK,BUY,+100,TO OPEN,NVDA,100.00,,,STOCK,100.00,LMT",
+            ],
+        )
+        imp = db.import_csv_files([("C:\\Users\\SecretTraderJoe\\Downloads\\tos_20260310.csv", csv_text.encode("utf-8"))])
+        self.assertGreaterEqual(imp["trades_built"], 1)
+
+        # Inject an explicit raw host path row in import_log to confirm snapshot scrubbing
+        conn = db._connect()
+        try:
+            conn.execute(
+                "INSERT INTO import_log (timestamp_utc, source, target_ref, summary_json) VALUES (?, ?, ?, ?)",
+                (
+                    "2026-03-10T15:00:00Z",
+                    "tos_csv",
+                    "C:\\Users\\SecretTraderJoe\\Downloads\\TOS_Archive",
+                    json.dumps({"folder_path": "C:\\Users\\SecretTraderJoe\\Downloads\\TOS_Archive", "ok": True}),
+                ),
+            )
+            tr_row = conn.execute("SELECT trade_id FROM trades WHERE status = 'CLOSED' LIMIT 1").fetchone()
+            self.assertIsNotNone(tr_row)
+            trade_id = str(tr_row["trade_id"])
+        finally:
+            conn.close()
+
+        db.save_daily_note("2026-03-10", "Clean ORB entry on NVDA", ["orb", "discipline"], "Calm")
+        db.save_trade_annotation(trade_id=trade_id, notes="Held to target", tags=["A+"])
+        db.save_trade_override(trade_id=trade_id, custom_commissions="1.50", custom_fees="0.25")
+        db.add_ignored_ticker("VOO", "ALL")
+        db.save_ai_review(
+            scope_type="session",
+            trade_date_et="2026-03-10",
+            source="handoff",
+            provider="claude",
+            review_md="## Coaching Summary\nSolid patience on the open.",
+        )
+        # 1m OHLCV bar cache
+        base_ts = int(dt.datetime(2026, 3, 10, 13, 30, tzinfo=dt.timezone.utc).timestamp())
+        db.upsert_ohlcv_day_bars(
+            symbol="NVDA",
+            trade_date_et="2026-03-10",
+            bars=[
+                {"ts": base_ts, "o": 100.0, "h": 101.2, "l": 99.8, "c": 100.9, "v": 150000.0},
+                {"ts": base_ts + 60, "o": 100.9, "h": 102.6, "l": 100.5, "c": 102.4, "v": 210000.0},
+            ],
+            source="schwab_api",
+        )
+        db.finalize_ohlcv_day_complete(symbol="NVDA", trade_date_et="2026-03-10")
+        return {"trade_id": trade_id}
+
+    def _http_req(
+        self,
+        port: int,
+        method: str,
+        path: str,
+        *,
+        csrf: str = "",
+        headers: Optional[Dict[str, str]] = None,
+        body: Optional[bytes] = None,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15.0)
+        try:
+            req_hdrs = {"Host": f"127.0.0.1:{port}"}
+            if csrf:
+                req_hdrs["X-Journal-Token"] = csrf
+            if headers:
+                req_hdrs.update(headers)
+            conn.request(method, path, body=body, headers=req_hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_hdrs, raw
+        finally:
+            conn.close()
+
+    def _start_test_server(self, sub_name: str, **kwargs: Any):
+        sub_dir = self.tmp_path / sub_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        db_p = str(sub_dir / "pnl_journal.db")
+        j_cfg = str(sub_dir / "pnl_journal_config.json")
+        j_tok = str(sub_dir / "pnl_journal_schwab_token.json")
+        diag_p = str(sub_dir / "pnl_journal_diagnostics.jsonl")
+        e_cfg = kwargs.pop("config_path", str(sub_dir / "absent_enforcer_config.json"))
+        e_tok = kwargs.pop("token_path", str(sub_dir / "absent_enforcer_token.json"))
+        srv, ctx = create_journal_server(
+            db_path=db_p,
+            port=0,
+            max_port_tries=1,
+            config_path=e_cfg,
+            token_path=e_tok,
+            journal_config_path=j_cfg,
+            journal_token_path=j_tok,
+            diagnostics_path=diag_p,
+            sync_cooldown_sec=0.0,
+            **kwargs,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, ctx, t, sub_dir
+
+    def _stop_test_server(self, srv: Any, t: threading.Thread) -> None:
+        try:
+            srv.shutdown()
+            srv.server_close()
+        finally:
+            t.join(timeout=3.0)
+
+    def test_unencrypted_export_and_roundtrip_restore_with_secret_canary_and_unexpected_passphrase(self) -> None:
+        srv_src, ctx_src, t_src, src_dir = self._start_test_server("bak_src")
+        try:
+            seeded = self._seed_rich_source_db(ctx_src.db)
+            sc_secret = "SCHWAB_SUPER_SECRET_CANARY_987654"
+            wb_secret = "WEBULL_SUPER_SECRET_CANARY_123456"
+            ai_secret = "sk-ant-CANARY-APIKEY-555555555555"
+            relay_url = "https://relay.example.invalid/canary_hook_999"
+            cfg_doc = {
+                "schema_version": 1,
+                "auto_fetch_chart_bars": True,
+                "hide_support_prompt": True,
+                "default_tos_folder": "C:\\Users\\SecretTraderJoe\\Downloads\\CSVs",
+                "bug_report_url": relay_url,
+                "discovered_accounts_cache": {"SCHWAB": [{"account": "SCHWAB_9999", "label": "Indiv (...9999)"}]},
+                "brokers": {
+                    "SCHWAB": {
+                        "app_key": "SCHWAB_APPKEY_CANARY_111111",
+                        "app_secret": sc_secret,
+                        "callback_url": "https://127.0.0.1:8182",
+                        "selected_account_id": "HASH_CANARY_ACCT_777777",
+                    },
+                    "WEBULL": {
+                        "app_key": "WEBULL_APPKEY_CANARY_222222",
+                        "app_secret": wb_secret,
+                    },
+                },
+                "ai_review": {
+                    "enabled": True,
+                    "active_provider": "anthropic",
+                    "providers": {"anthropic": {"model": "claude-sonnet-4-6", "api_key": ai_secret}},
+                },
+            }
+            _write_json_atomic(ctx_src.journal_config_path, cfg_doc)
+
+            # 1. include_secrets=True with blank passphrase MUST be rejected (400)
+            st_bad, _, raw_bad = self._http_req(
+                ctx_src.bound_port,
+                "POST",
+                "/api/settings/backup/export",
+                csrf=ctx_src.csrf_token,
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"passphrase": "", "passphrase_confirm": "", "include_secrets": True}).encode("utf-8"),
+            )
+            self.assertEqual(st_bad, 400)
+            self.assertEqual(json.loads(raw_bad)["code"], "passphrase_required_for_secrets")
+
+            # 2. Unencrypted 1-click export
+            st_exp, hdrs_exp, pnlbak_bytes = self._http_req(
+                ctx_src.bound_port,
+                "POST",
+                "/api/settings/backup/export",
+                csrf=ctx_src.csrf_token,
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"passphrase": "", "passphrase_confirm": "", "include_secrets": False}).encode("utf-8"),
+            )
+            self.assertEqual(st_exp, 200)
+            self.assertEqual(hdrs_exp.get("content-type"), "application/octet-stream")
+            self.assertIn(".pnlbak", hdrs_exp.get("content-disposition", ""))
+            self.assertTrue(pnlbak_bytes.startswith(PNLBAK_MAGIC))
+
+            # 3. Canary scan: ZERO secrets or OS username paths in wire OR decompressed inner payload!
+            hdr_obj, _, hdr_len = parse_pnlbak_outer_header(pnlbak_bytes)
+            self.assertFalse(hdr_obj["encrypted"])
+            self.assertFalse(hdr_obj["includes_secrets"])
+            inner_plain = zlib.decompress(pnlbak_bytes[12 + hdr_len : -32])
+            for forbidden in (
+                sc_secret.encode(),
+                wb_secret.encode(),
+                ai_secret.encode(),
+                b"SCHWAB_APPKEY_CANARY_111111",
+                b"WEBULL_APPKEY_CANARY_222222",
+                b"HASH_CANARY_ACCT_777777",
+                relay_url.encode(),
+                b"SecretTraderJoe",
+            ):
+                self.assertNotIn(forbidden, pnlbak_bytes)
+                self.assertNotIn(forbidden, inner_plain)
+        finally:
+            self._stop_test_server(srv_src, t_src)
+
+        # 4. Restore onto a brand-new empty target server
+        srv_dst, ctx_dst, t_dst, _ = self._start_test_server("bak_dst")
+        try:
+            # Unexpected passphrase on unencrypted backup -> 400 unexpected_passphrase
+            st_upw, _, raw_upw = self._http_req(
+                ctx_dst.bound_port,
+                "POST",
+                "/api/settings/backup/import",
+                csrf=ctx_dst.csrf_token,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Backup-Passphrase-B64": base64.b64encode(b"should-not-be-here").decode("ascii"),
+                },
+                body=pnlbak_bytes,
+            )
+            self.assertEqual(st_upw, 400)
+            self.assertEqual(json.loads(raw_upw)["code"], "unexpected_passphrase")
+
+            # Preflight -> 200
+            st_pre, _, raw_pre = self._http_req(
+                ctx_dst.bound_port,
+                "POST",
+                "/api/settings/backup/preflight",
+                csrf=ctx_dst.csrf_token,
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"file_size": len(pnlbak_bytes)}).encode("utf-8"),
+            )
+            self.assertEqual(st_pre, 200)
+            self.assertTrue(json.loads(raw_pre)["ok"])
+
+            # Import -> 200
+            st_imp, _, raw_imp = self._http_req(
+                ctx_dst.bound_port,
+                "POST",
+                "/api/settings/backup/import",
+                csrf=ctx_dst.csrf_token,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Backup-Preserve-Local-Secrets": "true",
+                },
+                body=pnlbak_bytes,
+            )
+            self.assertEqual(st_imp, 200, raw_imp.decode("utf-8", "replace"))
+            res_imp = json.loads(raw_imp)
+            self.assertTrue(res_imp["ok"])
+            self.assertIn(".pre_restore.", res_imp["pre_restore_backup"])
+
+            # Verify full DB fidelity
+            day_d = ctx_dst.db.get_day_detail("2026-03-10")
+            self.assertEqual(day_d["daily_note"]["notes"], "Clean ORB entry on NVDA")
+            self.assertEqual(day_d["daily_note"]["mood_discipline"], "Calm")
+            self.assertEqual(len(day_d["trades"]), 1)
+            tr = day_d["trades"][0]
+            self.assertEqual(tr["trade_id"], seeded["trade_id"])
+            self.assertEqual(tr["notes"], "Held to target")
+            self.assertAlmostEqual(float(tr["commissions"]), 1.50, places=2)
+            self.assertAlmostEqual(float(tr["fees"]), 0.25, places=2)
+            self.assertTrue(any(r["symbol"] == "VOO" for r in ctx_dst.db.list_ignored_tickers()))
+            ai_res = ctx_dst.db.list_ai_reviews(scope_type="session", trade_date_et="2026-03-10")
+            ai_list = ai_res["reviews"]
+            self.assertEqual(len(ai_list), 1)
+            self.assertIn("Solid patience", ai_list[0]["review_md"])
+            bars = ctx_dst.db.get_ohlcv_day_bars("NVDA", "2026-03-10")
+            self.assertEqual(len(bars["bars"]), 2)
+            self.assertTrue(bars["day_meta"]["is_complete"])
+
+            # Verify preferences restored & Support Bundle allowlist clean
+            restored_cfg = json.loads(pathlib.Path(ctx_dst.journal_config_path).read_text(encoding="utf-8"))
+            self.assertTrue(restored_cfg.get("auto_fetch_chart_bars"))
+            self.assertTrue(restored_cfg.get("hide_support_prompt"))
+            bundle = ctx_dst.build_sanitized_support_bundle()["bundle"]
+            evts = [e for e in bundle["recent_diagnostic_events"] if e.get("category") == "backup"]
+            self.assertTrue(any(e.get("event") == "backup_restore_ok" for e in evts))
+            self.assertNotIn("SecretTraderJoe", json.dumps(bundle))
+        finally:
+            self._stop_test_server(srv_dst, t_dst)
+
+    def test_encrypted_export_nfc_passphrase_secrets_tamper_rejection_and_zip_bomb_cap(self) -> None:
+        # Use faster PBKDF2 iterations in unit tests while staying within valid 100k..5M import bounds
+        with mock.patch.object(journal_db, "PNLBAK_PBKDF2_ITERATIONS", 100_000):
+            srv_src, ctx_src, t_src, _ = self._start_test_server("enc_src")
+            try:
+                self._seed_rich_source_db(ctx_src.db)
+                cfg_doc = {
+                    "schema_version": 1,
+                    "brokers": {
+                        "SCHWAB": {"app_key": "SC_ENC_KEY_12345", "app_secret": "SC_ENC_SEC_99999"},
+                        "WEBULL": {"app_key": "WB_ENC_KEY_12345", "app_secret": "WB_ENC_SEC_99999"},
+                    },
+                    "ai_review": {
+                        "enabled": True,
+                        "providers": {"openai": {"model": "gpt-4.1", "api_key": "sk-proj-ENC_TEST_KEY_123456"}},
+                    },
+                }
+                _write_json_atomic(ctx_src.journal_config_path, cfg_doc)
+
+                pw_nfd = "cafe\u0301-P@ssw0rd!"  # NFD combining acute accent
+                pw_nfc = "caf\u00e9-P@ssw0rd!"   # NFC precomposed e-acute
+
+                # Export 1: encrypted with include_secrets=False
+                st1, _, bak_nosec = self._http_req(
+                    ctx_src.bound_port,
+                    "POST",
+                    "/api/settings/backup/export",
+                    csrf=ctx_src.csrf_token,
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"passphrase": pw_nfd, "passphrase_confirm": pw_nfd, "include_secrets": False}).encode("utf-8"),
+                )
+                self.assertEqual(st1, 200)
+                hdr1, _, _ = parse_pnlbak_outer_header(bak_nosec)
+                self.assertTrue(hdr1["encrypted"])
+                self.assertFalse(hdr1["includes_secrets"])
+
+                # Export 2: encrypted with include_secrets=True
+                st2, _, bak_withsec = self._http_req(
+                    ctx_src.bound_port,
+                    "POST",
+                    "/api/settings/backup/export",
+                    csrf=ctx_src.csrf_token,
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"passphrase": pw_nfd, "passphrase_confirm": pw_nfd, "include_secrets": True}).encode("utf-8"),
+                )
+                self.assertEqual(st2, 200)
+                hdr2, _, hdr2_len = parse_pnlbak_outer_header(bak_withsec)
+                self.assertTrue(hdr2["encrypted"])
+                self.assertTrue(hdr2["includes_secrets"])
+                self.assertNotIn(b"SC_ENC_SEC_99999", bak_withsec)
+            finally:
+                self._stop_test_server(srv_src, t_src)
+
+            # Verify tamper, wrong passphrase, truncation, and trailing-byte rejection BEFORE zlib.decompressobj
+            bak_file = self.tmp_path / "valid_enc.pnlbak"
+            bak_file.write_bytes(bak_withsec)
+            with mock.patch("journal_db.zlib.decompressobj", side_effect=AssertionError("Must not decompress before MAC verification!")):
+                # Wrong passphrase
+                with self.assertRaises(BackupValidationError) as cm_wp:
+                    stage_journal_backup_restore(str(bak_file), str(self.tmp_path / "st_wp"), passphrase="WrongPassword123!")
+                self.assertEqual(cm_wp.exception.code, "invalid_passphrase_or_tampered")
+
+                # Bit-flip in header (flip app_version character inside JSON header without breaking JSON syntax)
+                ba_hdr = bytearray(bak_withsec)
+                ver_idx = bytes(ba_hdr[: 12 + hdr2_len]).find(b'"app_version":"')
+                self.assertGreater(ver_idx, 0)
+                flip_pos = ver_idx + len(b'"app_version":"')
+                ba_hdr[flip_pos] = ord("9") if ba_hdr[flip_pos] != ord("9") else ord("8")
+                hdr_tamper_p = self.tmp_path / "hdr_tamper.pnlbak"
+                hdr_tamper_p.write_bytes(bytes(ba_hdr))
+                with self.assertRaises(BackupValidationError) as cm_ht:
+                    stage_journal_backup_restore(str(hdr_tamper_p), str(self.tmp_path / "st_ht"), passphrase=pw_nfc)
+                self.assertEqual(cm_ht.exception.code, "invalid_passphrase_or_tampered")
+
+                # Bit-flip in ciphertext
+                ba_ct = bytearray(bak_withsec)
+                ba_ct[12 + hdr2_len + 5] ^= 0x01
+                ct_tamper_p = self.tmp_path / "ct_tamper.pnlbak"
+                ct_tamper_p.write_bytes(bytes(ba_ct))
+                with self.assertRaises(BackupValidationError) as cm_ct:
+                    stage_journal_backup_restore(str(ct_tamper_p), str(self.tmp_path / "st_ct"), passphrase=pw_nfc)
+                self.assertEqual(cm_ct.exception.code, "invalid_passphrase_or_tampered")
+
+                # Truncated by 1 byte
+                trunc_p = self.tmp_path / "trunc.pnlbak"
+                trunc_p.write_bytes(bak_withsec[:-1])
+                with self.assertRaises(BackupValidationError) as cm_tr:
+                    stage_journal_backup_restore(str(trunc_p), str(self.tmp_path / "st_tr"), passphrase=pw_nfc)
+                self.assertEqual(cm_tr.exception.code, "truncated_or_trailing_bytes")
+
+                # Trailing extra byte
+                trail_p = self.tmp_path / "trail.pnlbak"
+                trail_p.write_bytes(bak_withsec + b"\x00")
+                with self.assertRaises(BackupValidationError) as cm_tl:
+                    stage_journal_backup_restore(str(trail_p), str(self.tmp_path / "st_tl"), passphrase=pw_nfc)
+                self.assertEqual(cm_tl.exception.code, "truncated_or_trailing_bytes")
+
+            # Restore via HTTP using NFC UTF-8 Base64 passphrase (proving NFD->NFC parity + include_secrets=True vs False)
+            srv_d1, ctx_d1, t_d1, _ = self._start_test_server("enc_dst_nosec")
+            try:
+                st_r1, _, raw_r1 = self._http_req(
+                    ctx_d1.bound_port,
+                    "POST",
+                    "/api/settings/backup/import",
+                    csrf=ctx_d1.csrf_token,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "X-Backup-Passphrase-B64": base64.b64encode(pw_nfc.encode("utf-8")).decode("ascii"),
+                        "X-Backup-Preserve-Local-Secrets": "false",
+                    },
+                    body=bak_nosec,
+                )
+                self.assertEqual(st_r1, 200, raw_r1.decode("utf-8", "replace"))
+                cfg_d1 = json.loads(pathlib.Path(ctx_d1.journal_config_path).read_text(encoding="utf-8"))
+                self.assertNotIn("app_secret", (cfg_d1.get("brokers") or {}).get("SCHWAB") or {})
+                self.assertNotIn("api_key", ((cfg_d1.get("ai_review") or {}).get("providers") or {}).get("openai") or {})
+            finally:
+                self._stop_test_server(srv_d1, t_d1)
+
+            srv_d2, ctx_d2, t_d2, _ = self._start_test_server("enc_dst_withsec")
+            try:
+                st_r2, _, raw_r2 = self._http_req(
+                    ctx_d2.bound_port,
+                    "POST",
+                    "/api/settings/backup/import",
+                    csrf=ctx_d2.csrf_token,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "X-Backup-Passphrase-B64": base64.b64encode(pw_nfc.encode("utf-8")).decode("ascii"),
+                    },
+                    body=bak_withsec,
+                )
+                self.assertEqual(st_r2, 200, raw_r2.decode("utf-8", "replace"))
+                cfg_d2 = json.loads(pathlib.Path(ctx_d2.journal_config_path).read_text(encoding="utf-8"))
+                self.assertEqual(cfg_d2["brokers"]["SCHWAB"]["app_secret"], "SC_ENC_SEC_99999")
+                self.assertEqual(cfg_d2["brokers"]["WEBULL"]["app_secret"], "WB_ENC_SEC_99999")
+                self.assertEqual(cfg_d2["ai_review"]["providers"]["openai"]["api_key"], "sk-proj-ENC_TEST_KEY_123456")
+            finally:
+                self._stop_test_server(srv_d2, t_d2)
+
+            # Zip-bomb cap enforcement (tiny compressed payload expanding past MAX_PNLBAK_UNCOMPRESSED_BYTES)
+            bomb_db = b"\x00" * (256 * 1024)
+            bomb_m = json.dumps(
+                {
+                    "config_bytes": 0,
+                    "config_present": False,
+                    "config_sha256": "",
+                    "config_status": "absent",
+                    "db_bytes": len(bomb_db),
+                    "db_sha256": hashlib.sha256(bomb_db).hexdigest(),
+                    "includes_secrets": False,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            bomb_inner = PNLBAK_INNER_MAGIC + struct.pack(">I", len(bomb_m)) + bomb_m + bomb_db
+            bomb_comp = zlib.compress(bomb_inner, level=9)
+            bomb_hdr = json.dumps(
+                {
+                    "app": "pnl-journal",
+                    "app_version": APP_VERSION,
+                    "cipher": "none",
+                    "compression": "zlib",
+                    "created_at_utc": "2026-03-10T15:00:00Z",
+                    "encrypted": False,
+                    "format_version": 1,
+                    "includes_secrets": False,
+                    "kdf": "none",
+                    "kdf_iterations": 0,
+                    "nonce_hex": "",
+                    "payload_bytes": len(bomb_comp),
+                    "salt_hex": "",
+                    "schema_version": SCHEMA_VERSION,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            bomb_prefix = PNLBAK_MAGIC + struct.pack(">I", len(bomb_hdr)) + bomb_hdr + bomb_comp
+            bomb_bytes = bomb_prefix + hashlib.sha256(bomb_prefix).digest()
+            bomb_path = self.tmp_path / "zipbomb.pnlbak"
+            bomb_path.write_bytes(bomb_bytes)
+            with mock.patch.object(journal_db, "MAX_PNLBAK_UNCOMPRESSED_BYTES", 64 * 1024):
+                with self.assertRaises(BackupValidationError) as cm_zb:
+                    stage_journal_backup_restore(str(bomb_path), str(self.tmp_path / "st_zb"))
+                self.assertEqual(cm_zb.exception.code, "backup_uncompressed_limit")
+
+    def test_cross_machine_config_sanitization_enforcer_isolation_and_token_cleanup(self) -> None:
+        existing_local_dir = self.tmp_path / "existing_csv_dir"
+        existing_local_dir.mkdir(parents=True, exist_ok=True)
+        missing_dir = str(self.tmp_path / "missing_other_pc_dir")
+
+        # 1. Unit checks on sanitize_and_merge_restored_config
+        staged_cfg = {
+            "schema_version": 1,
+            "default_tos_folder": missing_dir,
+            "use_enforcer_credentials": True,
+            "auto_fetch_chart_bars": True,
+            "unknown_malicious_key": "drop-me",
+            "brokers": {
+                "SCHWAB": {"app_key": "ENFORCER_SHARED_KEY_999", "app_secret": "SHOULD_STRIP"},
+            },
+        }
+        # Enforcer absent -> use_enforcer_credentials forced False, missing folder stripped, unknown key dropped
+        merged1, notices1 = sanitize_and_merge_restored_config(
+            staged_cfg,
+            config_present=True,
+            includes_secrets=False,
+            existing_local_doc={},
+            preserve_local_secrets=True,
+            enforcer_detected=False,
+            enforcer_schwab_app_key="",
+        )
+        assert merged1 is not None
+        self.assertNotIn("default_tos_folder", merged1)
+        self.assertNotIn("unknown_malicious_key", merged1)
+        self.assertFalse(merged1["use_enforcer_credentials"])
+        self.assertGreaterEqual(len(notices1), 2)
+
+        # Enforcer detected locally with local standalone (False) + colliding Schwab app_key
+        merged2, notices2 = sanitize_and_merge_restored_config(
+            {
+                "schema_version": 1,
+                "default_tos_folder": str(existing_local_dir),
+                "use_enforcer_credentials": True,
+                "brokers": {"SCHWAB": {"app_key": "ENFORCER_SHARED_KEY_999", "app_secret": "SEC_COLLIDE"}},
+            },
+            config_present=True,
+            includes_secrets=True,
+            existing_local_doc={"use_enforcer_credentials": False},
+            preserve_local_secrets=False,
+            enforcer_detected=True,
+            enforcer_schwab_app_key="ENFORCER_SHARED_KEY_999",
+        )
+        assert merged2 is not None
+        self.assertEqual(merged2["default_tos_folder"], str(existing_local_dir.resolve()))
+        self.assertFalse(merged2["use_enforcer_credentials"])  # NEVER flipped False -> True
+        self.assertNotIn("app_key", merged2["brokers"]["SCHWAB"])
+        self.assertTrue(any("collides" in n.lower() for n in notices2))
+
+        # Malformed nested container types (e.g., brokers: ["bad"]) normalized safely instead of crashing post-swap
+        merged_malformed, _ = sanitize_and_merge_restored_config(
+            {
+                "schema_version": 1,
+                "brokers": ["bad"],
+                "ai_review": "bad",
+                "discovered_accounts_cache": ["bad"],
+                "disabled_sync_accounts": {"bad": 1},
+            },
+            config_present=True,
+            includes_secrets=False,
+        )
+        assert merged_malformed is not None
+        self.assertNotIn("brokers", merged_malformed)
+        self.assertNotIn("ai_review", merged_malformed)
+        self.assertNotIn("discovered_accounts_cache", merged_malformed)
+        self.assertNotIn("disabled_sync_accounts", merged_malformed)
+
+        # 2. End-to-end HTTP restore with preserve_local_secrets=True vs False + Enforcer zero-touch + stale token cleanup
+        enf_dir = self.tmp_path / ".pnl_enforcer"
+        enf_dir.mkdir(parents=True, exist_ok=True)
+        enf_cfg = enf_dir / "enforcer_config.json"
+        enf_tok = enf_dir / "schwab_token.json"
+        enf_cfg_bytes = json.dumps({"brokers": {"SCHWAB": {"app_key": "ENF_PROTECTED_KEY_001"}}}).encode("utf-8")
+        enf_tok_bytes = json.dumps({"access_token": "ENF_TOK_UNTOUCHED", "expires_at": 9999999999}).encode("utf-8")
+        enf_cfg.write_bytes(enf_cfg_bytes)
+        enf_tok.write_bytes(enf_tok_bytes)
+        enf_cfg_mtime = os.stat(enf_cfg).st_mtime_ns
+        enf_tok_mtime = os.stat(enf_tok).st_mtime_ns
+
+        # Build a clean unencrypted backup from a source DB
+        src_db_p = str(self.tmp_path / "xmach_src.db")
+        src_db = JournalDB(src_db_p)
+        self._seed_rich_source_db(src_db)
+        bak_path = str(self.tmp_path / "xmach.pnlbak")
+        write_journal_backup_file(
+            src_db,
+            bak_path,
+            config_doc={"schema_version": 1, "use_enforcer_credentials": True, "hide_support_prompt": True},
+            config_status="included",
+            app_version=APP_VERSION,
+        )
+        bak_bytes = pathlib.Path(bak_path).read_bytes()
+
+        srv_t, ctx_t, t_t, _ = self._start_test_server(
+            "xmach_target",
+            config_path=str(enf_cfg),
+            token_path=str(enf_tok),
+        )
+        try:
+            # Seed local standalone keys + standalone token on target PC
+            local_cfg = {
+                "schema_version": 1,
+                "use_enforcer_credentials": False,
+                "brokers": {
+                    "SCHWAB": {"app_key": "LOCAL_SC_KEY_777", "app_secret": "LOCAL_SC_SEC_777"},
+                    "WEBULL": {"app_key": "LOCAL_WB_KEY_777", "app_secret": "LOCAL_WB_SEC_777"},
+                },
+                "ai_review": {"providers": {"gemini": {"model": "gemini-2.5-pro", "api_key": "LOCAL_AI_KEY_777"}}},
+            }
+            _write_json_atomic(ctx_t.journal_config_path, local_cfg)
+            pathlib.Path(ctx_t.journal_token_path).write_text('{"access_token":"OLD_STANDALONE_TOK"}', encoding="utf-8")
+
+            # Restore with preserve_local_secrets=True -> local keys & standalone token preserved
+            st_p1, _, raw_p1 = self._http_req(
+                ctx_t.bound_port,
+                "POST",
+                "/api/settings/backup/import",
+                csrf=ctx_t.csrf_token,
+                headers={"Content-Type": "application/octet-stream", "X-Backup-Preserve-Local-Secrets": "true"},
+                body=bak_bytes,
+            )
+            self.assertEqual(st_p1, 200, raw_p1.decode("utf-8", "replace"))
+            cfg_after1 = json.loads(pathlib.Path(ctx_t.journal_config_path).read_text(encoding="utf-8"))
+            self.assertEqual(cfg_after1["brokers"]["SCHWAB"]["app_key"], "LOCAL_SC_KEY_777")
+            self.assertEqual(cfg_after1["ai_review"]["providers"]["gemini"]["api_key"], "LOCAL_AI_KEY_777")
+            self.assertFalse(cfg_after1["use_enforcer_credentials"])
+            self.assertTrue(os.path.isfile(ctx_t.journal_token_path))
+
+            # Restore with preserve_local_secrets=False -> local standalone keys cleared & stale standalone token removed
+            st_p2, _, raw_p2 = self._http_req(
+                ctx_t.bound_port,
+                "POST",
+                "/api/settings/backup/import",
+                csrf=ctx_t.csrf_token,
+                headers={"Content-Type": "application/octet-stream", "X-Backup-Preserve-Local-Secrets": "false"},
+                body=bak_bytes,
+            )
+            self.assertEqual(st_p2, 200, raw_p2.decode("utf-8", "replace"))
+            cfg_after2 = json.loads(pathlib.Path(ctx_t.journal_config_path).read_text(encoding="utf-8"))
+            self.assertNotIn("app_key", (cfg_after2.get("brokers") or {}).get("SCHWAB") or {})
+            self.assertFalse(os.path.exists(ctx_t.journal_token_path))
+
+            # Enforcer files MUST be 100% untouched
+            self.assertEqual(enf_cfg.read_bytes(), enf_cfg_bytes)
+            self.assertEqual(enf_tok.read_bytes(), enf_tok_bytes)
+            self.assertEqual(os.stat(enf_cfg).st_mtime_ns, enf_cfg_mtime)
+            self.assertEqual(os.stat(enf_tok).st_mtime_ns, enf_tok_mtime)
+        finally:
+            self._stop_test_server(srv_t, t_t)
+
+    def _pack_raw_sqlite_into_pnlbak(self, raw_sqlite_path: str, out_path: str, *, schema_version: int = SCHEMA_VERSION) -> bytes:
+        db_bytes = pathlib.Path(raw_sqlite_path).read_bytes()
+        inner_m = json.dumps(
+            {
+                "config_bytes": 0,
+                "config_present": False,
+                "config_sha256": "",
+                "config_status": "absent",
+                "db_bytes": len(db_bytes),
+                "db_sha256": hashlib.sha256(db_bytes).hexdigest(),
+                "includes_secrets": False,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        inner_raw = PNLBAK_INNER_MAGIC + struct.pack(">I", len(inner_m)) + inner_m + db_bytes
+        comp = zlib.compress(inner_raw, level=4)
+        hdr = json.dumps(
+            {
+                "app": "pnl-journal",
+                "app_version": APP_VERSION,
+                "cipher": "none",
+                "compression": "zlib",
+                "created_at_utc": "2026-03-10T15:00:00Z",
+                "encrypted": False,
+                "format_version": 1,
+                "includes_secrets": False,
+                "kdf": "none",
+                "kdf_iterations": 0,
+                "nonce_hex": "",
+                "payload_bytes": len(comp),
+                "salt_hex": "",
+                "schema_version": schema_version,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        prefix = PNLBAK_MAGIC + struct.pack(">I", len(hdr)) + hdr + comp
+        full = prefix + hashlib.sha256(prefix).digest()
+        pathlib.Path(out_path).write_bytes(full)
+        return full
+
+    def test_adversarial_sqlite_windows_wal_lock_pre_restore_pruning_single_flight_and_data_epoch(self) -> None:
+        # 1. Adversarial SQLite: user_version > SCHEMA_VERSION rejected
+        future_db_p = str(self.tmp_path / "future_ver.db")
+        JournalDB(future_db_p)
+        c_f = sqlite3.connect(future_db_p, isolation_level=None)
+        c_f.execute("PRAGMA journal_mode = DELETE;")
+        c_f.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 5};")
+        c_f.close()
+        future_bak = str(self.tmp_path / "future_ver.pnlbak")
+        self._pack_raw_sqlite_into_pnlbak(future_db_p, future_bak, schema_version=SCHEMA_VERSION)
+        with self.assertRaises(BackupValidationError) as cm_fv:
+            stage_journal_backup_restore(future_bak, str(self.tmp_path / "st_fv"))
+        self.assertEqual(cm_fv.exception.code, "unsupported_schema_version")
+
+        # 2. Adversarial SQLite: rogue TRIGGER, VIEW, and unknown table rejected
+        for label, ddl in (
+            ("trigger", "CREATE TRIGGER evil_trig AFTER INSERT ON daily_notes BEGIN SELECT 1; END;"),
+            ("view", "CREATE VIEW evil_view AS SELECT * FROM executions;"),
+            ("rogue_tbl", "CREATE TABLE evil_tbl (id INTEGER PRIMARY KEY);"),
+        ):
+            bad_db_p = str(self.tmp_path / f"bad_{label}.db")
+            JournalDB(bad_db_p)
+            c_b = sqlite3.connect(bad_db_p, isolation_level=None)
+            c_b.execute("PRAGMA journal_mode = DELETE;")
+            c_b.execute(ddl)
+            c_b.close()
+            bad_bak = str(self.tmp_path / f"bad_{label}.pnlbak")
+            self._pack_raw_sqlite_into_pnlbak(bad_db_p, bad_bak)
+            with self.assertRaises(BackupValidationError) as cm_b:
+                stage_journal_backup_restore(bad_bak, str(self.tmp_path / f"st_bad_{label}"))
+            self.assertEqual(cm_b.exception.code, "disallowed_sqlite_schema", f"Failed to reject {label}")
+
+        # 3. Legacy v1 staged self-heal + mismatched page_size (8192 -> 4096) normalized in staging
+        v1_db_p = str(self.tmp_path / "legacy_v1_8k.db")
+        v1_db = JournalDB(v1_db_p)
+        self._seed_rich_source_db(v1_db)
+        c_v1 = sqlite3.connect(v1_db_p, isolation_level=None)
+        c_v1.execute("PRAGMA journal_mode = DELETE;")
+        c_v1.execute("PRAGMA page_size = 8192;")
+        c_v1.execute("VACUUM;")
+        c_v1.execute("PRAGMA user_version = 1;")
+        c_v1.close()
+        v1_bak_p = str(self.tmp_path / "legacy_v1_8k.pnlbak")
+        v1_bak_bytes = self._pack_raw_sqlite_into_pnlbak(v1_db_p, v1_bak_p, schema_version=1)
+
+        staged_v1 = stage_journal_backup_restore(v1_bak_p, str(self.tmp_path / "st_v1"), target_page_size=4096)
+        c_chk = sqlite3.connect(staged_v1["staged_db_path"])
+        self.assertEqual(int(c_chk.execute("PRAGMA page_size;").fetchone()[0]), 4096)
+        self.assertEqual(int(c_chk.execute("PRAGMA user_version;").fetchone()[0]), SCHEMA_VERSION)
+        c_chk.close()
+
+        # 4. Windows concurrent open WAL reader handle + stable SERVER_DB_ID + data_epoch 409 + pruning
+        srv, ctx, t_srv, srv_dir = self._start_test_server("online_swap_srv")
+        reader_conn: Optional[sqlite3.Connection] = None
+        try:
+            st_p0, _, raw_p0 = self._http_req(ctx.bound_port, "GET", "/api/ping")
+            self.assertEqual(st_p0, 200)
+            ping0 = json.loads(raw_p0)
+            orig_db_id = ping0["db_id"]
+            epoch1 = ping0["data_epoch"]
+            self.assertTrue(bool(epoch1))
+
+            # Hold an active WAL reader handle on live DB throughout restore
+            reader_conn = sqlite3.connect(ctx.db.db_path, timeout=5.0, isolation_level=None)
+            reader_conn.execute("BEGIN DEFERRED;")
+            reader_conn.execute("SELECT COUNT(*) FROM trades").fetchone()
+
+            st_imp, _, raw_imp = self._http_req(
+                ctx.bound_port,
+                "POST",
+                "/api/settings/backup/import",
+                csrf=ctx.csrf_token,
+                headers={"Content-Type": "application/octet-stream"},
+                body=v1_bak_bytes,
+            )
+            self.assertEqual(st_imp, 200, raw_imp.decode("utf-8", "replace"))
+            imp_doc = json.loads(raw_imp)
+            epoch2 = imp_doc["data_epoch"]
+            self.assertNotEqual(epoch2, epoch1)
+
+            reader_conn.execute("ROLLBACK;")
+            reader_conn.close()
+            reader_conn = None
+
+            # Verify SERVER_DB_ID stayed 100% stable
+            st_p1, _, raw_p1 = self._http_req(ctx.bound_port, "GET", "/api/ping")
+            self.assertEqual(st_p1, 200)
+            ping1 = json.loads(raw_p1)
+            self.assertEqual(ping1["db_id"], orig_db_id)
+            self.assertEqual(ping1["data_epoch"], epoch2)
+
+            # 5. Stale data_epoch 409 guard blocks background tab from clobbering restored note & swing rules
+            st_stale, _, raw_stale = self._http_req(
+                ctx.bound_port,
+                "POST",
+                "/api/day/2026-03-10/notes",
+                csrf=ctx.csrf_token,
+                headers={"Content-Type": "application/json", "X-Journal-Data-Epoch": epoch1},
+                body=json.dumps({"notes": "STALE TAB OVERWRITE", "tags": [], "mood_discipline": ""}).encode("utf-8"),
+            )
+            self.assertEqual(st_stale, 409)
+            self.assertEqual(json.loads(raw_stale)["code"], "data_epoch_changed")
+            self.assertEqual(ctx.db.get_day_detail("2026-03-10")["daily_note"]["notes"], "Clean ORB entry on NVDA")
+
+            st_stale_sw, _, raw_stale_sw = self._http_req(
+                ctx.bound_port,
+                "POST",
+                "/api/swing-rules",
+                csrf=ctx.csrf_token,
+                headers={"Content-Type": "application/json", "X-Journal-Data-Epoch": epoch1},
+                body=json.dumps({"action": "set_ignore_swings", "enabled": True}).encode("utf-8"),
+            )
+            self.assertEqual(st_stale_sw, 409)
+            self.assertEqual(json.loads(raw_stale_sw)["code"], "data_epoch_changed")
+
+            # Stale data_epoch also blocks /api/ai-reviews/save and /api/ai-reviews/delete
+            _write_json_atomic(ctx.journal_config_path, {"schema_version": 1, "ai_review": {"enabled": True}})
+            st_stale_ai_s, _, raw_stale_ai_s = self._http_req(
+                ctx.bound_port,
+                "POST",
+                "/api/ai-reviews/save",
+                csrf=ctx.csrf_token,
+                headers={"Content-Type": "application/json", "X-Journal-Data-Epoch": epoch1},
+                body=json.dumps({"scope_type": "session", "date": "2026-03-10", "review_md": "stale"}).encode("utf-8"),
+            )
+            self.assertEqual(st_stale_ai_s, 409)
+            self.assertEqual(json.loads(raw_stale_ai_s)["code"], "data_epoch_changed")
+
+            st_stale_ai_d, _, raw_stale_ai_d = self._http_req(
+                ctx.bound_port,
+                "POST",
+                "/api/ai-reviews/delete",
+                csrf=ctx.csrf_token,
+                headers={"Content-Type": "application/json", "X-Journal-Data-Epoch": epoch1},
+                body=json.dumps({"review_id": 1}).encode("utf-8"),
+            )
+            self.assertEqual(st_stale_ai_d, 409)
+            self.assertEqual(json.loads(raw_stale_ai_d)["code"], "data_epoch_changed")
+
+            # Current epoch succeeds
+            st_ok_n, _, _ = self._http_req(
+                ctx.bound_port,
+                "POST",
+                "/api/day/2026-03-10/notes",
+                csrf=ctx.csrf_token,
+                headers={"Content-Type": "application/json", "X-Journal-Data-Epoch": epoch2},
+                body=json.dumps({"notes": "Updated after restore", "tags": ["ok"], "mood_discipline": "Focused"}).encode("utf-8"),
+            )
+            self.assertEqual(st_ok_n, 200)
+
+            # 6. External BEGIN IMMEDIATE lock aborts apply_staged_db_restore cleanly within deadline
+            before_note = ctx.db.get_day_detail("2026-03-10")["daily_note"]["notes"]
+            lock_conn = sqlite3.connect(ctx.db.db_path, timeout=5.0, isolation_level=None)
+            try:
+                lock_conn.execute("BEGIN IMMEDIATE;")
+                t0 = time.monotonic()
+                with self.assertRaises(JournalDBBusyError):
+                    apply_staged_db_restore(ctx.db, staged_v1["staged_db_path"], busy_deadline_sec=0.35)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 4.0)
+            finally:
+                lock_conn.execute("ROLLBACK;")
+                lock_conn.close()
+            self.assertEqual(ctx.db.get_day_detail("2026-03-10")["daily_note"]["notes"], before_note)
+
+            # 7. `.pre_restore.*.bak` pruning keeps strictly newest 5
+            for _ in range(6):
+                apply_staged_db_restore(ctx.db, staged_v1["staged_db_path"], journal_config_path=ctx.journal_config_path)
+            bak_dir = srv_dir / JOURNAL_BACKUPS_DIR_NAME
+            pre_db_files = [p.name for p in bak_dir.iterdir() if p.name.startswith("pnl_journal.db.pre_restore.") and p.name.endswith(".bak")]
+            self.assertEqual(len(pre_db_files), 5)
+
+            # 8. Single-flight maintenance coordination (409 while held)
+            ok_m, _, _ = ctx.jobs.begin_maintenance("backup_export")
+            self.assertTrue(ok_m)
+            try:
+                self.assertFalse(ctx.jobs.start_job("test", lambda: {"ok": True})[0])
+                self.assertFalse(ctx.jobs.begin_ai_generation()[0])
+                self.assertFalse(ctx.jobs.begin_update()[0])
+                self.assertFalse(ctx.jobs.begin_shutdown()[0])
+                st_pf_busy, _, _ = self._http_req(
+                    ctx.bound_port,
+                    "POST",
+                    "/api/settings/backup/preflight",
+                    csrf=ctx.csrf_token,
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"file_size": 1024}).encode("utf-8"),
+                )
+                self.assertEqual(st_pf_busy, 409)
+                # /api/sync-schwab returns 409 during maintenance WITHOUT burning sync cooldown
+                ctx.clear_sync_cooldown()
+                st_sc_busy, _, _ = self._http_req(
+                    ctx.bound_port,
+                    "POST",
+                    "/api/sync-schwab",
+                    csrf=ctx.csrf_token,
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"lookback_days": 7}).encode("utf-8"),
+                )
+                self.assertEqual(st_sc_busy, 409)
+                self.assertEqual(ctx._last_sync_ts, {})
+            finally:
+                ctx.jobs.finish_maintenance()
+
+            # 9. Abrupt client disconnect mid-stream releases maintenance latch & leaves zero staging dirs
+            raw_sock = socket.create_connection(("127.0.0.1", ctx.bound_port), timeout=5.0)
+            try:
+                req_head = (
+                    f"POST /api/settings/backup/import HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{ctx.bound_port}\r\n"
+                    f"X-Journal-Token: {ctx.csrf_token}\r\n"
+                    f"Content-Type: application/octet-stream\r\n"
+                    f"Content-Length: 50000\r\n\r\n"
+                ).encode("ascii")
+                raw_sock.sendall(req_head + b"PNLBAK01partial")
+            finally:
+                raw_sock.close()
+
+            deadline_rel = time.monotonic() + 5.0
+            while ctx.jobs.is_maintenance_running() and time.monotonic() < deadline_rel:
+                time.sleep(0.05)
+            self.assertFalse(ctx.jobs.is_maintenance_running())
+            leftover_stage = [p.name for p in srv_dir.iterdir() if p.name.startswith(".pnlbak_stage_")]
+            self.assertEqual(leftover_stage, [])
+
+            # 10. Dashboard HTML/JS syntax & DOM ID integrity for Data & Backup tab
+            st_html, _, html_raw = self._http_req(ctx.bound_port, "GET", "/")
+            self.assertEqual(st_html, 200)
+            html_txt = html_raw.decode("utf-8")
+            m_script = re.search(r"<script>([\s\S]*?)</script>", html_txt)
+            self.assertIsNotNone(m_script)
+            assert m_script is not None
+            js_code = m_script.group(1)
+            html_before = html_txt[: m_script.start()]
+            static_ids = set(re.findall(r'\bid="([^"]+)"', html_before))
+            js_ids = set(re.findall(r'getElementById\(\s*"([^"]+)"\s*\)', js_code))
+            self.assertEqual(js_ids - static_ids - {"dayCurveSvg"}, set())
+            for req_tok in (
+                'id="stabBackupBtn"',
+                'id="spaneBackup"',
+                'id="genOpenBackupTabBtn"',
+                "encodeUtf8ToBase64",
+                "TextEncoder",
+                "X-Backup-Passphrase-B64",
+                "X-Journal-Data-Epoch",
+                "data_epoch_changed",
+                "syncDataEpochOrReload",
+            ):
+                self.assertIn(req_tok, html_txt)
+            node_bin = shutil.which("node")
+            if node_bin:
+                js_chk_p = self.tmp_path / "backup_ui_check.js"
+                js_chk_p.write_text(js_code, encoding="utf-8")
+                chk = subprocess.run([node_bin, "--check", str(js_chk_p)], capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+        finally:
+            if reader_conn is not None:
+                try:
+                    reader_conn.close()
+                except Exception:
+                    pass
+            self._stop_test_server(srv, t_srv)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):

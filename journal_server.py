@@ -261,6 +261,7 @@ try:
         DEFAULT_SCHWAB_TOKEN_PATH,
         SchwabSyncAdapter,
         WebullSyncAdapter,
+        _CONFIG_LOCK,
         _assert_never_enforcer_path,
         _get_token_lock,
         _mask_account_label,
@@ -293,12 +294,17 @@ try:
         ALLOWED_AI_PROVIDERS,
         ALLOWED_AI_SOURCES,
         ALLOWED_TRACK_STATES,
+        BackupValidationError,
         DEFAULT_DB_PATH,
         DIAG_ALLOWED_QUARANTINE_REASONS,
         DIAG_ALLOWED_SOURCES,
         JournalDB,
         JournalDBBusyError,
         MAX_AI_REVIEW_CHARS,
+        MAX_PNLBAK_HEADER_BYTES,
+        MAX_PNLBAK_WIRE_BYTES,
+        PNLBAK_CHUNK_BYTES,
+        PNLBAK_MAGIC,
         SCHEMA_VERSION,
         SplitAdjustedCSVConfirmationRequired,
         TradeOverrideOpenTradeError,
@@ -306,6 +312,7 @@ try:
         _UNSET,
         _count_covered_fill_buckets,
         _paths_point_to_same_target_hardened,
+        apply_staged_db_restore,
         canonicalize_account,
         classify_import_source_strict,
         classify_import_target_kind,
@@ -329,7 +336,12 @@ try:
         resolve_default_db_path,
         resolve_journal_data_dir,
         resolve_v22_legacy_db_path,
+        rollback_db_from_pre_restore,
+        sanitize_and_merge_restored_config,
         sniff_csv_format,
+        stage_journal_backup_restore,
+        sweep_orphan_pnlbak_staging_dirs,
+        write_journal_backup_file,
     )
 except Exception as _boot_import_exc:
     if _rollback_pending_update_state(
@@ -344,7 +356,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.5.3"
+APP_VERSION = "2.6.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -552,6 +564,7 @@ class SingleFlightJobManager:
         self._updating = False
         self._update_takeover_ready = False
         self._ai_gen_active = False
+        self._maintenance_kind: Optional[str] = None
         self._on_error_log = on_error_log
         self._state: Dict[str, Any] = {
             "job_id": 0,
@@ -564,12 +577,16 @@ class SingleFlightJobManager:
             "error": None,
         }
 
+    def _snapshot_locked(self) -> Dict[str, Any]:
+        snap = dict(self._state)
+        snap["updating"] = self._updating
+        snap["ai_generation_running"] = self._ai_gen_active
+        snap["maintenance_kind"] = self._maintenance_kind
+        return snap
+
     def get_state(self) -> Dict[str, Any]:
         with self._lock:
-            snap = dict(self._state)
-            snap["updating"] = self._updating
-            snap["ai_generation_running"] = self._ai_gen_active
-            return snap
+            return self._snapshot_locked()
 
     def is_closing(self) -> bool:
         with self._lock:
@@ -583,19 +600,44 @@ class SingleFlightJobManager:
         with self._lock:
             return self._ai_gen_active
 
-    def begin_ai_generation(self) -> Tuple[bool, str, Dict[str, Any]]:
-        """Atomically latches exclusive AI inference mode under the same lock as shutdown/update/jobs,
-        preventing double-click duplicate paid calls and blocking shutdown/update mid-flight."""
+    def is_maintenance_running(self) -> bool:
         with self._lock:
-            snap = dict(self._state)
-            snap["updating"] = self._updating
-            snap["ai_generation_running"] = self._ai_gen_active
+            return self._maintenance_kind is not None
+
+    def begin_maintenance(self, kind: str) -> Tuple[bool, str, Dict[str, Any]]:
+        """Atomically latches exclusive maintenance mode (backup export or restore) under the same
+        lock as jobs, AI generation, OTA updates, and shutdown."""
+        with self._lock:
+            snap = self._snapshot_locked()
             if self._closing or self._updating:
                 return False, "server_closing_or_updating", snap
             if self._state["running"]:
                 return False, "job_running", snap
             if self._ai_gen_active:
                 return False, "ai_generation_in_flight", snap
+            if self._maintenance_kind is not None:
+                return False, "maintenance_running", snap
+            self._maintenance_kind = str(kind or "maintenance")
+            snap["maintenance_kind"] = self._maintenance_kind
+            return True, "ok", snap
+
+    def finish_maintenance(self) -> None:
+        with self._lock:
+            self._maintenance_kind = None
+
+    def begin_ai_generation(self) -> Tuple[bool, str, Dict[str, Any]]:
+        """Atomically latches exclusive AI inference mode under the same lock as shutdown/update/jobs,
+        preventing double-click duplicate paid calls and blocking shutdown/update mid-flight."""
+        with self._lock:
+            snap = self._snapshot_locked()
+            if self._closing or self._updating:
+                return False, "server_closing_or_updating", snap
+            if self._state["running"]:
+                return False, "job_running", snap
+            if self._ai_gen_active:
+                return False, "ai_generation_in_flight", snap
+            if self._maintenance_kind is not None:
+                return False, "maintenance_running", snap
             self._ai_gen_active = True
             snap["ai_generation_running"] = True
             return True, "ok", snap
@@ -608,17 +650,17 @@ class SingleFlightJobManager:
         """Atomically latches exclusive OTA update mode so no new CSV import, broker sync, or AI
         generation can collide with port-8765 takeover."""
         with self._lock:
-            if self._closing or self._updating or self._state["running"] or self._ai_gen_active:
-                snap = dict(self._state)
-                snap["updating"] = self._updating
-                snap["ai_generation_running"] = self._ai_gen_active
-                return False, snap
+            if (
+                self._closing
+                or self._updating
+                or self._state["running"]
+                or self._ai_gen_active
+                or self._maintenance_kind is not None
+            ):
+                return False, self._snapshot_locked()
             self._updating = True
             self._update_takeover_ready = False
-            snap = dict(self._state)
-            snap["updating"] = True
-            snap["ai_generation_running"] = False
-            return True, snap
+            return True, self._snapshot_locked()
 
     def mark_update_takeover_ready(self) -> None:
         with self._lock:
@@ -631,27 +673,29 @@ class SingleFlightJobManager:
             self._update_takeover_ready = False
 
     def begin_shutdown(self) -> Tuple[bool, Dict[str, Any]]:
-        """Atomically latches shutdown mode if no background job or AI review generation is active
-        (or if an in-app update has finished swapping files and marked `_update_takeover_ready`)."""
+        """Atomically latches shutdown mode if no background job, maintenance op, or AI review
+        generation is active (or if an in-app update has finished swapping files and marked
+        `_update_takeover_ready`)."""
         with self._lock:
-            if self._state["running"] or self._ai_gen_active or (self._updating and not self._update_takeover_ready):
-                snap = dict(self._state)
-                snap["updating"] = self._updating
-                snap["ai_generation_running"] = self._ai_gen_active
-                return False, snap
+            if (
+                self._state["running"]
+                or self._ai_gen_active
+                or self._maintenance_kind is not None
+                or (self._updating and not self._update_takeover_ready)
+            ):
+                return False, self._snapshot_locked()
             self._closing = True
-            snap = dict(self._state)
-            snap["updating"] = self._updating
-            snap["ai_generation_running"] = False
-            return True, snap
+            return True, self._snapshot_locked()
 
     def start_job(self, kind: str, fn: Callable[[], Dict[str, Any]]) -> Tuple[bool, Dict[str, Any]]:
         with self._lock:
-            if self._closing or self._updating or self._state["running"]:
-                snap = dict(self._state)
-                snap["updating"] = self._updating
-                snap["ai_generation_running"] = self._ai_gen_active
-                return False, snap
+            if (
+                self._closing
+                or self._updating
+                or self._state["running"]
+                or self._maintenance_kind is not None
+            ):
+                return False, self._snapshot_locked()
             job_id = int(self._state["job_id"]) + 1
             self._state = {
                 "job_id": job_id,
@@ -663,9 +707,7 @@ class SingleFlightJobManager:
                 "result": None,
                 "error": None,
             }
-            snap = dict(self._state)
-            snap["updating"] = self._updating
-            snap["ai_generation_running"] = self._ai_gen_active
+            snap = self._snapshot_locked()
 
         def _worker() -> None:
             try:
@@ -4435,6 +4477,11 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
         "swept_backups_count",
         "git_checkout_detected",
         "diverged",
+        "encrypted",
+        "includes_secrets",
+        "config_restored",
+        "preserve_local_secrets",
+        "notices_count",
     }
 )
 
@@ -4471,6 +4518,8 @@ _SUPPORT_CODE_KEYS = frozenset(
         "target_version",
         "config_path_kind",
         "token_path_kind",
+        "config_status",
+        "size_bucket",
     }
 )
 
@@ -5459,6 +5508,7 @@ class JournalAppContext:
     ) -> None:
         self.db = db
         self.db_id = _compute_db_id(self.db.db_path)
+        self.data_epoch: str = self.db.get_or_init_data_epoch()
         self.build_id = _BOOT_BUILD_ID
         self.log_path = log_path
         self.app_dir = os.path.abspath(app_dir or _MODULE_DIR)
@@ -5703,6 +5753,20 @@ class JournalAppContext:
 
     def _last_sync_cooldown_pop(self, broker: str) -> None:
         self._last_sync_ts.pop(broker.upper(), None)
+
+    def reset_post_restore_runtime_state(self, new_epoch: str) -> None:
+        """Resets in-memory adapters, pending OAuth state, sync cooldowns, market-data latches,
+        and diagnostic throttle memory after an online `.pnlbak` restore."""
+        self.data_epoch = str(new_epoch or self.db.get_or_init_data_epoch())
+        with self._settings_lock:
+            self._pending_oauth = None
+            self.clear_sync_cooldown()
+            with self._md_lock:
+                self._md_circuit_breaker.clear()
+                self._md_empty_memo.clear()
+            with self._sync_diag_throttle_lock:
+                self._sync_diag_last_state.clear()
+            self.reload_adapters()
 
     def resolve_effective_webull_accounts_info(self) -> Dict[str, Any]:
         """Resolves Webull account metadata from the active config, falling back to existing
@@ -6521,7 +6585,7 @@ class JournalAppContext:
         """Fast non-blocking check: spawns a quiet-inbox daily report thread ONLY when
         the user explicitly opted into schema v1, a relay URL is configured, >=1 unsent
         signature exists, and no update/shutdown is active."""
-        if self.jobs.is_closing() or self.jobs.is_updating():
+        if self.jobs.is_closing() or self.jobs.is_updating() or self.jobs.is_maintenance_running():
             return
         pref_bundle = self.read_user_preferences_and_relay()
         if not pref_bundle["preferences"]["auto_send_daily_bug_report"] or not pref_bundle["relay_configured"]:
@@ -6870,6 +6934,7 @@ class JournalAppContext:
         return {
             "app_version": APP_VERSION,
             "bound_port": self.bound_port,
+            "data_epoch": self.data_epoch,
             "mode": mode_info["mode"],
             "enforcer_detected": mode_info["enforcer_detected"],
             "enforcer_config_display_path": _format_display_path_privacy_safe(mode_info["enforcer_config_path"]),
@@ -8420,9 +8485,14 @@ def make_request_handler(ctx: JournalAppContext):
                 return None
             if length < 0 or length > max_bytes:
                 self.close_connection = True
+                lim_lbl = (
+                    f"{max_bytes // 1_000_000} MB"
+                    if max_bytes >= 1_000_000
+                    else f"{max(1, max_bytes // 1024)} KB"
+                )
                 self._send_json(
                     413,
-                    {"ok": False, "error": f"Request payload too large (limit {max_bytes // 1_000_000} MB)"},
+                    {"ok": False, "error": f"Request payload too large (limit {lim_lbl})"},
                 )
                 return None
             try:
@@ -8479,6 +8549,7 @@ def make_request_handler(ctx: JournalAppContext):
                         "app": APP_SIGNATURE,
                         "version": APP_VERSION,
                         "db_id": ctx.db_id,
+                        "data_epoch": ctx.data_epoch,
                         "build_id": ctx.build_id,
                         "closing": ctx.jobs.is_closing(),
                     },
@@ -8496,7 +8567,14 @@ def make_request_handler(ctx: JournalAppContext):
                 if path == "/api/bootstrap":
                     self._handle_bootstrap(account=_q("account") or None)
                 elif path == "/api/settings":
-                    self._send_json(200, {"ok": True, "settings": ctx.build_settings_snapshot()})
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "data_epoch": ctx.data_epoch,
+                            "settings": ctx.build_settings_snapshot(),
+                        },
+                    )
                 elif path == "/api/changelog":
                     cl_doc = parse_local_changelog_latest(ctx.app_dir)
                     pref_b = ctx.read_user_preferences_and_relay()
@@ -8663,28 +8741,40 @@ def make_request_handler(ctx: JournalAppContext):
             if not self._verify_api_token():
                 return
 
+            # Binary `.pnlbak` streaming restore endpoint MUST be dispatched BEFORE `_read_json_body`
+            if path == "/api/settings/backup/import":
+                self._handle_backup_import_post()
+                return
+
             # Path-routed body caps + pre-body single-flight check on large CSV upload endpoint
-            if path == "/api/import-csv-files":
+            if path in ("/api/settings/backup/export", "/api/settings/backup/preflight"):
+                body = self._read_json_body(max_bytes=8_192, timeout_sec=10.0)
+            elif path == "/api/import-csv-files":
                 cur_job = ctx.jobs.get_state()
-                if ctx.jobs.is_closing() or ctx.jobs.is_updating() or cur_job["running"]:
+                if (
+                    ctx.jobs.is_closing()
+                    or ctx.jobs.is_updating()
+                    or ctx.jobs.is_maintenance_running()
+                    or cur_job["running"]
+                ):
                     self._drain_small_request_body_on_reject()
                     self.close_connection = True
                     msg = (
                         "Server is shutting down."
                         if ctx.jobs.is_closing()
-                        else "Another import, sync, or update operation is already running."
+                        else "Another import, sync, backup, or update operation is already running."
                     )
                     self._send_json(409, {"ok": False, "error": msg, "job": cur_job})
                     return
                 body = self._read_json_body(max_bytes=MAX_JSON_BODY_CSV_UPLOAD, timeout_sec=20.0)
             elif path == "/api/chart-bars/import-csv":
-                if ctx.jobs.is_closing() or ctx.jobs.is_updating():
+                if ctx.jobs.is_closing() or ctx.jobs.is_updating() or ctx.jobs.is_maintenance_running():
                     self._drain_small_request_body_on_reject()
                     self.close_connection = True
                     msg = (
                         "Server is shutting down."
                         if ctx.jobs.is_closing()
-                        else "Application update is currently in progress."
+                        else "A backup, restore, or application update is currently in progress."
                     )
                     self._send_json(409, {"ok": False, "error": msg})
                     return
@@ -8699,13 +8789,17 @@ def make_request_handler(ctx: JournalAppContext):
                 if path == "/api/shutdown":
                     accepted, snap = ctx.jobs.begin_shutdown()
                     if not accepted:
+                        is_maint_only = bool(snap.get("maintenance_kind")) and not bool(snap.get("running"))
                         is_ai_only = bool(snap.get("ai_generation_running")) and not bool(snap.get("running"))
                         is_upd_only = (
                             bool(snap.get("updating"))
                             and not bool(snap.get("running"))
                             and not bool(snap.get("ai_generation_running"))
                         )
-                        if is_upd_only:
+                        if is_maint_only:
+                            err_code = "maintenance_running"
+                            err_msg = "Cannot shut down while a backup or restore operation is actively running."
+                        elif is_upd_only:
                             err_code = "update_in_progress"
                             err_msg = "Cannot shut down while an application update is actively running."
                         elif is_ai_only:
@@ -9038,8 +9132,17 @@ def make_request_handler(ctx: JournalAppContext):
                 elif path == "/api/sync-schwab":
                     lookback = max(1, min(58, int(body.get("lookback_days") or 7)))
                     cur_job = ctx.jobs.get_state()
-                    if ctx.jobs.is_closing() or cur_job["running"]:
-                        msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
+                    if (
+                        ctx.jobs.is_closing()
+                        or ctx.jobs.is_updating()
+                        or cur_job["running"]
+                        or bool(cur_job.get("maintenance_kind"))
+                    ):
+                        msg = (
+                            "Server is shutting down."
+                            if ctx.jobs.is_closing()
+                            else "Another import, sync, backup, or update operation is already running."
+                        )
                         self._send_json(409, {"ok": False, "error": msg, "job": cur_job})
                         return
                     allowed, _ = ctx.filter_brokers_by_cooldown(["SCHWAB"], is_auto=False)
@@ -9138,9 +9241,18 @@ def make_request_handler(ctx: JournalAppContext):
                     is_auto = bool(body.get("auto", False))
                     lookback = 7 if is_auto else max(1, min(58, int(body.get("lookback_days") or 7)))
                     cur_job = ctx.jobs.get_state()
-                    if ctx.jobs.is_closing() or cur_job["running"]:
+                    if (
+                        ctx.jobs.is_closing()
+                        or ctx.jobs.is_updating()
+                        or cur_job["running"]
+                        or bool(cur_job.get("maintenance_kind"))
+                    ):
                         ctx.record_sync_skipped_throttled(broker=broker_req, skip_reason="job_busy", is_auto=is_auto)
-                        msg = "Server is shutting down." if ctx.jobs.is_closing() else "Another import or sync job is already running."
+                        msg = (
+                            "Server is shutting down."
+                            if ctx.jobs.is_closing()
+                            else "Another import, sync, backup, or update operation is already running."
+                        )
                         self._send_json(409, {"ok": False, "error": msg, "job": cur_job})
                         return
                     ctx.ensure_adapters_current()
@@ -9456,6 +9568,11 @@ def make_request_handler(ctx: JournalAppContext):
                     self._send_json(202, {"ok": True, "job": snap})
 
                 elif path.startswith("/api/day/") and path.endswith("/notes"):
+                    if ctx.jobs.is_maintenance_running():
+                        self._send_json(409, {"ok": False, "code": "maintenance_running", "error": "Backup or restore is currently in progress."})
+                        return
+                    if not self._check_data_epoch_header():
+                        return
                     date_s = path[len("/api/day/"):-len("/notes")].strip("/")
                     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_s):
                         self._send_json(400, {"ok": False, "error": "Invalid date format (expected YYYY-MM-DD)"})
@@ -9474,6 +9591,11 @@ def make_request_handler(ctx: JournalAppContext):
                     self._send_json(200, {"ok": True, "daily_note": saved})
 
                 elif path.startswith("/api/trades/") and path.endswith("/notes"):
+                    if ctx.jobs.is_maintenance_running():
+                        self._send_json(409, {"ok": False, "code": "maintenance_running", "error": "Backup or restore is currently in progress."})
+                        return
+                    if not self._check_data_epoch_header():
+                        return
                     tid = path[len("/api/trades/"):-len("/notes")].strip("/")
                     if not tid:
                         self._send_json(400, {"ok": False, "error": "Missing trade_id"})
@@ -9493,6 +9615,11 @@ def make_request_handler(ctx: JournalAppContext):
                     self._send_json(200, {"ok": True, "annotation": saved})
 
                 elif path.startswith("/api/trades/") and path.endswith("/override"):
+                    if ctx.jobs.is_maintenance_running():
+                        self._send_json(409, {"ok": False, "code": "maintenance_running", "error": "Backup or restore is currently in progress."})
+                        return
+                    if not self._check_data_epoch_header():
+                        return
                     tid = path[len("/api/trades/"):-len("/override")].strip("/")
                     if not tid:
                         self._send_json(400, {"ok": False, "error": "Missing trade_id"})
@@ -9532,6 +9659,11 @@ def make_request_handler(ctx: JournalAppContext):
                     )
 
                 elif path == "/api/swing-rules":
+                    if ctx.jobs.is_maintenance_running():
+                        self._send_json(409, {"ok": False, "code": "maintenance_running", "error": "Backup or restore is currently in progress."})
+                        return
+                    if not self._check_data_epoch_header():
+                        return
                     act_s = body.get("action")
                     if not isinstance(act_s, str):
                         self._send_json(400, {"ok": False, "error": "Expected string 'action'."})
@@ -9623,8 +9755,8 @@ def make_request_handler(ctx: JournalAppContext):
                     )
 
                 elif path == "/api/bug-report/send":
-                    if ctx.jobs.is_closing() or ctx.jobs.is_updating():
-                        self._send_json(409, {"ok": False, "error": "Cannot send bug report during update or shutdown."})
+                    if ctx.jobs.is_closing() or ctx.jobs.is_updating() or ctx.jobs.is_maintenance_running():
+                        self._send_json(409, {"ok": False, "error": "Cannot send bug report during backup, update, or shutdown."})
                         return
                     extra_b_keys = set(body.keys()) - {"preview_hash"}
                     if extra_b_keys:
@@ -9693,8 +9825,8 @@ def make_request_handler(ctx: JournalAppContext):
                     self._handle_ai_review_action_post(path, body)
 
                 elif path == "/api/chart-bars/fetch":
-                    if ctx.jobs.is_closing() or ctx.jobs.is_updating():
-                        self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+                    if ctx.jobs.is_closing() or ctx.jobs.is_updating() or ctx.jobs.is_maintenance_running():
+                        self._send_json(409, {"ok": False, "error": "Server is backing up, updating, or shutting down."})
                         return
                     date_s = str(body.get("date") or "").strip()
                     sym_s = str(body.get("symbol") or "").strip()
@@ -10052,8 +10184,15 @@ def make_request_handler(ctx: JournalAppContext):
             )
 
         def _handle_settings_post(self, path: str, body: Dict[str, Any]) -> None:
-            if ctx.jobs.is_closing() or ctx.jobs.is_updating():
-                self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+            if path == "/api/settings/backup/export":
+                self._handle_backup_export_post(body)
+                return
+            if path == "/api/settings/backup/preflight":
+                self._handle_backup_preflight_post(body)
+                return
+
+            if ctx.jobs.is_closing() or ctx.jobs.is_updating() or ctx.jobs.is_maintenance_running():
+                self._send_json(409, {"ok": False, "error": "Server is backing up, updating, or shutting down."})
                 return
 
             if path == "/api/settings/preferences":
@@ -10852,8 +10991,8 @@ def make_request_handler(ctx: JournalAppContext):
             """Handles `/api/ai-review/prompt`, `/api/ai-review/local-models`, `/api/ai-review/generate`,
             `/api/ai-reviews/save`, and `/api/ai-reviews/delete` with strict privacy isolation
             (zero user text, zero raw API keys, and zero upstream error bodies ever logged or leaked)."""
-            if ctx.jobs.is_closing() or ctx.jobs.is_updating():
-                self._send_json(409, {"ok": False, "error": "Server is updating or shutting down."})
+            if ctx.jobs.is_closing() or ctx.jobs.is_updating() or ctx.jobs.is_maintenance_running():
+                self._send_json(409, {"ok": False, "error": "Server is backing up, updating, or shutting down."})
                 return
 
             if path == "/api/ai-review/generate":
@@ -10957,6 +11096,8 @@ def make_request_handler(ctx: JournalAppContext):
                     return
 
                 if path == "/api/ai-reviews/save":
+                    if not self._check_data_epoch_header():
+                        return
                     raw_rid = body.get("review_id")
                     rid_opt: Optional[int] = None
                     if raw_rid is not None and raw_rid != "":
@@ -11031,6 +11172,8 @@ def make_request_handler(ctx: JournalAppContext):
                     return
 
                 if path == "/api/ai-reviews/delete":
+                    if not self._check_data_epoch_header():
+                        return
                     raw_rid = body.get("review_id")
                     if isinstance(raw_rid, bool) or not isinstance(raw_rid, int) or raw_rid <= 0:
                         self._send_json(400, {"ok": False, "error": "Valid positive integer 'review_id' is required."})
@@ -11666,6 +11809,579 @@ def make_request_handler(ctx: JournalAppContext):
                     {"ok": False, "error": f"AI Review error ({type(exc).__name__}). {tail}"},
                 )
 
+        @staticmethod
+        def _bucket_backup_size(byte_count: int) -> str:
+            n = max(0, int(byte_count or 0))
+            if n < 1_048_576:
+                return "lt_1mb"
+            if n < 10_485_760:
+                return "1_10mb"
+            if n < 52_428_800:
+                return "10_50mb"
+            return "gt_50mb"
+
+        def _check_data_epoch_header(self) -> bool:
+            """Validates optional `X-Journal-Data-Epoch` on mutating note/override/rule POSTs so
+            stale background browser tabs fail closed (409) instead of overwriting restored data."""
+            req_epoch = (self.headers.get("X-Journal-Data-Epoch") or "").strip()
+            if req_epoch and not secrets.compare_digest(req_epoch.encode("utf-8"), ctx.data_epoch.encode("utf-8")):
+                self._send_json(
+                    409,
+                    {
+                        "ok": False,
+                        "code": "data_epoch_changed",
+                        "data_epoch": ctx.data_epoch,
+                        "error": "Journal data was restored in another tab. Reloading latest data so your restored journal is not overwritten.",
+                    },
+                )
+                return False
+            return True
+
+        def _drain_binary_body_bounded(self, remaining_bytes: int, max_drain: int = 2 * 1024 * 1024) -> None:
+            """Drains bounded unread binary POST bodies before sending an early error response so
+            Windows Winsock closes cleanly without TCP RST (`WinError 10054`)."""
+            rem = max(0, int(remaining_bytes or 0))
+            if rem == 0:
+                return
+            if rem <= max_drain:
+                try:
+                    self.connection.settimeout(1.5)
+                    while rem > 0:
+                        blk = self.rfile.read(min(PNLBAK_CHUNK_BYTES, rem))
+                        if not blk:
+                            break
+                        rem -= len(blk)
+                except Exception:
+                    self.close_connection = True
+            else:
+                self.close_connection = True
+                try:
+                    self.connection.settimeout(0.5)
+                    self.rfile.read(min(65_536, rem))
+                except Exception:
+                    pass
+
+        @staticmethod
+        def _maintenance_busy_message(reason: str) -> str:
+            if reason == "server_closing_or_updating":
+                return "Server is updating or shutting down."
+            if reason == "ai_generation_in_flight":
+                return "An AI coaching review is currently generating. Please wait for it to finish."
+            if reason == "maintenance_running":
+                return "Another backup or restore operation is already in progress."
+            return "An import or broker sync job is currently running. Please wait for it to finish."
+
+        def _handle_backup_export_post(self, body: Dict[str, Any]) -> None:
+            extra_keys = set(body.keys()) - {"passphrase", "passphrase_confirm", "include_secrets"}
+            if extra_keys:
+                self._send_json(400, {"ok": False, "code": "invalid_options", "error": "Unsupported fields in backup export request."})
+                return
+            raw_pw = body.get("passphrase", "")
+            raw_pw_cfm = body.get("passphrase_confirm", "")
+            raw_inc = body.get("include_secrets", False)
+            if not isinstance(raw_pw, str) or not isinstance(raw_pw_cfm, str):
+                self._send_json(400, {"ok": False, "code": "invalid_passphrase", "error": "Expected string passphrase fields."})
+                return
+            if type(raw_inc) is not bool:
+                self._send_json(400, {"ok": False, "code": "invalid_options", "error": "Expected boolean include_secrets."})
+                return
+            if (raw_pw or raw_pw_cfm) and raw_pw != raw_pw_cfm:
+                self._send_json(400, {"ok": False, "code": "passphrase_mismatch", "error": "Passphrase and confirmation do not match."})
+                return
+            if raw_inc and not raw_pw:
+                self._send_json(
+                    400,
+                    {
+                        "ok": False,
+                        "code": "passphrase_required_for_secrets",
+                        "error": "A passphrase (at least 10 characters) is required when including standalone API keys & broker secrets.",
+                    },
+                )
+                return
+
+            acquired, acq_reason, job_snap = ctx.jobs.begin_maintenance("backup_export")
+            if not acquired:
+                self._send_json(
+                    409,
+                    {
+                        "ok": False,
+                        "code": acq_reason,
+                        "error": self._maintenance_busy_message(acq_reason),
+                        "job": job_snap,
+                    },
+                )
+                return
+
+            export_dir = ""
+            headers_sent = False
+            try:
+                if not ctx.db.db_path or ctx.db.db_path == ":memory:":
+                    raise BackupValidationError("db_not_file", "In-memory databases cannot be exported.", 400)
+                db_parent = os.path.dirname(os.path.abspath(ctx.db.db_path))
+                export_dir = os.path.join(
+                    db_parent,
+                    f".pnlbak_work_exp_{os.getpid()}_{threading.get_ident()}_{secrets.token_hex(4)}",
+                )
+                _assert_never_enforcer_path(export_dir, ctx.forbidden_enforcer_paths)
+                ensure_private_dir(export_dir)
+                export_file = os.path.join(export_dir, "export.pnlbak")
+
+                # Snapshot local journal config + canary secrets under _CONFIG_LOCK
+                cfg_doc: Optional[Dict[str, Any]] = None
+                cfg_status = "absent"
+                with _CONFIG_LOCK:
+                    if ctx.journal_config_path and os.path.isfile(ctx.journal_config_path):
+                        try:
+                            cfg_doc = _read_json_one_shot(ctx.journal_config_path)
+                            cfg_status = "included"
+                        except Exception:
+                            cfg_doc = None
+                            cfg_status = "corrupt_skipped"
+                    _, _, canaries = ctx.collect_known_redaction_tokens(
+                        journal_doc_override=cfg_doc if cfg_status == "included" else None
+                    )
+
+                meta = write_journal_backup_file(
+                    ctx.db,
+                    export_file,
+                    config_doc=cfg_doc if cfg_status == "included" else None,
+                    config_status=cfg_status,
+                    passphrase=raw_pw,
+                    include_secrets=raw_inc,
+                    app_version=APP_VERSION,
+                    canary_secrets=canaries,
+                    extra_forbidden=ctx.forbidden_enforcer_paths,
+                )
+                wire_bytes = int(meta["wire_bytes"])
+                ctx.diagnostics.record(
+                    "INFO",
+                    "backup",
+                    "backup_export_ok",
+                    {
+                        "encrypted": bool(meta["encrypted"]),
+                        "includes_secrets": bool(meta["includes_secrets"]),
+                        "config_status": str(meta["config_status"]),
+                        "size_bucket": self._bucket_backup_size(wire_bytes),
+                    },
+                )
+                dl_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+                dl_name = f"pnl_journal_backup_{dl_ts}.pnlbak"
+                self.send_response(200)
+                self._send_security_headers()
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+                self.send_header("Content-Length", str(wire_bytes))
+                self.send_header("X-Backup-Encrypted", "1" if meta["encrypted"] else "0")
+                self.send_header("X-Backup-Includes-Secrets", "1" if meta["includes_secrets"] else "0")
+                self.send_header("X-Backup-Config-Status", str(meta["config_status"]))
+                self.end_headers()
+                headers_sent = True
+                with open(export_file, "rb") as efh:
+                    while True:
+                        blk = efh.read(PNLBAK_CHUNK_BYTES)
+                        if not blk:
+                            break
+                        self.wfile.write(blk)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except BackupValidationError as bve:
+                ctx.diagnostics.record(
+                    "WARN",
+                    "backup",
+                    "backup_export_failed",
+                    {"error_code": bve.code, "http_status": bve.http_status},
+                )
+                if not headers_sent:
+                    self._send_json(bve.http_status, {"ok": False, "code": bve.code, "error": bve.user_message})
+            except Exception as exc:
+                ctx.diagnostics.record(
+                    "ERROR",
+                    "backup",
+                    "backup_export_failed",
+                    {"error_code": "unexpected_error", "exc_type": type(exc).__name__},
+                    tb_text=traceback.format_exc(),
+                )
+                if not headers_sent:
+                    self._send_json(500, {"ok": False, "code": "backup_export_failed", "error": f"Backup export failed ({type(exc).__name__})."})
+            finally:
+                if export_dir:
+                    shutil.rmtree(export_dir, ignore_errors=True)
+                ctx.jobs.finish_maintenance()
+
+        def _handle_backup_preflight_post(self, body: Dict[str, Any]) -> None:
+            cur_job = ctx.jobs.get_state()
+            if ctx.jobs.is_closing() or ctx.jobs.is_updating():
+                self._send_json(409, {"ok": False, "code": "server_closing_or_updating", "error": "Server is updating or shutting down.", "job": cur_job})
+                return
+            if cur_job["running"]:
+                self._send_json(409, {"ok": False, "code": "job_running", "error": self._maintenance_busy_message("job_running"), "job": cur_job})
+                return
+            if cur_job.get("ai_generation_running"):
+                self._send_json(409, {"ok": False, "code": "ai_generation_in_flight", "error": self._maintenance_busy_message("ai_generation_in_flight"), "job": cur_job})
+                return
+            if cur_job.get("maintenance_kind"):
+                self._send_json(409, {"ok": False, "code": "maintenance_running", "error": self._maintenance_busy_message("maintenance_running"), "job": cur_job})
+                return
+
+            extra_keys = set(body.keys()) - {"file_size"}
+            if extra_keys:
+                self._send_json(400, {"ok": False, "code": "invalid_options", "error": "Unsupported fields in backup preflight request."})
+                return
+            raw_size = body.get("file_size")
+            if type(raw_size) is not int or raw_size <= 0:
+                self._send_json(400, {"ok": False, "code": "invalid_file_size", "error": "Expected positive integer file_size."})
+                return
+            if raw_size > MAX_PNLBAK_WIRE_BYTES:
+                self._send_json(
+                    413,
+                    {
+                        "ok": False,
+                        "code": "backup_too_large",
+                        "error": f"Backup file exceeds the {MAX_PNLBAK_WIRE_BYTES // (1024 * 1024)} MB maximum size limit.",
+                    },
+                )
+                return
+            if ctx.db.db_path and ctx.db.db_path != ":memory:":
+                db_parent = os.path.dirname(os.path.abspath(ctx.db.db_path))
+                req_free = max(32 * 1024 * 1024, raw_size * 4)
+                try:
+                    if shutil.disk_usage(db_parent).free < req_free:
+                        self._send_json(
+                            507,
+                            {
+                                "ok": False,
+                                "code": "insufficient_disk_space",
+                                "error": "Not enough free disk space in the journal data folder to safely stage and restore this backup.",
+                            },
+                        )
+                        return
+                except OSError:
+                    pass
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "max_wire_bytes": MAX_PNLBAK_WIRE_BYTES,
+                    "data_epoch": ctx.data_epoch,
+                },
+            )
+
+        def _handle_backup_import_post(self) -> None:
+            raw_len_s = (self.headers.get("Content-Length") or "").strip()
+            try:
+                content_len = int(raw_len_s)
+            except ValueError:
+                self._send_json(400, {"ok": False, "code": "invalid_content_length", "error": "Invalid Content-Length header."})
+                return
+            if content_len <= 0:
+                self._send_json(400, {"ok": False, "code": "empty_upload", "error": "Backup file upload is empty."})
+                return
+            if content_len > MAX_PNLBAK_WIRE_BYTES:
+                self._drain_binary_body_bounded(content_len, max_drain=65_536)
+                self.close_connection = True
+                self._send_json(
+                    413,
+                    {
+                        "ok": False,
+                        "code": "backup_too_large",
+                        "error": f"Backup file exceeds the {MAX_PNLBAK_WIRE_BYTES // (1024 * 1024)} MB maximum size limit.",
+                    },
+                )
+                return
+
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/octet-stream":
+                self._drain_binary_body_bounded(content_len)
+                self._send_json(
+                    415,
+                    {
+                        "ok": False,
+                        "code": "invalid_content_type",
+                        "error": "Expected Content-Type: application/octet-stream for backup restore.",
+                    },
+                )
+                return
+
+            raw_pw_b64 = (self.headers.get("X-Backup-Passphrase-B64") or "").strip()
+            passphrase = ""
+            if raw_pw_b64:
+                if len(raw_pw_b64) > 8_192:
+                    self._drain_binary_body_bounded(content_len)
+                    self._send_json(400, {"ok": False, "code": "passphrase_too_long", "error": "Passphrase header exceeds maximum allowed size."})
+                    return
+                try:
+                    passphrase = base64.b64decode(raw_pw_b64.encode("ascii"), validate=True).decode("utf-8")
+                except Exception:
+                    self._drain_binary_body_bounded(content_len)
+                    self._send_json(400, {"ok": False, "code": "invalid_passphrase", "error": "Invalid X-Backup-Passphrase-B64 header encoding."})
+                    return
+
+            raw_pres = (self.headers.get("X-Backup-Preserve-Local-Secrets") or "").strip().lower()
+            if raw_pres in ("", "true", "1"):
+                preserve_local_secrets = True
+            elif raw_pres in ("false", "0"):
+                preserve_local_secrets = False
+            else:
+                self._drain_binary_body_bounded(content_len)
+                self._send_json(400, {"ok": False, "code": "invalid_options", "error": "Invalid X-Backup-Preserve-Local-Secrets header."})
+                return
+
+            acquired, acq_reason, job_snap = ctx.jobs.begin_maintenance("backup_restore")
+            if not acquired:
+                self._drain_binary_body_bounded(content_len)
+                self._send_json(
+                    409,
+                    {
+                        "ok": False,
+                        "code": acq_reason,
+                        "error": self._maintenance_busy_message(acq_reason),
+                        "job": job_snap,
+                    },
+                )
+                return
+
+            stage_dir = ""
+            tmp_cfg_path = ""
+            bytes_read = 0
+            try:
+                if not ctx.db.db_path or ctx.db.db_path == ":memory:":
+                    raise BackupValidationError("db_not_file", "Cannot restore onto an in-memory database.", 400)
+                db_parent = os.path.dirname(os.path.abspath(ctx.db.db_path))
+                req_free = max(32 * 1024 * 1024, content_len * 4)
+                try:
+                    if shutil.disk_usage(db_parent).free < req_free:
+                        raise BackupValidationError(
+                            "insufficient_disk_space",
+                            "Not enough free disk space in the journal data folder to safely stage and restore this backup.",
+                            507,
+                        )
+                except BackupValidationError:
+                    raise
+                except OSError:
+                    pass
+
+                stage_dir = os.path.join(
+                    db_parent,
+                    f".pnlbak_stage_{os.getpid()}_{threading.get_ident()}_{secrets.token_hex(4)}",
+                )
+                _assert_never_enforcer_path(stage_dir, ctx.forbidden_enforcer_paths)
+                ensure_private_dir(stage_dir)
+                upload_path = os.path.join(stage_dir, "upload.pnlbak")
+
+                try:
+                    self.connection.settimeout(60.0)
+                except Exception:
+                    pass
+                up_fd = os.open(upload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(up_fd, "wb") as ufh:
+                    rem = content_len
+                    while rem > 0:
+                        blk = self.rfile.read(min(PNLBAK_CHUNK_BYTES, rem))
+                        if not blk:
+                            raise BackupValidationError(
+                                "truncated_upload",
+                                "Backup upload ended unexpectedly before all bytes were received.",
+                                400,
+                            )
+                        ufh.write(blk)
+                        bytes_read += len(blk)
+                        rem -= len(blk)
+                    ufh.flush()
+                    os.fsync(ufh.fileno())
+
+                staged = stage_journal_backup_restore(
+                    upload_path,
+                    stage_dir,
+                    passphrase=passphrase,
+                    target_page_size=ctx.db.get_page_size(),
+                    extra_forbidden=ctx.forbidden_enforcer_paths,
+                )
+
+                with ctx._settings_lock:
+                    with _CONFIG_LOCK:
+                        existing_local_doc: Dict[str, Any] = {}
+                        if ctx.journal_config_path and os.path.isfile(ctx.journal_config_path):
+                            try:
+                                existing_local_doc = _read_json_one_shot(ctx.journal_config_path)
+                            except Exception:
+                                existing_local_doc = {}
+                        def _safe_schwab_app_key(doc_obj: Any) -> str:
+                            if not isinstance(doc_obj, dict):
+                                return ""
+                            br = doc_obj.get("brokers")
+                            if not isinstance(br, dict):
+                                return ""
+                            sc = br.get("SCHWAB")
+                            if not isinstance(sc, dict):
+                                return ""
+                            return str(sc.get("app_key") or "").strip()
+
+                        mode_before = ctx.get_broker_mode()
+                        old_sc_key = _safe_schwab_app_key(existing_local_doc)
+
+                        merged_cfg, notices = sanitize_and_merge_restored_config(
+                            staged["staged_config_doc"],
+                            config_present=bool(staged["config_present"]),
+                            includes_secrets=bool(staged["header"]["includes_secrets"]),
+                            existing_local_doc=existing_local_doc,
+                            preserve_local_secrets=preserve_local_secrets,
+                            enforcer_detected=bool(mode_before["enforcer_detected"]),
+                            enforcer_schwab_app_key=str(mode_before.get("enforcer_schwab_app_key") or ""),
+                            extra_forbidden=ctx.forbidden_enforcer_paths,
+                        )
+
+                        # Prepare fsynced temp config file BEFORE swapping live DB
+                        if merged_cfg is not None:
+                            _assert_never_enforcer_path(ctx.journal_config_path, ctx.forbidden_enforcer_paths)
+                            cfg_parent = os.path.dirname(os.path.abspath(ctx.journal_config_path))
+                            if cfg_parent and not os.path.isdir(cfg_parent):
+                                ensure_private_dir(cfg_parent)
+                            tmp_cfg_path = (
+                                f"{os.path.abspath(ctx.journal_config_path)}"
+                                f".restore_tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+                            )
+                            _assert_never_enforcer_path(tmp_cfg_path, ctx.forbidden_enforcer_paths)
+                            raw_cfg_bytes = (
+                                json.dumps(merged_cfg, indent=2, ensure_ascii=False) + "\n"
+                            ).encode("utf-8")
+                            cfd = os.open(tmp_cfg_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                            with os.fdopen(cfd, "wb") as cfh:
+                                cfh.write(raw_cfg_bytes)
+                                cfh.flush()
+                                os.fsync(cfh.fileno())
+
+                        swap_res = apply_staged_db_restore(
+                            ctx.db,
+                            staged["staged_db_path"],
+                            journal_config_path=ctx.journal_config_path,
+                            extra_forbidden=ctx.forbidden_enforcer_paths,
+                        )
+
+                        if merged_cfg is not None and tmp_cfg_path:
+                            try:
+                                _replace_file_with_retry_stdlib(tmp_cfg_path, ctx.journal_config_path)
+                                tmp_cfg_path = ""
+                            except Exception as cfg_exc:
+                                rolled_back = False
+                                try:
+                                    rollback_db_from_pre_restore(ctx.db, swap_res["pre_restore_db_path"])
+                                    rolled_back = True
+                                except Exception:
+                                    rolled_back = False
+                                finally:
+                                    try:
+                                        ctx.data_epoch = ctx.db.get_or_init_data_epoch()
+                                    except Exception:
+                                        pass
+                                if rolled_back:
+                                    raise RuntimeError(
+                                        f"Restored database rolled back because config save failed ({type(cfg_exc).__name__})"
+                                    ) from cfg_exc
+                                raise RuntimeError(
+                                    f"Config save failed ({type(cfg_exc).__name__}) and automatic DB rollback did not complete; "
+                                    f"manual recovery snapshot preserved in backups ({swap_res['pre_restore_db_name']})"
+                                ) from cfg_exc
+
+                            new_sc_key = _safe_schwab_app_key(merged_cfg)
+                            mode_after = ctx.get_broker_mode()
+                            sc_key_changed = (new_sc_key != old_sc_key) or (not preserve_local_secrets and not new_sc_key)
+                            if (
+                                sc_key_changed
+                                and bool(mode_after["owns_schwab_token"])
+                                and os.path.isfile(ctx.journal_token_path)
+                            ):
+                                _remove_file_guarded(
+                                    ctx.journal_token_path,
+                                    extra_forbidden=ctx.forbidden_enforcer_paths,
+                                )
+                                notices.append(
+                                    "Cleared previous standalone Schwab OAuth token because standalone Schwab credentials changed or were cleared."
+                                )
+
+                        ctx.reset_post_restore_runtime_state(swap_res["data_epoch"])
+                        settings_snap = ctx.build_settings_snapshot()
+
+                ctx.diagnostics.record(
+                    "INFO",
+                    "backup",
+                    "backup_restore_ok",
+                    {
+                        "encrypted": bool(staged["header"]["encrypted"]),
+                        "includes_secrets": bool(staged["header"]["includes_secrets"]),
+                        "config_restored": merged_cfg is not None,
+                        "preserve_local_secrets": preserve_local_secrets,
+                        "notices_count": len(notices),
+                        "size_bucket": self._bucket_backup_size(content_len),
+                    },
+                )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "message": "Journal backup restored successfully.",
+                        "data_epoch": ctx.data_epoch,
+                        "counts": staged["counts"],
+                        "pre_restore_backup": swap_res["pre_restore_db_name"],
+                        "config_restored": merged_cfg is not None,
+                        "notices": notices,
+                        "settings": settings_snap,
+                    },
+                )
+            except (BrokenPipeError, ConnectionResetError, socket.timeout) as net_exc:
+                self.close_connection = True
+                ctx.diagnostics.record(
+                    "WARN",
+                    "backup",
+                    "backup_restore_failed",
+                    {"error_code": "upload_interrupted", "exc_type": type(net_exc).__name__},
+                )
+                if isinstance(net_exc, socket.timeout):
+                    try:
+                        self._send_json(408, {"ok": False, "code": "upload_timeout", "error": "Backup upload timed out."})
+                    except Exception:
+                        pass
+            except JournalDBBusyError as busy_err:
+                if bytes_read < content_len:
+                    self._drain_binary_body_bounded(content_len - bytes_read)
+                ctx.diagnostics.record(
+                    "WARN",
+                    "backup",
+                    "backup_restore_failed",
+                    {"error_code": "db_busy", "http_status": 409},
+                )
+                self._send_json(409, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+            except BackupValidationError as bve:
+                if bytes_read < content_len:
+                    self._drain_binary_body_bounded(content_len - bytes_read)
+                ctx.diagnostics.record(
+                    "WARN",
+                    "backup",
+                    "backup_restore_failed",
+                    {"error_code": bve.code, "http_status": bve.http_status},
+                )
+                self._send_json(bve.http_status, {"ok": False, "code": bve.code, "error": bve.user_message})
+            except Exception as exc:
+                if bytes_read < content_len:
+                    self._drain_binary_body_bounded(content_len - bytes_read)
+                ctx.diagnostics.record(
+                    "ERROR",
+                    "backup",
+                    "backup_restore_failed",
+                    {"error_code": "unexpected_error", "exc_type": type(exc).__name__},
+                    tb_text=traceback.format_exc(),
+                )
+                self._send_json(500, {"ok": False, "code": "backup_restore_failed", "error": f"Backup restore failed ({type(exc).__name__})."})
+            finally:
+                if tmp_cfg_path and os.path.exists(tmp_cfg_path):
+                    try:
+                        os.remove(tmp_cfg_path)
+                    except OSError:
+                        pass
+                if stage_dir:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                ctx.jobs.finish_maintenance()
+
         def _handle_bootstrap(self, account: Optional[str] = None) -> None:
             mode_info = ctx.reload_adapters()
             active_dates = ctx.db.list_active_dates(account=account)
@@ -11706,6 +12422,7 @@ def make_request_handler(ctx: JournalAppContext):
                 200,
                 {
                     "ok": True,
+                    "data_epoch": ctx.data_epoch,
                     "today_et": today_et,
                     "latest_trade_date": latest_d,
                     "has_trades": bool(
@@ -14151,6 +14868,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="schwab" id="stabSchwabBtn">Schwab Sync (Optional)</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="webull" id="stabWebullBtn">Webull Sync (Optional)</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="ai_review" id="stabAiReviewBtn">AI Review (Optional)</button>
+      <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="backup" id="stabBackupBtn">Data &amp; Backup</button>
     </div>
 
     <!-- SETTINGS PANE 1: SCHWAB STANDALONE OAUTH 2.0 -->
@@ -14294,7 +15012,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="settings-kv-row">
           <span class="ctrl-label">Active SQLite Database</span>
-          <span class="num" id="genDbPathText" style="color:var(--text-primary);">~/.pnl_journal/pnl_journal.db</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+            <span class="num" id="genDbPathText" style="color:var(--text-primary);">~/.pnl_journal/pnl_journal.db</span>
+            <button class="btn btn-subtle" id="genOpenBackupTabBtn" type="button" style="padding:2px 8px;font-size:11px;">Back Up / Restore...</button>
+          </div>
         </div>
         <div class="settings-kv-row">
           <span class="ctrl-label">Stored Records</span>
@@ -14578,6 +15299,92 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- SETTINGS PANE 5: PORTABLE BACKUP & STAGED RESTORE (.pnlbak) -->
+    <div class="settings-pane" id="spaneBackup" data-spane="backup">
+      <!-- Create Backup Card -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:12px 14px;margin-bottom:12px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <span style="font-size:13px;font-weight:700;color:var(--text-primary);">Create Portable Backup (<code>.pnlbak</code>)</span>
+          <span class="settings-badge ok">100% Local</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45;margin-bottom:10px;">
+          Downloads a compressed single-file snapshot of your entire SQLite journal (trades, notes, overrides, AI reviews, cached 1m chart bars) plus your preferences.
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px;">
+          <div>
+            <label for="backupExportPassInput" class="ctrl-label" style="display:block;margin-bottom:4px;">Optional Encryption Passphrase</label>
+            <input type="password" id="backupExportPassInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="new-password" placeholder="Leave blank for unencrypted backup">
+          </div>
+          <div>
+            <label for="backupExportPassConfirmInput" class="ctrl-label" style="display:block;margin-bottom:4px;">Confirm Passphrase</label>
+            <input type="password" id="backupExportPassConfirmInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="new-password" placeholder="Re-enter passphrase">
+          </div>
+        </div>
+
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px;color:var(--text-secondary);margin-bottom:8px;">
+          <input type="checkbox" id="backupExportIncludeSecretsChk" style="margin:0;cursor:pointer;" disabled>
+          <span>Include standalone API keys &amp; broker secrets (requires passphrase of at least 10 characters)</span>
+        </label>
+
+        <div id="backupExportPrivacyCaption" style="font-size:11.5px;color:var(--amber-fg);background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.28);border-radius:6px;padding:7px 9px;margin-bottom:10px;line-height:1.45;">
+          Unencrypted compressed backup: strips all API keys/secrets, but anyone with this file can read your trades, notes, and account labels.
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button class="btn" id="backupExportBtn" type="button">Create &amp; Download Backup (.pnlbak)</button>
+        </div>
+      </div>
+
+      <!-- Import / Restore Backup Card -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:12px 14px;margin-bottom:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <span style="font-size:13px;font-weight:700;color:var(--text-primary);">Restore From Backup (<code>.pnlbak</code>)</span>
+          <span class="settings-badge">Staged &amp; Verified</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45;margin-bottom:10px;">
+          Verifies integrity, schema safety, and cross-machine settings in an isolated staging folder before replacing your active journal. An automatic <code>.pre_restore</code> safety backup is always saved in <code>~/.pnl_journal/backups/</code> first.
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <input type="file" id="backupImportFileInput" accept=".pnlbak" style="display:none;">
+          <button class="btn btn-subtle" id="backupImportChooseBtn" type="button">Choose .pnlbak File...</button>
+          <span class="num" id="backupImportFileName" style="font-size:12px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">No backup file selected</span>
+        </div>
+
+        <div id="backupImportPreviewBox" style="display:none;background:rgba(15,23,42,0.75);border:1px solid var(--border-subtle);border-radius:7px;padding:8px 10px;margin-bottom:9px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+            <span class="settings-badge" id="backupImportPreviewBadge">Unencrypted</span>
+            <span class="num" id="backupImportPreviewMeta" style="font-size:11.5px;color:var(--text-secondary);"></span>
+          </div>
+          <div id="backupImportPreviewError" style="display:none;font-size:11.5px;color:var(--red-fg);margin-top:4px;"></div>
+        </div>
+
+        <div id="backupImportPassWrap" style="display:none;margin-bottom:9px;">
+          <label for="backupImportPassInput" class="ctrl-label" style="display:block;margin-bottom:4px;">Backup Passphrase (Required for Encrypted Archive)</label>
+          <input type="password" id="backupImportPassInput" class="note-field num" style="margin-bottom:0;font-size:12px;" autocomplete="new-password" placeholder="Enter backup passphrase">
+        </div>
+
+        <div id="backupImportPreserveSecretsWrap" style="margin-bottom:10px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px;color:var(--text-secondary);">
+            <input type="checkbox" id="backupImportPreserveSecretsChk" style="margin:0;cursor:pointer;" checked>
+            <span>Keep existing local API keys &amp; broker credentials if backup has no secrets</span>
+          </label>
+        </div>
+
+        <div id="backupImportArmBox" style="display:none;font-size:12px;color:var(--amber-fg);background:var(--amber-bg);border:1px solid rgba(251,191,36,0.38);border-radius:7px;padding:8px 10px;margin-bottom:10px;line-height:1.45;">
+          Click <strong>Confirm Restore</strong> to replace current journal data &mdash; an automatic <code>.pre_restore</code> safety backup will be saved in <code>~/.pnl_journal/backups/</code> first.
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button class="btn" id="backupImportBtn" type="button" disabled>Restore Backup...</button>
+          <button class="btn btn-subtle" id="backupImportCancelArmBtn" type="button" style="display:none;">Cancel</button>
+        </div>
+
+        <div id="backupImportNoticesBox" style="display:none;font-size:11.5px;color:var(--accent-sky);background:rgba(56,189,248,0.08);border:1px solid rgba(125,211,252,0.28);border-radius:7px;padding:8px 10px;margin-top:10px;line-height:1.45;"></div>
+      </div>
+    </div>
+
     <div id="settingsModalMsg" role="status" aria-live="polite" style="display:none;font-size:12px;border-radius:7px;padding:8px 10px;margin:10px 0;"></div>
 
     <div style="display:flex;justify-content:flex-end;margin-top:14px;">
@@ -14833,6 +15640,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     hasTrades: false,
     activeSettingsTab: "general",
     settingsSnap: null,
+    dataEpoch: "",
+    backupExportBusy: false,
+    backupImportBusy: false,
+    backupImportFile: null,
+    backupImportHeader: null,
+    backupImportValid: false,
+    backupImportArmed: false,
     importReturnFocusEl: null,
     importMode: "files", // 'files' | 'folder'
     selectedFiles: [],
@@ -15449,6 +16263,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(bodyObj);
     }
+    if (
+      (opts.method || "GET").toUpperCase() === "POST" &&
+      state.dataEpoch &&
+      (
+        (path.indexOf("/api/day/") === 0 && path.slice(-6) === "/notes") ||
+        (path.indexOf("/api/trades/") === 0 && (path.slice(-6) === "/notes" || path.slice(-9) === "/override")) ||
+        path === "/api/swing-rules" ||
+        path === "/api/ai-reviews/save" ||
+        path === "/api/ai-reviews/delete"
+      )
+    ) {
+      opts.headers["X-Journal-Data-Epoch"] = state.dataEpoch;
+    }
     let resp;
     try {
       resp = await fetch(path, opts);
@@ -15486,6 +16313,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           return new Promise(function() {});
         }
       } catch (_) {}
+    }
+    if (resp.status === 409 && data && data.code === "data_epoch_changed") {
+      reloadOnDataEpochChange(data.data_epoch);
+      return new Promise(function() {});
     }
     if (!resp.ok || !data || data.ok === false) {
       const err = new Error((data && (data.error || data.message)) || ("HTTP " + resp.status));
@@ -21635,11 +22466,34 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (dot) dot.classList.toggle("visible", needsAttn);
   }
 
+  function reloadOnDataEpochChange(nextEpoch) {
+    state.dataEpoch = String(nextEpoch || "");
+    state.dayNoteDirty = false;
+    clearStashedDayNoteDraft();
+    clearStashedAiPasteDraft();
+    showStatus("Journal data was restored in another tab — reloading latest data...", "warn");
+    window.location.reload();
+  }
+
+  function syncDataEpochOrReload(nextEpoch) {
+    const ep = String(nextEpoch || "");
+    if (!ep) return false;
+    if (state.dataEpoch && ep !== state.dataEpoch) {
+      reloadOnDataEpochChange(ep);
+      return true;
+    }
+    state.dataEpoch = ep;
+    return false;
+  }
+
   async function reloadBootstrapMeta(jumpToLatest) {
     const acctParam = (state.accountFilter && state.accountFilter !== "ALL")
       ? ("?account=" + encodeURIComponent(state.accountFilter))
       : "";
     const boot = await apiCall("/api/bootstrap" + acctParam, "GET");
+    if (boot && boot.data_epoch && syncDataEpochOrReload(boot.data_epoch)) {
+      return boot;
+    }
     state.todayEt = boot.today_et;
     state.latestTradeDate = boot.latest_trade_date;
     state.activeDates = boot.active_dates || [];
@@ -23195,6 +24049,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function applySettingsSnapshotToModal(snap) {
     if (!snap) return;
+    if (snap.data_epoch && syncDataEpochOrReload(snap.data_epoch)) {
+      return;
+    }
     state.settingsSnap = snap;
     applyBrokerSyncToolbarVisibility(snap);
 
@@ -23489,6 +24346,454 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
+  function collapseSettingsManualFolderRow(restoreToggleFocus) {
+    const wrap = document.getElementById("settingsManualFolderWrap");
+    const inp = document.getElementById("settingsManualFolderInput");
+    const tog = document.getElementById("settingsToggleManualFolderBtn");
+    if (inp) inp.value = "";
+    if (wrap) wrap.style.display = "none";
+    if (tog) {
+      tog.setAttribute("aria-expanded", "false");
+      if (restoreToggleFocus && !tog.disabled) {
+        try { tog.focus(); } catch (_) {}
+      }
+    }
+  }
+
+  function encodeUtf8ToBase64(str) {
+    const bytes = new TextEncoder().encode(String(str || ""));
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin);
+  }
+
+  function updateBackupExportUiState() {
+    const pwIn = document.getElementById("backupExportPassInput");
+    const incChk = document.getElementById("backupExportIncludeSecretsChk");
+    const capEl = document.getElementById("backupExportPrivacyCaption");
+    const hasPw = Boolean(pwIn && pwIn.value.length > 0);
+    if (incChk) {
+      if (!hasPw) {
+        incChk.checked = false;
+        incChk.disabled = true;
+      } else {
+        incChk.disabled = Boolean(state.backupExportBusy);
+      }
+    }
+    if (capEl) {
+      if (!hasPw) {
+        capEl.style.color = "var(--amber-fg)";
+        capEl.style.background = "rgba(251,191,36,0.08)";
+        capEl.style.borderColor = "rgba(251,191,36,0.28)";
+        capEl.textContent = "Unencrypted compressed backup: strips all API keys/secrets, but anyone with this file can read your trades, notes, and account labels.";
+      } else if (incChk && incChk.checked) {
+        capEl.style.color = "var(--accent-sky)";
+        capEl.style.background = "rgba(56,189,248,0.08)";
+        capEl.style.borderColor = "rgba(125,211,252,0.28)";
+        capEl.textContent = "Encrypted full backup (PBKDF2-HMAC-SHA256 + SHAKE256-CTR + HMAC-SHA256): protects trades, notes, and standalone API keys/broker secrets (requires at least 10 characters).";
+      } else {
+        capEl.style.color = "var(--green-fg)";
+        capEl.style.background = "var(--green-bg)";
+        capEl.style.borderColor = "var(--green-border)";
+        capEl.textContent = "Encrypted backup (PBKDF2-HMAC-SHA256 + SHAKE256-CTR + HMAC-SHA256): protects trades, notes, and account labels while keeping API keys/secrets excluded.";
+      }
+    }
+  }
+
+  function disarmBackupImport() {
+    state.backupImportArmed = false;
+    const armBox = document.getElementById("backupImportArmBox");
+    const btn = document.getElementById("backupImportBtn");
+    const cancelBtn = document.getElementById("backupImportCancelArmBtn");
+    if (armBox) armBox.style.display = "none";
+    if (cancelBtn) cancelBtn.style.display = "none";
+    if (btn) {
+      btn.textContent = "Restore Backup...";
+      btn.disabled = Boolean(state.backupImportBusy || !state.backupImportValid || !state.backupImportFile);
+    }
+  }
+
+  function scrubBackupPassphraseInputs(resetImportSelection) {
+    const pw1 = document.getElementById("backupExportPassInput");
+    const pw2 = document.getElementById("backupExportPassConfirmInput");
+    const inc = document.getElementById("backupExportIncludeSecretsChk");
+    const impPw = document.getElementById("backupImportPassInput");
+    if (pw1) pw1.value = "";
+    if (pw2) pw2.value = "";
+    if (inc) {
+      inc.checked = false;
+      inc.disabled = true;
+    }
+    if (impPw) impPw.value = "";
+    updateBackupExportUiState();
+    disarmBackupImport();
+    if (resetImportSelection) {
+      state.backupImportFile = null;
+      state.backupImportHeader = null;
+      state.backupImportValid = false;
+      const fi = document.getElementById("backupImportFileInput");
+      const fn = document.getElementById("backupImportFileName");
+      const pv = document.getElementById("backupImportPreviewBox");
+      const pwWrap = document.getElementById("backupImportPassWrap");
+      const presWrap = document.getElementById("backupImportPreserveSecretsWrap");
+      const presChk = document.getElementById("backupImportPreserveSecretsChk");
+      const nBox = document.getElementById("backupImportNoticesBox");
+      if (fi) fi.value = "";
+      if (fn) fn.textContent = "No backup file selected";
+      if (pv) pv.style.display = "none";
+      if (pwWrap) pwWrap.style.display = "none";
+      if (presWrap) presWrap.style.display = "block";
+      if (presChk) presChk.checked = true;
+      if (nBox) {
+        nBox.style.display = "none";
+        nBox.textContent = "";
+      }
+      disarmBackupImport();
+    }
+  }
+
+  async function previewSelectedBackupFile(file) {
+    state.backupImportFile = file || null;
+    state.backupImportHeader = null;
+    state.backupImportValid = false;
+    disarmBackupImport();
+
+    const fnEl = document.getElementById("backupImportFileName");
+    const pvBox = document.getElementById("backupImportPreviewBox");
+    const pvBadge = document.getElementById("backupImportPreviewBadge");
+    const pvMeta = document.getElementById("backupImportPreviewMeta");
+    const pvErr = document.getElementById("backupImportPreviewError");
+    const pwWrap = document.getElementById("backupImportPassWrap");
+    const pwIn = document.getElementById("backupImportPassInput");
+    const presWrap = document.getElementById("backupImportPreserveSecretsWrap");
+    const nBox = document.getElementById("backupImportNoticesBox");
+
+    if (nBox) {
+      nBox.style.display = "none";
+      nBox.textContent = "";
+    }
+    if (pwIn) pwIn.value = "";
+    if (!file) {
+      if (fnEl) fnEl.textContent = "No backup file selected";
+      if (pvBox) pvBox.style.display = "none";
+      if (pwWrap) pwWrap.style.display = "none";
+      if (presWrap) presWrap.style.display = "block";
+      disarmBackupImport();
+      return;
+    }
+
+    if (fnEl) fnEl.textContent = file.name + " (" + (file.size / (1024 * 1024)).toFixed(2) + " MB)";
+    if (pvBox) pvBox.style.display = "block";
+
+    function _showPreviewErr(msg) {
+      state.backupImportValid = false;
+      if (pvBadge) {
+        pvBadge.className = "settings-badge warn";
+        pvBadge.textContent = "Invalid Backup";
+      }
+      if (pvMeta) pvMeta.textContent = "";
+      if (pvErr) {
+        pvErr.style.display = "block";
+        pvErr.textContent = msg;
+      }
+      if (pwWrap) pwWrap.style.display = "none";
+      if (presWrap) presWrap.style.display = "block";
+      disarmBackupImport();
+    }
+
+    const MAX_WIRE = 128 * 1024 * 1024;
+    if (file.size <= 44) {
+      _showPreviewErr("File is too small to be a valid .pnlbak backup.");
+      return;
+    }
+    if (file.size > MAX_WIRE) {
+      _showPreviewErr("Backup file exceeds the 128 MB maximum size limit.");
+      return;
+    }
+
+    try {
+      const buf = await file.slice(0, 16400).arrayBuffer();
+      if (state.backupImportFile !== file) return;
+      const u8 = new Uint8Array(buf);
+      if (u8.length < 12) {
+        _showPreviewErr("File is too small to be a valid .pnlbak backup.");
+        return;
+      }
+      const magic = String.fromCharCode(u8[0], u8[1], u8[2], u8[3], u8[4], u8[5], u8[6], u8[7]);
+      if (magic !== "PNLBAK01") {
+        _showPreviewErr("Not a recognized PnL Journal (.pnlbak) backup file.");
+        return;
+      }
+      const dv = new DataView(buf);
+      const headerLen = dv.getUint32(8, false);
+      if (headerLen === 0 || headerLen > 16384 || 12 + headerLen > u8.length) {
+        _showPreviewErr("Backup header length is invalid or truncated.");
+        return;
+      }
+      const hdrText = new TextDecoder("utf-8", { fatal: true }).decode(u8.subarray(12, 12 + headerLen));
+      const hdr = JSON.parse(hdrText);
+      if (!hdr || typeof hdr !== "object" || hdr.app !== "pnl-journal") {
+        _showPreviewErr("This file is not a PnL Journal backup.");
+        return;
+      }
+      if (typeof hdr.format_version !== "number" || !Number.isInteger(hdr.format_version)) {
+        _showPreviewErr("Backup header has an invalid format version.");
+        return;
+      }
+      if (hdr.format_version > 1) {
+        _showPreviewErr("This backup was created by a newer version of PnL Journal. Please update PnL Journal first.");
+        return;
+      }
+      if (hdr.format_version !== 1) {
+        _showPreviewErr("Unsupported backup format version.");
+        return;
+      }
+      if (typeof hdr.encrypted !== "boolean" || typeof hdr.payload_bytes !== "number") {
+        _showPreviewErr("Backup header is missing required metadata fields.");
+        return;
+      }
+      if (12 + headerLen + hdr.payload_bytes + 32 !== file.size) {
+        _showPreviewErr("Backup file size does not match its header (file may be truncated or modified).");
+        return;
+      }
+
+      state.backupImportHeader = hdr;
+      state.backupImportValid = true;
+      if (pvErr) {
+        pvErr.style.display = "none";
+        pvErr.textContent = "";
+      }
+      if (pvBadge) {
+        pvBadge.className = hdr.encrypted ? "settings-badge ok" : "settings-badge";
+        pvBadge.textContent = hdr.encrypted
+          ? (hdr.includes_secrets ? "Encrypted (With Secrets)" : "Encrypted")
+          : "Unencrypted";
+      }
+      const parts = [];
+      if (hdr.created_at_utc) parts.push("Created " + String(hdr.created_at_utc).replace("T", " ").replace("Z", " UTC"));
+      if (hdr.app_version) parts.push("v" + String(hdr.app_version));
+      if (typeof hdr.schema_version === "number") parts.push("Schema v" + hdr.schema_version);
+      if (pvMeta) pvMeta.textContent = parts.join(" · ");
+
+      if (pwWrap) pwWrap.style.display = hdr.encrypted ? "block" : "none";
+      if (presWrap) presWrap.style.display = hdr.includes_secrets ? "none" : "block";
+      disarmBackupImport();
+    } catch (_) {
+      _showPreviewErr("Could not read backup header (file may be corrupted).");
+    }
+  }
+
+  document.getElementById("genOpenBackupTabBtn").addEventListener("click", function() {
+    switchSettingsTab("backup");
+  });
+
+  document.getElementById("backupExportPassInput").addEventListener("input", updateBackupExportUiState);
+  document.getElementById("backupExportIncludeSecretsChk").addEventListener("change", updateBackupExportUiState);
+
+  document.getElementById("backupExportBtn").addEventListener("click", async function() {
+    if (state.backupExportBusy || state.backupImportBusy) return;
+    const pw1 = document.getElementById("backupExportPassInput").value;
+    const pw2 = document.getElementById("backupExportPassConfirmInput").value;
+    const incSec = Boolean(document.getElementById("backupExportIncludeSecretsChk").checked);
+    if ((pw1 || pw2) && pw1 !== pw2) {
+      setSettingsModalMsg("Passphrase and confirmation do not match.", "err");
+      return;
+    }
+    if (incSec && pw1.length < 10) {
+      setSettingsModalMsg("Passphrase must be at least 10 characters when including standalone API keys & broker secrets.", "err");
+      return;
+    }
+    if (pw1 && pw1.length < 8) {
+      setSettingsModalMsg("Passphrase must be at least 8 characters.", "err");
+      return;
+    }
+    const btn = document.getElementById("backupExportBtn");
+    state.backupExportBusy = true;
+    btn.disabled = true;
+    btn.textContent = pw1 ? "Encrypting & Packaging..." : "Creating Backup...";
+    setSettingsModalMsg("", "");
+    try {
+      const resp = await fetch("/api/settings/backup/export", {
+        method: "POST",
+        headers: {
+          "X-Journal-Token": CSRF_TOKEN,
+          "Content-Type": "application/json",
+          "Accept": "application/octet-stream, application/json"
+        },
+        body: JSON.stringify({
+          passphrase: pw1,
+          passphrase_confirm: pw2,
+          include_secrets: incSec
+        })
+      });
+      if (!resp.ok) {
+        let errMsg = "Backup export failed (HTTP " + resp.status + ").";
+        try {
+          const j = await resp.json();
+          if (j && (j.error || j.message)) errMsg = j.error || j.message;
+        } catch (_) {}
+        setSettingsModalMsg(errMsg, "err");
+        return;
+      }
+      const blob = await resp.blob();
+      let filename = "pnl_journal_backup.pnlbak";
+      const cd = resp.headers.get("Content-Disposition") || "";
+      const mFn = /filename="([^"]+)"/i.exec(cd);
+      if (mFn && mFn[1]) filename = mFn[1];
+      const url = URL.createObjectURL(blob);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } finally {
+        setTimeout(function() { try { URL.revokeObjectURL(url); } catch (_) {} }, 1000);
+      }
+      scrubBackupPassphraseInputs(false);
+      setSettingsModalMsg(
+        (pw1 ? "Encrypted" : "Unencrypted") + " backup downloaded (" + filename + ").",
+        "ok"
+      );
+    } catch (e) {
+      setSettingsModalMsg((e && e.message) || "Backup export failed.", "err");
+    } finally {
+      state.backupExportBusy = false;
+      btn.disabled = false;
+      btn.textContent = "Create & Download Backup (.pnlbak)";
+      updateBackupExportUiState();
+    }
+  });
+
+  document.getElementById("backupImportChooseBtn").addEventListener("click", function() {
+    if (state.backupImportBusy) return;
+    document.getElementById("backupImportFileInput").click();
+  });
+
+  document.getElementById("backupImportFileInput").addEventListener("change", function(ev) {
+    const f = ev.target && ev.target.files && ev.target.files[0] ? ev.target.files[0] : null;
+    previewSelectedBackupFile(f);
+  });
+
+  document.getElementById("backupImportCancelArmBtn").addEventListener("click", function() {
+    disarmBackupImport();
+  });
+
+  document.getElementById("backupImportBtn").addEventListener("click", async function() {
+    if (state.backupImportBusy || state.backupExportBusy) return;
+    const file = state.backupImportFile;
+    const hdr = state.backupImportHeader;
+    if (!file || !hdr || !state.backupImportValid) {
+      setSettingsModalMsg("Please select a valid .pnlbak backup file first.", "err");
+      return;
+    }
+    const pwIn = document.getElementById("backupImportPassInput");
+    const pw = hdr.encrypted && pwIn ? pwIn.value : "";
+    if (hdr.encrypted && !pw) {
+      setSettingsModalMsg("Please enter the passphrase for this encrypted backup.", "err");
+      if (pwIn) { try { pwIn.focus(); } catch (_) {} }
+      return;
+    }
+
+    const btn = document.getElementById("backupImportBtn");
+    const armBox = document.getElementById("backupImportArmBox");
+    const cancelBtn = document.getElementById("backupImportCancelArmBtn");
+
+    if (!state.backupImportArmed) {
+      btn.disabled = true;
+      btn.textContent = "Checking...";
+      setSettingsModalMsg("", "");
+      try {
+        await apiCall("/api/settings/backup/preflight", "POST", { file_size: file.size });
+        state.backupImportArmed = true;
+        if (armBox) armBox.style.display = "block";
+        if (cancelBtn) cancelBtn.style.display = "inline-flex";
+        btn.textContent = "Confirm Restore";
+        btn.disabled = false;
+      } catch (e) {
+        disarmBackupImport();
+        if (!e || !e.isOffline) setSettingsModalMsg((e && e.message) || "Restore preflight check failed.", "err");
+      }
+      return;
+    }
+
+    // Second click: execute streaming binary restore
+    state.backupImportBusy = true;
+    btn.disabled = true;
+    btn.textContent = "Verifying & Restoring...";
+    if (cancelBtn) cancelBtn.disabled = true;
+    setSettingsModalMsg("", "");
+    try {
+      const presChk = document.getElementById("backupImportPreserveSecretsChk");
+      const preserveLocal = presChk ? Boolean(presChk.checked) : true;
+      const reqHeaders = {
+        "X-Journal-Token": CSRF_TOKEN,
+        "Content-Type": "application/octet-stream",
+        "Accept": "application/json",
+        "X-Backup-Preserve-Local-Secrets": preserveLocal ? "true" : "false"
+      };
+      if (hdr.encrypted && pw) {
+        reqHeaders["X-Backup-Passphrase-B64"] = encodeUtf8ToBase64(pw);
+      }
+      const resp = await fetch("/api/settings/backup/import", {
+        method: "POST",
+        headers: reqHeaders,
+        body: file
+      });
+      let data = null;
+      try { data = await resp.json(); } catch (_) { data = null; }
+      if (!resp.ok || !data || data.ok === false) {
+        const errMsg = (data && (data.error || data.message)) || ("Backup restore failed (HTTP " + resp.status + ").");
+        setSettingsModalMsg(errMsg, "err");
+        disarmBackupImport();
+        return;
+      }
+
+      // Restore succeeded — immediately scrub inputs, update epoch, clear stale drafts, refresh UI
+      if (data.data_epoch) {
+        state.dataEpoch = String(data.data_epoch);
+      }
+      state.dayNoteDirty = false;
+      clearStashedDayNoteDraft();
+      clearStashedAiPasteDraft();
+      const preName = String(data.pre_restore_backup || "");
+      const notices = Array.isArray(data.notices) ? data.notices : [];
+      const counts = data.counts || {};
+      scrubBackupPassphraseInputs(true);
+
+      const nBox = document.getElementById("backupImportNoticesBox");
+      if (nBox) {
+        const lines = [];
+        if (preName) lines.push("Safety backup saved: ~/.pnl_journal/backups/" + preName);
+        notices.forEach(function(n) { lines.push(String(n)); });
+        if (lines.length) {
+          nBox.textContent = lines.join("\n");
+          nBox.style.whiteSpace = "pre-line";
+          nBox.style.display = "block";
+        }
+      }
+      if (data.settings) {
+        applySettingsSnapshotToModal(data.settings);
+      }
+      await reloadBootstrapMeta(true);
+      await refreshCurrentView();
+      setSettingsModalMsg(
+        "Restored backup (" + (counts.executions || 0) + " executions, " + (counts.closed_trades || 0) + " closed trades).",
+        "ok"
+      );
+    } catch (e) {
+      setSettingsModalMsg((e && e.message) || "Backup restore failed.", "err");
+      disarmBackupImport();
+    } finally {
+      state.backupImportBusy = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+      disarmBackupImport();
+    }
+  });
+
   async function openSettingsModal(preferredTab) {
     disarmQuitServerBtn();
     setSettingsModalMsg("", "");
@@ -23500,6 +24805,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("wbAppSecretInput").value = "";
     const aiKeyIn = document.getElementById("aiCloudApiKeyInput");
     if (aiKeyIn) aiKeyIn.value = "";
+    scrubBackupPassphraseInputs(true);
     const targetTab = preferredTab || state.brokerAlertTab || "general";
     switchSettingsTab(targetTab);
     renderRememberedFolderInSettings();
@@ -23537,6 +24843,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("wbAppSecretInput").value = "";
       const aiKeyClose = document.getElementById("aiCloudApiKeyInput");
       if (aiKeyClose) aiKeyClose.value = "";
+      scrubBackupPassphraseInputs(true);
       resetAiCloudFetchedModelsUi();
       syncAppInertState();
       if (restoreFocus && !state.serverStopped) {
@@ -28069,6 +29376,8 @@ def create_journal_server(
                 )
 
             db = JournalDB(db_path=eff_db_path)
+            if eff_db_path != ":memory:":
+                sweep_orphan_pnlbak_staging_dirs(os.path.dirname(os.path.abspath(eff_db_path)))
             ctx = JournalAppContext(
                 db=db,
                 schwab_adapter=schwab_adapter,

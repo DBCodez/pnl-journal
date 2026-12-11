@@ -46,6 +46,7 @@ __pycache__/
 *.tmp
 *.tmp.*
 *.bak
+*.pnlbak
 *.orig
 *.prev
 *.update_tmp.*

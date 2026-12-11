@@ -10,6 +10,7 @@ Python 3 Standard Library ONLY.
 from __future__ import annotations
 
 import collections
+import copy
 import csv
 import datetime as dt
 import decimal
@@ -17,6 +18,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import errno
 import functools
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -26,9 +28,12 @@ import secrets
 import shutil
 import sqlite3
 import statistics
+import struct
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+import unicodedata
+import zlib
 
 try:
     import msvcrt as _msvcrt  # type: ignore[import-not-found]
@@ -12533,6 +12538,95 @@ class JournalDB:
             "accounts": sorted(accts),
         }
 
+    def get_page_size(self) -> int:
+        """Returns the current SQLite `PRAGMA page_size` of this database (default 4096)."""
+        conn = self._connect()
+        try:
+            row = conn.execute("PRAGMA page_size;").fetchone()
+            ps = int(row[0]) if row and row[0] else 4096
+            return ps if (512 <= ps <= 65536 and (ps & (ps - 1)) == 0) else 4096
+        finally:
+            conn.close()
+
+    def get_or_init_data_epoch(self) -> str:
+        """Returns the current opaque `data_epoch` token stored in `journal_meta`, initializing one
+        on first boot if absent. Rotated atomically on every `.pnlbak` restore so stale open browser
+        tabs fail closed with HTTP 409 instead of overwriting restored notes or overrides."""
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'data_epoch'"
+                ).fetchone()
+                if row and str(row["meta_value"] or "").strip():
+                    return str(row["meta_value"]).strip()
+                new_epoch = secrets.token_hex(12)
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    row2 = conn.execute(
+                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'data_epoch'"
+                    ).fetchone()
+                    if row2 and str(row2["meta_value"] or "").strip():
+                        val = str(row2["meta_value"]).strip()
+                        conn.execute("COMMIT;")
+                        return val
+                    conn.execute(
+                        "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('data_epoch', ?, ?)",
+                        (new_epoch, now_utc_iso()),
+                    )
+                    conn.execute("COMMIT;")
+                    return new_epoch
+                except Exception:
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+    def rotate_data_epoch(self, conn: Optional[sqlite3.Connection] = None) -> str:
+        """Mints and persists a fresh `data_epoch` token distinct from any existing value."""
+        with self._write_lock:
+            own_conn = conn is None
+            c = self._connect() if own_conn else conn
+            assert c is not None
+            try:
+                old_row = c.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'data_epoch'"
+                ).fetchone()
+                old_val = str(old_row[0] or "").strip() if old_row else ""
+                new_epoch = secrets.token_hex(12)
+                while new_epoch == old_val:
+                    new_epoch = secrets.token_hex(12)
+                manage_tx = not c.in_transaction
+                if manage_tx:
+                    c.execute("BEGIN IMMEDIATE;")
+                try:
+                    c.execute(
+                        "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('data_epoch', ?, ?)",
+                        (new_epoch, now_utc_iso()),
+                    )
+                    if manage_tx:
+                        c.execute("COMMIT;")
+                except Exception:
+                    if manage_tx:
+                        try:
+                            if c.in_transaction:
+                                c.execute("ROLLBACK;")
+                        except Exception:
+                            pass
+                    raise
+                return new_epoch
+            finally:
+                if own_conn:
+                    c.close()
+
+    def create_backup_file(self, dest_path: str, **kwargs: Any) -> Dict[str, Any]:
+        """Convenience wrapper around `write_journal_backup_file(self, dest_path, **kwargs)`."""
+        return write_journal_backup_file(self, dest_path, **kwargs)
+
 
 DIAG_ALLOWED_SOURCES = frozenset(
     {
@@ -12659,3 +12753,1771 @@ def classify_import_warning_code(raw_warning: Any) -> str:
     if "supersede" in low or "total qty" in low or "reconcil" in low:
         return "day_reconciliation_notice"
     return "csv_parse_warning"
+
+
+# ==============================================================================
+# `.pnlbak` Portable Backup & Staged Online Restore Engine (Pure Stdlib)
+# ==============================================================================
+
+PNLBAK_MAGIC = b"PNLBAK01"
+PNLBAK_INNER_MAGIC = b"PNLINR01"
+PNLBAK_FORMAT_VERSION = 1
+PNLBAK_CHUNK_BYTES = 65_536
+PNLBAK_PBKDF2_ITERATIONS = 600_000
+PNLBAK_MIN_PBKDF2_ITERATIONS = 100_000
+PNLBAK_MAX_PBKDF2_ITERATIONS = 5_000_000
+MAX_PNLBAK_HEADER_BYTES = 16_384
+MAX_PNLBAK_WIRE_BYTES = 128 * 1024 * 1024
+MAX_PNLBAK_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+MAX_PNLBAK_DB_BYTES = 500 * 1024 * 1024
+MAX_PNLBAK_CONFIG_BYTES = 1 * 1024 * 1024
+PNLBAK_MIN_PASSPHRASE_LEN = 8
+PNLBAK_MIN_SECRETS_PASSPHRASE_LEN = 10
+PNLBAK_MAX_PASSPHRASE_LEN = 1024
+PNLBAK_PRE_RESTORE_KEEP = 5
+PNLBAK_TAG_BYTES = 32
+
+_PNLBAK_HEADER_KEYS = frozenset(
+    {
+        "app",
+        "app_version",
+        "cipher",
+        "compression",
+        "created_at_utc",
+        "encrypted",
+        "format_version",
+        "includes_secrets",
+        "kdf",
+        "kdf_iterations",
+        "nonce_hex",
+        "payload_bytes",
+        "salt_hex",
+        "schema_version",
+    }
+)
+
+_PNLBAK_INNER_MANIFEST_KEYS = frozenset(
+    {
+        "config_bytes",
+        "config_present",
+        "config_sha256",
+        "config_status",
+        "db_bytes",
+        "db_sha256",
+        "includes_secrets",
+    }
+)
+
+_PNLBAK_ALLOWED_SQLITE_TABLES = frozenset(
+    {
+        "executions",
+        "exec_aliases",
+        "quarantined_fills",
+        "trades",
+        "trade_annotations",
+        "tos_day_snapshots",
+        "trade_executions",
+        "lot_matches",
+        "daily_notes",
+        "import_files",
+        "import_log",
+        "ai_reviews",
+        "trade_overrides",
+        "ignored_tickers",
+        "journal_meta",
+        "ohlcv_bars",
+        "ohlcv_days",
+        "sqlite_sequence",
+    }
+)
+
+_PNLBAK_ALLOWED_SQLITE_INDEXES = frozenset(
+    {
+        "idx_exec_fifo",
+        "idx_exec_date",
+        "idx_exec_acct_date",
+        "idx_exec_acct_time",
+        "idx_exec_aliases_exec_id",
+        "idx_trades_date",
+        "idx_trades_symbol",
+        "idx_trades_excl_date",
+        "idx_trade_exec_tid",
+        "idx_lot_matches_close_date",
+        "idx_lot_matches_trade_id",
+        "idx_lot_matches_excl_close_date",
+        "idx_ai_reviews_scope",
+        "idx_ai_reviews_recent",
+        "idx_trade_overrides_acct_sym",
+    }
+)
+
+_PNLBAK_ALLOWED_CONFIG_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "auto_check_updates",
+        "auto_fetch_chart_bars",
+        "skipped_release_version",
+        "dismissed_update_optin_hint",
+        "hide_support_prompt",
+        "auto_send_daily_bug_report",
+        "bug_report_schema_consent",
+        "disabled_sync_accounts",
+        "default_tos_folder",
+        "ai_review",
+        "brokers",
+        "discovered_accounts_cache",
+        "bug_report_url",
+        "use_enforcer_credentials",
+    }
+)
+
+_PNLBAK_SECRET_KEY_RE = re.compile(
+    r"^(?:.*(?:api_?key|app_?key|app_?secret|access_?token|refresh_?token|"
+    r"secret|password|passphrase|private_?key|client_?secret|auth_?token|"
+    r"bearer_?token|cookie|session_?token|hashvalue|selected_account_id|cached_accounts))$",
+    re.IGNORECASE,
+)
+
+_PNLBAK_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_PNLBAK_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_PNLBAK_CREATE_TABLE_RE = re.compile(r"^\s*CREATE\s+TABLE\b", re.IGNORECASE)
+_PNLBAK_CREATE_INDEX_RE = re.compile(r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\b", re.IGNORECASE)
+_PNLBAK_WIN_USER_HOME_RE = re.compile(
+    r"[A-Za-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+[^\\/\"'\s,\]\}]+",
+    re.IGNORECASE,
+)
+_PNLBAK_POSIX_USER_HOME_RE = re.compile(r"/(?:Users|home)/[^/\"'\s,\]\}]+")
+_PNLBAK_PRE_RESTORE_RE = re.compile(r"^(.+)\.pre_restore\.([0-9]{8}_[0-9]{6}(?:_[0-9a-f]{4})?)\.bak$")
+
+
+class BackupValidationError(ValueError):
+    """Typed backup/restore validation error with a strictly sanitized static user message."""
+
+    def __init__(self, code: str, user_message: str, http_status: int = 400) -> None:
+        super().__init__(user_message)
+        self.code = str(code or "backup_error")
+        self.user_message = str(user_message or "Invalid backup file.")
+        self.http_status = int(http_status)
+
+
+def _json_loads_no_duplicate_keys(raw_bytes: bytes, *, err_code: str = "invalid_header") -> Dict[str, Any]:
+    """Strictly decodes a UTF-8 JSON object, rejecting duplicate keys and non-dict roots."""
+    def _no_dups(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise BackupValidationError(err_code, "Backup metadata contains duplicate JSON keys.", 400)
+            out[k] = v
+        return out
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BackupValidationError(err_code, "Backup metadata is not valid UTF-8.", 400) from exc
+    try:
+        obj = json.loads(text, object_pairs_hook=_no_dups)
+    except BackupValidationError:
+        raise
+    except Exception as exc:
+        raise BackupValidationError(err_code, "Backup metadata is malformed JSON.", 400) from exc
+    if not isinstance(obj, dict):
+        raise BackupValidationError(err_code, "Backup metadata must be a JSON object.", 400)
+    return obj
+
+
+def normalize_pnlbak_passphrase(
+    raw_passphrase: Any,
+    *,
+    for_export: bool = False,
+    include_secrets: bool = False,
+) -> str:
+    """Normalizes a `.pnlbak` passphrase using Unicode NFC (never `.strip()`), rejecting NUL
+    bytes, lone surrogates, whitespace-only passphrases, and oversized inputs."""
+    if raw_passphrase is None:
+        raw_passphrase = ""
+    if not isinstance(raw_passphrase, str):
+        raise BackupValidationError("invalid_passphrase", "Passphrase must be a text string.", 400)
+    if "\x00" in raw_passphrase:
+        raise BackupValidationError("invalid_passphrase", "Passphrase contains an unsupported control character.", 400)
+    try:
+        raw_passphrase.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise BackupValidationError("invalid_passphrase", "Passphrase contains invalid Unicode characters.", 400) from exc
+
+    nfc_pw = unicodedata.normalize("NFC", raw_passphrase)
+    if len(nfc_pw) > PNLBAK_MAX_PASSPHRASE_LEN:
+        raise BackupValidationError(
+            "passphrase_too_long",
+            f"Passphrase exceeds the {PNLBAK_MAX_PASSPHRASE_LEN}-character maximum.",
+            400,
+        )
+    if nfc_pw != "" and not nfc_pw.strip():
+        raise BackupValidationError(
+            "invalid_passphrase",
+            "Passphrase cannot consist solely of whitespace.",
+            400,
+        )
+    if for_export:
+        if include_secrets:
+            if not nfc_pw:
+                raise BackupValidationError(
+                    "passphrase_required_for_secrets",
+                    f"A passphrase (at least {PNLBAK_MIN_SECRETS_PASSPHRASE_LEN} characters) is required when including standalone API keys & broker secrets.",
+                    400,
+                )
+            if len(nfc_pw) < PNLBAK_MIN_SECRETS_PASSPHRASE_LEN:
+                raise BackupValidationError(
+                    "passphrase_too_short",
+                    f"Passphrase must be at least {PNLBAK_MIN_SECRETS_PASSPHRASE_LEN} characters when including standalone API keys & broker secrets.",
+                    400,
+                )
+        elif nfc_pw and len(nfc_pw) < PNLBAK_MIN_PASSPHRASE_LEN:
+            raise BackupValidationError(
+                "passphrase_too_short",
+                f"Passphrase must be at least {PNLBAK_MIN_PASSPHRASE_LEN} characters.",
+                400,
+            )
+    return nfc_pw
+
+
+def _derive_pnlbak_keys(nfc_pw: str, salt_16b: bytes, iterations: int) -> Tuple[bytes, bytes]:
+    master_key = hashlib.pbkdf2_hmac("sha256", nfc_pw.encode("utf-8"), salt_16b, iterations, dklen=32)
+    enc_key = hmac.new(master_key, b"PNLBAK01-ENC-KEY", hashlib.sha256).digest()
+    mac_key = hmac.new(master_key, b"PNLBAK01-MAC-KEY", hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def _pnlbak_xor_chunk(enc_key: bytes, nonce_16b: bytes, chunk_idx: int, data: bytes) -> bytes:
+    n = len(data)
+    if n == 0:
+        return b""
+    ks = hashlib.shake_256(
+        b"PNLBAK01-STREAM\x00" + enc_key + nonce_16b + struct.pack(">Q", chunk_idx)
+    ).digest(n)
+    x = int.from_bytes(data, "little") ^ int.from_bytes(ks, "little")
+    return x.to_bytes(n, "little")
+
+
+def _validate_pnlbak_outer_header_dict(
+    header: Dict[str, Any],
+    *,
+    header_len: int,
+    total_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    if set(header.keys()) != _PNLBAK_HEADER_KEYS:
+        raise BackupValidationError(
+            "invalid_header",
+            "Backup header is missing required fields or contains unsupported fields.",
+            400,
+        )
+    if header.get("app") != "pnl-journal":
+        raise BackupValidationError("invalid_header", "This file is not a PnL Journal backup.", 400)
+    app_ver = header.get("app_version")
+    if type(app_ver) is not str or len(app_ver) > 64:
+        raise BackupValidationError("invalid_header", "Backup header has an invalid app_version.", 400)
+    fmt_ver = header.get("format_version")
+    if type(fmt_ver) is not int:
+        raise BackupValidationError("invalid_header", "Backup header has an invalid format_version.", 400)
+    if fmt_ver > PNLBAK_FORMAT_VERSION:
+        raise BackupValidationError(
+            "unsupported_format_version",
+            "This backup was created by a newer version of PnL Journal. Please update PnL Journal before restoring it.",
+            400,
+        )
+    if fmt_ver != PNLBAK_FORMAT_VERSION:
+        raise BackupValidationError("invalid_header", "Unsupported backup format version.", 400)
+    sch_ver = header.get("schema_version")
+    if type(sch_ver) is not int or sch_ver < 0:
+        raise BackupValidationError("invalid_header", "Backup header has an invalid schema_version.", 400)
+    if sch_ver > SCHEMA_VERSION:
+        raise BackupValidationError(
+            "unsupported_schema_version",
+            "This backup was created by a newer database schema. Please update PnL Journal before restoring it.",
+            400,
+        )
+    created = header.get("created_at_utc")
+    if type(created) is not str or not created.strip() or len(created) > 64:
+        raise BackupValidationError("invalid_header", "Backup header has an invalid created_at_utc timestamp.", 400)
+    if header.get("compression") != "zlib":
+        raise BackupValidationError("invalid_header", "Unsupported backup compression algorithm.", 400)
+
+    encrypted = header.get("encrypted")
+    includes_secrets = header.get("includes_secrets")
+    if type(encrypted) is not bool or type(includes_secrets) is not bool:
+        raise BackupValidationError("invalid_header", "Backup header has invalid boolean flags.", 400)
+    if not encrypted and includes_secrets:
+        raise BackupValidationError(
+            "invalid_header",
+            "Invalid backup header: unencrypted backups cannot declare included secrets.",
+            400,
+        )
+
+    kdf = header.get("kdf")
+    kdf_iters = header.get("kdf_iterations")
+    cipher = header.get("cipher")
+    salt_hex = header.get("salt_hex")
+    nonce_hex = header.get("nonce_hex")
+
+    if encrypted:
+        if kdf != "pbkdf2-hmac-sha256" or cipher != "shake256-ctr-hmac-sha256":
+            raise BackupValidationError("invalid_header", "Unsupported backup encryption parameters.", 400)
+        if type(kdf_iters) is not int or not (PNLBAK_MIN_PBKDF2_ITERATIONS <= kdf_iters <= PNLBAK_MAX_PBKDF2_ITERATIONS):
+            raise BackupValidationError("invalid_header", "Backup KDF iteration count is out of safe bounds.", 400)
+        if type(salt_hex) is not str or not _PNLBAK_HEX32_RE.fullmatch(salt_hex):
+            raise BackupValidationError("invalid_header", "Backup header has an invalid encryption salt.", 400)
+        if type(nonce_hex) is not str or not _PNLBAK_HEX32_RE.fullmatch(nonce_hex):
+            raise BackupValidationError("invalid_header", "Backup header has an invalid encryption nonce.", 400)
+    else:
+        if kdf != "none" or cipher != "none":
+            raise BackupValidationError("invalid_header", "Unencrypted backup header has unexpected crypto parameters.", 400)
+        if type(kdf_iters) is not int or kdf_iters != 0:
+            raise BackupValidationError("invalid_header", "Unencrypted backup header has non-zero KDF iterations.", 400)
+        if salt_hex != "" or nonce_hex != "":
+            raise BackupValidationError("invalid_header", "Unencrypted backup header has unexpected salt or nonce.", 400)
+
+    payload_bytes = header.get("payload_bytes")
+    if type(payload_bytes) is not int or payload_bytes < 1 or payload_bytes > MAX_PNLBAK_WIRE_BYTES:
+        raise BackupValidationError("invalid_header", "Backup header declares an invalid payload size.", 400)
+
+    if total_size is not None:
+        if total_size > MAX_PNLBAK_WIRE_BYTES:
+            raise BackupValidationError(
+                "backup_too_large",
+                f"Backup file exceeds the {MAX_PNLBAK_WIRE_BYTES // (1024 * 1024)} MB maximum size limit.",
+                413,
+            )
+        expected_total = 12 + header_len + payload_bytes + PNLBAK_TAG_BYTES
+        if total_size != expected_total:
+            raise BackupValidationError(
+                "truncated_or_trailing_bytes",
+                "Backup file size does not match its header (file may be truncated or have trailing bytes).",
+                400,
+            )
+    return header
+
+
+def parse_pnlbak_outer_header(
+    source: Any,
+    *,
+    total_size: Optional[int] = None,
+) -> Tuple[Dict[str, Any], bytes, int]:
+    """Parses and strictly validates the outer `PNLBAK01` envelope header.
+    Accepts a filesystem path (`str`/`os.PathLike`), an open binary stream, or raw `bytes`.
+    Returns `(header_dict, header_bytes, header_len)`."""
+    if isinstance(source, (str, os.PathLike)):
+        abs_p = os.path.abspath(os.fspath(source))
+        try:
+            st = os.stat(abs_p)
+        except OSError as exc:
+            raise BackupValidationError("backup_unreadable", "Backup file could not be opened.", 400) from exc
+        eff_total = int(st.st_size) if total_size is None else int(total_size)
+        if eff_total > MAX_PNLBAK_WIRE_BYTES:
+            raise BackupValidationError(
+                "backup_too_large",
+                f"Backup file exceeds the {MAX_PNLBAK_WIRE_BYTES // (1024 * 1024)} MB maximum size limit.",
+                413,
+            )
+        with open(abs_p, "rb") as fh:
+            return parse_pnlbak_outer_header(fh, total_size=eff_total)
+
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        raw = bytes(source)
+        eff_total = len(raw) if total_size is None else int(total_size)
+        if len(raw) < 12:
+            raise BackupValidationError("invalid_magic", "File is too small to be a valid .pnlbak backup.", 400)
+        magic = raw[:8]
+        if magic != PNLBAK_MAGIC:
+            raise BackupValidationError("invalid_magic", "This file is not a valid PnL Journal (.pnlbak) backup.", 400)
+        (header_len,) = struct.unpack(">I", raw[8:12])
+        if header_len == 0 or header_len > MAX_PNLBAK_HEADER_BYTES:
+            raise BackupValidationError("invalid_header", "Backup header length is out of allowed bounds.", 400)
+        if len(raw) < 12 + header_len:
+            raise BackupValidationError("truncated_or_trailing_bytes", "Backup header is truncated.", 400)
+        header_bytes = raw[12 : 12 + header_len]
+        header = _json_loads_no_duplicate_keys(header_bytes, err_code="invalid_header")
+        _validate_pnlbak_outer_header_dict(header, header_len=header_len, total_size=eff_total)
+        return header, header_bytes, header_len
+
+    # Binary file-like object
+    prefix = source.read(12)
+    if not isinstance(prefix, (bytes, bytearray)) or len(prefix) < 12:
+        raise BackupValidationError("invalid_magic", "File is too small to be a valid .pnlbak backup.", 400)
+    if prefix[:8] != PNLBAK_MAGIC:
+        raise BackupValidationError("invalid_magic", "This file is not a valid PnL Journal (.pnlbak) backup.", 400)
+    (header_len,) = struct.unpack(">I", prefix[8:12])
+    if header_len == 0 or header_len > MAX_PNLBAK_HEADER_BYTES:
+        raise BackupValidationError("invalid_header", "Backup header length is out of allowed bounds.", 400)
+    header_bytes = source.read(header_len)
+    if len(header_bytes) != header_len:
+        raise BackupValidationError("truncated_or_trailing_bytes", "Backup header is truncated.", 400)
+    header = _json_loads_no_duplicate_keys(header_bytes, err_code="invalid_header")
+    _validate_pnlbak_outer_header_dict(header, header_len=header_len, total_size=total_size)
+    return header, header_bytes, header_len
+
+
+def _scrub_host_paths_in_text(text: str) -> str:
+    """Scrubs local OS home directories and user-profile path prefixes from backup metadata text."""
+    s = str(text or "")
+    if not s:
+        return s
+    for home_cand in (os.path.expanduser("~"), USER_HOME):
+        if not home_cand or len(home_cand) < 3:
+            continue
+        norm_home = os.path.abspath(home_cand).rstrip("\\/")
+        if len(norm_home) >= 3:
+            for variant in (norm_home, norm_home.replace("\\", "/"), norm_home.replace("/", "\\")):
+                if variant and variant in s:
+                    s = s.replace(variant, "~")
+    s = _PNLBAK_WIN_USER_HOME_RE.sub("~", s)
+    s = _PNLBAK_POSIX_USER_HOME_RE.sub("~", s)
+    return s
+
+
+def _scrub_json_host_paths_recursive(val: Any) -> Any:
+    if isinstance(val, str):
+        return _scrub_host_paths_in_text(val)
+    if isinstance(val, list):
+        return [_scrub_json_host_paths_recursive(item) for item in val]
+    if isinstance(val, dict):
+        return {k: _scrub_json_host_paths_recursive(v) for k, v in val.items()}
+    return val
+
+
+def _scrub_snapshot_db_paths(snap_conn: sqlite3.Connection) -> None:
+    """Scrubs any raw host paths from `import_log` and `import_files` on a backup snapshot copy."""
+    has_imp_log = snap_conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_log'"
+    ).fetchone()
+    if has_imp_log:
+        rows = snap_conn.execute("SELECT import_id, target_ref, summary_json FROM import_log").fetchall()
+        for imp_id, raw_ref, raw_sum in rows:
+            clean_ref = _scrub_host_paths_in_text(str(raw_ref or ""))
+            clean_sum = str(raw_sum or "{}")
+            try:
+                parsed_sum = json.loads(clean_sum)
+                clean_sum = json.dumps(_scrub_json_host_paths_recursive(parsed_sum), ensure_ascii=False)
+            except Exception:
+                clean_sum = _scrub_host_paths_in_text(clean_sum)
+            if clean_ref != str(raw_ref or "") or clean_sum != str(raw_sum or "{}"):
+                snap_conn.execute(
+                    "UPDATE import_log SET target_ref = ?, summary_json = ? WHERE import_id = ?",
+                    (clean_ref, clean_sum, imp_id),
+                )
+    has_imp_files = snap_conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_files'"
+    ).fetchone()
+    if has_imp_files:
+        f_rows = snap_conn.execute("SELECT file_sha256, file_name FROM import_files").fetchall()
+        for f_sha, f_name in f_rows:
+            fn_s = str(f_name or "")
+            if "/" in fn_s or "\\" in fn_s:
+                base_fn = os.path.basename(fn_s.replace("\\", "/")) or "imported.csv"
+                snap_conn.execute(
+                    "UPDATE import_files SET file_name = ? WHERE file_sha256 = ?",
+                    (base_fn, f_sha),
+                )
+
+
+def _strip_secret_keys_recursive(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _PNLBAK_SECRET_KEY_RE.fullmatch(ks):
+                continue
+            out[ks] = _strip_secret_keys_recursive(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_secret_keys_recursive(item) for item in obj]
+    return obj
+
+
+def sanitize_config_for_backup_export(
+    doc: Dict[str, Any],
+    *,
+    include_secrets: bool = False,
+    canary_secrets: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Returns a deep-copied config dict sanitized for `.pnlbak` export.
+    When `include_secrets=False`, strips all broker keys/secrets, selected account IDs,
+    cached accounts, AI provider API keys, `bug_report_url`, `discovered_accounts_cache`,
+    any key matching the anchored secret-key regex, scrubs OS user home paths from
+    `default_tos_folder`, and fails closed if any `canary_secrets` token survives."""
+    if not isinstance(doc, dict):
+        return {}
+    cleaned = copy.deepcopy(doc)
+
+    # Always scrub OS home directory username from remembered folder path before packing
+    raw_tos_dir = cleaned.get("default_tos_folder")
+    if isinstance(raw_tos_dir, str) and raw_tos_dir.strip():
+        cleaned["default_tos_folder"] = _scrub_host_paths_in_text(raw_tos_dir.strip())
+
+    if not include_secrets:
+        cleaned.pop("bug_report_url", None)
+        cleaned.pop("discovered_accounts_cache", None)
+        brokers = cleaned.get("brokers")
+        if isinstance(brokers, dict):
+            for b_key in list(brokers.keys()):
+                b_val = brokers.get(b_key)
+                if isinstance(b_val, dict):
+                    for s_field in ("app_key", "app_secret", "selected_account_id", "cached_accounts"):
+                        b_val.pop(s_field, None)
+        ai_d = cleaned.get("ai_review")
+        if isinstance(ai_d, dict):
+            ai_d.pop("api_key", None)
+            provs = ai_d.get("providers")
+            if isinstance(provs, dict):
+                for p_val in provs.values():
+                    if isinstance(p_val, dict):
+                        p_val.pop("api_key", None)
+        cleaned = _strip_secret_keys_recursive(cleaned)
+
+        # Fail-closed canary scan over canonical JSON serialization
+        if canary_secrets:
+            serialized = json.dumps(cleaned, sort_keys=True, ensure_ascii=False)
+            for tok in canary_secrets:
+                s_tok = str(tok or "").strip()
+                if len(s_tok) >= 6 and s_tok in serialized:
+                    raise BackupValidationError(
+                        "export_canary_tripped",
+                        "Backup export aborted: a protected secret value was detected in sanitized settings.",
+                        500,
+                    )
+    return cleaned
+
+
+def write_journal_backup_file(
+    db: JournalDB,
+    dest_path: str,
+    *,
+    config_doc: Optional[Dict[str, Any]] = None,
+    config_status: Optional[str] = None,
+    journal_config_path: Optional[str] = None,
+    passphrase: str = "",
+    include_secrets: bool = False,
+    app_version: str = "",
+    canary_secrets: Sequence[str] = (),
+    extra_forbidden: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Creates a self-contained, verified `.pnlbak` backup archive (compressed `PNLINR01`
+    containing a `VACUUM`'d `DELETE`-mode SQLite snapshot + sanitized `pnl_journal_config.json`,
+    optionally encrypted with PBKDF2-HMAC-SHA256 + SHAKE256-CTR + Encrypt-then-MAC HMAC-SHA256).
+    Reusable by both v1 browser download and future v2 auto-backup-to-folder callers."""
+    if type(include_secrets) is not bool:
+        raise BackupValidationError("invalid_options", "Expected boolean include_secrets.", 400)
+    nfc_pw = normalize_pnlbak_passphrase(passphrase, for_export=True, include_secrets=include_secrets)
+    encrypted = bool(nfc_pw)
+
+    if not db.db_path or db.db_path == ":memory:" or not os.path.isfile(db.db_path):
+        raise BackupValidationError("db_not_file", "In-memory or missing databases cannot be exported.", 400)
+    if not isinstance(dest_path, str) or not dest_path.strip():
+        raise BackupValidationError("invalid_dest_path", "Destination backup path is required.", 400)
+    abs_dest = os.path.abspath(dest_path)
+    assert_never_enforcer_path_base(abs_dest, extra_forbidden=extra_forbidden)
+    if os.path.islink(abs_dest):
+        raise BackupValidationError("invalid_dest_path", "Destination backup path cannot be a symbolic link.", 400)
+
+    dest_parent = os.path.dirname(abs_dest)
+    if dest_parent:
+        assert_never_enforcer_path_base(dest_parent, extra_forbidden=extra_forbidden)
+        ensure_private_dir(dest_parent)
+
+    db_abs = os.path.abspath(db.db_path)
+    db_parent = os.path.dirname(db_abs)
+    work_dir = os.path.join(
+        db_parent,
+        f".pnlbak_work_{os.getpid()}_{threading.get_ident()}_{secrets.token_hex(4)}",
+    )
+    assert_never_enforcer_path_base(work_dir, extra_forbidden=extra_forbidden)
+
+    # Estimate disk usage before snapshotting
+    est_db_bytes = 0
+    for cand_p in (db_abs, f"{db_abs}-wal"):
+        try:
+            if os.path.isfile(cand_p):
+                est_db_bytes += int(os.path.getsize(cand_p))
+        except OSError:
+            pass
+    min_work_free = max(16 * 1024 * 1024, est_db_bytes * 3)
+    min_dest_free = max(16 * 1024 * 1024, est_db_bytes * 2)
+    try:
+        if shutil.disk_usage(db_parent).free < min_work_free:
+            raise BackupValidationError(
+                "insufficient_disk_space",
+                "Not enough free disk space in the journal data folder to create a backup.",
+                507,
+            )
+        if dest_parent and shutil.disk_usage(dest_parent).free < min_dest_free:
+            raise BackupValidationError(
+                "insufficient_disk_space",
+                "Not enough free disk space at the backup destination.",
+                507,
+            )
+    except BackupValidationError:
+        raise
+    except OSError:
+        pass
+
+    tmp_dest = f"{abs_dest}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(5)}"
+    assert_never_enforcer_path_base(tmp_dest, extra_forbidden=extra_forbidden)
+    ensure_private_dir(work_dir)
+
+    try:
+        snap_db_path = os.path.join(work_dir, "snapshot.db")
+        src_conn = sqlite3.connect(db_abs, timeout=10.0)
+        try:
+            src_conn.execute("PRAGMA busy_timeout = 5000;")
+            snap_conn = sqlite3.connect(snap_db_path, timeout=10.0, isolation_level=None)
+            try:
+                src_conn.backup(snap_conn)
+                snap_conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    _scrub_snapshot_db_paths(snap_conn)
+                    snap_conn.execute("COMMIT;")
+                except Exception:
+                    try:
+                        if snap_conn.in_transaction:
+                            snap_conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+                ver_row = snap_conn.execute("PRAGMA user_version;").fetchone()
+                snap_schema_ver = int(ver_row[0] if ver_row else SCHEMA_VERSION)
+                counts: Dict[str, int] = {}
+                for tbl_k, sql_c in (
+                    ("executions", "SELECT COUNT(*) FROM executions"),
+                    ("closed_trades", "SELECT COUNT(*) FROM trades WHERE status = 'CLOSED' AND is_excluded = 0"),
+                    ("excluded_trades", "SELECT COUNT(*) FROM trades WHERE is_excluded = 1"),
+                    ("daily_notes", "SELECT COUNT(*) FROM daily_notes"),
+                    ("ai_reviews", "SELECT COUNT(*) FROM ai_reviews"),
+                    ("ohlcv_bars", "SELECT COUNT(*) FROM ohlcv_bars"),
+                ):
+                    try:
+                        r_c = snap_conn.execute(sql_c).fetchone()
+                        counts[tbl_k] = int(r_c[0] or 0) if r_c else 0
+                    except sqlite3.OperationalError:
+                        counts[tbl_k] = 0
+                snap_conn.execute("PRAGMA journal_mode = DELETE;")
+                snap_conn.execute("VACUUM;")
+            finally:
+                snap_conn.close()
+        finally:
+            src_conn.close()
+
+        if not JournalDB._verify_sqlite_file_quick_check(snap_db_path):
+            raise BackupValidationError(
+                "snapshot_integrity_failed",
+                "Backup aborted: snapshot database failed integrity verification.",
+                500,
+            )
+        db_bytes_len = int(os.path.getsize(snap_db_path))
+        if db_bytes_len <= 0 or db_bytes_len > MAX_PNLBAK_DB_BYTES:
+            raise BackupValidationError(
+                "backup_db_too_large",
+                f"Database snapshot exceeds the {MAX_PNLBAK_DB_BYTES // (1024 * 1024)} MB backup limit.",
+                413,
+            )
+
+        # Resolve config_doc (use pre-supplied snapshot if passed, else read journal_config_path directly)
+        eff_cfg_doc: Optional[Dict[str, Any]] = None
+        if config_doc is not None:
+            eff_cfg_status = str(config_status or "included")
+            if eff_cfg_status == "included":
+                eff_cfg_doc = config_doc
+        elif journal_config_path:
+            cfg_abs = os.path.abspath(journal_config_path)
+            if not os.path.isfile(cfg_abs):
+                eff_cfg_status = "absent"
+            else:
+                try:
+                    with open(cfg_abs, "r", encoding="utf-8") as cfh:
+                        parsed_c = json.load(cfh)
+                    if isinstance(parsed_c, dict):
+                        eff_cfg_doc = parsed_c
+                        eff_cfg_status = "included"
+                    else:
+                        eff_cfg_status = "corrupt_skipped"
+                except Exception:
+                    eff_cfg_status = "corrupt_skipped"
+        else:
+            eff_cfg_status = str(config_status or "absent")
+
+        if eff_cfg_doc is not None:
+            sanitized_cfg = sanitize_config_for_backup_export(
+                eff_cfg_doc,
+                include_secrets=bool(include_secrets and encrypted),
+                canary_secrets=canary_secrets,
+            )
+            config_bytes = json.dumps(
+                sanitized_cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            if len(config_bytes) > MAX_PNLBAK_CONFIG_BYTES:
+                raise BackupValidationError(
+                    "backup_config_too_large",
+                    "Settings configuration exceeds the 1 MB backup limit.",
+                    413,
+                )
+            config_present = True
+            config_sha256 = hashlib.sha256(config_bytes).hexdigest()
+        else:
+            config_bytes = b""
+            config_present = False
+            config_sha256 = ""
+
+        db_sha256 = _sha256_file(snap_db_path)
+        inner_manifest = {
+            "config_bytes": len(config_bytes),
+            "config_present": config_present,
+            "config_sha256": config_sha256,
+            "config_status": eff_cfg_status,
+            "db_bytes": db_bytes_len,
+            "db_sha256": db_sha256,
+            "includes_secrets": bool(include_secrets and encrypted),
+        }
+        inner_manifest_bytes = json.dumps(
+            inner_manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+        if len(inner_manifest_bytes) > MAX_PNLBAK_HEADER_BYTES:
+            raise BackupValidationError("invalid_header", "Internal backup manifest exceeds size limit.", 500)
+
+        total_uncomp_bytes = 12 + len(inner_manifest_bytes) + db_bytes_len + len(config_bytes)
+        if total_uncomp_bytes > MAX_PNLBAK_UNCOMPRESSED_BYTES:
+            raise BackupValidationError(
+                "backup_uncompressed_limit",
+                f"Backup content exceeds the {MAX_PNLBAK_UNCOMPRESSED_BYTES // (1024 * 1024)} MB uncompressed limit.",
+                413,
+            )
+
+        # Derive encryption keys if passphrase supplied
+        if encrypted:
+            salt_16b = secrets.token_bytes(16)
+            nonce_16b = secrets.token_bytes(16)
+            enc_key, mac_key = _derive_pnlbak_keys(nfc_pw, salt_16b, PNLBAK_PBKDF2_ITERATIONS)
+        else:
+            salt_16b = b""
+            nonce_16b = b""
+            enc_key = b""
+            mac_key = b""
+
+        # Stream PNLINR01 -> zlib(level=4) -> optional 64KB-chunked SHAKE256-CTR into work_dir/payload.bin
+        payload_tmp_path = os.path.join(work_dir, "payload.bin")
+        comp = zlib.compressobj(level=4)
+        enc_buf = bytearray()
+        chunk_idx = 0
+        payload_bytes_written = 0
+
+        with open(payload_tmp_path, "wb") as pfh:
+            def _emit_compressed(comp_chunk: bytes) -> None:
+                nonlocal chunk_idx, payload_bytes_written
+                if not comp_chunk:
+                    return
+                if encrypted:
+                    enc_buf.extend(comp_chunk)
+                    while len(enc_buf) >= PNLBAK_CHUNK_BYTES:
+                        block = bytes(enc_buf[:PNLBAK_CHUNK_BYTES])
+                        del enc_buf[:PNLBAK_CHUNK_BYTES]
+                        ct = _pnlbak_xor_chunk(enc_key, nonce_16b, chunk_idx, block)
+                        chunk_idx += 1
+                        payload_bytes_written += len(ct)
+                        if payload_bytes_written > MAX_PNLBAK_WIRE_BYTES:
+                            raise BackupValidationError(
+                                "backup_too_large",
+                                f"Backup archive exceeds the {MAX_PNLBAK_WIRE_BYTES // (1024 * 1024)} MB maximum size.",
+                                413,
+                            )
+                        pfh.write(ct)
+                else:
+                    payload_bytes_written += len(comp_chunk)
+                    if payload_bytes_written > MAX_PNLBAK_WIRE_BYTES:
+                        raise BackupValidationError(
+                            "backup_too_large",
+                            f"Backup archive exceeds the {MAX_PNLBAK_WIRE_BYTES // (1024 * 1024)} MB maximum size.",
+                            413,
+                        )
+                    pfh.write(comp_chunk)
+
+            _emit_compressed(comp.compress(PNLBAK_INNER_MAGIC + struct.pack(">I", len(inner_manifest_bytes))))
+            _emit_compressed(comp.compress(inner_manifest_bytes))
+            with open(snap_db_path, "rb") as sfh:
+                while True:
+                    blk = sfh.read(PNLBAK_CHUNK_BYTES)
+                    if not blk:
+                        break
+                    _emit_compressed(comp.compress(blk))
+            if config_bytes:
+                _emit_compressed(comp.compress(config_bytes))
+            _emit_compressed(comp.flush(zlib.Z_FINISH))
+            if encrypted and enc_buf:
+                ct_tail = _pnlbak_xor_chunk(enc_key, nonce_16b, chunk_idx, bytes(enc_buf))
+                enc_buf.clear()
+                chunk_idx += 1
+                payload_bytes_written += len(ct_tail)
+                if payload_bytes_written > MAX_PNLBAK_WIRE_BYTES:
+                    raise BackupValidationError(
+                        "backup_too_large",
+                        f"Backup archive exceeds the {MAX_PNLBAK_WIRE_BYTES // (1024 * 1024)} MB maximum size.",
+                        413,
+                    )
+                pfh.write(ct_tail)
+
+        created_at_utc = now_utc_iso()
+        outer_header = {
+            "app": "pnl-journal",
+            "app_version": str(app_version or "")[:64],
+            "cipher": "shake256-ctr-hmac-sha256" if encrypted else "none",
+            "compression": "zlib",
+            "created_at_utc": created_at_utc,
+            "encrypted": encrypted,
+            "format_version": PNLBAK_FORMAT_VERSION,
+            "includes_secrets": bool(include_secrets and encrypted),
+            "kdf": "pbkdf2-hmac-sha256" if encrypted else "none",
+            "kdf_iterations": PNLBAK_PBKDF2_ITERATIONS if encrypted else 0,
+            "nonce_hex": nonce_16b.hex() if encrypted else "",
+            "payload_bytes": payload_bytes_written,
+            "salt_hex": salt_16b.hex() if encrypted else "",
+            "schema_version": snap_schema_ver,
+        }
+        header_bytes = json.dumps(
+            outer_header, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+        if len(header_bytes) > MAX_PNLBAK_HEADER_BYTES:
+            raise BackupValidationError("invalid_header", "Outer backup header exceeds maximum size.", 500)
+
+        total_wire_bytes = 12 + len(header_bytes) + payload_bytes_written + PNLBAK_TAG_BYTES
+        if total_wire_bytes > MAX_PNLBAK_WIRE_BYTES:
+            raise BackupValidationError(
+                "backup_too_large",
+                f"Backup archive exceeds the {MAX_PNLBAK_WIRE_BYTES // (1024 * 1024)} MB maximum size.",
+                413,
+            )
+
+        tag_hasher: Any = hmac.new(mac_key, digestmod=hashlib.sha256) if encrypted else hashlib.sha256()
+        prefix_bytes = PNLBAK_MAGIC + struct.pack(">I", len(header_bytes)) + header_bytes
+        tag_hasher.update(prefix_bytes)
+
+        fd = os.open(tmp_dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as dfh:
+                dfh.write(prefix_bytes)
+                with open(payload_tmp_path, "rb") as pfh_in:
+                    while True:
+                        blk = pfh_in.read(PNLBAK_CHUNK_BYTES)
+                        if not blk:
+                            break
+                        tag_hasher.update(blk)
+                        dfh.write(blk)
+                dfh.write(tag_hasher.digest())
+                dfh.flush()
+                os.fsync(dfh.fileno())
+        except Exception:
+            try:
+                if os.path.exists(tmp_dest):
+                    os.remove(tmp_dest)
+            except OSError:
+                pass
+            raise
+
+        os.replace(tmp_dest, abs_dest)
+        _fsync_dir_posix(dest_parent)
+
+        return {
+            "ok": True,
+            "path": abs_dest,
+            "wire_bytes": total_wire_bytes,
+            "uncompressed_bytes": total_uncomp_bytes,
+            "db_bytes": db_bytes_len,
+            "config_status": eff_cfg_status,
+            "encrypted": encrypted,
+            "includes_secrets": bool(include_secrets and encrypted),
+            "format_version": PNLBAK_FORMAT_VERSION,
+            "schema_version": snap_schema_ver,
+            "created_at_utc": created_at_utc,
+            "counts": counts,
+        }
+    finally:
+        if os.path.exists(tmp_dest):
+            try:
+                os.remove(tmp_dest)
+            except OSError:
+                pass
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _inspect_staged_sqlite_hardened(staged_db_path: str) -> int:
+    """Hardened read-only pre-heal inspection of an extracted SQLite database BEFORE
+    instantiating `JournalDB` on it. Rejects non-SQLite headers, newer/negative `user_version`,
+    any trigger/view/virtual table or non-allowlisted table/index in `sqlite_master`,
+    integrity errors, and foreign-key violations."""
+    try:
+        with open(staged_db_path, "rb") as fh:
+            hdr16 = fh.read(16)
+    except OSError as exc:
+        raise BackupValidationError("invalid_sqlite", "Extracted backup database could not be read.", 400) from exc
+    if hdr16 != b"SQLite format 3\x00":
+        raise BackupValidationError("invalid_sqlite", "Backup payload does not contain a valid SQLite database.", 400)
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = _open_sqlite_readonly(staged_db_path)
+        if hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_DEFENSIVE"):
+            try:
+                conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+            except Exception:
+                pass
+        conn.execute("PRAGMA trusted_schema = OFF;")
+        conn.execute("PRAGMA cell_size_check = ON;")
+
+        ver_row = conn.execute("PRAGMA user_version;").fetchone()
+        u_ver = int(ver_row[0] if ver_row else 0)
+        if u_ver < 0:
+            raise BackupValidationError("invalid_sqlite", "Backup database has an invalid schema version.", 400)
+        if u_ver > SCHEMA_VERSION:
+            raise BackupValidationError(
+                "unsupported_schema_version",
+                "This backup requires a newer version of PnL Journal (database schema is newer than supported).",
+                400,
+            )
+
+        master_rows = conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
+        found_tables: set[str] = set()
+        for m_type, m_name, m_tbl, m_sql in master_rows:
+            t_s = str(m_type or "").lower()
+            n_s = str(m_name or "")
+            tbl_s = str(m_tbl or "")
+            sql_s = str(m_sql or "") if m_sql is not None else ""
+            if t_s == "table":
+                if n_s not in _PNLBAK_ALLOWED_SQLITE_TABLES:
+                    raise BackupValidationError(
+                        "disallowed_sqlite_schema",
+                        "Backup database contains unrecognized SQLite tables and was rejected for safety.",
+                        400,
+                    )
+                if n_s != "sqlite_sequence" and not _PNLBAK_CREATE_TABLE_RE.match(sql_s):
+                    raise BackupValidationError(
+                        "disallowed_sqlite_schema",
+                        "Backup database contains disallowed or virtual table definitions and was rejected for safety.",
+                        400,
+                    )
+                found_tables.add(n_s)
+            elif t_s == "index":
+                is_auto = n_s.startswith("sqlite_autoindex_") and m_sql is None and tbl_s in _PNLBAK_ALLOWED_SQLITE_TABLES
+                if not is_auto and (
+                    n_s not in _PNLBAK_ALLOWED_SQLITE_INDEXES
+                    or tbl_s not in _PNLBAK_ALLOWED_SQLITE_TABLES
+                    or not _PNLBAK_CREATE_INDEX_RE.match(sql_s)
+                ):
+                    raise BackupValidationError(
+                        "disallowed_sqlite_schema",
+                        "Backup database contains unrecognized SQLite indexes and was rejected for safety.",
+                        400,
+                    )
+            else:
+                # Reject triggers, views, and any other sqlite_master object type
+                raise BackupValidationError(
+                    "disallowed_sqlite_schema",
+                    "Backup database contains disallowed SQLite objects (triggers or views) and was rejected for safety.",
+                    400,
+                )
+
+        if "executions" not in found_tables:
+            raise BackupValidationError(
+                "invalid_sqlite",
+                "Backup database is missing core PnL Journal tables.",
+                400,
+            )
+
+        ic_rows = conn.execute("PRAGMA integrity_check(20);").fetchall()
+        if len(ic_rows) != 1 or str(ic_rows[0][0]).strip().lower() != "ok":
+            raise BackupValidationError(
+                "corrupt_sqlite",
+                "Backup database failed SQLite integrity verification.",
+                400,
+            )
+
+        fk_rows = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_rows:
+            raise BackupValidationError(
+                "corrupt_sqlite",
+                "Backup database failed SQLite foreign-key verification.",
+                400,
+            )
+        return u_ver
+    except BackupValidationError:
+        raise
+    except sqlite3.DatabaseError as exc:
+        raise BackupValidationError(
+            "corrupt_sqlite",
+            "Backup database is corrupted or unreadable by SQLite.",
+            400,
+        ) from exc
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def stage_journal_backup_restore(
+    pnlbak_path: str,
+    stage_dir: str,
+    *,
+    passphrase: str = "",
+    target_page_size: int = 4096,
+    extra_forbidden: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Verifies a `.pnlbak` file end-to-end (outer header, full-file HMAC/SHA-256 tag before
+    decompression, bounded streaming decrypt + zlib inflate, inner SHA-256 digests, hardened
+    SQLite inspection, isolated `JournalDB` schema/self-heal upgrade, and `page_size` normalization)
+    strictly inside `stage_dir` without touching the live database or config."""
+    abs_stage = os.path.abspath(stage_dir)
+    assert_never_enforcer_path_base(abs_stage, extra_forbidden=extra_forbidden)
+    ensure_private_dir(abs_stage)
+
+    abs_bak = os.path.abspath(pnlbak_path)
+    try:
+        total_size = int(os.path.getsize(abs_bak))
+    except OSError as exc:
+        raise BackupValidationError("backup_unreadable", "Backup file could not be read.", 400) from exc
+
+    header, header_bytes, header_len = parse_pnlbak_outer_header(abs_bak, total_size=total_size)
+    nfc_pw = normalize_pnlbak_passphrase(passphrase, for_export=False)
+    encrypted = bool(header["encrypted"])
+    if not encrypted and nfc_pw != "":
+        raise BackupValidationError(
+            "unexpected_passphrase",
+            "This backup is not encrypted; leave the passphrase blank to restore it.",
+            400,
+        )
+    if encrypted and nfc_pw == "":
+        raise BackupValidationError(
+            "passphrase_required",
+            "This backup is encrypted. Please enter the passphrase to restore it.",
+            400,
+        )
+
+    payload_offset = 12 + header_len
+    payload_bytes = int(header["payload_bytes"])
+    if encrypted:
+        salt_16b = bytes.fromhex(header["salt_hex"])
+        nonce_16b = bytes.fromhex(header["nonce_hex"])
+        enc_key, mac_key = _derive_pnlbak_keys(nfc_pw, salt_16b, int(header["kdf_iterations"]))
+    else:
+        salt_16b = b""
+        nonce_16b = b""
+        enc_key = b""
+        mac_key = b""
+
+    # Pass 1: Verify full-file trailing 32B tag in streaming 64 KB chunks BEFORE decrypting/decompressing
+    with open(abs_bak, "rb") as fh:
+        tag_hasher: Any = hmac.new(mac_key, digestmod=hashlib.sha256) if encrypted else hashlib.sha256()
+        tag_hasher.update(PNLBAK_MAGIC + struct.pack(">I", header_len) + header_bytes)
+        fh.seek(payload_offset)
+        rem = payload_bytes
+        while rem > 0:
+            blk = fh.read(min(PNLBAK_CHUNK_BYTES, rem))
+            if not blk:
+                raise BackupValidationError(
+                    "truncated_or_trailing_bytes",
+                    "Backup file ended unexpectedly during verification.",
+                    400,
+                )
+            tag_hasher.update(blk)
+            rem -= len(blk)
+        stored_tag = fh.read(PNLBAK_TAG_BYTES)
+        extra_eof = fh.read(1)
+        if len(stored_tag) != PNLBAK_TAG_BYTES or extra_eof:
+            raise BackupValidationError(
+                "truncated_or_trailing_bytes",
+                "Backup file size mismatch (truncated tag or unexpected trailing bytes).",
+                400,
+            )
+        if not hmac.compare_digest(tag_hasher.digest(), stored_tag):
+            if encrypted:
+                raise BackupValidationError(
+                    "invalid_passphrase_or_tampered",
+                    "Could not verify backup: incorrect passphrase or the backup file is damaged.",
+                    400,
+                )
+            raise BackupValidationError(
+                "corrupt_backup_checksum",
+                "Backup checksum verification failed: the file appears corrupted or modified.",
+                400,
+            )
+
+    # Pass 2: Stream-decrypt + bounded zlib inflate directly to staged_restore.db + config buffer
+    staged_db_path = os.path.join(abs_stage, "staged_restore.db")
+    assert_never_enforcer_path_base(staged_db_path, extra_forbidden=extra_forbidden)
+
+    decomp = zlib.decompressobj()
+    total_uncomp = 0
+    phase = "prefix"  # prefix -> manifest -> db -> config -> done
+    pending = bytearray()
+    manifest_len = 0
+    manifest: Optional[Dict[str, Any]] = None
+    db_remaining = 0
+    cfg_remaining = 0
+    db_hasher = hashlib.sha256()
+    cfg_hasher = hashlib.sha256()
+    cfg_buf = bytearray()
+
+    db_fd = os.open(staged_db_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(db_fd, "wb") as db_out:
+            def _consume_plain(plain: bytes) -> None:
+                nonlocal total_uncomp, phase, manifest_len, manifest, db_remaining, cfg_remaining
+                if not plain:
+                    return
+                total_uncomp += len(plain)
+                if total_uncomp > MAX_PNLBAK_UNCOMPRESSED_BYTES:
+                    raise BackupValidationError(
+                        "backup_uncompressed_limit",
+                        "Backup exceeds the maximum safe uncompressed size limit.",
+                        400,
+                    )
+                mv = memoryview(plain)
+                pos = 0
+                n = len(plain)
+                while pos < n:
+                    if phase == "prefix":
+                        need = 12 - len(pending)
+                        take = min(need, n - pos)
+                        pending.extend(mv[pos : pos + take])
+                        pos += take
+                        if len(pending) == 12:
+                            if bytes(pending[:8]) != PNLBAK_INNER_MAGIC:
+                                raise BackupValidationError(
+                                    "invalid_inner_format",
+                                    "Backup inner container header is invalid.",
+                                    400,
+                                )
+                            (manifest_len,) = struct.unpack(">I", pending[8:12])
+                            if manifest_len == 0 or manifest_len > MAX_PNLBAK_HEADER_BYTES:
+                                raise BackupValidationError(
+                                    "invalid_inner_format",
+                                    "Backup inner manifest length is out of bounds.",
+                                    400,
+                                )
+                            pending.clear()
+                            phase = "manifest"
+                    elif phase == "manifest":
+                        need = manifest_len - len(pending)
+                        take = min(need, n - pos)
+                        pending.extend(mv[pos : pos + take])
+                        pos += take
+                        if len(pending) == manifest_len:
+                            m_obj = _json_loads_no_duplicate_keys(bytes(pending), err_code="invalid_inner_format")
+                            pending.clear()
+                            if set(m_obj.keys()) != _PNLBAK_INNER_MANIFEST_KEYS:
+                                raise BackupValidationError(
+                                    "invalid_inner_format",
+                                    "Backup inner manifest has unexpected fields.",
+                                    400,
+                                )
+                            d_len = m_obj.get("db_bytes")
+                            d_sha = m_obj.get("db_sha256")
+                            c_pres = m_obj.get("config_present")
+                            c_len = m_obj.get("config_bytes")
+                            c_sha = m_obj.get("config_sha256")
+                            inc_s = m_obj.get("includes_secrets")
+                            if type(d_len) is not int or not (1 <= d_len <= MAX_PNLBAK_DB_BYTES):
+                                raise BackupValidationError("invalid_inner_format", "Invalid database size in backup manifest.", 400)
+                            if type(d_sha) is not str or not _PNLBAK_HEX64_RE.fullmatch(d_sha):
+                                raise BackupValidationError("invalid_inner_format", "Invalid database digest in backup manifest.", 400)
+                            if type(c_pres) is not bool or type(inc_s) is not bool:
+                                raise BackupValidationError("invalid_inner_format", "Invalid flags in backup manifest.", 400)
+                            if type(c_len) is not int or not (0 <= c_len <= MAX_PNLBAK_CONFIG_BYTES):
+                                raise BackupValidationError("invalid_inner_format", "Invalid settings size in backup manifest.", 400)
+                            if c_pres:
+                                if c_len == 0 or type(c_sha) is not str or not _PNLBAK_HEX64_RE.fullmatch(c_sha):
+                                    raise BackupValidationError("invalid_inner_format", "Invalid settings digest in backup manifest.", 400)
+                            else:
+                                if c_len != 0 or c_sha != "":
+                                    raise BackupValidationError("invalid_inner_format", "Unexpected settings data in backup manifest.", 400)
+                            if inc_s != bool(header["includes_secrets"]):
+                                raise BackupValidationError("invalid_inner_format", "Backup header and manifest flags do not match.", 400)
+                            manifest = m_obj
+                            db_remaining = d_len
+                            cfg_remaining = c_len
+                            phase = "db"
+                    elif phase == "db":
+                        take = min(db_remaining, n - pos)
+                        chunk_b = bytes(mv[pos : pos + take])
+                        db_out.write(chunk_b)
+                        db_hasher.update(chunk_b)
+                        db_remaining -= take
+                        pos += take
+                        if db_remaining == 0:
+                            phase = "config" if cfg_remaining > 0 else "done"
+                    elif phase == "config":
+                        take = min(cfg_remaining, n - pos)
+                        chunk_b = bytes(mv[pos : pos + take])
+                        cfg_buf.extend(chunk_b)
+                        cfg_hasher.update(chunk_b)
+                        cfg_remaining -= take
+                        pos += take
+                        if cfg_remaining == 0:
+                            phase = "done"
+                    else:
+                        raise BackupValidationError(
+                            "truncated_or_trailing_bytes",
+                            "Backup stream contains unexpected trailing uncompressed data.",
+                            400,
+                        )
+
+            with open(abs_bak, "rb") as fh:
+                fh.seek(payload_offset)
+                rem = payload_bytes
+                chunk_idx = 0
+                while rem > 0:
+                    blk = fh.read(min(PNLBAK_CHUNK_BYTES, rem))
+                    if not blk:
+                        raise BackupValidationError("truncated_or_trailing_bytes", "Backup file ended unexpectedly.", 400)
+                    rem -= len(blk)
+                    comp_blk = _pnlbak_xor_chunk(enc_key, nonce_16b, chunk_idx, blk) if encrypted else blk
+                    chunk_idx += 1
+                    try:
+                        out_p = decomp.decompress(comp_blk, PNLBAK_CHUNK_BYTES)
+                        _consume_plain(out_p)
+                        while decomp.unconsumed_tail:
+                            out_p = decomp.decompress(decomp.unconsumed_tail, PNLBAK_CHUNK_BYTES)
+                            if not out_p and decomp.unconsumed_tail:
+                                break
+                            _consume_plain(out_p)
+                        if decomp.unused_data or (decomp.eof and rem > 0):
+                            raise BackupValidationError(
+                                "corrupt_compressed_stream",
+                                "Backup compressed stream is incomplete or contains trailing garbage.",
+                                400,
+                            )
+                    except zlib.error as exc:
+                        raise BackupValidationError(
+                            "corrupt_compressed_stream",
+                            "Backup compressed payload is damaged and could not be extracted.",
+                            400,
+                        ) from exc
+                try:
+                    tail_p = decomp.flush(PNLBAK_CHUNK_BYTES)
+                    if tail_p:
+                        _consume_plain(tail_p)
+                except zlib.error as exc:
+                    raise BackupValidationError(
+                        "corrupt_compressed_stream",
+                        "Backup compressed payload failed to finalize cleanly.",
+                        400,
+                    ) from exc
+
+            db_out.flush()
+            os.fsync(db_out.fileno())
+    except Exception:
+        raise
+
+    if not decomp.eof or decomp.unused_data:
+        raise BackupValidationError(
+            "corrupt_compressed_stream",
+            "Backup compressed stream is incomplete or contains trailing garbage.",
+            400,
+        )
+    if manifest is None or phase != "done" or db_remaining != 0 or cfg_remaining != 0:
+        raise BackupValidationError(
+            "truncated_or_trailing_bytes",
+            "Backup inner archive is incomplete.",
+            400,
+        )
+    if db_hasher.hexdigest() != manifest["db_sha256"]:
+        raise BackupValidationError(
+            "corrupt_backup_checksum",
+            "Extracted database digest does not match backup manifest.",
+            400,
+        )
+
+    staged_config_doc: Optional[Dict[str, Any]] = None
+    config_present = bool(manifest["config_present"])
+    if config_present:
+        if cfg_hasher.hexdigest() != manifest["config_sha256"]:
+            raise BackupValidationError(
+                "corrupt_backup_checksum",
+                "Extracted settings digest does not match backup manifest.",
+                400,
+            )
+        staged_config_doc = _json_loads_no_duplicate_keys(bytes(cfg_buf), err_code="invalid_config_json")
+
+    # Hardened read-only SQLite pre-heal inspection BEFORE instantiating JournalDB
+    _inspect_staged_sqlite_hardened(staged_db_path)
+
+    # Run JournalDB schema init, column migrations, and startup self-heals inside isolated stage_dir
+    try:
+        staged_db = JournalDB(staged_db_path)
+        del staged_db
+    except Exception as exc:
+        raise BackupValidationError(
+            "staged_upgrade_failed",
+            "Backup database failed isolated schema verification/upgrade.",
+            400,
+        ) from exc
+
+    # Normalize PRAGMA page_size to match live DB & switch to clean single-file DELETE mode
+    eff_target_ps = (
+        int(target_page_size)
+        if (isinstance(target_page_size, int) and 512 <= target_page_size <= 65536 and (target_page_size & (target_page_size - 1)) == 0)
+        else 4096
+    )
+    norm_conn = sqlite3.connect(staged_db_path, timeout=10.0, isolation_level=None)
+    try:
+        norm_conn.execute("PRAGMA journal_mode = DELETE;")
+        ps_row = norm_conn.execute("PRAGMA page_size;").fetchone()
+        cur_ps = int(ps_row[0] if ps_row and ps_row[0] else 4096)
+        if cur_ps != eff_target_ps:
+            norm_conn.execute(f"PRAGMA page_size = {eff_target_ps};")
+            norm_conn.execute("VACUUM;")
+            norm_conn.execute("PRAGMA journal_mode = DELETE;")
+        counts: Dict[str, int] = {}
+        for tbl_k, sql_c in (
+            ("executions", "SELECT COUNT(*) FROM executions"),
+            ("closed_trades", "SELECT COUNT(*) FROM trades WHERE status = 'CLOSED' AND is_excluded = 0"),
+            ("excluded_trades", "SELECT COUNT(*) FROM trades WHERE is_excluded = 1"),
+            ("daily_notes", "SELECT COUNT(*) FROM daily_notes"),
+            ("ai_reviews", "SELECT COUNT(*) FROM ai_reviews"),
+            ("ohlcv_bars", "SELECT COUNT(*) FROM ohlcv_bars"),
+        ):
+            r_c = norm_conn.execute(sql_c).fetchone()
+            counts[tbl_k] = int(r_c[0] or 0) if r_c else 0
+    except sqlite3.DatabaseError as exc:
+        raise BackupValidationError(
+            "corrupt_sqlite",
+            "Staged backup database failed schema or page-size normalization checks.",
+            400,
+        ) from exc
+    finally:
+        norm_conn.close()
+
+    if not JournalDB._verify_sqlite_file_quick_check(staged_db_path):
+        raise BackupValidationError(
+            "corrupt_sqlite",
+            "Staged backup database failed final integrity verification.",
+            400,
+        )
+
+    return {
+        "staged_db_path": staged_db_path,
+        "staged_config_doc": staged_config_doc,
+        "config_present": config_present,
+        "config_status": str(manifest.get("config_status") or ("included" if config_present else "absent")),
+        "header": header,
+        "counts": counts,
+    }
+
+
+def sanitize_and_merge_restored_config(
+    staged_config_doc: Optional[Dict[str, Any]],
+    *,
+    config_present: bool,
+    includes_secrets: bool,
+    existing_local_doc: Optional[Dict[str, Any]] = None,
+    preserve_local_secrets: bool = True,
+    enforcer_detected: bool = False,
+    enforcer_schwab_app_key: str = "",
+    extra_forbidden: Sequence[str] = (),
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Reconstructs restored `pnl_journal_config.json` via strict top-level key allowlist and
+    cross-machine safety rules. Returns `(merged_doc_or_None, notices)`. When `not config_present`,
+    returns `(None, [])` so the target PC's local config stays completely untouched."""
+    if not config_present or not isinstance(staged_config_doc, dict):
+        return None, []
+
+    notices: List[str] = []
+    cleaned: Dict[str, Any] = {}
+    for k, v in staged_config_doc.items():
+        if k in _PNLBAK_ALLOWED_CONFIG_TOP_KEYS:
+            cleaned[k] = copy.deepcopy(v)
+
+    if not includes_secrets:
+        cleaned = sanitize_config_for_backup_export(cleaned, include_secrets=False)
+
+    if type(cleaned.get("schema_version")) is not int:
+        cleaned["schema_version"] = 1
+
+    # Normalize container types on allowlisted config keys so malformed nested values never crash post-swap
+    if "brokers" in cleaned:
+        raw_br = cleaned["brokers"]
+        if isinstance(raw_br, dict):
+            cleaned["brokers"] = {bk: bv for bk, bv in raw_br.items() if isinstance(bk, str) and isinstance(bv, dict)}
+        else:
+            cleaned.pop("brokers", None)
+    if "ai_review" in cleaned:
+        raw_ai = cleaned["ai_review"]
+        if isinstance(raw_ai, dict):
+            if "providers" in raw_ai:
+                if isinstance(raw_ai["providers"], dict):
+                    raw_ai["providers"] = {
+                        pk: pv for pk, pv in raw_ai["providers"].items() if isinstance(pk, str) and isinstance(pv, dict)
+                    }
+                else:
+                    raw_ai.pop("providers", None)
+        else:
+            cleaned.pop("ai_review", None)
+    if "discovered_accounts_cache" in cleaned and not isinstance(cleaned["discovered_accounts_cache"], dict):
+        cleaned.pop("discovered_accounts_cache", None)
+    if "disabled_sync_accounts" in cleaned and not isinstance(cleaned["disabled_sync_accounts"], list):
+        cleaned.pop("disabled_sync_accounts", None)
+
+    # 1. Cross-machine `default_tos_folder` check
+    raw_tos = cleaned.get("default_tos_folder")
+    if isinstance(raw_tos, str) and raw_tos.strip():
+        cand = raw_tos.strip()
+        if cand == "~" or cand.startswith("~/") or cand.startswith("~\\"):
+            cand = os.path.expanduser(cand)
+        is_unc = cand.startswith("\\\\") or cand.startswith("//")
+        if (
+            not is_unc
+            and os.path.isabs(cand)
+            and os.path.isdir(cand)
+            and not is_enforcer_protected_path(cand, extra_forbidden=extra_forbidden)
+        ):
+            cleaned["default_tos_folder"] = os.path.abspath(cand)
+        else:
+            cleaned.pop("default_tos_folder", None)
+            notices.append("Cleared remembered CSV folder from backup because that directory does not exist on this PC.")
+    else:
+        cleaned.pop("default_tos_folder", None)
+
+    # 2. `use_enforcer_credentials` cross-machine safety (never flip False -> True from an import)
+    backup_had_enforcer = cleaned.get("use_enforcer_credentials") is True
+    local_doc = existing_local_doc if isinstance(existing_local_doc, dict) else {}
+    local_toggle = (
+        local_doc["use_enforcer_credentials"]
+        if type(local_doc.get("use_enforcer_credentials")) is bool
+        else None
+    )
+    if not enforcer_detected:
+        cleaned["use_enforcer_credentials"] = False
+        if backup_had_enforcer:
+            notices.append("Disabled PnL Enforcer Link because PnL Enforcer was not detected on this PC.")
+    else:
+        if local_toggle is not None:
+            cleaned["use_enforcer_credentials"] = local_toggle
+            if backup_had_enforcer and not local_toggle:
+                notices.append("Kept local standalone mode (restoring a backup never auto-enables PnL Enforcer Link).")
+        else:
+            cleaned["use_enforcer_credentials"] = False
+            if backup_had_enforcer:
+                notices.append("PnL Enforcer Link from the backup was not auto-enabled; toggle it in Settings if desired.")
+
+    # 3. Preserve local secrets when backup has no secrets and `preserve_local_secrets=True`
+    if not includes_secrets and preserve_local_secrets and local_doc:
+        local_brokers = local_doc.get("brokers") if isinstance(local_doc.get("brokers"), dict) else {}
+        if local_brokers:
+            dst_brokers = cleaned.get("brokers") if isinstance(cleaned.get("brokers"), dict) else {}
+            cleaned["brokers"] = dst_brokers
+            for b_name in ("SCHWAB", "WEBULL"):
+                lb = local_brokers.get(b_name)
+                if isinstance(lb, dict) and lb:
+                    dst_brokers[b_name] = copy.deepcopy(lb)
+
+        local_ai = local_doc.get("ai_review") if isinstance(local_doc.get("ai_review"), dict) else {}
+        if local_ai:
+            dst_ai = cleaned.get("ai_review") if isinstance(cleaned.get("ai_review"), dict) else {}
+            if isinstance(local_ai.get("api_key"), str) and local_ai["api_key"].strip():
+                dst_ai["api_key"] = local_ai["api_key"]
+                cleaned["ai_review"] = dst_ai
+            l_provs = local_ai.get("providers") if isinstance(local_ai.get("providers"), dict) else {}
+            for p_name, p_cfg in l_provs.items():
+                if isinstance(p_cfg, dict) and isinstance(p_cfg.get("api_key"), str) and p_cfg["api_key"].strip():
+                    dst_provs = dst_ai.get("providers") if isinstance(dst_ai.get("providers"), dict) else {}
+                    dst_p = dst_provs.get(p_name) if isinstance(dst_provs.get(p_name), dict) else {}
+                    dst_p["api_key"] = p_cfg["api_key"]
+                    dst_provs[p_name] = dst_p
+                    dst_ai["providers"] = dst_provs
+                    cleaned["ai_review"] = dst_ai
+
+        if "discovered_accounts_cache" in local_doc and isinstance(local_doc["discovered_accounts_cache"], dict):
+            cleaned["discovered_accounts_cache"] = copy.deepcopy(local_doc["discovered_accounts_cache"])
+        if isinstance(local_doc.get("bug_report_url"), str) and local_doc["bug_report_url"].strip():
+            cleaned["bug_report_url"] = local_doc["bug_report_url"]
+
+    # 4. Guard against standalone Schwab App Key colliding with PnL Enforcer's Schwab App Key
+    enf_sc_key = str(enforcer_schwab_app_key or "").strip()
+    if enf_sc_key:
+        dst_brokers = cleaned.get("brokers") if isinstance(cleaned.get("brokers"), dict) else None
+        if isinstance(dst_brokers, dict) and isinstance(dst_brokers.get("SCHWAB"), dict):
+            sc_doc = dst_brokers["SCHWAB"]
+            if str(sc_doc.get("app_key") or "").strip() == enf_sc_key:
+                for f_rm in ("app_key", "app_secret", "selected_account_id", "cached_accounts"):
+                    sc_doc.pop(f_rm, None)
+                notices.append(
+                    "Removed standalone Schwab API credentials from restored config because the App Key collides with PnL Enforcer."
+                )
+
+    return cleaned, notices
+
+
+def _prune_pre_restore_backups(
+    backups_dir: str,
+    db_basename: str,
+    cfg_basename: Optional[str],
+    *,
+    keep: int = PNLBAK_PRE_RESTORE_KEEP,
+    extra_forbidden: Sequence[str] = (),
+) -> int:
+    """Prunes `.pre_restore.<ts>.bak` DB/config pairs beyond the newest `keep` entries."""
+    if not backups_dir or not os.path.isdir(backups_dir):
+        return 0
+    db_entries: List[Tuple[int, str, str, str]] = []
+    try:
+        for entry in os.listdir(backups_dir):
+            m = _PNLBAK_PRE_RESTORE_RE.fullmatch(entry)
+            if not m or m.group(1) != db_basename:
+                continue
+            full_p = os.path.join(backups_dir, entry)
+            try:
+                st = os.stat(full_p)
+                mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+            except OSError:
+                mtime_ns = 0
+            db_entries.append((mtime_ns, entry, m.group(2), full_p))
+    except OSError:
+        return 0
+
+    db_entries.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    removed = 0
+    for _, _, ts_tag, db_p in db_entries[max(1, int(keep)):]:
+        targets = [db_p]
+        if cfg_basename:
+            targets.append(os.path.join(backups_dir, f"{cfg_basename}.pre_restore.{ts_tag}.bak"))
+        for tgt in targets:
+            if not os.path.exists(tgt):
+                continue
+            try:
+                assert_never_enforcer_path_base(tgt, extra_forbidden=extra_forbidden)
+                os.remove(tgt)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def apply_staged_db_restore(
+    db: JournalDB,
+    staged_db_path: str,
+    *,
+    backups_dir: Optional[str] = None,
+    journal_config_path: Optional[str] = None,
+    extra_forbidden: Sequence[str] = (),
+    busy_deadline_sec: float = 5.0,
+) -> Dict[str, Any]:
+    """Atomically swaps a verified, page-size-normalized staged SQLite DB onto `db` using
+    SQLite's online `.backup()` API (preserving open WAL readers on Windows with zero
+    `WinError 32` and stable `SERVER_DB_ID`), taking `.pre_restore.<ts>.bak` safety copies first,
+    rotating `data_epoch`, and pruning old `.pre_restore` pairs beyond the newest 5."""
+    if not db.db_path or db.db_path == ":memory:":
+        raise BackupValidationError("db_not_file", "Cannot restore onto an in-memory database.", 400)
+    db_abs = os.path.abspath(db.db_path)
+    assert_never_enforcer_path_base(db_abs, extra_forbidden=extra_forbidden)
+    bak_dir = os.path.abspath(
+        backups_dir or os.path.join(os.path.dirname(db_abs), JOURNAL_BACKUPS_DIR_NAME)
+    )
+    assert_never_enforcer_path_base(bak_dir, extra_forbidden=extra_forbidden)
+    ensure_private_dir(bak_dir)
+
+    timeout_ms = max(200, int(float(busy_deadline_sec) * 1000))
+    db_basename = os.path.basename(db_abs)
+    cfg_basename = os.path.basename(os.path.abspath(journal_config_path)) if journal_config_path else None
+
+    with db._write_lock:
+        # 1. Probe live DB write lock up front so an external BEGIN IMMEDIATE lock aborts cleanly
+        #    within busy_deadline_sec leaving live DB byte-identical.
+        probe_conn = sqlite3.connect(db_abs, timeout=max(0.2, float(busy_deadline_sec)), isolation_level=None)
+        try:
+            probe_conn.execute(f"PRAGMA busy_timeout = {timeout_ms};")
+            try:
+                probe_conn.execute("BEGIN IMMEDIATE;")
+                probe_conn.execute("ROLLBACK;")
+            except sqlite3.OperationalError as exc:
+                low_e = str(exc).lower()
+                if "locked" in low_e or "busy" in low_e:
+                    raise JournalDBBusyError(
+                        "Database is currently locked by another process. Close any external tool holding the database and try again."
+                    ) from exc
+                raise
+        finally:
+            probe_conn.close()
+
+        # 2. Take verified `.pre_restore.<ts>.bak` DB safety backup + companion config backup
+        ts_tag = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + secrets.token_hex(2)
+        pre_db_bak = os.path.join(bak_dir, f"{db_basename}.pre_restore.{ts_tag}.bak")
+        assert_never_enforcer_path_base(pre_db_bak, extra_forbidden=extra_forbidden)
+        tmp_pre_db = f"{pre_db_bak}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+        assert_never_enforcer_path_base(tmp_pre_db, extra_forbidden=extra_forbidden)
+        try:
+            s_c = sqlite3.connect(db_abs, timeout=10.0)
+            try:
+                s_c.execute("PRAGMA busy_timeout = 5000;")
+                b_c = sqlite3.connect(tmp_pre_db, timeout=10.0)
+                try:
+                    s_c.backup(b_c)
+                    b_c.execute("PRAGMA journal_mode = DELETE;")
+                finally:
+                    b_c.close()
+            finally:
+                s_c.close()
+            if not JournalDB._verify_sqlite_file_quick_check(tmp_pre_db):
+                raise BackupValidationError(
+                    "pre_restore_backup_failed",
+                    "Restore aborted: automatic pre-restore safety backup failed integrity verification.",
+                    500,
+                )
+            os.replace(tmp_pre_db, pre_db_bak)
+        finally:
+            for p_cl in (tmp_pre_db, f"{tmp_pre_db}-wal", f"{tmp_pre_db}-shm", f"{tmp_pre_db}-journal"):
+                if os.path.exists(p_cl):
+                    try:
+                        os.remove(p_cl)
+                    except OSError:
+                        pass
+
+        pre_cfg_bak: Optional[str] = None
+        if journal_config_path and os.path.isfile(journal_config_path):
+            cfg_abs = os.path.abspath(journal_config_path)
+            pre_cfg_bak = os.path.join(bak_dir, f"{os.path.basename(cfg_abs)}.pre_restore.{ts_tag}.bak")
+            assert_never_enforcer_path_base(pre_cfg_bak, extra_forbidden=extra_forbidden)
+            tmp_pre_cfg = f"{pre_cfg_bak}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+            assert_never_enforcer_path_base(tmp_pre_cfg, extra_forbidden=extra_forbidden)
+            try:
+                with open(cfg_abs, "rb") as rf:
+                    raw_cfg = rf.read()
+                fd_c = os.open(tmp_pre_cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd_c, "wb") as wf:
+                    wf.write(raw_cfg)
+                    wf.flush()
+                    os.fsync(wf.fileno())
+                os.replace(tmp_pre_cfg, pre_cfg_bak)
+            finally:
+                if os.path.exists(tmp_pre_cfg):
+                    try:
+                        os.remove(tmp_pre_cfg)
+                    except OSError:
+                        pass
+
+        # 3. Atomic online swap via SQLite `.backup(live_conn, pages=-1, progress=deadline_cb)`
+        deadline_mono = time.monotonic() + max(0.5, float(busy_deadline_sec))
+
+        def _deadline_cb(status: int, remaining: int, _total: int) -> None:
+            if remaining > 0 and status in (5, 6) and time.monotonic() > deadline_mono:
+                raise JournalDBBusyError("Restore timed out waiting for database lock.")
+
+        staged_conn = _open_sqlite_readonly(staged_db_path)
+        live_conn = sqlite3.connect(db_abs, timeout=max(0.2, float(busy_deadline_sec)), isolation_level=None)
+        try:
+            live_conn.execute(f"PRAGMA busy_timeout = {timeout_ms};")
+            try:
+                staged_conn.backup(live_conn, pages=-1, progress=_deadline_cb)
+            except sqlite3.OperationalError as exc:
+                low_e = str(exc).lower()
+                if "locked" in low_e or "busy" in low_e:
+                    raise JournalDBBusyError(
+                        "Database is currently locked by another process. Please retry once the lock clears."
+                    ) from exc
+                raise
+            live_conn.execute("PRAGMA journal_mode = WAL;")
+            try:
+                live_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.OperationalError:
+                pass
+            new_epoch = db.rotate_data_epoch(conn=live_conn)
+        finally:
+            try:
+                staged_conn.close()
+            except Exception:
+                pass
+            try:
+                live_conn.close()
+            except Exception:
+                pass
+
+        _prune_pre_restore_backups(
+            bak_dir,
+            db_basename,
+            cfg_basename,
+            keep=PNLBAK_PRE_RESTORE_KEEP,
+            extra_forbidden=extra_forbidden,
+        )
+
+        return {
+            "ok": True,
+            "data_epoch": new_epoch,
+            "pre_restore_db_path": pre_db_bak,
+            "pre_restore_db_name": os.path.basename(pre_db_bak),
+            "pre_restore_cfg_path": pre_cfg_bak,
+        }
+
+
+def rollback_db_from_pre_restore(
+    db: JournalDB,
+    pre_restore_db_path: str,
+    *,
+    busy_deadline_sec: float = 5.0,
+) -> None:
+    """Best-effort rollback of `db` from a `.pre_restore.*.bak` snapshot via SQLite `.backup()`
+    if a subsequent config replacement step fails during restore commit."""
+    if not db.db_path or db.db_path == ":memory:" or not os.path.isfile(pre_restore_db_path):
+        return
+    timeout_ms = max(200, int(float(busy_deadline_sec) * 1000))
+    with db._write_lock:
+        pre_conn = _open_sqlite_readonly(pre_restore_db_path)
+        live_conn = sqlite3.connect(db.db_path, timeout=max(0.5, float(busy_deadline_sec)), isolation_level=None)
+        try:
+            live_conn.execute(f"PRAGMA busy_timeout = {timeout_ms};")
+            pre_conn.backup(live_conn, pages=-1)
+            live_conn.execute("PRAGMA journal_mode = WAL;")
+            try:
+                live_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            try:
+                pre_conn.close()
+            except Exception:
+                pass
+            try:
+                live_conn.close()
+            except Exception:
+                pass
+
+
+def sweep_orphan_pnlbak_staging_dirs(
+    base_dir: str,
+    *,
+    max_age_sec: float = 0.0,
+    extra_forbidden: Sequence[str] = (),
+) -> int:
+    """Removes abandoned `.pnlbak_work_*` and `.pnlbak_stage_*` staging directories left behind
+    after an unclean process termination."""
+    if not base_dir or not os.path.isdir(base_dir):
+        return 0
+    abs_base = os.path.abspath(base_dir)
+    assert_never_enforcer_path_base(abs_base, extra_forbidden=extra_forbidden)
+    now_t = time.time()
+    swept = 0
+    try:
+        for entry in os.listdir(abs_base):
+            if not (entry.startswith(".pnlbak_work_") or entry.startswith(".pnlbak_stage_")):
+                continue
+            cand = os.path.join(abs_base, entry)
+            if not os.path.isdir(cand) or os.path.islink(cand):
+                continue
+            if max_age_sec > 0.0:
+                try:
+                    if (now_t - os.path.getmtime(cand)) < max_age_sec:
+                        continue
+                except OSError:
+                    continue
+            try:
+                assert_never_enforcer_path_base(cand, extra_forbidden=extra_forbidden)
+                shutil.rmtree(cand, ignore_errors=True)
+                if not os.path.exists(cand):
+                    swept += 1
+            except Exception:
+                pass
+    except OSError:
+        pass
+    return swept
