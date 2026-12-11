@@ -9,6 +9,21 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.6.1] - 2026-12-11
+
+### Friendly Summary
+- **One-Click Portable Backups & Staged Restore (`.pnlbak`):** Open **Settings > Data & Backup** (or click **Back Up / Restore...** next to your Active SQLite Database) to download a single compressed `.pnlbak` snapshot of your entire journal—trades, daily notes, trade annotations, overrides, ignored tickers, saved AI reviews, cached 1-minute chart bars, and preferences—and restore it safely on the same PC or a new machine.
+- **Optional Zero-Dependency Encryption & Safe Secret Handling:** Backups work with 1 click unencrypted (automatically stripping all broker/AI API keys, secrets, and OS username paths) or encrypted with a passphrase (`PBKDF2-HMAC-SHA256` + `SHAKE256-CTR` + `HMAC-SHA256`), with an opt-in checkbox to include standalone API keys only when encrypted (`>= 10` chars).
+- **Hardened Cross-Platform Backup & Restore Reliability:** Eliminated back-to-back backup/restore maintenance-lock races by releasing the lock and cleaning staging files before sending HTTP responses, hardened binary upload rejection drain/connection handling, and normalized Windows/POSIX path scrubbing across CSV imports and backup snapshots.
+
+### Detailed Summary
+- **Backup/Restore Maintenance Lock & Upload Framing Hardening (`journal_server.py`):**
+  - Updated `_handle_backup_export_post()` and `_handle_backup_import_post()` to clean up temporary staging files and release `SingleFlightJobManager.finish_maintenance()` (guarded by a per-request `maintenance_released` flag so idempotent `finally:` fallbacks never clear a subsequent request's lock) *before* sending HTTP responses, eliminating sequential `409 maintenance_running` races on fast clients.
+  - Updated `_drain_binary_body_bounded()` to track exact `bytes_consumed` against `Content-Length` (never calling `rfile.read()` once fully consumed or after EOF) and added `Connection: close` via `_send_json(..., close_connection=True)` on all `4xx`/`5xx` `/api/settings/backup/import` upload rejections.
+- **Cross-Platform CSV Basename & Snapshot Path Scrubbing (`journal_db.py`, `test_journal.py`):**
+  - Added `_safe_csv_basename()` (normalizing `\` to `/` before `os.path.basename()`) across `parse_tos_statement_bytes()`, `parse_webull_orders_csv_bytes()`, `parse_ohlcv_1m_csv_bytes()`, `import_csv_files()`, and `_scrub_snapshot_db_paths()` so Windows-style CSV paths never survive into `executions.raw_ref` on POSIX hosts.
+  - Hardened `_scrub_host_paths_in_text()` for dynamic `os.path.expanduser("~")`, `USER_HOME`, and `realpath` variants alongside Windows/POSIX user-profile regexes, extended `_scrub_snapshot_db_paths()` to scrub any path-bearing `executions.raw_ref` and `quarantined_fills.raw_ref` rows, and expanded `TestDataBackupAndRestorePnlbak` cross-platform assertions.
+
 ## [2.6.0] - 2026-12-11
 
 ### Friendly Summary
