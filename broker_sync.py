@@ -77,6 +77,7 @@ from journal_db import (
     JournalDB,
     PRICE_QUANT,
     QTY_QUANT,
+    _decimal_frac_scale,
     _has_windows_ads,
     _paths_point_to_same_target_hardened,
     _prices_match_ulp,
@@ -6442,7 +6443,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
     OLDER_WINDOW_DAYS = 6
     SINGLE_WINDOW_MAX_DAYS = 8
     W0_OMITTED_FLOOR_DAYS = 14
-    FRONTIER_TTL_SEC = 86400
+    FRONTIER_TTL_SEC = 14 * 86400
 
     def __init__(
         self,
@@ -7363,6 +7364,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         end_query_d = max(today_et_d, now_utc_d)
         start_et_d = today_et_d - dt.timedelta(days=days_clamped - 1)
         start_et_str = start_et_d.isoformat()
+        max_api_start_str = (today_et_d - dt.timedelta(days=57)).isoformat()
         settled_cutoff_str = (today_et_d - dt.timedelta(days=2)).isoformat()
         w0_floor_et_str = (today_et_d - dt.timedelta(days=max(7, int(self.W0_OMITTED_FLOOR_DAYS)))).isoformat()
 
@@ -7388,10 +7390,76 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     break
                 w_end = w_start - dt.timedelta(days=1)
 
-        # Load per-account settled-window resume frontier from `journal_meta` (24h TTL) so multi-week
-        # backfills interrupted by HTTP 429 or page_cap resume from the first un-synced older window.
+        # Load per-account settled-window resume frontier (`webull_synced_windows_v1`) and incomplete
+        # multi-window backfill ranges (`webull_incomplete_backfill_v1`) from `journal_meta` (14d TTL)
+        # so interrupted 58d backfills skip completed settled windows and prioritize failed older windows
+        # immediately after Window 0 on resume.
         frontier_ttl = max(60, int(self.FRONTIER_TTL_SEC))
+
+        def _parse_window_meta_dict(raw_val: Any) -> Dict[str, List[List[Any]]]:
+            parsed_out: Dict[str, List[List[Any]]] = {}
+            if not raw_val:
+                return parsed_out
+            try:
+                raw_obj = json.loads(str(raw_val))
+            except Exception:
+                return parsed_out
+            if not isinstance(raw_obj, dict):
+                return parsed_out
+            for fa_k, fa_list in raw_obj.items():
+                if not isinstance(fa_k, str) or not isinstance(fa_list, list):
+                    continue
+                kept: List[List[Any]] = []
+                for ent in fa_list:
+                    if (
+                        isinstance(ent, list)
+                        and len(ent) == 3
+                        and isinstance(ent[0], str)
+                        and isinstance(ent[1], str)
+                        and isinstance(ent[2], (int, float))
+                        and not isinstance(ent[2], bool)
+                    ):
+                        ts_i = int(ent[2])
+                        if 0 <= (now_epoch - ts_i) <= frontier_ttl:
+                            try:
+                                d0 = dt.date.fromisoformat(ent[0])
+                                d1 = dt.date.fromisoformat(ent[1])
+                                span_d = (d1 - d0).days + 1
+                                if 1 <= span_d <= 7:
+                                    kept.append([ent[0], ent[1], ts_i])
+                            except ValueError:
+                                pass
+                if kept:
+                    parsed_out[fa_k] = kept[-40:]
+            return parsed_out
+
+        def _is_window_covered_by_ranges(ws_s: str, we_s: str, ranges: Iterable[Tuple[str, str]]) -> bool:
+            range_set = list(ranges)
+            if (ws_s, we_s) in range_set:
+                return True
+            if not range_set:
+                return False
+            try:
+                d_cur = dt.date.fromisoformat(ws_s)
+                d_end = dt.date.fromisoformat(we_s)
+            except ValueError:
+                return False
+            parsed_rngs: List[Tuple[dt.date, dt.date]] = []
+            for r_s, r_e in range_set:
+                try:
+                    parsed_rngs.append((dt.date.fromisoformat(r_s), dt.date.fromisoformat(r_e)))
+                except ValueError:
+                    continue
+            if not parsed_rngs:
+                return False
+            while d_cur <= d_end:
+                if not any(rs <= d_cur <= re_d for rs, re_d in parsed_rngs):
+                    return False
+                d_cur += dt.timedelta(days=1)
+            return True
+
         frontier_cache: Dict[str, List[List[Any]]] = {}
+        incomplete_cache: Dict[str, List[List[Any]]] = {}
         try:
             f_conn = db._connect()
             try:
@@ -7399,32 +7467,21 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_synced_windows_v1'"
                 ).fetchone()
                 if f_row and f_row["meta_value"]:
-                    raw_f = json.loads(str(f_row["meta_value"]))
-                    if isinstance(raw_f, dict):
-                        for fa_k, fa_list in raw_f.items():
-                            if not isinstance(fa_k, str) or not isinstance(fa_list, list):
-                                continue
-                            kept_entries: List[List[Any]] = []
-                            for ent in fa_list:
-                                if (
-                                    isinstance(ent, list)
-                                    and len(ent) == 3
-                                    and isinstance(ent[0], str)
-                                    and isinstance(ent[1], str)
-                                    and isinstance(ent[2], (int, float))
-                                    and not isinstance(ent[2], bool)
-                                ):
-                                    ts_i = int(ent[2])
-                                    if 0 <= (now_epoch - ts_i) <= frontier_ttl:
-                                        kept_entries.append([ent[0], ent[1], ts_i])
-                            if kept_entries:
-                                frontier_cache[fa_k] = kept_entries[-40:]
+                    frontier_cache = _parse_window_meta_dict(f_row["meta_value"])
+                inc_row = f_conn.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'"
+                ).fetchone()
+                if inc_row and inc_row["meta_value"]:
+                    incomplete_cache = _parse_window_meta_dict(inc_row["meta_value"])
             finally:
                 f_conn.close()
         except Exception:
             frontier_cache = {}
+            incomplete_cache = {}
         newly_completed_frontier: Dict[str, List[Tuple[str, str]]] = collections.defaultdict(list)
+        incomplete_updates_by_acct: Dict[str, List[Tuple[str, str]]] = {}
         resumed_skipped_windows = 0
+        prioritized_incomplete_windows = 0
         any_w0_floor_stopped = False
         w0_last_mode = "omitted_dates"
 
@@ -7505,20 +7562,53 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 (ent[0], ent[1]) for ent in frontier_cache.get(canon_acct, [])
             }
 
-            for win_idx, (win_start, win_end) in enumerate(windows):
+            # For multi-window backfills (e.g. 58d), prioritize previously incomplete older windows
+            # immediately after Window 0 so interrupted backfills finish older gaps first on resume,
+            # deduplicating by date-range coverage so multi-day shifted windows never amplify 429s.
+            acct_windows: List[Tuple[str, str]] = list(windows)
+            if len(windows) > 1:
+                w0_pair = windows[0]
+                raw_prio_cands: List[Tuple[str, str]] = []
+                for inc_ent in incomplete_cache.get(canon_acct, []):
+                    i_ws, i_we = str(inc_ent[0]), str(inc_ent[1])
+                    if i_we > settled_cutoff_str or i_we < start_et_str or i_we >= w0_pair[0]:
+                        continue
+                    eff_ws = max(i_ws, start_et_str)
+                    if eff_ws > i_we:
+                        continue
+                    raw_prio_cands.append((eff_ws, i_we))
+                raw_prio_cands.sort(key=lambda p: (p[1], p[0]), reverse=True)
+                prio_older: List[Tuple[str, str]] = []
+                prio_cov: List[Tuple[str, str]] = list(acct_completed_frontier)
+                for eff_ws, i_we in raw_prio_cands:
+                    if _is_window_covered_by_ranges(eff_ws, i_we, prio_cov):
+                        continue
+                    prio_older.append((eff_ws, i_we))
+                    prio_cov.append((eff_ws, i_we))
+                if prio_older:
+                    prioritized_incomplete_windows += len(prio_older)
+                    tail_wins = [
+                        w_pair
+                        for w_pair in windows[1:]
+                        if not _is_window_covered_by_ranges(w_pair[0], w_pair[1], prio_older)
+                    ]
+                    acct_windows = [w0_pair] + prio_older + tail_wins
+
+            for win_idx, (win_start, win_end) in enumerate(acct_windows):
+                covered_now = acct_completed_frontier | set(acct_completed_settled)
                 if (
                     win_idx >= 1
                     and win_end <= settled_cutoff_str
-                    and (win_start, win_end) in acct_completed_frontier
+                    and _is_window_covered_by_ranges(win_start, win_end, covered_now)
                 ):
                     resumed_skipped_windows += 1
                     continue
 
                 if rate_limited or acct_failed_auth or abort_all_accounts or acct_budget_exhausted:
-                    for rem_ws, rem_we in windows[win_idx:]:
+                    for rem_ws, rem_we in acct_windows[win_idx:]:
                         if (
                             rem_we <= settled_cutoff_str
-                            and (rem_ws, rem_we) in acct_completed_frontier
+                            and _is_window_covered_by_ranges(rem_ws, rem_we, covered_now)
                         ):
                             resumed_skipped_windows += 1
                             continue
@@ -7901,6 +7991,18 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             overlap_incomp = True
                     if not overlap_incomp:
                         newly_completed_frontier[canon_acct].append((sw_s, sw_e))
+            if len(windows) > 1:
+                raw_older_incomp = sorted(
+                    [(i_ws, i_we) for i_ws, i_we in incomplete_win_ranges if i_we <= settled_cutoff_str],
+                    key=lambda p: (p[1], p[0]),
+                    reverse=True,
+                )
+                older_incomp_dedup: List[Tuple[str, str]] = []
+                for i_ws, i_we in raw_older_incomp:
+                    if not _is_window_covered_by_ranges(i_ws, i_we, older_incomp_dedup):
+                        older_incomp_dedup.append((i_ws, i_we))
+                if not had_ord_err or older_incomp_dedup:
+                    incomplete_updates_by_acct[canon_acct] = older_incomp_dedup
             if acct_completed_cleanly and not had_ord_err and canon_acct not in synced_account_keys:
                 synced_account_keys.append(canon_acct)
             all_execs.extend(parsed_execs)
@@ -7918,6 +8020,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "skipped_incomplete_windows": skipped_incomplete_windows,
             "skipped_incomplete_days": skipped_incomplete_days_wb,
             "resumed_skipped_windows": resumed_skipped_windows,
+            "prioritized_incomplete_windows": prioritized_incomplete_windows,
             "api_version": str(confirmed_api_ver or "unknown"),
             "w0_mode": "v3_iso" if confirmed_api_ver == "v3" else w0_last_mode,
             "w0_floor_stopped": bool(any_w0_floor_stopped),
@@ -8060,40 +8163,17 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             files_scanned=0,
             warnings=warnings,
         )
-        if newly_completed_frontier:
+        if newly_completed_frontier or incomplete_updates_by_acct:
             try:
                 with db._write_lock:
                     fw_conn = db._connect()
                     try:
                         fw_conn.execute("BEGIN IMMEDIATE;")
-                        fresh_frontier: Dict[str, List[List[Any]]] = {}
+                        ts_meta_iso = now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
                         cur_f_row = fw_conn.execute(
                             "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_synced_windows_v1'"
                         ).fetchone()
-                        if cur_f_row and cur_f_row["meta_value"]:
-                            try:
-                                raw_cur_f = json.loads(str(cur_f_row["meta_value"]))
-                                if isinstance(raw_cur_f, dict):
-                                    for fa_k, fa_list in raw_cur_f.items():
-                                        if not isinstance(fa_k, str) or not isinstance(fa_list, list):
-                                            continue
-                                        kept_cur: List[List[Any]] = []
-                                        for ent in fa_list:
-                                            if (
-                                                isinstance(ent, list)
-                                                and len(ent) == 3
-                                                and isinstance(ent[0], str)
-                                                and isinstance(ent[1], str)
-                                                and isinstance(ent[2], (int, float))
-                                                and not isinstance(ent[2], bool)
-                                            ):
-                                                ts_i = int(ent[2])
-                                                if 0 <= (now_epoch - ts_i) <= frontier_ttl:
-                                                    kept_cur.append([ent[0], ent[1], ts_i])
-                                        if kept_cur:
-                                            fresh_frontier[fa_k] = kept_cur[-40:]
-                            except Exception:
-                                fresh_frontier = {}
+                        fresh_frontier = _parse_window_meta_dict(cur_f_row["meta_value"]) if cur_f_row else {}
                         for fa_k, win_pairs in newly_completed_frontier.items():
                             existing_map = {
                                 (ent[0], ent[1]): int(ent[2])
@@ -8105,15 +8185,65 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 [k[0], k[1], ts_v]
                                 for k, ts_v in sorted(existing_map.items(), key=lambda kv: (kv[1], kv[0]))[-40:]
                             ]
+                        if newly_completed_frontier:
+                            fw_conn.execute(
+                                """
+                                INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                                VALUES ('webull_synced_windows_v1', ?, ?)
+                                """,
+                                (json.dumps(fresh_frontier, separators=(",", ":")), ts_meta_iso),
+                            )
+
+                        cur_inc_row = fw_conn.execute(
+                            "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'"
+                        ).fetchone()
+                        fresh_incomplete = _parse_window_meta_dict(cur_inc_row["meta_value"]) if cur_inc_row else {}
+                        for fa_k, inc_pairs in incomplete_updates_by_acct.items():
+                            done_ranges = {(ent[0], ent[1]) for ent in fresh_frontier.get(fa_k, [])}
+                            # Preserve saved incomplete ranges strictly older than this sync's lookback
+                            # ONLY while still inside Webull's 58-day max API horizon (`>= max_api_start_str`),
+                            # so a 30d sync keeps unfinished days 31..58 gaps while a clean 58d sync prunes rolled-off days.
+                            preserved_older = [
+                                ent
+                                for ent in fresh_incomplete.get(fa_k, [])
+                                if max_api_start_str <= str(ent[1]) < start_et_str
+                                and not _is_window_covered_by_ranges(str(ent[0]), str(ent[1]), done_ranges)
+                            ]
+                            combined_cands: List[List[Any]] = [
+                                [ws, we, now_epoch]
+                                for ws, we in inc_pairs
+                                if not _is_window_covered_by_ranges(ws, we, done_ranges)
+                            ] + preserved_older
+                            combined_cands.sort(key=lambda e: (str(e[1]), str(e[0])), reverse=True)
+                            dedup_kept: List[List[Any]] = []
+                            kept_pairs: List[Tuple[str, str]] = []
+                            for ent in combined_cands:
+                                ew_s, ew_e = str(ent[0]), str(ent[1])
+                                if not _is_window_covered_by_ranges(ew_s, ew_e, kept_pairs):
+                                    dedup_kept.append(ent)
+                                    kept_pairs.append((ew_s, ew_e))
+                            if dedup_kept:
+                                fresh_incomplete[fa_k] = dedup_kept[-40:]
+                            else:
+                                fresh_incomplete.pop(fa_k, None)
+                        for fa_k in list(fresh_incomplete.keys()):
+                            if fa_k in newly_completed_frontier and fa_k not in incomplete_updates_by_acct:
+                                done_ranges = {(ent[0], ent[1]) for ent in fresh_frontier.get(fa_k, [])}
+                                pruned = [
+                                    ent
+                                    for ent in fresh_incomplete[fa_k]
+                                    if not _is_window_covered_by_ranges(ent[0], ent[1], done_ranges)
+                                ]
+                                if pruned:
+                                    fresh_incomplete[fa_k] = pruned[-40:]
+                                else:
+                                    fresh_incomplete.pop(fa_k, None)
                         fw_conn.execute(
                             """
                             INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
-                            VALUES ('webull_synced_windows_v1', ?, ?)
+                            VALUES ('webull_incomplete_backfill_v1', ?, ?)
                             """,
-                            (
-                                json.dumps(fresh_frontier, separators=(",", ":")),
-                                now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            ),
+                            (json.dumps(fresh_incomplete, separators=(",", ":")), ts_meta_iso),
                         )
                         fw_conn.execute("COMMIT;")
                     except Exception:
@@ -9099,6 +9229,15 @@ def _extract_webull_api_commission_and_fees(
     return final_comm, final_fees, f_status
 
 
+_WEBULL_FILL_PRICE_KEYS: Tuple[str, ...] = (
+    "filled_price",
+    "avg_filled_price",
+    "avg_fill_price",
+    "filled_avg_price",
+    "avg_price",
+)
+
+
 def _unwrap_webull_orders(orders: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Unwraps Webull combo/OTO/bracket container orders whose `orders` array holds the executable sub-orders."""
     flat: List[Dict[str, Any]] = []
@@ -9117,10 +9256,7 @@ def _unwrap_webull_orders(orders: Sequence[Dict[str, Any]]) -> List[Dict[str, An
             top_filled = DEC_ZERO
         has_top_symbol_and_price = bool(
             str(ord_obj.get("symbol") or "").strip()
-            and any(
-                ord_obj.get(pk) not in (None, "")
-                for pk in ("filled_price", "avg_fill_price", "filled_avg_price", "avg_price")
-            )
+            and any(ord_obj.get(pk) not in (None, "") for pk in _WEBULL_FILL_PRICE_KEYS)
         )
         if isinstance(sub_orders, list) and sub_orders and (top_filled <= DEC_ZERO or not has_top_symbol_and_price):
             parent_status = ord_obj.get("status") or ord_obj.get("order_status")
@@ -9144,6 +9280,44 @@ def _unwrap_webull_orders(orders: Sequence[Dict[str, Any]]) -> List[Dict[str, An
         else:
             flat.append(ord_obj)
     return flat
+
+
+def _extract_webull_best_fill_price(item: Dict[str, Any]) -> Optional[Decimal]:
+    """Extracts the highest-precision valid positive fill price from a Webull order/leg dict
+    checking `_WEBULL_FILL_PRICE_KEYS`. Anchors to the first positive key (`filled_price` when
+    present) and accepts a higher-scale sibling key ONLY when consistent within
+    `< 10^-max(2, scale(anchor_price))` and `< 10^-max(2, scale(best_price))` (skipping
+    non-numeric secondary placeholders like `"-"` or `"MARKET"` without dropping the order)."""
+    if not isinstance(item, dict):
+        return None
+    anchor_d: Optional[Decimal] = None
+    anchor_scale: int = 0
+    best_d: Optional[Decimal] = None
+    best_scale: int = 0
+    tol: Optional[Decimal] = None
+
+    for k in _WEBULL_FILL_PRICE_KEYS:
+        try:
+            d_val = to_decimal(item.get(k))
+        except ValueError:
+            continue
+        if d_val is None or d_val <= DEC_ZERO:
+            continue
+        norm_s = dec_str(d_val, PRICE_QUANT) or str(d_val)
+        sc = _decimal_frac_scale(norm_s)
+        if anchor_d is None:
+            anchor_d = d_val
+            anchor_scale = sc
+            best_d = d_val
+            best_scale = sc
+            tol = Decimal(10) ** (-max(2, anchor_scale))
+        else:
+            assert tol is not None and best_d is not None
+            best_tol = Decimal(10) ** (-max(2, best_scale))
+            if sc > best_scale and abs(d_val - anchor_d) < tol and abs(d_val - best_d) < best_tol:
+                best_d = d_val
+                best_scale = sc
+    return best_d
 
 
 def _parse_webull_api_orders(
@@ -9230,22 +9404,9 @@ def _parse_webull_api_orders(
             # Multi-leg order handling (`len(sub_legs) > 1`)
             if sub_legs and len(sub_legs) > 1:
                 valid_legs = [lg for lg in sub_legs if isinstance(lg, dict)]
-                leg_prices = [
-                    to_decimal(
-                        lg.get("filled_price")
-                        or lg.get("avg_fill_price")
-                        or lg.get("filled_avg_price")
-                        or lg.get("avg_price")
-                    )
-                    for lg in valid_legs
-                ]
+                leg_prices = [_extract_webull_best_fill_price(lg) for lg in valid_legs]
                 if not valid_legs or any(lp is None or lp <= DEC_ZERO for lp in leg_prices):
-                    net_p = to_decimal(
-                        order.get("filled_price")
-                        or order.get("avg_fill_price")
-                        or order.get("filled_avg_price"),
-                        DEC_ZERO,
-                    ) or DEC_ZERO
+                    net_p = _extract_webull_best_fill_price(order) or DEC_ZERO
                     quarantined.append(
                         {
                             "account": canon_acct,
@@ -9346,17 +9507,23 @@ def _parse_webull_api_orders(
 
             # Single-order / 1-leg extraction
             eff_item = dict(order)
+            single_leg_dict: Optional[Dict[str, Any]] = None
             if sub_legs and len(sub_legs) == 1 and isinstance(sub_legs[0], dict):
-                for k_l, v_l in sub_legs[0].items():
+                single_leg_dict = sub_legs[0]
+                for k_l, v_l in single_leg_dict.items():
                     if eff_item.get(k_l) in (None, "") and v_l not in (None, ""):
                         eff_item[k_l] = v_l
 
-            price_d = to_decimal(
-                eff_item.get("filled_price")
-                or eff_item.get("avg_fill_price")
-                or eff_item.get("filled_avg_price")
-                or eff_item.get("avg_price")
-            )
+            price_d = _extract_webull_best_fill_price(eff_item)
+            if single_leg_dict is not None:
+                leg_best_d = _extract_webull_best_fill_price(single_leg_dict)
+                if price_d is None:
+                    price_d = leg_best_d
+                elif leg_best_d is not None:
+                    p_sc = _decimal_frac_scale(dec_str(price_d, PRICE_QUANT) or str(price_d))
+                    l_sc = _decimal_frac_scale(dec_str(leg_best_d, PRICE_QUANT) or str(leg_best_d))
+                    if l_sc > p_sc and abs(leg_best_d - price_d) < (Decimal(10) ** (-max(2, p_sc))):
+                        price_d = leg_best_d
             if price_d is None or price_d <= DEC_ZERO:
                 continue
 

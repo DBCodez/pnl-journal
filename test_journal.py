@@ -6269,7 +6269,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.6.1")
+        self.assertEqual(APP_VERSION, "2.6.2")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -18422,6 +18422,1013 @@ class TestDataBackupAndRestorePnlbak(SandboxedJournalTestCase):
                 except Exception:
                     pass
             self._stop_test_server(srv, t_srv)
+
+
+class TestIntradayCurveWebullTier1AManualExpiryAndFeeResume(SandboxedJournalTestCase):
+    """Comprehensive verification for Pillars 1-4:
+    - Pillar 1: Dynamic zero-crossing green/red intraday curve with unique per-SVG gradient IDs
+    - Pillar 2: Shared Webull cross-source Tier-1A matcher, Tier-0 lookahead, |ft=placed tag,
+                one-time startup journal_meta heal, and validated _extract_webull_best_fill_price
+    - Pillar 3: Sync-proof Webull Expire @ $0.00 (defer-last + clamped), auto-supersede,
+                is_flip_origin gating, 1-click undo, and CSRF + SingleFlight HTTP routes
+    - Pillar 4: 14-day frontier TTL, persistent webull_incomplete_backfill_v1 resume ordering,
+                calendar fee legend / Day View footnote data, and 4 Support Bundle proof counters."""
+
+    def _mk_exec(
+        self,
+        acct: str,
+        utc: str,
+        et: str,
+        sym: str,
+        side: str,
+        qty: str,
+        price: str,
+        *,
+        asset_type: str = "EQUITY",
+        multiplier: str = "1",
+        pos_effect=None,
+        comm=None,
+        fees=None,
+        fees_status: str = "provisional",
+        source: str = "webull_csv",
+        source_key: str = "",
+        raw_ref: str = "",
+    ) -> dict:
+        sk = source_key or f"{source}|{acct}|{utc}|{sym}|{side}|{qty}|{price}|{hashlib.sha256(f'{time.time_ns()}-{sym}-{qty}-{price}'.encode()).hexdigest()[:8]}"
+        return {
+            "account": acct,
+            "exec_time_utc": utc,
+            "exec_time_et": et,
+            "trade_date_et": et[:10],
+            "symbol": sym,
+            "underlying": sym.split()[0],
+            "asset_type": asset_type,
+            "multiplier": multiplier,
+            "side": side,
+            "pos_effect": pos_effect,
+            "qty": qty,
+            "price": price,
+            "commission": comm,
+            "fees": fees,
+            "fees_status": fees_status,
+            "source": source,
+            "source_key": sk,
+            "raw_ref": raw_ref,
+        }
+
+    def _http_req(self, port: int, method: str, path: str, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+        try:
+            hdrs = dict(headers or {})
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, raw
+        finally:
+            conn.close()
+
+    def test_pillar1_render_intraday_curve_regimes_unique_gradients_and_markers(self) -> None:
+        port = _find_consecutive_free_ports(1)
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=port,
+            config_path=str(self.tmp_path / "p1_cfg.json"),
+            enforcer_running_fn=lambda: False,
+        )
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            st, raw = self._http_req(port, "GET", "/")
+            self.assertEqual(st, 200)
+            html_txt = raw.decode("utf-8")
+            m_script = re.search(r"<script>([\s\S]*?)</script>", html_txt)
+            self.assertIsNotNone(m_script)
+            assert m_script is not None
+            js_code = m_script.group(1)
+
+            # Static DOM ID integrity check (zero dynamic getElementById drift)
+            html_before = html_txt[: m_script.start()]
+            static_ids = set(re.findall(r'\bid="([^"]+)"', html_before))
+            js_ids = set(re.findall(r'getElementById\(\s*"([^"]+)"\s*\)', js_code))
+            self.assertEqual(js_ids - static_ids - {"dayCurveSvg"}, set())
+
+            # Pillar 1, 3, 4 static markup & JS hooks present
+            for marker in (
+                "intradayCurveGradSeq",
+                'gradientUnits="userSpaceOnUse"',
+                "#34d399",
+                "#f87171",
+                "#94a3b8",
+                "#64748b",
+                'id="calFeeLegendStrip"',
+                'id="dayTickersFootnote"',
+                'id="dayPastExpiryNotice"',
+                'id="dayOpenPositionsBatchWrap"',
+                "/api/trades/expire-worthless",
+                "/api/trades/undo-expiry",
+                "Backfill 58d Fees",
+                "Undo $0.00 Expiry",
+            ):
+                self.assertIn(marker, html_txt)
+
+            node_bin = shutil.which("node")
+            if node_bin:
+                # Extract renderIntradayCurve + helpers and run in Node across all 4 regimes
+                m_fn = re.search(
+                    r"(let intradayCurveGradSeq = 0;[\s\S]*?function renderIntradayCurve\(points\)[\s\S]*?tip\.style\.display = \"none\"; \}\);\s*\})",
+                    js_code,
+                )
+                self.assertIsNotNone(m_fn)
+                assert m_fn is not None
+                harness_js = f"""
+function esc(s) {{ return String(s); }}
+function fmtMoney(v, signed) {{
+  const n = Number(v || 0);
+  const abs = Math.abs(n).toFixed(2);
+  if (signed) return (n >= 0 ? "+" : "-") + "$" + abs;
+  return (n < 0 ? "-" : "") + "$" + abs;
+}}
+const els = {{
+  daySvgHost: {{ innerHTML: "" }},
+  dayChartTip: {{ style: {{ display: "" }}, textContent: "" }},
+  dayCurveCaption: {{ textContent: "" }},
+  dayCurveSvg: {{ addEventListener: function() {{}} }}
+}};
+const document = {{ getElementById: function(id) {{ return els[id] || null; }} }};
+{m_fn.group(1)}
+const results = {{}};
+renderIntradayCurve([{{time:"09:30",pnl:0,delta:0}}, {{time:"10:00",pnl:0,delta:0}}]);
+results.allZero = els.daySvgHost.innerHTML;
+renderIntradayCurve([{{time:"09:30",pnl:0,delta:0}}, {{time:"09:35",pnl:0,delta:0}}, {{time:"10:00",pnl:150,delta:150}}]);
+results.purePos = els.daySvgHost.innerHTML;
+renderIntradayCurve([{{time:"09:30",pnl:0,delta:0}}, {{time:"10:00",pnl:-120,delta:-120}}]);
+results.pureNeg = els.daySvgHost.innerHTML;
+renderIntradayCurve([{{time:"09:30",pnl:0,delta:0}}, {{time:"09:45",pnl:100,delta:100}}, {{time:"10:00",pnl:-50,delta:-150}}, {{time:"10:15",pnl:0,delta:50}}, {{time:"10:30",pnl:0,delta:0}}, {{time:"11:00",pnl:80,delta:80}}]);
+results.zeroCross1 = els.daySvgHost.innerHTML;
+renderIntradayCurve([{{time:"09:30",pnl:0,delta:0}}, {{time:"09:45",pnl:200,delta:200}}, {{time:"10:00",pnl:-10,delta:-210}}]);
+results.zeroCross2 = els.daySvgHost.innerHTML;
+console.log(JSON.stringify(results));
+"""
+                h_path = self.tmp_path / "p1_curve_harness.js"
+                h_path.write_text(harness_js, encoding="utf-8")
+                run_res = subprocess.run([node_bin, str(h_path)], capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(run_res.returncode, 0, msg=run_res.stderr)
+                out = json.loads(run_res.stdout)
+
+                # 1. All-zero: neutral #94a3b8 stroke, no filled polygon, neutral circles
+                self.assertIn('stroke="#94a3b8"', out["allZero"])
+                self.assertNotIn("<polygon", out["allZero"])
+                self.assertEqual(out["allZero"].count('fill="#94a3b8"'), 2)
+
+                # 2. Pure positive: single-hue #34d399 stroke, userSpaceOnUse fill gradient, #64748b flat 0->0 overlay
+                self.assertIn('stroke="#34d399"', out["purePos"])
+                self.assertIn('gradientUnits="userSpaceOnUse"', out["purePos"])
+                self.assertIn('stroke="#64748b"', out["purePos"])
+                self.assertEqual(out["purePos"].count('fill="#94a3b8"'), 2)
+                self.assertEqual(out["purePos"].count('fill="#34d399"'), 1)
+
+                # 3. Pure negative: single-hue #f87171 stroke, userSpaceOnUse fill gradient
+                self.assertIn('stroke="#f87171"', out["pureNeg"])
+                self.assertIn('gradientUnits="userSpaceOnUse"', out["pureNeg"])
+                self.assertEqual(out["pureNeg"].count('fill="#f87171"'), 1)
+
+                # 4. Zero-crossing: stroke & fill gradients with hard stop at zeroY, flat 0->0 overlay, per-circle colors, unique IDs
+                zc1 = out["zeroCross1"]
+                zc2 = out["zeroCross2"]
+                self.assertIn("dayCurveStrokeGrad_", zc1)
+                self.assertIn("dayCurveFillGrad_", zc1)
+                self.assertIn('stroke="#64748b"', zc1)
+                self.assertEqual(zc1.count('fill="#34d399"'), 2)
+                self.assertEqual(zc1.count('fill="#f87171"'), 1)
+                self.assertEqual(zc1.count('fill="#94a3b8"'), 3)
+                ids1 = set(re.findall(r'<linearGradient id="([^"]+)"', zc1))
+                ids2 = set(re.findall(r'<linearGradient id="([^"]+)"', zc2))
+                self.assertEqual(len(ids1), 2)
+                self.assertEqual(len(ids2), 2)
+                self.assertEqual(ids1 & ids2, set())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=3.0)
+
+    def test_pillar2_webull_tier1a_lookahead_ft_placed_startup_heal_and_best_price(self) -> None:
+        from decimal import Decimal
+        from broker_sync import _WEBULL_FILL_PRICE_KEYS, _extract_webull_best_fill_price, _parse_webull_api_orders
+        from journal_db import _match_webull_cross_source_tier, parse_webull_orders_csv_bytes
+
+        # 1. Pure classifier _match_webull_cross_source_tier
+        self.assertEqual(
+            _match_webull_cross_source_tier("100.0045", "100.00", True, False, e_diff=120.0, p_diff=1.0),
+            (0, 1.0),
+        )
+        # Tier 1A: OTO/bracket child (p_diff=300s, e_diff=2.0s <= 5s, 2-dp API vs 4-dp CSV)
+        self.assertEqual(
+            _match_webull_cross_source_tier("100.0045", "100.00", True, False, e_diff=2.0, p_diff=300.0),
+            (1, 2.0),
+        )
+        # Tier 1A blocked when CSV row used placed-time fallback (|ft=placed)
+        self.assertIsNone(
+            _match_webull_cross_source_tier(
+                "100.0045", "100.00", True, False, e_diff=2.0, p_diff=300.0, ft_is_placed_fallback=True
+            )
+        )
+        # Tier 1A still rejects distinct whole-cent fills ($5.01 vs $5.02)
+        self.assertIsNone(
+            _match_webull_cross_source_tier("5.01", "5.02", True, False, e_diff=1.0, p_diff=300.0)
+        )
+        # Tier 1B: e_diff=25s <= 60s exact/4-dp ULP match
+        self.assertEqual(
+            _match_webull_cross_source_tier("100.0000", "100.00", True, False, e_diff=25.0, p_diff=300.0),
+            (2, 25.0),
+        )
+
+        # 2. CSV |ft=placed tagging on Status != FILLED with blank Filled Time
+        wb_csv = (
+            "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n"
+            "NVDA,NVDA,Buy,Cancelled,50,100,@100.00,100.0045,DAY,11/18/2026 09:30:00 EST,\n"
+            "NVDA,NVDA,Sell,Filled,50,50,@101.00,101.00,DAY,11/18/2026 09:35:00 EST,11/18/2026 09:35:02 EST\n"
+        ).encode("utf-8")
+        parsed_csv = parse_webull_orders_csv_bytes(wb_csv, "wb_ft.csv", account="WEBULL_AABBCCDD")
+        self.assertEqual(len(parsed_csv["executions"]), 2)
+        buy_csv = next(e for e in parsed_csv["executions"] if e["side"] == "BUY")
+        sell_csv = next(e for e in parsed_csv["executions"] if e["side"] == "SELL")
+        self.assertIn("|ft=placed", buy_csv["raw_ref"])
+        self.assertNotIn("|ft=placed", sell_csv["raw_ref"])
+
+        # 3. Validated _extract_webull_best_fill_price & _parse_webull_api_orders
+        self.assertEqual(
+            _WEBULL_FILL_PRICE_KEYS,
+            ("filled_price", "avg_filled_price", "avg_fill_price", "filled_avg_price", "avg_price"),
+        )
+        self.assertEqual(
+            _extract_webull_best_fill_price({"filled_price": "10.00", "avg_filled_price": "10.0045"}),
+            Decimal("10.0045"),
+        )
+        # Inconsistent sibling (drift >= 0.01) must be rejected!
+        self.assertEqual(
+            _extract_webull_best_fill_price({"filled_price": "10.00", "avg_filled_price": "10.0250"}),
+            Decimal("10.00"),
+        )
+        # 3-dp filled_price tightens tolerance to < 0.001
+        self.assertEqual(
+            _extract_webull_best_fill_price({"filled_price": "10.005", "avg_fill_price": "10.0054"}),
+            Decimal("10.0054"),
+        )
+        self.assertEqual(
+            _extract_webull_best_fill_price({"filled_price": "10.005", "avg_fill_price": "10.0070"}),
+            Decimal("10.005"),
+        )
+        api_execs, _, _, _, _ = _parse_webull_api_orders(
+            [
+                {
+                    "order_id": "ORD_PREC_1",
+                    "symbol": "AAPL",
+                    "instrument_type": "EQUITY",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "filled_quantity": "10",
+                    "filled_price": "200.12",
+                    "avg_filled_price": "200.1234",
+                    "place_time_at": "2026-11-18T14:31:00Z",
+                    "filled_time_at": "2026-11-18T14:31:01Z",
+                }
+            ],
+            canon_acct="WEBULL_AABBCCDD",
+            today_et_str="2026-12-11",
+        )
+        self.assertEqual(len(api_execs), 1)
+        self.assertEqual(api_execs[0]["price"], Decimal("200.1234"))
+
+        # 4. Online Pass-2 Tier-0 lookahead reservation (matches offline bipartite ranking!)
+        acct = "WEBULL_11223344"
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    acct, "2026-11-18T14:31:01Z", "2026-11-18 09:31:01", "AMD", "BUY", "100", "150.12",
+                    source="webull_api", source_key="wb_api1|look_1",
+                    raw_ref="webull_api:...1|placed=2026-11-18T14:31:00Z",
+                    comm="0", fees="0.02", fees_status="final",
+                ),
+            ],
+            source_label="webull_api",
+        )
+        # Incoming CSV batch has:
+        #   Row 0: bracket child (placed 14:25:00Z, exec 14:31:02Z) -> would greedily steal look_1 via Tier 1A!
+        #   Row 1: true Tier-0 twin (placed 14:31:00Z, exec 14:31:05Z) -> MUST win look_1 via Tier-0 lookahead!
+        ing_res = self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    acct, "2026-11-18T14:31:02Z", "2026-11-18 09:31:02", "AMD", "BUY", "100", "150.1240",
+                    source="webull_csv", source_key="wb_csv1|bracket_other",
+                    raw_ref="wb.csv:L2|placed=2026-11-18T14:25:00Z",
+                ),
+                self._mk_exec(
+                    acct, "2026-11-18T14:31:05Z", "2026-11-18 09:31:05", "AMD", "BUY", "100", "150.1233",
+                    source="webull_csv", source_key="wb_csv1|true_t0",
+                    raw_ref="wb.csv:L3|placed=2026-11-18T14:31:00Z",
+                ),
+            ],
+            source_label="webull_csv",
+        )
+        self.assertEqual(ing_res["price_upgraded_fills"], 1)
+        self.assertEqual(ing_res["new_fills"], 1)
+        conn_chk = self.db._connect()
+        try:
+            paired_row = conn_chk.execute(
+                """
+                SELECT e.price, a.source_key
+                  FROM executions e
+                  JOIN exec_aliases a ON a.exec_id = e.exec_id AND a.source = 'webull_csv'
+                 WHERE EXISTS (
+                     SELECT 1 FROM exec_aliases a2 WHERE a2.exec_id = e.exec_id AND a2.source_key = 'wb_api1|look_1'
+                 )
+                """
+            ).fetchone()
+            self.assertIsNotNone(paired_row)
+            self.assertEqual(paired_row["source_key"], "wb_csv1|true_t0")
+            self.assertEqual(paired_row["price"], "150.1233")
+        finally:
+            conn_chk.close()
+
+        # 5. Startup one-time Tier-1A self-heal + journal_meta marker on upgrading existing DBs
+        upg_db_path = str(self.tmp_path / "upgrade_tier1a.db")
+        db_u = JournalDB(upg_db_path)
+        conn_u = db_u._connect()
+        try:
+            conn_u.execute("BEGIN IMMEDIATE;")
+            # Seed unmerged OTO/bracket Tier-1A twin (p_diff=120s, e_diff=1s, 100.00 vs 100.0045)
+            # AND a flip-origin open position with stale is_flip_origin=0, then delete marker to simulate upgrade
+            raw_seed = [
+                ("e_oto_csv", 1, "MSFT", "BUY", "100", "100.0045", None, None, "provisional", "webull_csv", "2026-11-18T14:31:01Z", "2026-11-18 09:31:01", "2026-11-18", "wb.csv:L2|placed=2026-11-18T14:30:00Z", "wb_csv1|oto1"),
+                ("e_oto_api", 2, "MSFT", "BUY", "100", "100.00", "0", "0.02", "final", "webull_api", "2026-11-18T14:31:02Z", "2026-11-18 09:31:02", "2026-11-18", "webull_api:...1|placed=2026-11-18T14:28:00Z", "wb_api1|oto1"),
+                ("e_oto_s", 3, "MSFT", "SELL", "100", "102.00", "0", "0.02", "final", "webull_api", "2026-11-18T14:35:00Z", "2026-11-18 09:35:00", "2026-11-18", "webull_api:...2|placed=2026-11-18T14:35:00Z", "wb_api1|oto2"),
+                ("e_fl_b", 4, "TSLA", "BUY", "10", "300.00", "0", "0", "final", "webull_api", "2026-11-19T14:31:00Z", "2026-11-19 09:31:00", "2026-11-19", "", "wb_api1|fl1"),
+                ("e_fl_s", 5, "TSLA", "SELL", "25", "305.00", "0", "0", "final", "webull_api", "2026-11-19T14:35:00Z", "2026-11-19 09:35:00", "2026-11-19", "", "wb_api1|fl2"),
+            ]
+            for eid, seq, sym, side, qty, prc, cm, fe, fs, src, utc, et, det, rref, sk in raw_seed:
+                conn_u.execute(
+                    """
+                    INSERT INTO executions (
+                        exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                        source_seq, symbol, underlying, asset_type, multiplier,
+                        side, pos_effect, qty, price, commission, fees, fees_status, source, raw_ref
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'EQUITY', '1', ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (eid, acct, utc, et, det, seq, sym, sym, side, qty, prc, cm, fe, fs, src, rref),
+                )
+                conn_u.execute(
+                    "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                    (src, sk, eid, "2026-11-19T15:00:00Z"),
+                )
+            conn_u.execute("DELETE FROM journal_meta WHERE meta_key = 'webull_tier1a_self_heal_v1'")
+            conn_u.execute("COMMIT;")
+        finally:
+            conn_u.close()
+
+        healed_u = JournalDB(upg_db_path)
+        hm_u = healed_u.last_webull_dedup_heal
+        self.assertEqual(hm_u["healed_duplicates"], 1)
+        self.assertEqual(hm_u["tier1a_exec_time_matches"], 1)
+        self.assertEqual(hm_u["tier1_exec_time_matches"], 1)
+        self.assertTrue(hm_u["rebuilt"])
+        self.assertTrue(hm_u["backup_path"] and os.path.isfile(hm_u["backup_path"]))
+        d18_u = healed_u.get_day_detail("2026-11-18", account=acct)
+        self.assertEqual(len(d18_u["trades"]), 1)
+        self.assertAlmostEqual(d18_u["trades"][0]["avg_entry"], 100.0045, places=4)
+        # Flip-origin open TSLA position stamped automatically!
+        d19_u = healed_u.get_day_detail("2026-11-19", account=acct)
+        self.assertEqual(len(d19_u["open_positions"]), 1)
+        self.assertTrue(d19_u["open_positions"][0]["is_flip_origin"])
+
+        # Re-open on clean DB with marker present -> fast noop, zero rebuild, zero new backup
+        healed_u2 = JournalDB(upg_db_path)
+        self.assertEqual(healed_u2.last_webull_dedup_heal["healed_duplicates"], 0)
+        self.assertFalse(healed_u2.last_webull_dedup_heal["rebuilt"])
+        self.assertIsNone(healed_u2.last_webull_dedup_heal["backup_path"])
+
+        # Also test marker-only one-time upgrade rebuild (0 merges, existing open flip trade) -> rebuilds once with ZERO backup!
+        conn_m = healed_u2._connect()
+        try:
+            conn_m.execute("BEGIN IMMEDIATE;")
+            conn_m.execute("UPDATE trades SET is_flip_origin = 0")
+            conn_m.execute("DELETE FROM journal_meta WHERE meta_key = 'webull_tier1a_self_heal_v1'")
+            conn_m.execute("COMMIT;")
+        finally:
+            conn_m.close()
+        healed_u3 = JournalDB(upg_db_path)
+        self.assertEqual(healed_u3.last_webull_dedup_heal["healed_duplicates"], 0)
+        self.assertTrue(healed_u3.last_webull_dedup_heal["rebuilt"])
+        self.assertIsNone(healed_u3.last_webull_dedup_heal["backup_path"])
+        self.assertTrue(healed_u3.get_day_detail("2026-11-19", account=acct)["open_positions"][0]["is_flip_origin"])
+
+    def test_pillar3_manual_option_expiry_defer_last_clamped_autosupersede_undo_and_http(self) -> None:
+        from journal_db import DIAG_ALLOWED_SOURCES, classify_import_target_kind, extract_canonical_option_expiry_date
+
+        # 1. Option expiry date extraction & closed enum registration
+        self.assertEqual(extract_canonical_option_expiry_date("SPY 261120C600", "OPTION"), "2026-11-20")
+        self.assertEqual(extract_canonical_option_expiry_date("SPXW 261204P5950.5", "OPTION"), "2026-12-04")
+        self.assertIsNone(extract_canonical_option_expiry_date("SPY 261120C600", "EQUITY"))
+        self.assertIsNone(extract_canonical_option_expiry_date("SPY 260230C600", "OPTION"))
+        self.assertIn("manual_expiry", DIAG_ALLOWED_SOURCES)
+        self.assertEqual(classify_import_target_kind("manual_expiry"), "manual_expiry")
+
+        wb_acct = "WEBULL_55667788"
+        sc_acct = "SCHWAB_123"
+        self.db.ingest_executions(
+            [
+                # Past-expiry Webull Long option (5 contracts @ $1.20 -> -$600 impact)
+                self._mk_exec(
+                    wb_acct, "2026-11-18T14:35:00Z", "2026-11-18 09:35:00", "SPY 261120C600", "BUY", "5", "1.20",
+                    asset_type="OPTION", multiplier="100", source="webull_csv", source_key="wb_exp_l1",
+                ),
+                # Past-expiry Webull Short option (2 contracts @ $0.80 -> +$160 impact)
+                self._mk_exec(
+                    wb_acct, "2026-11-18T14:40:00Z", "2026-11-18 09:40:00", "QQQ 261120P500", "SELL", "2", "0.80",
+                    asset_type="OPTION", multiplier="100", source="webull_csv", source_key="wb_exp_s1",
+                ),
+                # Future-expiry Webull option (not eligible!)
+                self._mk_exec(
+                    wb_acct, "2026-11-18T14:45:00Z", "2026-11-18 09:45:00", "IWM 291221C250", "BUY", "1", "2.00",
+                    asset_type="OPTION", multiplier="100", source="webull_csv", source_key="wb_exp_fut",
+                ),
+                # Past-expiry Schwab option (not eligible — strictly WEBULL_%!)
+                self._mk_exec(
+                    sc_acct, "2026-11-18T14:50:00Z", "2026-11-18 09:50:00", "SPY 261120P580", "BUY", "1", "1.00",
+                    asset_type="OPTION", multiplier="100", source="tos_csv", source_key="sc_exp_1",
+                ),
+                # Webull Equity (not eligible!)
+                self._mk_exec(
+                    wb_acct, "2026-11-18T14:55:00Z", "2026-11-18 09:55:00", "NVDA", "BUY", "10", "120.00",
+                    asset_type="EQUITY", multiplier="1", source="webull_csv", source_key="wb_eq_1",
+                ),
+            ],
+            source_label="webull_csv",
+        )
+
+        day_open = self.db.get_day_detail("2026-11-20")["open_positions"]
+        by_sym = {op["symbol"]: op for op in day_open}
+        self.assertTrue(by_sym["SPY 261120C600"]["can_expire_worthless"])
+        self.assertEqual(by_sym["SPY 261120C600"]["expiry_date_et"], "2026-11-20")
+        self.assertAlmostEqual(by_sym["SPY 261120C600"]["estimated_expiry_pnl"], -600.00, places=2)
+        self.assertTrue(by_sym["QQQ 261120P500"]["can_expire_worthless"])
+        self.assertAlmostEqual(by_sym["QQQ 261120P500"]["estimated_expiry_pnl"], 160.00, places=2)
+        self.assertFalse(by_sym["IWM 291221C250"]["can_expire_worthless"])
+        self.assertFalse(by_sym["SPY 261120P580"]["can_expire_worthless"])
+        self.assertFalse(by_sym["NVDA"]["can_expire_worthless"])
+
+        spy_tid = by_sym["SPY 261120C600"]["trade_id"]
+        self.db.save_trade_annotation(spy_tid, notes="Lotto call expired", tags=["0dte"])
+
+        # Strict validation rejects non-Webull, future-expiry, and equities
+        for bad_sym in ("IWM 291221C250", "SPY 261120P580", "NVDA"):
+            with self.assertRaises(ValueError):
+                self.db.expire_open_option_trades([by_sym[bad_sym]["trade_id"]], today_et_str="2026-12-11")
+
+        # Expire SPY 261120C600 via HTTP API with CSRF + data_epoch + SingleFlight guards
+        port = _find_consecutive_free_ports(1)
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=port,
+            config_path=str(self.tmp_path / "p3_cfg.json"),
+            enforcer_running_fn=lambda: False,
+        )
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            hdrs_ok = {
+                "X-Journal-Token": ctx.csrf_token,
+                "X-Journal-Data-Epoch": ctx.data_epoch,
+                "Origin": f"http://127.0.0.1:{port}",
+            }
+            # Missing CSRF -> 403
+            st_no_csrf, _ = self._http_req(port, "POST", "/api/trades/expire-worthless", {"trade_ids": [spy_tid]})
+            self.assertEqual(st_no_csrf, 403)
+            # Stale data_epoch -> 409
+            st_stale, _ = self._http_req(
+                port, "POST", "/api/trades/expire-worthless", {"trade_ids": [spy_tid]},
+                headers={**hdrs_ok, "X-Journal-Data-Epoch": "stale_epoch"},
+            )
+            self.assertEqual(st_stale, 409)
+            # Active SingleFlight maintenance -> 409
+            ok_m, _, _ = ctx.jobs.begin_maintenance("backup_export")
+            self.assertTrue(ok_m)
+            try:
+                st_busy, _ = self._http_req(
+                    port, "POST", "/api/trades/expire-worthless", {"trade_ids": [spy_tid]}, headers=hdrs_ok
+                )
+                self.assertEqual(st_busy, 409)
+            finally:
+                ctx.jobs.finish_maintenance()
+
+            # Valid expire -> 200
+            st_exp, raw_exp = self._http_req(
+                port, "POST", "/api/trades/expire-worthless", {"trade_ids": [spy_tid]}, headers=hdrs_ok
+            )
+            self.assertEqual(st_exp, 200, msg=raw_exp.decode("utf-8", errors="replace"))
+            exp_doc = json.loads(raw_exp)
+            self.assertEqual(exp_doc["expired_count"], 1)
+
+            # Verify closed trade on 2026-11-20 with exact -$600 PnL, preserved note, has_manual_expiry=True
+            d20 = ctx.db.get_day_detail("2026-11-20", account=wb_acct)
+            self.assertEqual(len(d20["trades"]), 1)
+            tr_closed = d20["trades"][0]
+            self.assertEqual(tr_closed["trade_id"], spy_tid)
+            self.assertAlmostEqual(tr_closed["net_pnl"], -600.00, places=2)
+            self.assertEqual(tr_closed["notes"], "Lotto call expired")
+            self.assertTrue(tr_closed["has_manual_expiry"])
+            self.assertEqual(tr_closed["exit_time_et"], "2026-11-20 16:15:00")
+
+            # Immediate sequential Undo via HTTP -> 200 (zero maintenance-lock race!)
+            st_undo, raw_undo = self._http_req(
+                port, "POST", "/api/trades/undo-expiry", {"trade_id": spy_tid}, headers=hdrs_ok
+            )
+            self.assertEqual(st_undo, 200, msg=raw_undo.decode("utf-8", errors="replace"))
+            self.assertTrue(json.loads(raw_undo)["undone"])
+            # Position restored to OPEN with zero closed trades on 2026-11-20
+            d20_after_undo = ctx.db.get_day_detail("2026-11-20", account=wb_acct)
+            self.assertEqual(len(d20_after_undo["trades"]), 0)
+            self.assertTrue(any(op["trade_id"] == spy_tid for op in d20_after_undo["open_positions"]))
+
+            # Re-expire SPY 261120C600, then test defer-last + clamped on late real SELL 3 on 2026-11-19!
+            st_exp2, _ = self._http_req(
+                port, "POST", "/api/trades/expire-worthless", {"trade_ids": [spy_tid]}, headers=hdrs_ok
+            )
+            self.assertEqual(st_exp2, 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=3.0)
+
+        # Late partial close of 3 contracts @ $1.50 arrives after manual expiry of 5 contracts:
+        # Defer-last processes real SELL 3 first (+$90 on 2026-11-19), then clamps manual_expiry 5 -> 2 (-$240 on 2026-11-20)!
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    wb_acct, "2026-11-19T15:00:00Z", "2026-11-19 10:00:00", "SPY 261120C600", "SELL", "3", "1.50",
+                    asset_type="OPTION", multiplier="100", source="webull_csv", source_key="wb_late_sell3",
+                ),
+            ],
+            source_label="webull_csv",
+        )
+        rb_clamped = self.db.rebuild_trades()
+        self.assertEqual(rb_clamped["orphan_closes"], 0)
+        self.assertEqual(rb_clamped["manual_expiry_clamped"], 1)
+        self.assertAlmostEqual(self.db.get_day_detail("2026-11-19", account=wb_acct)["summary"]["day_pnl"], 90.00, places=2)
+        self.assertAlmostEqual(self.db.get_day_detail("2026-11-20", account=wb_acct)["summary"]["day_pnl"], -240.00, places=2)
+
+        # Auto-supersede: real broker $0 TO CLOSE option fill deletes synthetic manual_expiry automatically!
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    wb_acct, "2026-11-20T21:15:00Z", "2026-11-20 16:15:00", "SPY 261120C600", "SELL", "2", "0",
+                    asset_type="OPTION", multiplier="100", pos_effect="TO CLOSE",
+                    comm="0", fees="0", fees_status="final", source="webull_api", source_key="wb_real_exp_0",
+                ),
+            ],
+            source_label="webull_api",
+        )
+        dh_post_sup = self.db.get_diagnostic_db_health()
+        self.assertEqual(dh_post_sup["manual_expiry_count"], 0)
+        self.assertEqual(dh_post_sup["quarantined_count"], 0)
+        self.assertAlmostEqual(self.db.get_day_detail("2026-11-20", account=wb_acct)["summary"]["day_pnl"], -240.00, places=2)
+
+    def test_pillar4_persistent_58d_resume_legend_footnote_and_support_bundle_counters(self) -> None:
+        self.assertEqual(WebullSyncAdapter.FRONTIER_TTL_SEC, 14 * 86400)
+
+        cfg_p = self.tmp_path / "wb_p4_cfg.json"
+        raw_aid = "WB_P4_ACCT_1"
+        canon_wb = canonicalize_webull_account(raw_aid)
+        cfg_p.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "wb_app_key_p4_test_123456",
+                            "app_secret": "wb_app_sec_p4_test_123456",
+                            "selected_account_id": raw_aid,
+                            "cached_accounts": [{"id": raw_aid, "label": "Webull Cash (...0404)"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. 58d backfill Run 1 on Dec 05 hits 429 on 3rd window -> persists webull_incomplete_backfill_v1
+        now_day1 = dt.datetime(2026, 12, 5, 16, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT1(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_day1 if tz is not None else now_day1.replace(tzinfo=None)
+
+        run1_reqs: list[tuple] = []
+
+        def _mock_r1(_uri: str, params: dict, _hdrs: dict):
+            run1_reqs.append((params.get("start_date"), params.get("end_date")))
+            if len(run1_reqs) >= 3:
+                return 429, {"msg": "rate limited"}
+            return 200, {"has_next": False, "data": []}
+
+        ad1 = WebullSyncAdapter(
+            config_path=str(cfg_p), http_get_fn=_mock_r1, enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-05"), mock.patch("broker_sync.dt.datetime", _FakeDT1):
+            res1 = ad1.sync_recent(self.db, lookback_days=58)
+        self.assertEqual(res1["status"], "partial_rate_limited")
+
+        # Verify webull_incomplete_backfill_v1 persisted in journal_meta
+        conn_m = self.db._connect()
+        try:
+            inc_row = conn_m.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'"
+            ).fetchone()
+            self.assertIsNotNone(inc_row)
+            inc_doc = json.loads(inc_row["meta_value"])
+            self.assertIn(canon_wb, inc_doc)
+            self.assertGreaterEqual(len(inc_doc[canon_wb]), 2)
+            first_failed_range = (inc_doc[canon_wb][0][0], inc_doc[canon_wb][0][1])
+        finally:
+            conn_m.close()
+
+        # 2. 5 days later (Dec 10, > 24h but <= 14d TTL!):
+        #    - Routine 7d sync does NOT expand into 58d or wipe webull_incomplete_backfill_v1!
+        #    - 58d resume prioritizes failed older incomplete windows IMMEDIATELY after Window 0!
+        now_day6 = dt.datetime(2026, 12, 10, 16, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT6(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_day6 if tz is not None else now_day6.replace(tzinfo=None)
+
+        r7_reqs: list[tuple] = []
+
+        def _mock_7d(_uri: str, params: dict, _hdrs: dict):
+            r7_reqs.append((params.get("start_date"), params.get("end_date")))
+            return 200, {"has_next": False, "data": []}
+
+        ad_7d = WebullSyncAdapter(
+            config_path=str(cfg_p), http_get_fn=_mock_7d, enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"), mock.patch("broker_sync.dt.datetime", _FakeDT6):
+            res_7d = ad_7d.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_7d["ok"])
+        self.assertEqual(len(r7_reqs), 1)
+
+        run2_reqs: list[tuple] = []
+
+        def _mock_r2(_uri: str, params: dict, _hdrs: dict):
+            run2_reqs.append((params.get("start_date"), params.get("end_date")))
+            return 200, {"has_next": False, "data": []}
+
+        ad2 = WebullSyncAdapter(
+            config_path=str(cfg_p), http_get_fn=_mock_r2, enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"), mock.patch("broker_sync.dt.datetime", _FakeDT6):
+            res2 = ad2.sync_recent(self.db, lookback_days=58)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["status"], "synced")
+        self.assertGreaterEqual(res2["sync_stats"]["prioritized_incomplete_windows"], 1)
+        # Request 0 is Window 0 (omitted dates); Request 1 MUST start with the prioritized failed older window!
+        self.assertIsNone(run2_reqs[0][0])
+        self.assertEqual(run2_reqs[1][0], first_failed_range[0])
+
+        # After clean completion, webull_incomplete_backfill_v1 for canon_wb is cleared!
+        conn_m2 = self.db._connect()
+        try:
+            inc_row2 = conn_m2.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'"
+            ).fetchone()
+            inc_doc2 = json.loads(inc_row2["meta_value"]) if inc_row2 else {}
+            self.assertNotIn(canon_wb, inc_doc2)
+        finally:
+            conn_m2.close()
+
+        # 3. Seed Calendar/Day footnote data + all 4 Support Bundle proof counters
+        self.db.ingest_executions(
+            [
+                # Closed Webull CSV-only trade (missing regulatory fees -> unavailable) on 2026-12-08
+                self._mk_exec(canon_wb, "2026-12-08T14:35:00Z", "2026-12-08 09:35:00", "AAPL", "BUY", "10", "220.00", source="webull_csv"),
+                self._mk_exec(canon_wb, "2026-12-08T14:40:00Z", "2026-12-08 09:40:00", "AAPL", "SELL", "10", "222.00", source="webull_csv"),
+                # Closed unpaired 2-dp Webull API-only trade older than 2d (2026-12-01)
+                self._mk_exec(
+                    canon_wb, "2026-12-01T14:35:00Z", "2026-12-01 09:35:00", "META", "BUY", "5", "500.00",
+                    comm="0", fees="0.02", fees_status="final", source="webull_api",
+                ),
+                self._mk_exec(
+                    canon_wb, "2026-12-01T14:40:00Z", "2026-12-01 09:40:00", "META", "SELL", "5", "505.00",
+                    comm="0", fees="0.02", fees_status="final", source="webull_api",
+                ),
+                # Open past-expiry Webull option (counted in open_past_expiry_options_count)
+                self._mk_exec(
+                    canon_wb, "2026-11-18T14:35:00Z", "2026-11-18 09:35:00", "SPY 261120C610", "BUY", "2", "1.10",
+                    asset_type="OPTION", multiplier="100", source="webull_csv",
+                ),
+                # Second past-expiry option that we expire via manual_expiry (manual_expiry_count == 1)
+                self._mk_exec(
+                    canon_wb, "2026-11-18T14:36:00Z", "2026-11-18 09:36:00", "SPY 261120C615", "BUY", "1", "0.50",
+                    asset_type="OPTION", multiplier="100", source="webull_csv",
+                ),
+                # Flip-origin open trade (open_flip_origin_count == 1)
+                self._mk_exec(canon_wb, "2026-12-02T14:35:00Z", "2026-12-02 09:35:00", "AMD", "BUY", "10", "140.00", source="webull_csv"),
+                self._mk_exec(canon_wb, "2026-12-02T14:40:00Z", "2026-12-02 09:40:00", "AMD", "SELL", "25", "142.00", source="webull_csv"),
+            ],
+            source_label="webull_csv",
+        )
+        ops_18 = self.db.get_day_detail("2026-11-20")["open_positions"]
+        t615 = next(op["trade_id"] for op in ops_18 if op["symbol"] == "SPY 261120C615")
+        self.db.expire_open_option_trades([t615], today_et_str="2026-12-11")
+
+        # Day View has_webull_2dp_api_only_fills flag
+        self.assertTrue(self.db.get_day_detail("2026-12-01")["has_webull_2dp_api_only_fills"])
+        self.assertFalse(self.db.get_day_detail("2026-12-08")["has_webull_2dp_api_only_fills"])
+
+        # Diagnostic DB health + Support Bundle proof counters
+        with mock.patch("journal_db.now_et_date_str", return_value="2026-12-11"):
+            dh = self.db.get_diagnostic_db_health()
+        self.assertEqual(dh["open_past_expiry_options_count"], 1)
+        self.assertEqual(dh["open_flip_origin_count"], 1)
+        self.assertEqual(dh["unpaired_webull_older_than_2d_count"], 2)
+        self.assertEqual(dh["manual_expiry_count"], 1)
+
+        # HTTP /api/calendar enforcer_running + missing_webull_fee_days_58d & Support Bundle
+        port = _find_consecutive_free_ports(1)
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=port,
+            config_path=str(cfg_p),
+            enforcer_running_fn=lambda: True,
+        )
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Origin": f"http://127.0.0.1:{port}"}
+            with mock.patch("journal_db.now_et_date_str", return_value="2026-12-11"):
+                st_c, raw_c = self._http_req(port, "GET", "/api/calendar?year=2026&month=12", headers=hdrs)
+            self.assertEqual(st_c, 200)
+            cal_doc = json.loads(raw_c)
+            self.assertTrue(cal_doc["enforcer_running"])
+            self.assertGreaterEqual(cal_doc["missing_webull_fee_days"], 1)
+            self.assertGreaterEqual(cal_doc["missing_webull_fee_days_58d"], 1)
+
+            with mock.patch("journal_db.now_et_date_str", return_value="2026-12-11"):
+                st_b, raw_b = self._http_req(port, "POST", "/api/diagnostics/bundle", {"user_note": ""}, headers=hdrs)
+            self.assertEqual(st_b, 200)
+            bun_txt = raw_b.decode("utf-8")
+            bun_doc = json.loads(bun_txt)["bundle"]
+            dbh = bun_doc["database_health"]
+            self.assertEqual(dbh["open_past_expiry_options_count"], 1)
+            self.assertEqual(dbh["open_flip_origin_count"], 1)
+            self.assertEqual(dbh["unpaired_webull_older_than_2d_count"], 2)
+            self.assertEqual(dbh["manual_expiry_count"], 1)
+            # Zero-leak check: no tickers or raw account ID in bundle
+            self.assertNotIn("SPY 261120C610", bun_txt)
+            self.assertNotIn(raw_aid, bun_txt)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=3.0)
+
+    def test_cold_audit_regressions_h1_h2_h3_h4_m1_m2_l1_l4(self) -> None:
+        from decimal import Decimal
+        from broker_sync import _extract_webull_best_fill_price, _parse_webull_api_orders
+
+        # H1 + L1: Unparseable secondary price placeholder ("-", "MARKET") must never raise or drop order,
+        # and third key must also satisfy `< 10^-max(2, scale(best_d))` consistency with best_d!
+        self.assertEqual(
+            _extract_webull_best_fill_price({"filled_price": "100.12", "avg_price": "-", "avg_fill_price": "MARKET"}),
+            Decimal("100.12"),
+        )
+        self.assertEqual(
+            _extract_webull_best_fill_price({"filled_price": "10.00", "avg_filled_price": "10.002", "avg_price": "10.0099"}),
+            Decimal("10.002"),
+        )
+        ex_h1, _, _, _, had_err_h1 = _parse_webull_api_orders(
+            [
+                {
+                    "order_id": "ORD_H1_SAFE",
+                    "symbol": "NVDA",
+                    "instrument_type": "EQUITY",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "filled_quantity": "10",
+                    "filled_price": "100.12",
+                    "avg_price": "-",
+                    "place_time_at": "2026-11-18T14:31:00Z",
+                    "filled_time_at": "2026-11-18T14:31:01Z",
+                }
+            ],
+            canon_acct="WEBULL_AABBCCDD",
+            today_et_str="2026-12-11",
+        )
+        self.assertFalse(had_err_h1)
+        self.assertEqual(len(ex_h1), 1)
+        self.assertEqual(ex_h1[0]["price"], Decimal("100.12"))
+
+        # H2: Single mixed batch containing both webull_api and webull_csv merges into 1 execution (not 2 duplicates!)
+        acct = "WEBULL_99887766"
+        mix_res = self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    acct, "2026-11-18T14:31:01Z", "2026-11-18 09:31:01", "PLTR", "BUY", "50", "60.12",
+                    comm="0", fees="0.02", fees_status="final", source="webull_api", source_key="wb_api1|mix1",
+                    raw_ref="webull_api:...1|placed=2026-11-18T14:31:00Z",
+                ),
+                self._mk_exec(
+                    acct, "2026-11-18T14:31:01Z", "2026-11-18 09:31:01", "PLTR", "BUY", "50", "60.1234",
+                    source="webull_csv", source_key="wb_csv1|mix1",
+                    raw_ref="wb.csv:L2|placed=2026-11-18T14:31:00Z",
+                ),
+            ],
+            source_label="mixed_csv",
+        )
+        self.assertEqual(mix_res["new_fills"], 1)
+        self.assertEqual(mix_res["price_upgraded_fills"], 1)
+
+        # M2: Pass-1A exact-alias webull_api re-sync must NOT overwrite CSV-verified exact price
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    acct, "2026-11-18T14:40:01Z", "2026-11-18 09:40:01", "AAPL", "BUY", "10", "200",
+                    source="webull_csv", source_key="wb_csv1|m2_exact",
+                    raw_ref="wb.csv:L3|placed=2026-11-18T14:40:00Z",
+                ),
+            ],
+            source_label="webull_csv",
+        )
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    acct, "2026-11-18T14:40:01Z", "2026-11-18 09:40:01", "AAPL", "BUY", "10", "200.00",
+                    comm="0", fees="0.01", fees_status="final", source="webull_api", source_key="wb_api1|m2_exact",
+                    raw_ref="webull_api:...2|placed=2026-11-18T14:40:00Z",
+                ),
+            ],
+            source_label="webull_api",
+        )
+        m2_res = self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    acct, "2026-11-18T14:40:01Z", "2026-11-18 09:40:01", "AAPL", "BUY", "10", "200.0045",
+                    comm="0", fees="0.01", fees_status="final", source="webull_api", source_key="wb_api1|m2_exact",
+                    raw_ref="webull_api:...2|placed=2026-11-18T14:40:00Z",
+                ),
+            ],
+            source_label="webull_api",
+        )
+        self.assertEqual(m2_res["price_upgraded_fills"], 0)
+
+        # H3 + H4: Shorter 30d sync preserves older days 31..58 incomplete ranges, and shifted 58d resume
+        # deduplicates overlapping tail windows so requests never amplify across multi-day resumes!
+        cfg_h = self.tmp_path / "wb_h34_cfg.json"
+        raw_h = "WB_H34_ACCT"
+        canon_h = canonicalize_webull_account(raw_h)
+        cfg_h.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "wb_app_key_h34_test_1234",
+                            "app_secret": "wb_app_sec_h34_test_1234",
+                            "selected_account_id": raw_h,
+                            "cached_accounts": [{"id": raw_h, "label": "Webull H34"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        now_d1 = dt.datetime(2026, 12, 5, 16, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _DT1(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_d1 if tz is not None else now_d1.replace(tzinfo=None)
+
+        c1 = [0]
+
+        def _mock_fail_early(_u, _p, _h):
+            c1[0] += 1
+            return (429, {"msg": "rl"}) if c1[0] >= 3 else (200, {"has_next": False, "data": []})
+
+        ad_h1 = WebullSyncAdapter(
+            config_path=str(cfg_h), http_get_fn=_mock_fail_early, enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-05"), mock.patch("broker_sync.dt.datetime", _DT1):
+            ad_h1.sync_recent(self.db, lookback_days=58)
+
+        # Run a clean 30d sync on Dec 10 -> MUST preserve older Oct/early-Nov incomplete ranges (< 2026-11-11)!
+        now_d6 = dt.datetime(2026, 12, 10, 16, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _DT6(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_d6 if tz is not None else now_d6.replace(tzinfo=None)
+
+        ad_30 = WebullSyncAdapter(
+            config_path=str(cfg_h),
+            http_get_fn=lambda _u, _p, _h: (200, {"has_next": False, "data": []}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"), mock.patch("broker_sync.dt.datetime", _DT6):
+            r30 = ad_30.sync_recent(self.db, lookback_days=30)
+        self.assertTrue(r30["ok"])
+
+        conn_h = self.db._connect()
+        try:
+            inc_after_30 = json.loads(
+                conn_h.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'").fetchone()["meta_value"]
+            )
+            self.assertIn(canon_h, inc_after_30)
+            self.assertTrue(any(ent[1] < "2026-11-11" for ent in inc_after_30[canon_h]))
+        finally:
+            conn_h.close()
+
+        # Now run a 58d sync on Dec 10 and verify total requests do NOT amplify (<= 11 windows, zero redundant covered tail!)
+        r58_calls: list[tuple] = []
+
+        def _mock_count_58(_u, params, _h):
+            r58_calls.append((params.get("start_date"), params.get("end_date")))
+            return 200, {"has_next": False, "data": []}
+
+        ad_58 = WebullSyncAdapter(
+            config_path=str(cfg_h), http_get_fn=_mock_count_58, enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-10"), mock.patch("broker_sync.dt.datetime", _DT6):
+            r58 = ad_58.sync_recent(self.db, lookback_days=58)
+        self.assertTrue(r58["ok"])
+        self.assertLessEqual(len(r58_calls), 8)  # 30d already covered recent half; only W0 + older gaps queried!
+
+        # M1: Excluded swing option closed via manual_expiry carries has_manual_expiry=True in excluded_trades
+        self.db.set_ignore_swing_trades(True)
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    acct, "2026-11-18T14:35:00Z", "2026-11-18 09:35:00", "QQQ 261120C510", "BUY", "1", "1.50",
+                    asset_type="OPTION", multiplier="100", source="webull_csv", source_key="wb_m1_opt",
+                ),
+            ],
+            source_label="webull_csv",
+        )
+        m1_tid = next(
+            op["trade_id"] for op in self.db.get_day_detail("2026-11-20", account=acct)["open_positions"]
+            if op["symbol"] == "QQQ 261120C510"
+        )
+        self.db.expire_open_option_trades([m1_tid], today_et_str="2026-12-11")
+        d20_m1 = self.db.get_day_detail("2026-11-20", account=acct)
+        self.assertEqual(len(d20_m1["trades"]), 0)
+        excl_hit = next(et for et in d20_m1["excluded_trades"] if et["trade_id"] == m1_tid)
+        self.assertTrue(excl_hit["has_manual_expiry"])
+        self.db.undo_manual_option_expiry(m1_tid)
+        self.db.set_ignore_swing_trades(False)
+
+        # L4: manual_expiry created under WEBULL_DEFAULT -> rekeyed -> re-expired updates existing row (no duplicate!)
+        rekey_target = "WEBULL_1234ABCD"
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    "WEBULL_DEFAULT", "2026-11-18T14:35:00Z", "2026-11-18 09:35:00", "IWM 261120C220", "BUY", "2", "1.00",
+                    asset_type="OPTION", multiplier="100", source="webull_csv", source_key="wb_l4_1",
+                ),
+            ],
+            source_label="webull_csv",
+        )
+        l4_tid = next(
+            op["trade_id"] for op in self.db.get_day_detail("2026-11-20", account="WEBULL_DEFAULT")["open_positions"]
+            if op["symbol"] == "IWM 261120C220"
+        )
+        self.db.expire_open_option_trades([l4_tid], today_et_str="2026-12-11")
+        self.db.rekey_account("WEBULL_DEFAULT", rekey_target)
+        # Add another 3 contracts so 3 remain open after the existing 2-contract manual_expiry
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    rekey_target, "2026-11-19T14:35:00Z", "2026-11-19 09:35:00", "IWM 261120C220", "BUY", "3", "0.80",
+                    asset_type="OPTION", multiplier="100", source="webull_csv", source_key="wb_l4_2",
+                ),
+            ],
+            source_label="webull_csv",
+        )
+        l4_tid2 = next(
+            op["trade_id"] for op in self.db.get_day_detail("2026-11-20", account=rekey_target)["open_positions"]
+            if op["symbol"] == "IWM 261120C220"
+        )
+        self.db.expire_open_option_trades([l4_tid2], today_et_str="2026-12-11")
+        conn_l4 = self.db._connect()
+        try:
+            me_cnt = conn_l4.execute(
+                "SELECT COUNT(*) AS c, SUM(CAST(qty AS REAL)) AS q FROM executions WHERE account = ? AND symbol = 'IWM 261120C220' AND source = 'manual_expiry'",
+                (rekey_target,),
+            ).fetchone()
+            self.assertEqual(int(me_cnt["c"]), 1)
+            self.assertAlmostEqual(float(me_cnt["q"]), 5.0, places=4)
+        finally:
+            conn_l4.close()
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):

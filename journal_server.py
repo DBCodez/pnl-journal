@@ -356,7 +356,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -1247,6 +1247,8 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/day/:date/notes",
         "/api/trades/:id/notes",
         "/api/trades/:id/override",
+        "/api/trades/expire-worthless",
+        "/api/trades/undo-expiry",
         "/api/swing-rules",
         "/api/stats",
         "/api/import-csv-files",
@@ -4435,14 +4437,21 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
         "skipped_incomplete_days",
         "skipped_incomplete_windows",
         "resumed_skipped_windows",
+        "prioritized_incomplete_windows",
         "w0_floor_stopped",
         "w0_includes_today_et",
         "healed_count",
         "tier0_placed_matches",
         "tier1_exec_time_matches",
+        "tier1a_exec_time_matches",
         "subpenny_price_matches",
         "paired_webull_cross_source_count",
         "unpaired_webull_api_count",
+        "unpaired_webull_older_than_2d_count",
+        "open_past_expiry_options_count",
+        "open_flip_origin_count",
+        "manual_expiry_count",
+        "expired_count",
         "healed_webull_twins_total",
         "tx_fills_parsed",
         "order_fills_parsed",
@@ -8641,7 +8650,17 @@ def make_request_handler(ctx: JournalAppContext):
                         pnl_mode=_q("pnl_mode", "net"),
                         account=_q("account") or None,
                     )
-                    self._send_json(200, {"ok": True, **data})
+                    ctx.ensure_adapters_current()
+                    wb_cal_st = ctx.webull_adapter.get_status()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "enforcer_running": bool(wb_cal_st.get("enforcer_running")),
+                            "webull_sync_ready": bool(wb_cal_st.get("ready")),
+                            **data,
+                        },
+                    )
                 elif path == "/api/chart-bars":
                     date_s = _q("date")
                     sym_s = _q("symbol")
@@ -9661,6 +9680,120 @@ def make_request_handler(ctx: JournalAppContext):
                             "swing_rules": ctx.db.get_swing_rules_snapshot(limit=80),
                         },
                     )
+
+                elif path == "/api/trades/expire-worthless":
+                    if not self._check_data_epoch_header():
+                        return
+                    allowed_exp_keys = {"trade_ids"}
+                    extra_exp = sorted(set(body.keys()) - allowed_exp_keys)
+                    if extra_exp or "trade_ids" not in body:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": f"Expected only 'trade_ids' list (unexpected: {', '.join(extra_exp) or 'missing'})."},
+                        )
+                        return
+                    req_tids = body.get("trade_ids")
+                    if not isinstance(req_tids, list) or not req_tids:
+                        self._send_json(400, {"ok": False, "error": "Expected a non-empty list of trade_ids."})
+                        return
+                    accepted_m, busy_reason_m, snap_m = ctx.jobs.begin_maintenance("manual_expiry")
+                    if not accepted_m:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": busy_reason_m,
+                                "error": "Another import, sync, backup, AI review, or update operation is currently running.",
+                                "job": snap_m,
+                            },
+                        )
+                        return
+                    maint_released = False
+                    try:
+                        exp_res = ctx.db.expire_open_option_trades(req_tids)
+                        ctx.diagnostics.record(
+                            "INFO",
+                            "manual_expiry",
+                            "manual_option_expiry",
+                            {"expired_count": int(exp_res.get("expired_count") or 0)},
+                        )
+                    except KeyError as ke:
+                        ctx.jobs.finish_maintenance()
+                        maint_released = True
+                        self._send_json(404, {"ok": False, "error": str(ke.args[0]) if ke.args else "Trade not found."})
+                        return
+                    except ValueError as ve:
+                        ctx.jobs.finish_maintenance()
+                        maint_released = True
+                        self._send_json(400, {"ok": False, "error": str(ve)})
+                        return
+                    except JournalDBBusyError as busy_err:
+                        ctx.jobs.finish_maintenance()
+                        maint_released = True
+                        self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+                        return
+                    finally:
+                        if not maint_released:
+                            ctx.jobs.finish_maintenance()
+                            maint_released = True
+                    self._send_json(200, {"ok": True, **exp_res})
+
+                elif path == "/api/trades/undo-expiry":
+                    if not self._check_data_epoch_header():
+                        return
+                    allowed_undo_keys = {"trade_id"}
+                    extra_undo = sorted(set(body.keys()) - allowed_undo_keys)
+                    if extra_undo or "trade_id" not in body:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": f"Expected only 'trade_id' (unexpected: {', '.join(extra_undo) or 'missing'})."},
+                        )
+                        return
+                    req_tid = body.get("trade_id")
+                    if not isinstance(req_tid, str) or not req_tid.strip():
+                        self._send_json(400, {"ok": False, "error": "Expected non-empty string 'trade_id'."})
+                        return
+                    accepted_u, busy_reason_u, snap_u = ctx.jobs.begin_maintenance("manual_expiry")
+                    if not accepted_u:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": busy_reason_u,
+                                "error": "Another import, sync, backup, AI review, or update operation is currently running.",
+                                "job": snap_u,
+                            },
+                        )
+                        return
+                    maint_released_u = False
+                    try:
+                        undo_res = ctx.db.undo_manual_option_expiry(req_tid)
+                        ctx.diagnostics.record(
+                            "INFO",
+                            "manual_expiry",
+                            "manual_option_expiry_undone",
+                            {"ok": True},
+                        )
+                    except KeyError as ke:
+                        ctx.jobs.finish_maintenance()
+                        maint_released_u = True
+                        self._send_json(404, {"ok": False, "error": str(ke.args[0]) if ke.args else "Trade not found."})
+                        return
+                    except ValueError as ve:
+                        ctx.jobs.finish_maintenance()
+                        maint_released_u = True
+                        self._send_json(400, {"ok": False, "error": str(ve)})
+                        return
+                    except JournalDBBusyError as busy_err:
+                        ctx.jobs.finish_maintenance()
+                        maint_released_u = True
+                        self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
+                        return
+                    finally:
+                        if not maint_released_u:
+                            ctx.jobs.finish_maintenance()
+                            maint_released_u = True
+                    self._send_json(200, {"ok": True, **undo_res})
 
                 elif path == "/api/swing-rules":
                     if ctx.jobs.is_maintenance_running():
@@ -13048,6 +13181,62 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
   }
+  .cal-fee-legend {
+    margin-top: 10px;
+    padding: 7px 12px;
+    background: rgba(17, 26, 39, 0.72);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .cal-fee-legend-items {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .day-tickers-footnote {
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+  .day-past-expiry-notice {
+    margin-bottom: 12px;
+    padding: 7px 12px;
+    background: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.28);
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .expire-confirm-row td {
+    background: rgba(251, 191, 36, 0.06);
+    border-top: none !important;
+    padding: 8px 12px !important;
+  }
+  .expire-confirm-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
 
   /* Cards & Section Headers */
   .card {
@@ -14480,6 +14669,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="cal-grid workweek" id="calGrid"></div>
+    <div class="cal-fee-legend" id="calFeeLegendStrip" style="display:none;"></div>
   </section>
 
   <!-- VIEW 2: DAY DRILL-DOWN -->
@@ -14530,6 +14720,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <tbody id="dayTickersBody"></tbody>
           </table>
         </div>
+        <div id="dayTickersFootnote" class="day-tickers-footnote" style="display:none;"></div>
       </div>
 
       <div class="card day-notes-card">
@@ -14644,6 +14835,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    <div id="dayPastExpiryNotice" class="day-past-expiry-notice" style="display:none;"></div>
+
     <div class="card">
       <div class="sec-title">
         <span>Round-Trip Trades (Click Any Trade to Expand Raw Fills, Edit Fees &amp; Manage Tracking)</span>
@@ -14672,9 +14865,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- Open / Carried Swing Positions Card (auto-hidden when empty) -->
     <div class="card" id="dayOpenPositionsCard" style="display:none;">
-      <div class="sec-title">
+      <div class="sec-title" style="flex-wrap:wrap;gap:8px;">
         <span>Open / Carried Positions (Unclosed Holdings — Not Counted in Realized Day P&amp;L)</span>
-        <span class="num" id="dayOpenPositionsCount" style="font-size:12px;color:var(--text-muted);"></span>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span id="dayOpenPositionsBatchWrap" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;"></span>
+          <span class="num" id="dayOpenPositionsCount" style="font-size:12px;color:var(--text-muted);"></span>
+        </div>
       </div>
       <div class="table-wrap">
         <table>
@@ -15712,6 +15908,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     ignoreSwingTrades: false,
     ignoredTickers: [],
     confirmDeleteTradeId: null,
+    confirmExpireTradeId: null,
+    confirmExpireDate: null,
+    confirmBatchExpireArmed: false,
+    webullEnforcerRunning: false,
+    webullSyncReady: false,
     expandedDayTickersByDate: new Map(),
     openDayChartsByDate: new Map(),
     dayChartSpotlightByDate: new Map(),
@@ -16370,6 +16571,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       (
         (path.indexOf("/api/day/") === 0 && path.slice(-6) === "/notes") ||
         (path.indexOf("/api/trades/") === 0 && (path.slice(-6) === "/notes" || path.slice(-9) === "/override")) ||
+        path === "/api/trades/expire-worthless" ||
+        path === "/api/trades/undo-expiry" ||
         path === "/api/swing-rules" ||
         path === "/api/ai-reviews/save" ||
         path === "/api/ai-reviews/delete"
@@ -17289,6 +17492,56 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       });
     });
+
+    if (typeof data.enforcer_running === "boolean") {
+      state.webullEnforcerRunning = data.enforcer_running;
+    }
+    if (typeof data.webull_sync_ready === "boolean") {
+      state.webullSyncReady = data.webull_sync_ready;
+    }
+    const legEl = document.getElementById("calFeeLegendStrip");
+    if (legEl) {
+      const provDays = Number(data.provisional_fee_days || 0);
+      const missing58d = Number(data.missing_webull_fee_days_58d || 0);
+      const missingMo = Number(data.missing_webull_fee_days || 0);
+      const missingDisp = missing58d > 0 ? missing58d : missingMo;
+      if (provDays > 0 || missingDisp > 0) {
+        const parts = [];
+        if (provDays > 0) {
+          parts.push('<span><span style="color:var(--amber-fg);font-weight:700;">*</span> Provisional intraday fees (finalized on T+1 settlement)</span>');
+        }
+        if (missingDisp > 0) {
+          parts.push('<span>' + esc(missingDisp) + ' day(s) missing Webull regulatory fees</span>');
+        }
+        let btnHtml = "";
+        if (missingDisp > 0) {
+          const isEnf = Boolean(state.webullEnforcerRunning);
+          const canBackfill = Boolean(!isEnf && state.webullSyncReady && missing58d > 0);
+          let bfTitle = "Fetch settled regulatory fees for the past 58 days via Webull Sync";
+          if (isEnf) {
+            bfTitle = "Disabled while PnL Enforcer is open — close Enforcer to run a 58d Webull fee backfill.";
+          } else if (!state.webullSyncReady) {
+            bfTitle = "Connect Webull Sync in Settings to backfill regulatory fees.";
+          } else if (missing58d === 0) {
+            bfTitle = "Missing-fee days in this month are older than Webull's 58-day API window.";
+          }
+          btnHtml = '<button type="button" class="btn btn-subtle cal-backfill-58d-btn" style="padding:3px 10px;font-size:11.5px;"'
+            + (canBackfill ? '' : ' disabled')
+            + ' title="' + esc(bfTitle) + '">Backfill 58d Fees</button>';
+        }
+        legEl.innerHTML = '<div class="cal-fee-legend-items">' + parts.join('<span style="opacity:0.4;">|</span>') + '</div>' + btnHtml;
+        legEl.style.display = "flex";
+        const bfBtn = legEl.querySelector(".cal-backfill-58d-btn");
+        if (bfBtn && !bfBtn.disabled) {
+          bfBtn.addEventListener("click", function() {
+            triggerBrokerSync(false, { broker: "WEBULL", lookbackDays: 58 });
+          });
+        }
+      } else {
+        legEl.style.display = "none";
+        legEl.innerHTML = "";
+      }
+    }
     return true;
   }
 
@@ -20967,6 +21220,30 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
+    const tkFootEl = document.getElementById("dayTickersFootnote");
+    if (tkFootEl) {
+      const hasStarFee = (data.trades || []).some(function(t) { return t.fees_status === "provisional"; });
+      const hasNaFee = (data.trades || []).some(function(t) { return t.fees_status === "unavailable"; });
+      const hasWb2dp = Boolean(data.has_webull_2dp_api_only_fills);
+      const footParts = [];
+      if (hasStarFee) {
+        footParts.push('<span style="color:var(--amber-fg);font-weight:700;">*</span> Provisional intraday fees (finalized after T+1 settlement).');
+      }
+      if (hasNaFee) {
+        footParts.push('<strong>N/A</strong> Webull order CSV omits regulatory fees &mdash; sync Webull API (or edit per trade) to fill settled fees.');
+      }
+      if (hasWb2dp) {
+        footParts.push('Webull OpenAPI v2 rounds <code>filled_price</code> to 2 decimals &mdash; import T+1 Webull CSV to upgrade to exact sub-penny fill prices.');
+      }
+      if (footParts.length > 0) {
+        tkFootEl.innerHTML = footParts.join(" ");
+        tkFootEl.style.display = "block";
+      } else {
+        tkFootEl.style.display = "none";
+        tkFootEl.innerHTML = "";
+      }
+    }
+
     const dn = data.daily_note || {};
     const notesIn = document.getElementById("dayNotesInput");
     const tagsIn = document.getElementById("dayTagsInput");
@@ -21019,6 +21296,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         const fillsRows = (tr.executions || []).map(function(ex) {
           const exFee = Number(ex.commission || 0) + Number(ex.fees || 0);
+          const isManualExpFill = ex.source === "manual_expiry";
+          const feeStatusLbl = isManualExpFill
+            ? '<span class="settings-badge warn" style="font-size:10px;padding:1px 6px;">Manual $0.00 Expiry</span>'
+            : esc(ex.fees_status === "unavailable" ? "N/A (Webull)" : ex.fees_status);
           return '<tr>'
                + '<td>' + esc(ex.leg_role) + '</td>'
                + '<td class="num">' + esc(ex.exec_time_et) + '</td>'
@@ -21027,7 +21308,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                + '<td class="r num">' + esc(fmtShares(ex.matched_qty)) + '</td>'
                + '<td class="r num">' + esc(fmtPrice(ex.price)) + '</td>'
                + '<td class="r num">' + fmtFeesCell(exFee, ex.fees_status) + '</td>'
-               + '<td>' + esc(ex.fees_status === "unavailable" ? "N/A (Webull)" : ex.fees_status) + '</td>'
+               + '<td>' + feeStatusLbl + '</td>'
                + '</tr>';
         }).join("");
 
@@ -21068,9 +21349,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
              + '<button type="button" class="btn btn-subtle cancel-del-trade-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 8px;font-size:11px;">Cancel</button>')
           : ('<button type="button" class="btn btn-danger-subtle arm-del-trade-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 9px;font-size:11.5px;" title="Permanently hide this trade (sync-proof tombstone)">Delete Trade</button>');
 
+        const undoExpBtnHtml = tr.has_manual_expiry
+          ? ('<button type="button" class="btn btn-subtle undo-expiry-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:3px 9px;font-size:11.5px;" title="Remove manual $0.00 expiration and restore position to Open">Undo $0.00 Expiry</button>')
+          : '';
+
         rowsHtml += '<tr class="fills-row' + (isFillOpen ? ' open' : '') + '" id="fills-' + esc(tr.trade_id) + '">'
                   + '<td colspan="11"><div class="fills-box">'
-                  + '<div style="font-size:11.5px;font-weight:700;color:var(--accent-sky);margin-bottom:6px;">Underlying Executions (' + esc((tr.executions || []).length) + ' fills — ' + esc(tr.account || "") + ')</div>'
+                  + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">'
+                  + '<span style="font-size:11.5px;font-weight:700;color:var(--accent-sky);">Underlying Executions (' + esc((tr.executions || []).length) + ' fills — ' + esc(tr.account || "") + ')</span>'
+                  + undoExpBtnHtml
+                  + '</div>'
                   + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th><th>Exec Time (ET)</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Broker Alloc Fees</th><th>Fee Status</th></tr></thead>'
                   + '<tbody>' + fillsRows + '</tbody></table>'
                   + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
@@ -21133,6 +21421,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       wireDayTradeOverrideButtons(trBody);
     }
 
+    if (state.confirmExpireDate !== data.date) {
+      state.confirmExpireTradeId = null;
+      state.confirmBatchExpireArmed = false;
+      state.confirmExpireDate = data.date;
+    }
     renderDayOpenPositionsSection(data.open_positions || [], data.date);
     renderDayExcludedTradesSection(data.excluded_trades || [], data.date);
 
@@ -21275,18 +21568,143 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         btn.disabled = false;
       });
     });
+    hostEl.querySelectorAll(".undo-expiry-btn").forEach(function(btn) {
+      btn.addEventListener("click", async function(ev) {
+        ev.stopPropagation();
+        const tid = btn.getAttribute("data-tid");
+        if (!tid) return;
+        btn.disabled = true;
+        await executeUndoManualExpiry(tid);
+        btn.disabled = false;
+      });
+    });
+  }
+
+  async function executeExpireWorthless(tradeIds, okMsg) {
+    try {
+      const res = await apiCall("/api/trades/expire-worthless", "POST", { trade_ids: tradeIds });
+      state.confirmExpireTradeId = null;
+      state.confirmBatchExpireArmed = false;
+      invalidateAiPromptPreviews("both");
+      showStatus(okMsg || ("Expired " + (res.expired_count || tradeIds.length) + " option position(s) at $0.00."), "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      if (!e || !e.isOffline) showStatus("Could not expire option: " + e.message, "err");
+    }
+  }
+
+  async function executeUndoManualExpiry(tid) {
+    try {
+      await apiCall("/api/trades/undo-expiry", "POST", { trade_id: tid });
+      state.confirmExpireTradeId = null;
+      state.confirmBatchExpireArmed = false;
+      invalidateAiPromptPreviews("both");
+      showStatus("Reverted manual $0.00 option expiration — position restored to Open.", "ok");
+      await reloadBootstrapMeta(false);
+      await refreshCurrentView();
+    } catch (e) {
+      if (!e || !e.isOffline) showStatus("Could not undo $0.00 expiration: " + e.message, "err");
+    }
   }
 
   function renderDayOpenPositionsSection(openList, sessionDate) {
     const card = document.getElementById("dayOpenPositionsCard");
     const body = document.getElementById("dayOpenPositionsBody");
     const cntEl = document.getElementById("dayOpenPositionsCount");
+    const batchWrap = document.getElementById("dayOpenPositionsBatchWrap");
+    const noticeEl = document.getElementById("dayPastExpiryNotice");
     if (!card || !body) return;
     if (!openList || openList.length === 0) {
       card.style.display = "none";
       body.innerHTML = "";
+      if (batchWrap) batchWrap.innerHTML = "";
+      if (noticeEl) {
+        noticeEl.style.display = "none";
+        noticeEl.innerHTML = "";
+      }
       return;
     }
+
+    const pastExpiryWbOpts = openList.filter(function(op) { return Boolean(op.can_expire_worthless); });
+    const batchLongEligible = pastExpiryWbOpts.filter(function(op) {
+      return op.side === "Long" && !op.is_flip_origin;
+    });
+
+    if (noticeEl) {
+      if (pastExpiryWbOpts.length > 0) {
+        noticeEl.innerHTML =
+          '<span><strong style="color:var(--amber-fg);">' + esc(pastExpiryWbOpts.length)
+          + ' past-expiry Webull option' + (pastExpiryWbOpts.length === 1 ? '' : 's')
+          + '</strong> remain open &mdash; review and expire worthless in Open / Carried Positions below.</span>'
+          + '<button type="button" class="btn btn-subtle jump-open-positions-btn" style="padding:2px 9px;font-size:11px;">Review Open Options &darr;</button>';
+        noticeEl.style.display = "flex";
+        const jmpBtn = noticeEl.querySelector(".jump-open-positions-btn");
+        if (jmpBtn) {
+          jmpBtn.addEventListener("click", function() {
+            card.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+        }
+      } else {
+        noticeEl.style.display = "none";
+        noticeEl.innerHTML = "";
+      }
+    }
+
+    if (batchWrap) {
+      if (batchLongEligible.length > 0) {
+        const batchCount = batchLongEligible.length;
+        const batchContracts = batchLongEligible.reduce(function(acc, op) {
+          return acc + Number(op.open_shares || 0);
+        }, 0);
+        const batchPnl = batchLongEligible.reduce(function(acc, op) {
+          return acc + Number(op.estimated_expiry_pnl || 0);
+        }, 0);
+        if (state.confirmBatchExpireArmed) {
+          batchWrap.innerHTML =
+            '<span style="font-size:11.5px;color:var(--text-secondary);">Expire ' + esc(batchCount)
+            + ' Long option' + (batchCount === 1 ? '' : 's') + ' (' + esc(fmtShares(batchContracts))
+            + ' contracts, P&amp;L <strong class="num ' + pnlClass(batchPnl) + '">' + esc(fmtMoney(batchPnl, true)) + '</strong>)?</span>'
+            + '<button type="button" class="btn btn-danger-subtle confirm-batch-expire-long-btn" style="padding:3px 9px;font-size:11px;">Confirm Batch Expire</button>'
+            + '<button type="button" class="btn btn-subtle cancel-batch-expire-long-btn" style="padding:3px 8px;font-size:11px;">Cancel</button>';
+          const cBtn = batchWrap.querySelector(".confirm-batch-expire-long-btn");
+          const xBtn = batchWrap.querySelector(".cancel-batch-expire-long-btn");
+          if (cBtn) {
+            cBtn.addEventListener("click", async function() {
+              cBtn.disabled = true;
+              const ids = batchLongEligible.map(function(op) { return op.trade_id; });
+              await executeExpireWorthless(
+                ids,
+                "Expired " + ids.length + " past-expiry Long Webull option(s) at $0.00."
+              );
+              cBtn.disabled = false;
+            });
+          }
+          if (xBtn) {
+            xBtn.addEventListener("click", function() {
+              state.confirmBatchExpireArmed = false;
+              renderDayOpenPositionsSection(openList, sessionDate);
+            });
+          }
+        } else {
+          batchWrap.innerHTML =
+            '<button type="button" class="btn btn-subtle arm-batch-expire-long-btn" style="padding:3px 9px;font-size:11px;" title="Excludes Short options and flip-origin positions for safety">'
+            + 'Expire All ' + esc(batchCount) + ' Past-Expiry Long Option' + (batchCount === 1 ? '' : 's') + ' @ $0.00</button>';
+          const aBtn = batchWrap.querySelector(".arm-batch-expire-long-btn");
+          if (aBtn) {
+            aBtn.addEventListener("click", function() {
+              state.confirmExpireTradeId = null;
+              state.confirmBatchExpireArmed = true;
+              renderDayOpenPositionsSection(openList, sessionDate);
+            });
+          }
+        }
+      } else {
+        state.confirmBatchExpireArmed = false;
+        batchWrap.innerHTML = "";
+      }
+    }
+
     card.style.display = "block";
     if (cntEl) cntEl.textContent = openList.length + (openList.length === 1 ? " open position" : " open positions");
     body.innerHTML = openList.map(function(op) {
@@ -21295,6 +21713,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const swTag = op.is_overnight_swing
         ? ' <span class="settings-badge warn" style="font-size:10px;padding:1px 6px;">Swing</span>'
         : ' <span class="settings-badge" style="font-size:10px;padding:1px 6px;">Open</span>';
+      const expTag = (op.is_past_expiry && op.expiry_date_et)
+        ? (' <span class="settings-badge warn" style="font-size:10px;padding:1px 6px;">Expired ' + esc(op.expiry_date_et) + '</span>')
+        : '';
+      const flipTag = op.is_flip_origin
+        ? ' <span class="settings-badge" style="font-size:10px;padding:1px 6px;" title="Opened via position flip — verify prior fills before expiring">Flip</span>'
+        : '';
       const statusBadge = op.is_excluded
         ? ('<span class="settings-badge warn">' + esc(formatExcludeReasonLabel(op.exclude_reason)) + '</span>')
         : '<span class="settings-badge ok">Tracked</span>';
@@ -21305,17 +21729,68 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const tickerBtn = (!op.is_excluded && undSym)
         ? (' <button type="button" class="btn btn-subtle ignore-ticker-quick-btn" data-sym="' + esc(undSym) + '" style="padding:3px 8px;font-size:11px;">Always Ignore ' + esc(undSym) + '</button>')
         : '';
-      return '<tr>'
-        + '<td style="font-weight:700;color:var(--text-primary);">' + esc(op.symbol) + swTag + '</td>'
+      const expireBtn = op.can_expire_worthless
+        ? (' <button type="button" class="btn btn-subtle arm-expire-trade-btn" data-tid="' + esc(op.trade_id) + '" style="padding:3px 8px;font-size:11px;">Expire @ $0.00</button>')
+        : '';
+      let rowHtml = '<tr>'
+        + '<td style="font-weight:700;color:var(--text-primary);">' + esc(op.symbol) + swTag + expTag + flipTag + '</td>'
         + '<td><span class="side-pill ' + sideCls + '">' + esc(op.side) + '</span></td>'
         + '<td class="num">' + esc(fmtDayTime(op.entry_time_et, sessionDate)) + '</td>'
         + '<td class="r num">' + esc(fmtShares(op.open_shares)) + '</td>'
         + '<td class="r num">' + esc(fmtPrice(op.avg_entry)) + '</td>'
         + '<td>' + statusBadge + '</td>'
-        + '<td class="r">' + toggleBtn + tickerBtn + '</td>'
+        + '<td class="r">' + expireBtn + ' ' + toggleBtn + tickerBtn + '</td>'
         + '</tr>';
+      if (op.can_expire_worthless && state.confirmExpireTradeId === op.trade_id) {
+        const estPnl = Number(op.estimated_expiry_pnl || 0);
+        const cautions = [];
+        if (op.side === "Short") {
+          cautions.push("Short option &mdash; confirm it expired worthless without assignment.");
+        }
+        if (op.is_flip_origin) {
+          cautions.push("Opened via position flip &mdash; verify prior fills before expiring.");
+        }
+        const cautionHtml = cautions.length > 0
+          ? (' <span style="color:var(--amber-fg);font-size:11px;">(' + cautions.join(" ") + ')</span>')
+          : '';
+        rowHtml += '<tr class="expire-confirm-row"><td colspan="7"><div class="expire-confirm-box">'
+          + '<span>Confirm <strong>' + esc(op.side) + '</strong> &middot; <strong>' + esc(fmtShares(op.open_shares))
+          + ' contract' + (Number(op.open_shares) === 1 ? '' : 's') + '</strong> &middot; Expire @ $0.00 on <strong>'
+          + esc(op.expiry_date_et) + '</strong> &middot; P&amp;L impact: <strong class="num ' + pnlClass(estPnl) + '">'
+          + esc(fmtMoney(estPnl, true)) + '</strong>' + cautionHtml + '</span>'
+          + '<span style="display:inline-flex;align-items:center;gap:6px;">'
+          + '<button type="button" class="btn btn-danger-subtle confirm-expire-trade-btn" data-tid="' + esc(op.trade_id) + '" style="padding:3px 9px;font-size:11px;">Confirm Expire @ $0.00</button>'
+          + '<button type="button" class="btn btn-subtle cancel-expire-trade-btn" data-tid="' + esc(op.trade_id) + '" style="padding:3px 8px;font-size:11px;">Cancel</button>'
+          + '</span></div></td></tr>';
+      }
+      return rowHtml;
     }).join("");
     wireDayTradeOverrideButtons(body);
+    body.querySelectorAll(".arm-expire-trade-btn").forEach(function(btn) {
+      btn.addEventListener("click", function(ev) {
+        ev.stopPropagation();
+        state.confirmBatchExpireArmed = false;
+        state.confirmExpireTradeId = btn.getAttribute("data-tid");
+        renderDayOpenPositionsSection(openList, sessionDate);
+      });
+    });
+    body.querySelectorAll(".cancel-expire-trade-btn").forEach(function(btn) {
+      btn.addEventListener("click", function(ev) {
+        ev.stopPropagation();
+        state.confirmExpireTradeId = null;
+        renderDayOpenPositionsSection(openList, sessionDate);
+      });
+    });
+    body.querySelectorAll(".confirm-expire-trade-btn").forEach(function(btn) {
+      btn.addEventListener("click", async function(ev) {
+        ev.stopPropagation();
+        const tid = btn.getAttribute("data-tid");
+        if (!tid) return;
+        btn.disabled = true;
+        await executeExpireWorthless([tid], "Expired option position at $0.00 (sync-proof; undo anytime in closed trade fills).");
+        btn.disabled = false;
+      });
+    });
   }
 
   function renderDayExcludedTradesSection(exclList, sessionDate) {
@@ -21340,6 +21815,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ? (' <button type="button" class="btn btn-danger-subtle confirm-del-trade-btn" data-tid="' + esc(et.trade_id) + '" style="padding:3px 8px;font-size:11px;">Confirm Delete</button>'
            + ' <button type="button" class="btn btn-subtle cancel-del-trade-btn" data-tid="' + esc(et.trade_id) + '" style="padding:3px 7px;font-size:11px;">Cancel</button>')
         : (' <button type="button" class="btn btn-danger-subtle arm-del-trade-btn" data-tid="' + esc(et.trade_id) + '" style="padding:3px 8px;font-size:11px;">Delete</button>');
+      const undoExpHtml = et.has_manual_expiry
+        ? (' <button type="button" class="btn btn-subtle undo-expiry-btn" data-tid="' + esc(et.trade_id) + '" style="padding:3px 8px;font-size:11px;" title="Remove manual $0.00 expiration and restore position to Open">Undo $0.00 Expiry</button>')
+        : '';
       return '<tr>'
         + '<td style="font-weight:700;color:var(--text-secondary);">' + esc(et.symbol) + '</td>'
         + '<td><span class="side-pill ' + sideCls + '">' + esc(et.side) + '</span></td>'
@@ -21348,11 +21826,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         + '<td class="r num">' + esc(fmtShares(et.day_closed_shares)) + '</td>'
         + '<td class="r num ' + pnlClass(et.display_pnl) + '">' + esc(fmtMoney(et.display_pnl, true)) + '</td>'
         + '<td><span class="settings-badge warn">' + esc(formatExcludeReasonLabel(et.exclude_reason)) + '</span></td>'
-        + '<td class="r"><button type="button" class="btn btn-subtle track-trade-btn" data-tid="' + esc(et.trade_id) + '" data-next-state="' + esc(nextTrackState) + '" style="padding:3px 8px;font-size:11px;">Track Trade</button>' + delHtml + '</td>'
+        + '<td class="r"><button type="button" class="btn btn-subtle track-trade-btn" data-tid="' + esc(et.trade_id) + '" data-next-state="' + esc(nextTrackState) + '" style="padding:3px 8px;font-size:11px;">Track Trade</button>' + undoExpHtml + delHtml + '</td>'
         + '</tr>';
     }).join("");
     wireDayTradeOverrideButtons(body);
   }
+
+  let intradayCurveGradSeq = 0;
 
   function renderIntradayCurve(points) {
     const host = document.getElementById("daySvgHost");
@@ -21374,20 +21854,92 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const ys = points.map(function(p) { return Number(p.pnl); });
     const minY = Math.min(0, Math.min.apply(null, ys));
     const maxY = Math.max(0, Math.max.apply(null, ys));
+    const isAllZero = (minY === 0 && maxY === 0);
+    const isPurePos = (minY >= 0 && maxY > 0);
+    const isPureNeg = (maxY <= 0 && minY < 0);
+    const isZeroCross = (maxY > 0 && minY < 0);
     const spanY = (maxY - minY) || 1;
 
     function xAt(i) { return padL + (i / (points.length - 1)) * plotW; }
-    function yAt(v) { return padT + plotH - ((v - minY) / spanY) * plotH; }
+    function yAt(v) {
+      if (isAllZero) return padT + plotH / 2;
+      return padT + plotH - ((v - minY) / spanY) * plotH;
+    }
 
     const zeroY = yAt(0);
     const polyPts = points.map(function(p, i) { return xAt(i).toFixed(1) + "," + yAt(p.pnl).toFixed(1); }).join(" ");
-    const endPnl = points[points.length - 1].pnl;
-    const strokeCol = endPnl >= 0 ? "#34d399" : "#f87171";
-    const fillCol = endPnl >= 0 ? "rgba(52, 211, 153, 0.13)" : "rgba(248, 113, 113, 0.13)";
     const areaPts = xAt(0).toFixed(1) + "," + zeroY.toFixed(1) + " " + polyPts + " " + xAt(points.length - 1).toFixed(1) + "," + zeroY.toFixed(1);
 
+    intradayCurveGradSeq += 1;
+    const gradSuffix = "ic" + intradayCurveGradSeq;
+    const strokeGradId = "dayCurveStrokeGrad_" + gradSuffix;
+    const fillGradId = "dayCurveFillGrad_" + gradSuffix;
+
+    const zPct = Math.max(0, Math.min(100, (zeroY / H) * 100)).toFixed(4) + "%";
+    const topPct = Math.max(0, Math.min(100, (padT / H) * 100)).toFixed(4) + "%";
+    const botPct = Math.max(0, Math.min(100, ((padT + plotH) / H) * 100)).toFixed(4) + "%";
+
+    let defsHtml = "";
+    let strokeAttr = "#94a3b8";
+    let fillAttr = "none";
+
+    if (isAllZero) {
+      strokeAttr = "#94a3b8";
+      fillAttr = "none";
+    } else if (isPurePos) {
+      strokeAttr = "#34d399";
+      fillAttr = "url(#" + fillGradId + ")";
+      defsHtml =
+        '<defs>'
+        + '<linearGradient id="' + fillGradId + '" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="' + H + '">'
+        + '<stop offset="' + topPct + '" stop-color="#34d399" stop-opacity="0.22"/>'
+        + '<stop offset="' + zPct + '" stop-color="#34d399" stop-opacity="0.02"/>'
+        + '</linearGradient>'
+        + '</defs>';
+    } else if (isPureNeg) {
+      strokeAttr = "#f87171";
+      fillAttr = "url(#" + fillGradId + ")";
+      defsHtml =
+        '<defs>'
+        + '<linearGradient id="' + fillGradId + '" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="' + H + '">'
+        + '<stop offset="' + zPct + '" stop-color="#f87171" stop-opacity="0.02"/>'
+        + '<stop offset="' + botPct + '" stop-color="#f87171" stop-opacity="0.22"/>'
+        + '</linearGradient>'
+        + '</defs>';
+    } else if (isZeroCross) {
+      strokeAttr = "url(#" + strokeGradId + ")";
+      fillAttr = "url(#" + fillGradId + ")";
+      defsHtml =
+        '<defs>'
+        + '<linearGradient id="' + strokeGradId + '" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="' + H + '">'
+        + '<stop offset="0%" stop-color="#34d399"/>'
+        + '<stop offset="' + zPct + '" stop-color="#34d399"/>'
+        + '<stop offset="' + zPct + '" stop-color="#f87171"/>'
+        + '<stop offset="100%" stop-color="#f87171"/>'
+        + '</linearGradient>'
+        + '<linearGradient id="' + fillGradId + '" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="' + H + '">'
+        + '<stop offset="' + topPct + '" stop-color="#34d399" stop-opacity="0.22"/>'
+        + '<stop offset="' + zPct + '" stop-color="#34d399" stop-opacity="0.02"/>'
+        + '<stop offset="' + zPct + '" stop-color="#f87171" stop-opacity="0.02"/>'
+        + '<stop offset="' + botPct + '" stop-color="#f87171" stop-opacity="0.22"/>'
+        + '</linearGradient>'
+        + '</defs>';
+    }
+
+    let flatZeroSegsHtml = "";
+    if (!isAllZero) {
+      for (let i = 0; i < points.length - 1; i += 1) {
+        if (Math.abs(Number(points[i].pnl)) <= 0.005 && Math.abs(Number(points[i + 1].pnl)) <= 0.005) {
+          flatZeroSegsHtml += '<line x1="' + xAt(i).toFixed(1) + '" y1="' + zeroY.toFixed(1)
+            + '" x2="' + xAt(i + 1).toFixed(1) + '" y2="' + zeroY.toFixed(1)
+            + '" stroke="#64748b" stroke-width="2.2" stroke-linecap="round"/>';
+        }
+      }
+    }
+
     let yTicksHtml = "";
-    [minY, (minY + maxY) / 2, maxY].forEach(function(yv) {
+    const yTickVals = isAllZero ? [0] : [minY, (minY + maxY) / 2, maxY];
+    yTickVals.forEach(function(yv) {
       const yy = yAt(yv).toFixed(1);
       yTicksHtml += '<line x1="' + padL + '" y1="' + yy + '" x2="' + (W - padR) + '" y2="' + yy + '" stroke="#1a2738" stroke-width="1"/>'
                   + '<text x="' + (padL - 8) + '" y="' + (Number(yy) + 4) + '" fill="#7c8fa6" font-size="11" font-family="Consolas, monospace" text-anchor="end">' + esc(fmtMoney(yv, false)) + '</text>';
@@ -21401,15 +21953,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     const circlesHtml = points.map(function(p, i) {
-      return '<circle cx="' + xAt(i).toFixed(1) + '" cy="' + yAt(p.pnl).toFixed(1) + '" r="3.5" fill="' + strokeCol + '" data-idx="' + i + '" class="curve-pt"/>';
+      const pv = Number(p.pnl);
+      const ptCol = pv > 0.005 ? "#34d399" : (pv < -0.005 ? "#f87171" : "#94a3b8");
+      return '<circle cx="' + xAt(i).toFixed(1) + '" cy="' + yAt(p.pnl).toFixed(1) + '" r="3.5" fill="' + ptCol + '" data-idx="' + i + '" class="curve-pt"/>';
     }).join("");
 
     host.innerHTML =
       '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;" id="dayCurveSvg">'
+      + defsHtml
       + yTicksHtml
       + '<line x1="' + padL + '" y1="' + zeroY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + zeroY.toFixed(1) + '" stroke="#38506e" stroke-dasharray="4,4" stroke-width="1"/>'
-      + '<polygon points="' + areaPts + '" fill="' + fillCol + '"/>'
-      + '<polyline points="' + polyPts + '" fill="none" stroke="' + strokeCol + '" stroke-width="2.2" stroke-linejoin="round"/>'
+      + (fillAttr !== "none" ? ('<polygon points="' + areaPts + '" fill="' + fillAttr + '"/>') : '')
+      + '<polyline points="' + polyPts + '" fill="none" stroke="' + strokeAttr + '" stroke-width="2.2" stroke-linejoin="round"/>'
+      + flatZeroSegsHtml
       + circlesHtml
       + xTicksHtml
       + '</svg>';
@@ -22555,6 +23111,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const scSt = bootOrSnap && (bootOrSnap.schwab && bootOrSnap.schwab.status ? bootOrSnap.schwab.status : bootOrSnap.schwab);
     const wbSt = bootOrSnap && (bootOrSnap.webull && bootOrSnap.webull.status ? bootOrSnap.webull.status : bootOrSnap.webull);
+    if (wbSt && typeof wbSt === "object") {
+      if (typeof wbSt.enforcer_running === "boolean") state.webullEnforcerRunning = wbSt.enforcer_running;
+      if (typeof wbSt.ready === "boolean") state.webullSyncReady = wbSt.ready;
+    }
     const scNeedsAttn = Boolean(
       isConfigured &&
       scSt &&
@@ -23813,11 +24373,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     invalid_credentials_format: 1
   };
 
-  async function triggerBrokerSync(isAuto) {
+  async function triggerBrokerSync(isAuto, overrideOpts) {
     const syncBtn = document.getElementById("syncBrokersBtn");
     if (syncBtn.disabled) return;
-    const brokerVal = isAuto ? "ALL" : (document.getElementById("syncBrokerSel").value || "ALL");
-    const lookbackVal = isAuto ? 7 : Number(document.getElementById("syncLookbackSel").value || 7);
+    const ov = overrideOpts || {};
+    const brokerVal = isAuto ? "ALL" : (ov.broker || document.getElementById("syncBrokerSel").value || "ALL");
+    const lookbackVal = isAuto ? 7 : Number(ov.lookbackDays || document.getElementById("syncLookbackSel").value || 7);
 
     syncBtn.disabled = true;
     syncBtn.textContent = "Syncing...";
@@ -29606,6 +30167,7 @@ def create_journal_server(
                             "healed_count": int(wb_heal_meta.get("healed_duplicates") or 0),
                             "tier0_placed_matches": int(wb_heal_meta.get("tier0_placed_matches") or 0),
                             "tier1_exec_time_matches": int(wb_heal_meta.get("tier1_exec_time_matches") or 0),
+                            "tier1a_exec_time_matches": int(wb_heal_meta.get("tier1a_exec_time_matches") or 0),
                             "subpenny_price_matches": int(wb_heal_meta.get("subpenny_price_matches") or 0),
                         },
                     )
