@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+from collections import OrderedDict
 import contextlib
 import ctypes
 import datetime as dt
@@ -364,7 +365,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.6.5"
+APP_VERSION = "2.6.6"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -566,14 +567,21 @@ def _semver_sort_key(ver_str: Any) -> Tuple[int, int, int, int, Tuple[Tuple[int,
 # ==============================================================================
 
 class SingleFlightJobManager:
-    def __init__(self, on_error_log: Optional[Callable[[str], None]] = None) -> None:
+    def __init__(
+        self,
+        on_error_log: Optional[Callable[[str], None]] = None,
+        on_idle_wake_fn: Optional[Callable[[], None]] = None,
+    ) -> None:
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._closing = False
         self._updating = False
         self._update_takeover_ready = False
         self._ai_gen_active = False
         self._maintenance_kind: Optional[str] = None
+        self._in_flight_mutations: int = 0
         self._on_error_log = on_error_log
+        self._on_idle_wake_fn = on_idle_wake_fn
         self._state: Dict[str, Any] = {
             "job_id": 0,
             "running": False,
@@ -585,6 +593,19 @@ class SingleFlightJobManager:
             "error": None,
             "progress": None,
         }
+
+    def set_on_idle_wake_fn(self, fn: Optional[Callable[[], None]]) -> None:
+        self._on_idle_wake_fn = fn
+
+    def _notify_idle_wake(self) -> None:
+        """Invokes the lock-free wakeup callback strictly OUTSIDE `self._lock` so lock
+        ordering (`TabLeaseManager._lock -> SingleFlightJobManager._lock`) is never reversed."""
+        fn = self._on_idle_wake_fn
+        if fn is not None:
+            try:
+                fn()
+            except Exception:
+                pass
 
     def _snapshot_locked(self) -> Dict[str, Any]:
         snap = dict(self._state)
@@ -619,6 +640,45 @@ class SingleFlightJobManager:
         with self._lock:
             return self._maintenance_kind is not None
 
+    def begin_mutating_request(self) -> bool:
+        with self._lock:
+            if self._closing:
+                return False
+            self._in_flight_mutations += 1
+            return True
+
+    def end_mutating_request(self) -> None:
+        wake_idle = False
+        with self._lock:
+            if self._in_flight_mutations > 0:
+                self._in_flight_mutations -= 1
+            if self._in_flight_mutations == 0:
+                self._cond.notify_all()
+                wake_idle = True
+        if wake_idle:
+            self._notify_idle_wake()
+
+    def wait_for_mutations_drain(self, timeout_sec: float = 1.5) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        with self._lock:
+            while self._in_flight_mutations > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._cond.wait(timeout=rem)
+            return True
+
+    def is_busy_for_auto_shutdown(self) -> bool:
+        with self._lock:
+            return bool(
+                self._closing
+                or self._updating
+                or self._state["running"]
+                or self._ai_gen_active
+                or self._maintenance_kind is not None
+                or self._in_flight_mutations > 0
+            )
+
     def begin_maintenance(self, kind: str) -> Tuple[bool, str, Dict[str, Any]]:
         """Atomically latches exclusive maintenance mode (backup export or restore) under the same
         lock as jobs, AI generation, OTA updates, and shutdown."""
@@ -639,6 +699,7 @@ class SingleFlightJobManager:
     def finish_maintenance(self) -> None:
         with self._lock:
             self._maintenance_kind = None
+        self._notify_idle_wake()
 
     def begin_ai_generation(self) -> Tuple[bool, str, Dict[str, Any]]:
         """Atomically latches exclusive AI inference mode under the same lock as shutdown/update/jobs,
@@ -660,6 +721,7 @@ class SingleFlightJobManager:
     def finish_ai_generation(self) -> None:
         with self._lock:
             self._ai_gen_active = False
+        self._notify_idle_wake()
 
     def begin_update(self) -> Tuple[bool, Dict[str, Any]]:
         """Atomically latches exclusive OTA update mode so no new CSV import, broker sync, or AI
@@ -686,17 +748,26 @@ class SingleFlightJobManager:
         with self._lock:
             self._updating = False
             self._update_takeover_ready = False
+        self._notify_idle_wake()
 
-    def begin_shutdown(self) -> Tuple[bool, Dict[str, Any]]:
+    def begin_shutdown(self, allow_takeover_ready: bool = True) -> Tuple[bool, Dict[str, Any]]:
         """Atomically latches shutdown mode if no background job, maintenance op, or AI review
         generation is active (or if an in-app update has finished swapping files and marked
-        `_update_takeover_ready`)."""
+        `_update_takeover_ready` when `allow_takeover_ready=True`). When `allow_takeover_ready=False`
+        (used strictly by auto-shutdown), rejects whenever `_updating` is True or `_closing` is
+        already latched."""
         with self._lock:
+            upd_blocks = (
+                self._updating
+                if not allow_takeover_ready
+                else (self._updating and not self._update_takeover_ready)
+            )
             if (
                 self._state["running"]
                 or self._ai_gen_active
                 or self._maintenance_kind is not None
-                or (self._updating and not self._update_takeover_ready)
+                or upd_blocks
+                or (not allow_takeover_ready and (self._closing or self._in_flight_mutations > 0))
             ):
                 return False, self._snapshot_locked()
             self._closing = True
@@ -755,9 +826,396 @@ class SingleFlightJobManager:
                     )
                 if self._on_error_log is not None:
                     self._on_error_log(f"Background job '{kind}' failed:\n{tb_txt}")
+            finally:
+                self._notify_idle_wake()
 
         threading.Thread(target=_worker, name=f"JournalJob-{kind}-{job_id}", daemon=True).start()
         return True, snap
+
+
+class TabLeaseManager:
+    """Tracks live browser tab leases for OS-sleep-immune, multi-tab-safe automatic background
+    server shutdown.
+
+    Lock Ordering Invariant (STRICT):
+        `TabLeaseManager._lock` -> `SingleFlightJobManager._lock` (NEVER acquired in reverse).
+    """
+
+    MAX_LEASES = 32
+    CLOSED_INSTANCES_MAX = 64
+    CLOSED_INSTANCES_TTL_SEC = 300.0
+    TAB_ID_RE = re.compile(r"^[a-f0-9]{16,32}$")
+    INSTANCE_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+    VALID_EVENTS = frozenset({"open", "heartbeat", "visibility", "freeze", "close"})
+    VALID_VISIBILITIES = frozenset({"visible", "hidden"})
+
+    def __init__(
+        self,
+        *,
+        auto_shutdown_enabled: bool = False,
+        auto_stop_pref_initial: bool = True,
+        tab_close_grace_sec: float = 12.0,
+        visible_tab_lease_ttl_sec: float = 120.0,
+        expect_first_tab_timeout_sec: Optional[float] = None,
+        busy_settle_sec: float = 3.0,
+        now_mono_fn: Optional[Callable[[], float]] = None,
+        on_error_log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._now_mono_fn = now_mono_fn or time.monotonic
+        self._on_error_log = on_error_log
+
+        self.auto_shutdown_enabled: bool = bool(auto_shutdown_enabled)
+        self.auto_stop_pref_cached: bool = bool(auto_stop_pref_initial)
+        self.tab_close_grace_sec: float = max(0.05, float(tab_close_grace_sec))
+        self.visible_tab_lease_ttl_sec: float = max(0.05, float(visible_tab_lease_ttl_sec))
+        self.busy_settle_sec: float = max(0.05, float(busy_settle_sec))
+        self.expect_first_tab_timeout_sec: Optional[float] = (
+            max(0.05, float(expect_first_tab_timeout_sec))
+            if expect_first_tab_timeout_sec is not None
+            else None
+        )
+
+        self.leases: Dict[str, Dict[str, Any]] = {}
+        self.closed_instances: OrderedDict[str, float] = OrderedDict()
+        self.has_ever_had_lease: bool = False
+        self.zero_tabs_deadline_mono: Optional[float] = None
+        self.reason_pending: str = "last_tab_closed"
+        self.hold_until_mono: float = 0.0
+
+        init_mono = float(self._now_mono_fn())
+        self._prev_tick_mono: float = init_mono
+        self.expect_first_tab_deadline_mono: Optional[float] = (
+            (init_mono + self.expect_first_tab_timeout_sec)
+            if (self.auto_shutdown_enabled and self.expect_first_tab_timeout_sec is not None)
+            else None
+        )
+        self._watchdog_thread: Optional[threading.Thread] = None
+        self._watchdog_error_logged: bool = False
+
+    def wake(self) -> None:
+        """Lock-free wakeup signal for the watchdog loop."""
+        self._wake_event.set()
+
+    def stop_watchdog(self) -> None:
+        """Signals the watchdog thread to exit (never joins if called from the watchdog itself)."""
+        self._stop_event.set()
+        self._wake_event.set()
+
+    def _prune_closed_instances_locked(self, now_mono: float) -> None:
+        ttl = self.CLOSED_INSTANCES_TTL_SEC
+        expired = [k for k, ts in self.closed_instances.items() if (now_mono - ts) > ttl]
+        for k in expired:
+            self.closed_instances.pop(k, None)
+        while len(self.closed_instances) > self.CLOSED_INSTANCES_MAX:
+            self.closed_instances.popitem(last=False)
+
+    def _evict_oldest_lease_locked(self) -> None:
+        if not self.leases:
+            return
+        oldest_tid = min(self.leases.items(), key=lambda kv: kv[1]["last_seen_mono"])[0]
+        del self.leases[oldest_tid]
+
+    def note_document_get(self, hold_sec: float = 20.0, now_mono: Optional[float] = None) -> None:
+        with self._lock:
+            now = float(self._now_mono_fn()) if now_mono is None else float(now_mono)
+            self.hold_until_mono = max(self.hold_until_mono, now + max(0.0, float(hold_sec)))
+
+    def handle_expect_open(
+        self,
+        *,
+        jobs: SingleFlightJobManager,
+        hold_sec: float = 30.0,
+        now_mono: Optional[float] = None,
+    ) -> bool:
+        with self._lock:
+            if jobs.is_closing():
+                return False
+            now = float(self._now_mono_fn()) if now_mono is None else float(now_mono)
+            self.hold_until_mono = max(self.hold_until_mono, now + max(0.0, float(hold_sec)))
+            self.zero_tabs_deadline_mono = None
+            return True
+
+    def set_auto_stop_pref(self, enabled: bool, now_mono: Optional[float] = None) -> None:
+        should_wake = False
+        with self._lock:
+            enabled_b = bool(enabled)
+            self.auto_stop_pref_cached = enabled_b
+            if not enabled_b:
+                self.zero_tabs_deadline_mono = None
+            else:
+                if (
+                    self.auto_shutdown_enabled
+                    and self.has_ever_had_lease
+                    and len(self.leases) == 0
+                    and self.zero_tabs_deadline_mono is None
+                ):
+                    now = float(self._now_mono_fn()) if now_mono is None else float(now_mono)
+                    self.zero_tabs_deadline_mono = now + self.tab_close_grace_sec
+                    self.reason_pending = "last_tab_closed"
+                    should_wake = True
+        if should_wake:
+            self._wake_event.set()
+
+    def handle_event(
+        self,
+        *,
+        tab_id: Any,
+        instance_id: Any,
+        seq: Any,
+        event: Any,
+        visibility: Any,
+        jobs: SingleFlightJobManager,
+        now_mono: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not isinstance(tab_id, str) or not self.TAB_ID_RE.fullmatch(tab_id):
+            raise ValueError("Invalid tab_id (expected 16-32 lowercase hex chars).")
+        if not isinstance(instance_id, str) or not self.INSTANCE_ID_RE.fullmatch(instance_id):
+            raise ValueError("Invalid instance_id (expected 8-32 lowercase hex chars).")
+        if type(seq) is not int or seq < 0:
+            raise ValueError("Invalid seq (expected non-negative integer).")
+        if not isinstance(event, str) or event not in self.VALID_EVENTS:
+            raise ValueError("Invalid lease event.")
+        if not isinstance(visibility, str) or visibility not in self.VALID_VISIBILITIES:
+            raise ValueError("Invalid visibility (expected 'visible' or 'hidden').")
+
+        should_wake = False
+        with self._lock:
+            if jobs.is_closing():
+                return None
+            now = float(self._now_mono_fn()) if now_mono is None else float(now_mono)
+            self._prune_closed_instances_locked(now)
+
+            if instance_id in self.closed_instances:
+                if event == "close":
+                    self.closed_instances[instance_id] = now
+                    self.closed_instances.move_to_end(instance_id)
+                res_closed: Dict[str, Any] = {
+                    "ok": True,
+                    "ignored": "closed_instance",
+                    "active_tabs": len(self.leases),
+                }
+                if event == "open":
+                    res_closed["rekey"] = True
+                return res_closed
+
+            if event == "open":
+                if tab_id not in self.leases and len(self.leases) >= self.MAX_LEASES:
+                    self._evict_oldest_lease_locked()
+                self.leases[tab_id] = {
+                    "instance_id": instance_id,
+                    "seq": seq,
+                    "visibility": visibility,
+                    "missed_awake_sec": 0.0,
+                    "last_seen_mono": now,
+                }
+                self.has_ever_had_lease = True
+                self.zero_tabs_deadline_mono = None
+                self.expect_first_tab_deadline_mono = None
+                return {"ok": True, "active_tabs": len(self.leases)}
+
+            if event in ("heartbeat", "visibility", "freeze"):
+                slot = self.leases.get(tab_id)
+                eff_vis = "frozen" if event == "freeze" else visibility
+                if slot is not None:
+                    if slot["instance_id"] != instance_id:
+                        return {"ok": True, "rekey": True, "active_tabs": len(self.leases)}
+                    if seq < int(slot["seq"]):
+                        return {"ok": True, "ignored": "stale_seq", "active_tabs": len(self.leases)}
+                    slot["seq"] = seq
+                    slot["visibility"] = eff_vis
+                    slot["missed_awake_sec"] = 0.0
+                    slot["last_seen_mono"] = now
+                    self.zero_tabs_deadline_mono = None
+                    return {"ok": True, "active_tabs": len(self.leases)}
+                if len(self.leases) >= self.MAX_LEASES:
+                    self._evict_oldest_lease_locked()
+                self.leases[tab_id] = {
+                    "instance_id": instance_id,
+                    "seq": seq,
+                    "visibility": eff_vis,
+                    "missed_awake_sec": 0.0,
+                    "last_seen_mono": now,
+                }
+                self.has_ever_had_lease = True
+                self.zero_tabs_deadline_mono = None
+                self.expect_first_tab_deadline_mono = None
+                return {"ok": True, "active_tabs": len(self.leases)}
+
+            # event == "close"
+            self.closed_instances[instance_id] = now
+            self.closed_instances.move_to_end(instance_id)
+            self._prune_closed_instances_locked(now)
+            slot = self.leases.get(tab_id)
+            if slot is not None and slot["instance_id"] == instance_id:
+                del self.leases[tab_id]
+            if (
+                self.has_ever_had_lease
+                and len(self.leases) == 0
+                and self.auto_shutdown_enabled
+                and self.auto_stop_pref_cached
+            ):
+                self.zero_tabs_deadline_mono = now + self.tab_close_grace_sec
+                self.reason_pending = "last_tab_closed"
+                should_wake = True
+            res_out = {"ok": True, "active_tabs": len(self.leases)}
+
+        if should_wake:
+            self._wake_event.set()
+        return res_out
+
+    def tick_once(
+        self,
+        *,
+        jobs: SingleFlightJobManager,
+        now_mono: Optional[float] = None,
+    ) -> Optional[str]:
+        """Advances OS-sleep-immune lease accounting by one watchdog tick.
+        Returns the shutdown reason string ONLY when this call atomically latched
+        `jobs.begin_shutdown(allow_takeover_ready=False)` while holding `self._lock`;
+        `self._lock` is ALWAYS released before returning."""
+        shutdown_reason: Optional[str] = None
+        with self._lock:
+            now = float(self._now_mono_fn()) if now_mono is None else float(now_mono)
+            credit = min(max(0.0, now - self._prev_tick_mono), 2.5)
+            self._prev_tick_mono = now
+            self._prune_closed_instances_locked(now)
+
+            evicted_any = False
+            for tid in list(self.leases.keys()):
+                slot = self.leases[tid]
+                if slot["visibility"] == "visible":
+                    slot["missed_awake_sec"] = float(slot["missed_awake_sec"]) + credit
+                    if slot["missed_awake_sec"] >= self.visible_tab_lease_ttl_sec:
+                        del self.leases[tid]
+                        evicted_any = True
+
+            if (
+                evicted_any
+                and self.has_ever_had_lease
+                and len(self.leases) == 0
+                and self.auto_shutdown_enabled
+                and self.auto_stop_pref_cached
+                and self.zero_tabs_deadline_mono is None
+            ):
+                self.zero_tabs_deadline_mono = now + self.tab_close_grace_sec
+                self.reason_pending = "tab_lease_expired"
+
+            if (
+                self.expect_first_tab_deadline_mono is not None
+                and not self.has_ever_had_lease
+                and len(self.leases) == 0
+                and self.auto_shutdown_enabled
+            ):
+                if (
+                    self.auto_stop_pref_cached
+                    and now >= self.expect_first_tab_deadline_mono
+                    and now >= self.hold_until_mono
+                ):
+                    if jobs.is_busy_for_auto_shutdown():
+                        if jobs.is_closing():
+                            self.expect_first_tab_deadline_mono = None
+                        else:
+                            self.expect_first_tab_deadline_mono = now + self.busy_settle_sec
+                    else:
+                        accepted, _ = jobs.begin_shutdown(allow_takeover_ready=False)
+                        if accepted:
+                            self.expect_first_tab_deadline_mono = None
+                            shutdown_reason = "tab_lease_expired"
+                        elif jobs.is_closing():
+                            self.expect_first_tab_deadline_mono = None
+                        else:
+                            self.expect_first_tab_deadline_mono = now + self.busy_settle_sec
+
+            if (
+                shutdown_reason is None
+                and self.zero_tabs_deadline_mono is not None
+                and now >= self.zero_tabs_deadline_mono
+                and now >= self.hold_until_mono
+            ):
+                if (
+                    not self.auto_shutdown_enabled
+                    or not self.auto_stop_pref_cached
+                    or len(self.leases) > 0
+                ):
+                    self.zero_tabs_deadline_mono = None
+                elif jobs.is_busy_for_auto_shutdown():
+                    if jobs.is_closing():
+                        self.zero_tabs_deadline_mono = None
+                    else:
+                        self.zero_tabs_deadline_mono = now + self.busy_settle_sec
+                else:
+                    accepted, _ = jobs.begin_shutdown(allow_takeover_ready=False)
+                    if accepted:
+                        shutdown_reason = self.reason_pending
+                        self.zero_tabs_deadline_mono = None
+                    elif jobs.is_closing():
+                        self.zero_tabs_deadline_mono = None
+                    else:
+                        self.zero_tabs_deadline_mono = now + self.busy_settle_sec
+
+        return shutdown_reason
+
+    def _compute_wait_timeout_sec(self) -> float:
+        base_interval = min(
+            2.0,
+            max(0.02, min(self.tab_close_grace_sec, self.visible_tab_lease_ttl_sec) / 4.0),
+        )
+        with self._lock:
+            now = float(self._now_mono_fn())
+            wait_s = base_interval
+            for dl in (self.zero_tabs_deadline_mono, self.expect_first_tab_deadline_mono):
+                if dl is not None:
+                    eff_dl = max(dl, self.hold_until_mono)
+                    wait_s = min(wait_s, max(0.02, eff_dl - now))
+            return wait_s
+
+    def start_watchdog(
+        self,
+        *,
+        jobs: SingleFlightJobManager,
+        on_auto_shutdown: Callable[[str], None],
+    ) -> None:
+        if not self.auto_shutdown_enabled:
+            return
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            return
+        self._stop_event.clear()
+
+        def _loop() -> None:
+            while not self._stop_event.is_set():
+                wait_s = self._compute_wait_timeout_sec()
+                self._wake_event.wait(timeout=wait_s)
+                self._wake_event.clear()
+                if self._stop_event.is_set():
+                    break
+                try:
+                    reason = self.tick_once(jobs=jobs)
+                except Exception:
+                    if not self._watchdog_error_logged:
+                        self._watchdog_error_logged = True
+                        if self._on_error_log is not None:
+                            self._on_error_log(
+                                f"TabLeaseManager watchdog tick error:\n{traceback.format_exc()}"
+                            )
+                    continue
+                if reason is not None:
+                    try:
+                        on_auto_shutdown(reason)
+                    except Exception:
+                        if not self._watchdog_error_logged:
+                            self._watchdog_error_logged = True
+                            if self._on_error_log is not None:
+                                self._on_error_log(
+                                    f"TabLeaseManager shutdown callback error:\n{traceback.format_exc()}"
+                                )
+                    break
+
+        t = threading.Thread(target=_loop, name="JournalTabLeaseWatchdog", daemon=True)
+        self._watchdog_thread = t
+        t.start()
 
 
 def _is_unc_path(path_str: str) -> bool:
@@ -1350,6 +1808,9 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/day/:date",
         "/api/day/:date/notes",
         "/api/trades/:id/notes",
+        "/api/notes/flush",
+        "/api/tab-lease",
+        "/api/tab-lease/expect-open",
         "/api/trades/:id/override",
         "/api/trades/expire-worthless",
         "/api/trades/undo-expiry",
@@ -4921,6 +5382,7 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
         "config_restored",
         "preserve_local_secrets",
         "notices_count",
+        "wal_checkpointed",
     }
 )
 
@@ -6409,6 +6871,17 @@ class ExclusiveThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
     log_path: str = ""
+    _on_server_close: Optional[Callable[[], None]] = None
+
+    def server_close(self) -> None:
+        cb = self._on_server_close
+        self._on_server_close = None
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+        super().server_close()
 
     def server_bind(self) -> None:
         excl_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
@@ -6467,6 +6940,10 @@ class JournalAppContext:
         ai_local_request_fn: Optional[
             Callable[[str, int, str, str, Optional[bytes], float, int, int], Tuple[int, bytes]]
         ] = None,
+        auto_shutdown_on_tab_close: bool = False,
+        tab_close_grace_sec: float = 12.0,
+        visible_tab_lease_ttl_sec: float = 120.0,
+        expect_first_tab_timeout_sec: Optional[float] = None,
     ) -> None:
         self.db = db
         self.db_id = _compute_db_id(self.db.db_path)
@@ -6573,6 +7050,84 @@ class JournalAppContext:
         self._last_chart_fetch_mono: float = 0.0
         self._md_circuit_breaker: Dict[str, Dict[str, Any]] = {}
         self._md_empty_memo: Dict[Tuple[str, str, str], float] = {}
+        self._shutdown_exec_lock = threading.Lock()
+        self._shutdown_exec_started: bool = False
+        self._note_rev_lock = threading.Lock()
+        self.note_rev_tracker: OrderedDict[str, int] = OrderedDict()
+        self.auto_shutdown_on_tab_close: bool = bool(auto_shutdown_on_tab_close)
+        init_pref_b = self.read_user_preferences_and_relay()
+        self.tab_leases = TabLeaseManager(
+            auto_shutdown_enabled=self.auto_shutdown_on_tab_close,
+            auto_stop_pref_initial=bool(init_pref_b["preferences"].get("auto_stop_on_tab_close", True)),
+            tab_close_grace_sec=tab_close_grace_sec,
+            visible_tab_lease_ttl_sec=visible_tab_lease_ttl_sec,
+            expect_first_tab_timeout_sec=expect_first_tab_timeout_sec,
+            on_error_log=(lambda msg: _append_journal_log(msg, log_path=self.log_path)) if self.log_path else None,
+        )
+        self.jobs.set_on_idle_wake_fn(self.tab_leases.wake)
+
+    def _set_note_rev_locked(self, key: str, rev: int) -> None:
+        self.note_rev_tracker[key] = int(rev)
+        self.note_rev_tracker.move_to_end(key)
+        while len(self.note_rev_tracker) > 2048:
+            self.note_rev_tracker.popitem(last=False)
+
+    def execute_post_latch_shutdown(
+        self,
+        server: Any,
+        *,
+        reason: str = "manual_quit",
+        pre_shutdown_delay_sec: float = 0.0,
+    ) -> None:
+        """Unified clean shutdown pipeline executed strictly AFTER `jobs.begin_shutdown(...)`
+        latches `_closing = True` (and after `TabLeaseManager._lock` has been released).
+        Drains accepted in-flight mutations, cancels any open folder picker, runs bounded
+        `PRAGMA wal_checkpoint(TRUNCATE)`, logs `server_stopped` diagnostics, flushes the bug
+        buffer, appends the journal log line, and calls `server.shutdown()`."""
+        valid_reasons = {
+            "manual_quit",
+            "cli_stop",
+            "update_takeover",
+            "last_tab_closed",
+            "tab_lease_expired",
+        }
+        clean_reason = str(reason or "manual_quit").strip().lower()
+        if clean_reason not in valid_reasons:
+            clean_reason = "manual_quit"
+
+        with self._shutdown_exec_lock:
+            if self._shutdown_exec_started:
+                return
+            self._shutdown_exec_started = True
+
+        self.tab_leases.stop_watchdog()
+        self.jobs.wait_for_mutations_drain(timeout_sec=1.5)
+        self.cancel_active_folder_picker()
+        wal_ok = self.db.checkpoint_wal(busy_timeout_ms=250)
+        try:
+            self.diagnostics.record(
+                "INFO",
+                "server",
+                "server_stopped",
+                {"reason": clean_reason, "wal_checkpointed": bool(wal_ok)},
+            )
+        except Exception:
+            pass
+        try:
+            self.bug_buffer.flush()
+        except Exception:
+            pass
+        if self.log_path:
+            _append_journal_log(
+                f"Graceful shutdown requested on 127.0.0.1:{self.bound_port} (v{APP_VERSION}, reason={clean_reason}).",
+                log_path=self.log_path,
+            )
+        if pre_shutdown_delay_sec > 0.0:
+            time.sleep(float(pre_shutdown_delay_sec))
+        try:
+            server.shutdown()
+        except Exception:
+            pass
 
     def _set_active_picker_proc(self, proc: Any) -> None:
         with self._active_picker_proc_lock:
@@ -6736,7 +7291,13 @@ class JournalAppContext:
                 self._sync_diag_last_state.clear()
             with self._support_packet_preview_lock:
                 self._support_packet_preview_slot = None
+            with self._note_rev_lock:
+                self.note_rev_tracker.clear()
             self.reload_adapters()
+            pref_post = self.read_user_preferences_and_relay()
+            self.tab_leases.set_auto_stop_pref(
+                bool(pref_post["preferences"].get("auto_stop_on_tab_close", True))
+            )
 
     def resolve_effective_webull_accounts_info(self) -> Dict[str, Any]:
         """Resolves Webull account metadata from the active config, falling back to existing
@@ -7038,6 +7599,7 @@ class JournalAppContext:
 
         auto_upd = doc.get("auto_check_updates") is True
         auto_fetch_bars = doc.get("auto_fetch_chart_bars") is True
+        auto_stop_tab = doc.get("auto_stop_on_tab_close") is not False
         dismissed_optin = doc.get("dismissed_update_optin_hint") is True
         hide_support = doc.get("hide_support_prompt") is True
         skipped_ver = str(doc.get("skipped_release_version") or "").strip()
@@ -7066,6 +7628,7 @@ class JournalAppContext:
             "preferences": {
                 "auto_check_updates": auto_upd,
                 "auto_fetch_chart_bars": auto_fetch_bars,
+                "auto_stop_on_tab_close": auto_stop_tab,
                 "skipped_release_version": skipped_ver,
                 "dismissed_update_optin_hint": dismissed_optin,
                 "hide_support_prompt": hide_support,
@@ -7485,12 +8048,21 @@ class JournalAppContext:
                     ok=True,
                 )
 
-                proc = self._update_spawn_fn(
-                    self.bound_port,
-                    self.db.db_path,
-                    self.log_path,
-                    self.app_dir,
-                )
+                if self._update_spawn_fn is _spawn_update_takeover_process:
+                    proc = _spawn_update_takeover_process(
+                        self.bound_port,
+                        self.db.db_path,
+                        self.log_path,
+                        self.app_dir,
+                        enable_tab_auto_shutdown=self.auto_shutdown_on_tab_close,
+                    )
+                else:
+                    proc = self._update_spawn_fn(
+                        self.bound_port,
+                        self.db.db_path,
+                        self.log_path,
+                        self.app_dir,
+                    )
 
                 # Old-server safety watchdog: if we are still alive (not shut down) after 20s or child died early,
                 # restore `.prev` automatically so the installation never stays half-pending!
@@ -8408,13 +8980,16 @@ class JournalAppContext:
             if sev is not None:
                 sanitized_all.append(sev)
 
-        # Stratified selection: all WARN/ERROR in last 24h (up to 30) + latest server_started + recent INFO (up to 45 total)
+        # Stratified selection: all WARN/ERROR in last 24h (up to 30) + latest server_started & server_stopped + recent INFO (up to 45 total)
         selected_indices: set[int] = set()
         warn_err_24h_idxs: List[int] = []
         latest_start_idx: Optional[int] = None
+        latest_stop_idx: Optional[int] = None
         for idx, ev in enumerate(sanitized_all):
             if ev.get("event") == "server_started":
                 latest_start_idx = idx
+            elif ev.get("event") == "server_stopped":
+                latest_stop_idx = idx
             if ev.get("level") in ("WARN", "ERROR"):
                 ts_dt = _parse_iso_utc(ev.get("ts_utc"))
                 if ts_dt is None or ts_dt >= cutoff_24h:
@@ -8424,6 +8999,8 @@ class JournalAppContext:
             selected_indices.add(idx)
         if latest_start_idx is not None:
             selected_indices.add(latest_start_idx)
+        if latest_stop_idx is not None:
+            selected_indices.add(latest_stop_idx)
         for idx in range(len(sanitized_all) - 1, -1, -1):
             if len(selected_indices) >= 45:
                 break
@@ -9985,6 +10562,7 @@ def make_request_handler(ctx: JournalAppContext):
                 return vals[0].strip() if vals else default
 
             if path in ("/", "/index.html"):
+                ctx.tab_leases.note_document_get(hold_sec=20.0)
                 html_out = (
                     DASHBOARD_HTML_TEMPLATE
                     .replace("__CSRF_TOKEN_HTML__", html.escape(ctx.csrf_token, quote=True))
@@ -10219,13 +10797,48 @@ def make_request_handler(ctx: JournalAppContext):
             if not self._verify_api_token():
                 return
 
+            mutation_gate_exempt = (
+                "/api/shutdown",
+                "/api/tab-lease",
+                "/api/tab-lease/expect-open",
+                "/api/pick-folder",
+                "/api/diagnostics/bundle",
+                "/api/support/send-bundle",
+            )
+            mutation_acquired = False
+            if path not in mutation_gate_exempt:
+                if not ctx.jobs.begin_mutating_request():
+                    self._drain_small_request_body_on_reject()
+                    self.close_connection = True
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "code": "server_closing",
+                            "error": "Server is shutting down.",
+                        },
+                    )
+                    return
+                mutation_acquired = True
+
+            try:
+                self._dispatch_post_request(path)
+            finally:
+                if mutation_acquired:
+                    ctx.jobs.end_mutating_request()
+
+        def _dispatch_post_request(self, path: str) -> None:
             # Binary `.pnlbak` streaming restore endpoint MUST be dispatched BEFORE `_read_json_body`
             if path == "/api/settings/backup/import":
                 self._handle_backup_import_post()
                 return
 
             # Path-routed body caps + pre-body single-flight check on large CSV upload endpoint
-            if path in ("/api/settings/backup/export", "/api/settings/backup/preflight"):
+            if path in ("/api/tab-lease", "/api/tab-lease/expect-open"):
+                body = self._read_json_body(max_bytes=4_096, timeout_sec=5.0)
+            elif path == "/api/notes/flush":
+                body = self._read_json_body(max_bytes=65_536, timeout_sec=10.0)
+            elif path in ("/api/settings/backup/export", "/api/settings/backup/preflight"):
                 body = self._read_json_body(max_bytes=8_192, timeout_sec=10.0)
             elif path == "/api/import-csv-files":
                 cur_job = ctx.jobs.get_state()
@@ -10265,6 +10878,16 @@ def make_request_handler(ctx: JournalAppContext):
 
             try:
                 if path == "/api/shutdown":
+                    raw_reason = str(
+                        body.get("reason")
+                        or self.headers.get("X-Journal-Shutdown-Reason")
+                        or "manual_quit"
+                    ).strip().lower()
+                    req_reason = (
+                        raw_reason
+                        if raw_reason in ("manual_quit", "cli_stop", "update_takeover")
+                        else "manual_quit"
+                    )
                     accepted, snap = ctx.jobs.begin_shutdown()
                     if not accepted:
                         is_maint_only = bool(snap.get("maintenance_kind")) and not bool(snap.get("running"))
@@ -10296,29 +10919,198 @@ def make_request_handler(ctx: JournalAppContext):
                             },
                         )
                         return
-                    ctx.cancel_active_folder_picker()
-                    ctx.bug_buffer.flush()
                     self.close_connection = True
                     self._send_json(200, {"ok": True, "shutting_down": True})
                     try:
                         self.wfile.flush()
                     except Exception:
                         pass
-                    if ctx.log_path:
-                        _append_journal_log(
-                            f"Graceful shutdown requested on 127.0.0.1:{ctx.bound_port} (v{APP_VERSION}).",
-                            log_path=ctx.log_path,
-                        )
                     srv_ref = self.server
+                    threading.Thread(
+                        target=ctx.execute_post_latch_shutdown,
+                        args=(srv_ref,),
+                        kwargs={"reason": req_reason, "pre_shutdown_delay_sec": 0.08},
+                        name="JournalServerShutdown",
+                        daemon=True,
+                    ).start()
+                    return
 
-                    def _deferred_stop() -> None:
-                        time.sleep(0.08)
-                        try:
-                            srv_ref.shutdown()
-                        except Exception:
-                            pass
+                elif path == "/api/tab-lease":
+                    lease_res = ctx.tab_leases.handle_event(
+                        tab_id=body.get("tab_id"),
+                        instance_id=body.get("instance_id"),
+                        seq=body.get("seq"),
+                        event=body.get("event"),
+                        visibility=body.get("visibility"),
+                        jobs=ctx.jobs,
+                    )
+                    if lease_res is None:
+                        self._send_json(
+                            409,
+                            {"ok": False, "code": "server_closing", "closing": True},
+                        )
+                        return
+                    self._send_json(200, lease_res)
+                    return
 
-                    threading.Thread(target=_deferred_stop, name="JournalServerShutdown", daemon=True).start()
+                elif path == "/api/tab-lease/expect-open":
+                    ok_exp = ctx.tab_leases.handle_expect_open(jobs=ctx.jobs)
+                    if not ok_exp:
+                        self._send_json(
+                            409,
+                            {"ok": False, "code": "server_closing", "closing": True},
+                        )
+                        return
+                    self._send_json(200, {"ok": True, "closing": False})
+                    return
+
+                elif path == "/api/notes/flush":
+                    if ctx.jobs.is_maintenance_running():
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "maintenance_running",
+                                "error": "Backup or restore is currently in progress.",
+                            },
+                        )
+                        return
+                    req_epoch = (self.headers.get("X-Journal-Data-Epoch") or "").strip()
+                    if not req_epoch or not secrets.compare_digest(
+                        req_epoch.encode("utf-8"), ctx.data_epoch.encode("utf-8")
+                    ):
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "code": "data_epoch_changed",
+                                "data_epoch": ctx.data_epoch,
+                                "error": "Journal data was restored in another tab. Reloading latest data so your restored journal is not overwritten.",
+                            },
+                        )
+                        return
+
+                    raw_daily = body.get("daily_note")
+                    parsed_daily: Optional[Dict[str, Any]] = None
+                    parsed_daily_rev: Optional[int] = None
+                    parsed_daily_date = ""
+                    if raw_daily is not None:
+                        if not isinstance(raw_daily, dict):
+                            self._send_json(400, {"ok": False, "error": "daily_note must be an object"})
+                            return
+                        d_s = str(raw_daily.get("date") or raw_daily.get("trade_date_et") or "").strip()
+                        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", d_s):
+                            self._send_json(400, {"ok": False, "error": "Invalid date format in daily_note (expected YYYY-MM-DD)"})
+                            return
+                        dt.date.fromisoformat(d_s)
+                        d_rev = raw_daily.get("rev")
+                        if d_rev is not None:
+                            if type(d_rev) is not int or d_rev < 0:
+                                self._send_json(400, {"ok": False, "error": "Invalid rev in daily_note"})
+                                return
+                            parsed_daily_rev = d_rev
+                        d_tags_raw = raw_daily.get("tags")
+                        if isinstance(d_tags_raw, str):
+                            d_tags_list = [t.strip() for t in d_tags_raw.split(",") if t.strip()]
+                        elif isinstance(d_tags_raw, list):
+                            d_tags_list = [str(t).strip() for t in d_tags_raw if str(t).strip()]
+                        else:
+                            d_tags_list = []
+                        parsed_daily_date = d_s
+                        parsed_daily = {
+                            "trade_date_et": d_s,
+                            "notes": str(raw_daily.get("notes") or ""),
+                            "tags": d_tags_list,
+                            "mood_discipline": str(raw_daily.get("mood_discipline") or ""),
+                        }
+
+                    raw_trades = body.get("trade_notes")
+                    parsed_trades: List[Tuple[Dict[str, Any], Optional[int]]] = []
+                    if raw_trades is not None:
+                        if not isinstance(raw_trades, list) or len(raw_trades) > 50:
+                            self._send_json(400, {"ok": False, "error": "trade_notes must be a list of at most 50 items"})
+                            return
+                        for entry in raw_trades:
+                            if not isinstance(entry, dict):
+                                self._send_json(400, {"ok": False, "error": "Each trade_notes entry must be an object"})
+                                return
+                            tid = str(entry.get("trade_id") or "").strip()
+                            if not tid:
+                                self._send_json(400, {"ok": False, "error": "Missing trade_id in trade_notes"})
+                                return
+                            t_rev = entry.get("rev")
+                            if t_rev is not None:
+                                if type(t_rev) is not int or t_rev < 0:
+                                    self._send_json(400, {"ok": False, "error": "Invalid rev in trade_notes"})
+                                    return
+                            t_tags_raw = entry.get("tags")
+                            t_tags_val: Optional[List[str]] = None
+                            if isinstance(t_tags_raw, str):
+                                t_tags_val = [t.strip() for t in t_tags_raw.split(",") if t.strip()]
+                            elif isinstance(t_tags_raw, list):
+                                t_tags_val = [str(t).strip() for t in t_tags_raw if str(t).strip()]
+                            t_notes_val = entry.get("notes")
+                            parsed_trades.append(
+                                (
+                                    {
+                                        "trade_id": tid,
+                                        "notes": str(t_notes_val) if t_notes_val is not None else None,
+                                        "tags": t_tags_val,
+                                    },
+                                    t_rev,
+                                )
+                            )
+
+                    stale_cnt = 0
+                    with ctx._note_rev_lock:
+                        eff_daily = parsed_daily
+                        if eff_daily is not None and parsed_daily_rev is not None:
+                            prev_d_rev = ctx.note_rev_tracker.get(f"day:{parsed_daily_date}", -1)
+                            if parsed_daily_rev < prev_d_rev:
+                                eff_daily = None
+                                stale_cnt += 1
+
+                        dedup_trades: OrderedDict[str, Tuple[Dict[str, Any], Optional[int]]] = OrderedDict()
+                        for t_item, t_rev in parsed_trades:
+                            tid = t_item["trade_id"]
+                            prev_pair = dedup_trades.get(tid)
+                            if prev_pair is not None:
+                                prev_r = prev_pair[1]
+                                if t_rev is not None and prev_r is not None and t_rev < prev_r:
+                                    stale_cnt += 1
+                                    continue
+                            dedup_trades[tid] = (t_item, t_rev)
+
+                        eff_trades: List[Dict[str, Any]] = []
+                        eff_trade_revs: List[Tuple[str, Optional[int]]] = []
+                        for tid, (t_item, t_rev) in dedup_trades.items():
+                            if t_rev is not None:
+                                prev_t_rev = ctx.note_rev_tracker.get(f"trade:{tid}", -1)
+                                if t_rev < prev_t_rev:
+                                    stale_cnt += 1
+                                    continue
+                            eff_trades.append(t_item)
+                            eff_trade_revs.append((tid, t_rev))
+
+                        flush_res = ctx.db.save_notes_batch(
+                            daily_note=eff_daily,
+                            trade_notes=eff_trades,
+                        )
+                        if eff_daily is not None and parsed_daily_rev is not None:
+                            ctx._set_note_rev_locked(f"day:{parsed_daily_date}", parsed_daily_rev)
+                        skipped_set = set(flush_res.get("skipped_trade_ids") or [])
+                        for tid, t_rev in eff_trade_revs:
+                            if tid not in skipped_set and t_rev is not None:
+                                ctx._set_note_rev_locked(f"trade:{tid}", t_rev)
+
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            **flush_res,
+                            "skipped_stale_count": stale_cnt,
+                        },
+                    )
                     return
 
                 elif path == "/api/pick-folder":
@@ -11073,7 +11865,17 @@ def make_request_handler(ctx: JournalAppContext):
                     else:
                         tags_list = []
                     mood_s = str(body.get("mood_discipline") or "")
-                    saved = ctx.db.save_daily_note(date_s, notes_s, tags_list, mood_s)
+                    d_rev = body.get("rev")
+                    if d_rev is not None and (type(d_rev) is not int or d_rev < 0):
+                        self._send_json(400, {"ok": False, "error": "Invalid rev"})
+                        return
+                    with ctx._note_rev_lock:
+                        if d_rev is not None and d_rev < ctx.note_rev_tracker.get(f"day:{date_s}", -1):
+                            self._send_json(200, {"ok": True, "ignored": "stale_rev"})
+                            return
+                        saved = ctx.db.save_daily_note(date_s, notes_s, tags_list, mood_s)
+                        if d_rev is not None:
+                            ctx._set_note_rev_locked(f"day:{date_s}", d_rev)
                     self._send_json(200, {"ok": True, "daily_note": saved})
 
                 elif path.startswith("/api/trades/") and path.endswith("/notes"):
@@ -11088,16 +11890,26 @@ def make_request_handler(ctx: JournalAppContext):
                         return
                     notes_s = body.get("notes")
                     tags_raw = body.get("tags")
+                    t_rev = body.get("rev")
+                    if t_rev is not None and (type(t_rev) is not int or t_rev < 0):
+                        self._send_json(400, {"ok": False, "error": "Invalid rev"})
+                        return
                     tags_list = None
                     if isinstance(tags_raw, str):
                         tags_list = [t.strip() for t in tags_raw.split(",") if t.strip()]
                     elif isinstance(tags_raw, list):
                         tags_list = [str(t).strip() for t in tags_raw if str(t).strip()]
-                    saved = ctx.db.save_trade_annotation(
-                        trade_id=tid,
-                        notes=str(notes_s) if notes_s is not None else None,
-                        tags=tags_list,
-                    )
+                    with ctx._note_rev_lock:
+                        if t_rev is not None and t_rev < ctx.note_rev_tracker.get(f"trade:{tid}", -1):
+                            self._send_json(200, {"ok": True, "ignored": "stale_rev"})
+                            return
+                        saved = ctx.db.save_trade_annotation(
+                            trade_id=tid,
+                            notes=str(notes_s) if notes_s is not None else None,
+                            tags=tags_list,
+                        )
+                        if t_rev is not None:
+                            ctx._set_note_rev_locked(f"trade:{tid}", t_rev)
                     self._send_json(200, {"ok": True, "annotation": saved})
 
                 elif path.startswith("/api/trades/") and path.endswith("/override"):
@@ -11706,6 +12518,7 @@ def make_request_handler(ctx: JournalAppContext):
             allowed_keys = {
                 "auto_check_updates",
                 "auto_fetch_chart_bars",
+                "auto_stop_on_tab_close",
                 "skipped_release_version",
                 "dismissed_update_optin_hint",
                 "hide_support_prompt",
@@ -11724,6 +12537,7 @@ def make_request_handler(ctx: JournalAppContext):
             bool_keys = (
                 "auto_check_updates",
                 "auto_fetch_chart_bars",
+                "auto_stop_on_tab_close",
                 "dismissed_update_optin_hint",
                 "hide_support_prompt",
                 "auto_send_daily_bug_report",
@@ -11821,6 +12635,9 @@ def make_request_handler(ctx: JournalAppContext):
                 extra_forbidden=ctx.forbidden_enforcer_paths,
             )
             pref_after = ctx.read_user_preferences_and_relay()
+            ctx.tab_leases.set_auto_stop_pref(
+                bool(pref_after["preferences"].get("auto_stop_on_tab_close", True))
+            )
             if changed_disabled_keys:
                 if any(k.startswith("SCHWAB_") for k in changed_disabled_keys):
                     ctx.clear_sync_cooldown("SCHWAB")
@@ -14201,6 +15018,7 @@ def make_request_handler(ctx: JournalAppContext):
                     "broker_sync_configured": broker_sync_configured,
                     "auto_check_updates": pref_b["preferences"]["auto_check_updates"],
                     "auto_fetch_chart_bars": pref_b["preferences"]["auto_fetch_chart_bars"],
+                    "auto_stop_on_tab_close": pref_b["preferences"]["auto_stop_on_tab_close"],
                     "hide_support_prompt": pref_b["preferences"]["hide_support_prompt"],
                     "ai_review": {
                         "enabled": ai_cfg["enabled"],
@@ -16078,8 +16896,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span>Settings</span>
           <span class="alert-dot" id="settingsAlertDot"></span>
         </button>
-
-        <button class="btn btn-danger-subtle btn-quit-topbar" id="quitServerBtn" type="button" title="Stop the local PnL Journal background server" aria-label="Quit Server">Quit Server</button>
       </div>
     </div>
 
@@ -16840,6 +17656,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
+      <!-- Background Server & Session Lifecycle Card -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+          <span style="font-size:12.5px;font-weight:700;color:var(--text-primary);">Background Server &amp; Session Lifecycle</span>
+          <button class="btn btn-danger-subtle btn-quit-topbar" id="quitServerBtn" type="button" title="Stop the local PnL Journal background server" aria-label="Quit Server">Quit Server</button>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;color:var(--text-primary);font-weight:600;">
+          <input type="checkbox" id="autoStopServerChk" checked style="margin:0;cursor:pointer;">
+          <span>Automatically stop background server when browser tab closes</span>
+        </label>
+        <div id="genAutoStopStatusText" style="font-size:11.5px;color:var(--text-muted);line-height:1.45;margin-top:6px;">
+          Enabled by default &mdash; waits 12s on tab close for page refreshes, protects sleeping/background tabs, and autosaves dirty notes (with localStorage crash safety). Auto-Sync runs while the dashboard tab is open; if a broker sync, CSV import, or AI review is running when you close the tab, PnL Journal finishes and saves it cleanly before stopping the background server.
+        </div>
+      </div>
+
       <!-- Swing Trades, Ignored Tickers (e.g. VOO) & Sync-Proof Ignored/Deleted Trades Card -->
       <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
@@ -17412,6 +18243,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   })();
 
   const DRAFT_STORAGE_KEY = "pj_unsaved_day_note_draft";
+  const UNSAVED_NOTES_STASH_KEY = "pj_unsaved_notes_stash_v1";
+  const TAB_LEASE_ID_STORAGE_KEY = "pj_tab_lease_id";
   const AI_PASTE_DRAFT_STORAGE_KEY = "pj_unsaved_ai_paste_drafts";
   const SELECTED_ACCOUNT_STORAGE_KEY = "pj_selected_account";
   const LAST_FOLDER_STORAGE_KEY = "pj_last_import_folder";
@@ -17484,6 +18317,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     dayChartViewports: new Map(),
     dayChartPrefs: loadSavedDayChartPrefs(),
     autoFetchChartBars: false,
+    autoStopOnTabClose: true,
     openDayFillsByDate: new Map(),
     currentDayExpandableSymbols: [],
     currentDayTradesBySymbol: new Map(),
@@ -17530,8 +18364,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     defaultWebullAccount: "WEBULL_DEFAULT",
     loadedNoteDate: null,
     dayNoteDirty: false,
+    dailyNoteBase: { date: null, notes: "", tags: "", mood_discipline: "" },
+    dailyNoteRev: 0,
+    dirtyTradeNotes: new Map(),
+    tradeNoteBaseById: new Map(),
+    noteRevSeq: 0,
+    lastKeepaliveFlushedRev: "",
+    noteAutosaveTimer: null,
     noteEditSeq: 0,
     noteSavePromise: null,
+    tabLeaseId: "",
+    tabLeaseInstanceId: "",
+    tabLeaseSeq: 0,
+    tabLeaseStarted: false,
+    tabLeaseHeartbeatTimer: null,
+    tabLeaseClosedInPagehide: false,
     navActionSeq: 0,
     navSid: "",
     renderedNav: null,
@@ -17850,22 +18697,209 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (_) {}
   }
 
+  function nextNoteRev() {
+    const floor = Date.now() * 100;
+    state.noteRevSeq = Math.max(state.noteRevSeq + 1, floor);
+    return state.noteRevSeq;
+  }
+
+  function normalizeTagsCsv(raw) {
+    if (Array.isArray(raw)) {
+      return raw.map(function(t) { return String(t || "").trim(); }).filter(Boolean).join(", ");
+    }
+    return String(raw || "").split(",").map(function(t) { return t.trim(); }).filter(Boolean).join(", ");
+  }
+
+  function mintRandomHex(len) {
+    const n = Math.max(8, Number(len) || 16);
+    const bytes = new Uint8Array(Math.ceil(n / 2));
+    try {
+      if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+        window.crypto.getRandomValues(bytes);
+      } else {
+        for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      }
+    } catch (_) {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {
+      out += bytes[i].toString(16).padStart(2, "0");
+    }
+    return out.slice(0, n);
+  }
+
+  function encodeUtf8Bytes(str) {
+    try {
+      if (typeof TextEncoder !== "undefined") {
+        return new TextEncoder().encode(String(str || ""));
+      }
+    } catch (_) {}
+    const s = unescape(encodeURIComponent(String(str || "")));
+    const arr = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) arr[i] = s.charCodeAt(i);
+    return arr;
+  }
+
+  function collectCurrentDirtyNotesSnapshot() {
+    let daily = null;
+    if (state.loadedNoteDate && state.dayNoteDirty) {
+      const notesEl = document.getElementById("dayNotesInput");
+      const tagsEl = document.getElementById("dayTagsInput");
+      const moodEl = document.getElementById("dayMoodInput");
+      const base = (state.dailyNoteBase && state.dailyNoteBase.date === state.loadedNoteDate)
+        ? state.dailyNoteBase
+        : { notes: "", tags: "", mood_discipline: "" };
+      if (!state.dailyNoteRev) state.dailyNoteRev = nextNoteRev();
+      daily = {
+        date: state.loadedNoteDate,
+        notes: notesEl ? notesEl.value : "",
+        tags: tagsEl ? tagsEl.value : "",
+        mood_discipline: moodEl ? moodEl.value : "",
+        baseNotes: String(base.notes || ""),
+        baseTags: normalizeTagsCsv(base.tags || ""),
+        baseMood: String(base.mood_discipline || ""),
+        rev: state.dailyNoteRev
+      };
+    }
+    const trades = [];
+    state.dirtyTradeNotes.forEach(function(entry, tid) {
+      if (trades.length >= 50 || !entry) return;
+      trades.push({
+        trade_id: String(tid),
+        date: String(entry.date || state.loadedNoteDate || ""),
+        notes: String(entry.notes !== undefined ? entry.notes : ""),
+        tags: String(entry.tags !== undefined ? entry.tags : ""),
+        baseNotes: String(entry.baseNotes || ""),
+        baseTags: normalizeTagsCsv(entry.baseTags || ""),
+        rev: Number(entry.rev || 0)
+      });
+    });
+    return { daily: daily, trades: trades };
+  }
+
+  function buildCombinedDirtyRevSig(snap) {
+    const dPart = snap.daily ? (snap.daily.date + "@" + String(snap.daily.rev || 0)) : "";
+    const tParts = snap.trades.map(function(t) {
+      return t.trade_id + "@" + String(t.rev || 0);
+    });
+    return dPart + "|" + tParts.join(",");
+  }
+
+  function clearUnsavedNotesStash() {
+    try {
+      window.localStorage.removeItem(UNSAVED_NOTES_STASH_KEY);
+    } catch (_) {}
+  }
+
+  function writeUnsavedNotesStashToLocalStorage(snapOpt) {
+    const snap = snapOpt || collectCurrentDirtyNotesSnapshot();
+    if (!snap.daily && snap.trades.length === 0) {
+      return false;
+    }
+    const maxBytes = 131072; // 128 KB cap
+    const baseObj = {
+      db_id: SERVER_DB_ID,
+      data_epoch: state.dataEpoch || "",
+      ts: Date.now(),
+      daily_note: snap.daily || null,
+      trade_notes: snap.trades.slice(0, 50)
+    };
+    try {
+      let jsonStr = JSON.stringify(baseObj);
+      if (encodeUtf8Bytes(jsonStr).length > maxBytes) {
+        // Fit trade notes + daily note conservatively within 128 KB
+        const trimmed = {
+          db_id: SERVER_DB_ID,
+          data_epoch: state.dataEpoch || "",
+          ts: baseObj.ts,
+          daily_note: null,
+          trade_notes: []
+        };
+        if (snap.daily) {
+          const withDaily = Object.assign({}, trimmed, { daily_note: snap.daily });
+          if (encodeUtf8Bytes(JSON.stringify(withDaily)).length <= maxBytes) {
+            trimmed.daily_note = snap.daily;
+          }
+        }
+        for (let i = 0; i < snap.trades.length; i++) {
+          const cand = Object.assign({}, trimmed, { trade_notes: trimmed.trade_notes.concat([snap.trades[i]]) });
+          if (encodeUtf8Bytes(JSON.stringify(cand)).length <= maxBytes) {
+            trimmed.trade_notes.push(snap.trades[i]);
+          }
+        }
+        if (!trimmed.daily_note && trimmed.trade_notes.length === 0) {
+          return false;
+        }
+        jsonStr = JSON.stringify(trimmed);
+      }
+      window.localStorage.setItem(UNSAVED_NOTES_STASH_KEY, jsonStr);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function pruneSavedItemsFromLocalStorageStash(savedDailyRef, savedTradeRevMap) {
+    try {
+      const raw = window.localStorage.getItem(UNSAVED_NOTES_STASH_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") {
+        window.localStorage.removeItem(UNSAVED_NOTES_STASH_KEY);
+        return;
+      }
+      if (savedDailyRef && savedDailyRef.date && parsed.daily_note && parsed.daily_note.date === savedDailyRef.date) {
+        const stRev = Number(parsed.daily_note.rev || 0);
+        const svRev = Number(savedDailyRef.rev || 0);
+        if (!svRev || stRev <= svRev) {
+          parsed.daily_note = null;
+        }
+      }
+      if (savedTradeRevMap && savedTradeRevMap.size > 0 && Array.isArray(parsed.trade_notes)) {
+        parsed.trade_notes = parsed.trade_notes.filter(function(item) {
+          if (!item) return false;
+          const tid = String(item.trade_id || "");
+          if (!savedTradeRevMap.has(tid)) return true;
+          const svRev = Number(savedTradeRevMap.get(tid) || 0);
+          const stRev = Number(item.rev || 0);
+          return Boolean(svRev && stRev > svRev);
+        });
+      }
+      const hasDaily = Boolean(parsed.daily_note);
+      const hasTrades = Array.isArray(parsed.trade_notes) && parsed.trade_notes.length > 0;
+      if (!hasDaily && !hasTrades) {
+        window.localStorage.removeItem(UNSAVED_NOTES_STASH_KEY);
+      } else {
+        window.localStorage.setItem(UNSAVED_NOTES_STASH_KEY, JSON.stringify(parsed));
+      }
+    } catch (_) {}
+  }
+
   function stashDirtyDayNoteDraft() {
     const hadAi = stashDirtyAiPasteDrafts();
-    if (!state.loadedNoteDate || !state.dayNoteDirty) return hadAi;
+    const hadLs = writeUnsavedNotesStashToLocalStorage();
+    if (!state.loadedNoteDate || !state.dayNoteDirty) return Boolean(hadAi || hadLs);
     try {
+      const base = (state.dailyNoteBase && state.dailyNoteBase.date === state.loadedNoteDate)
+        ? state.dailyNoteBase
+        : { notes: "", tags: "", mood_discipline: "" };
       const draft = {
         db_id: SERVER_DB_ID,
+        data_epoch: state.dataEpoch || "",
         date: state.loadedNoteDate,
         notes: document.getElementById("dayNotesInput").value,
         tags: document.getElementById("dayTagsInput").value,
         mood_discipline: document.getElementById("dayMoodInput").value,
+        baseNotes: String(base.notes || ""),
+        baseTags: normalizeTagsCsv(base.tags || ""),
+        baseMood: String(base.mood_discipline || ""),
         ts: Date.now()
       };
       window.sessionStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
       return true;
     } catch (_) {
-      return hadAi;
+      return Boolean(hadAi || hadLs);
     }
   }
 
@@ -18071,6 +19105,50 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     scheduleNextOfflinePoll();
   }
 
+  function stopTabLeaseHeartbeat() {
+    if (state.tabLeaseHeartbeatTimer) {
+      clearTimeout(state.tabLeaseHeartbeatTimer);
+      state.tabLeaseHeartbeatTimer = null;
+    }
+  }
+
+  function enterDbMismatchState() {
+    if (state.updatingToVersion) return;
+    state.shuttingDown = false;
+    state.quitBusy = false;
+    state.serverStopped = true;
+    state.offlineSinceMs = Date.now();
+    state.offlineDbMismatch = true;
+    disarmQuitServerBtn();
+    stopTabLeaseHeartbeat();
+    clearTimeout(symTimer);
+    clearTimeout(folderInTimer);
+    if (state.noteAutosaveTimer) {
+      clearTimeout(state.noteAutosaveTimer);
+      state.noteAutosaveTimer = null;
+    }
+    if (state.offlinePollTimer) {
+      clearTimeout(state.offlinePollTimer);
+      state.offlinePollTimer = null;
+    }
+    if (importModal) importModal.classList.remove("open");
+    if (settingsModal) settingsModal.classList.remove("open");
+    if (updateModal) updateModal.classList.remove("open");
+    if (bugReportModal) bugReportModal.classList.remove("open");
+    hideStatus();
+
+    const dot = document.getElementById("brandStatusDot");
+    if (dot) dot.classList.add("offline");
+
+    applyOfflineOverlayCopy("mismatch", false);
+    if (offlineOverlay) {
+      offlineOverlay.classList.add("open");
+      try { offlineOverlay.focus(); } catch (_) {}
+    }
+    syncAppInertState();
+    scheduleNextOfflinePoll();
+  }
+
   function enterOfflineState() {
     if (state.serverStopped || state.updatingToVersion) return;
     const isIntentionalStop = Boolean(state.stoppedByUser || state.shuttingDown);
@@ -18084,9 +19162,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.offlineSinceMs = Date.now();
     state.offlineDbMismatch = false;
     disarmQuitServerBtn();
+    stopTabLeaseHeartbeat();
 
     clearTimeout(symTimer);
     clearTimeout(folderInTimer);
+    if (state.noteAutosaveTimer) {
+      clearTimeout(state.noteAutosaveTimer);
+      state.noteAutosaveTimer = null;
+    }
     if (state.offlinePollTimer) {
       clearTimeout(state.offlinePollTimer);
       state.offlinePollTimer = null;
@@ -18136,6 +19219,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       (
         (path.indexOf("/api/day/") === 0 && path.slice(-6) === "/notes") ||
         (path.indexOf("/api/trades/") === 0 && (path.slice(-6) === "/notes" || path.slice(-9) === "/override")) ||
+        path === "/api/notes/flush" ||
         path === "/api/trades/expire-worthless" ||
         path === "/api/trades/undo-expiry" ||
         path === "/api/swing-rules" ||
@@ -18171,7 +19255,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     if (resp.status === 403 && String((data && data.error) || "").indexOf("X-Journal-Token") >= 0) {
-      // Background server restarted/upgraded with a fresh CSRF token — preserve draft & auto-reload stale tab once
+      // Background server restarted/upgraded with a fresh CSRF token — check DB identity before reloading
+      const ping403 = await probeServerPing(1200);
+      if (ping403 && ping403.db_id && SERVER_DB_ID && ping403.db_id !== SERVER_DB_ID) {
+        enterDbMismatchState();
+        return new Promise(function() {});
+      }
+      if (!ping403) {
+        if (state.autoStopOnTabClose) state.stoppedByUser = true;
+        enterOfflineState();
+        const offErr403 = new Error("Local PnL Journal server is offline.");
+        offErr403.isOffline = true;
+        throw offErr403;
+      }
       try {
         const lastReloadTs = Number(window.sessionStorage.getItem(CSRF_RELOAD_TS_KEY) || "0");
         const nowMs = Date.now();
@@ -22831,6 +23927,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (state.loadedNoteDate !== data.date || moodIn.value !== nextMood) moodIn.value = nextMood;
       document.getElementById("dayNoteSaveStatus").textContent = dn.updated_at_utc ? "Saved" : "";
       state.loadedNoteDate = data.date;
+      state.dailyNoteBase = {
+        date: data.date,
+        notes: nextNotes,
+        tags: normalizeTagsCsv(nextTags),
+        mood_discipline: nextMood
+      };
+      state.dailyNoteRev = 0;
       state.dayNoteDirty = false;
       state.noteEditSeq += 1;
     }
@@ -22842,10 +23945,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const openFillsSet = getBoundedDateSet(state.openDayFillsByDate, data.date, false);
       let rowsHtml = "";
       data.trades.forEach(function(tr) {
+        const srvTrNotes = String(tr.notes || "");
+        const srvTrTags = normalizeTagsCsv(tr.tags || []);
+        state.tradeNoteBaseById.set(tr.trade_id, { notes: srvTrNotes, tags: srvTrTags });
+        const dirtyTr = state.dirtyTradeNotes.get(tr.trade_id) || null;
+        const dispTrNotes = dirtyTr ? dirtyTr.notes : srvTrNotes;
+        const dispTrTags = dirtyTr ? dirtyTr.tags : srvTrTags;
         const sideCls = tr.side === "Long" ? "side-long" : "side-short";
         const feeTot = Number(tr.commissions || 0) + Number(tr.fees || 0);
         const partialBadge = tr.is_partial_multiday ? ' <span style="font-size:11px;color:var(--amber-fg);" title="Multi-day / partial exit realized on this date">(partial)</span>' : '';
-        const hasNote = hasNonEmptyTradeNoteOrTags(tr.notes, tr.tags);
+        const hasNote = hasNonEmptyTradeNoteOrTags(dispTrNotes, dispTrTags);
         const noteDot = ' <span class="tr-note-dot" data-tid="' + esc(tr.trade_id) + '" style="color:var(--accent-sky);' + (hasNote ? '' : 'display:none;') + '" title="Has trade note">&#9998;</span>';
         const isConfirmDel = state.confirmDeleteTradeId === tr.trade_id;
         if (isConfirmDel) {
@@ -22935,10 +24044,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                   + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th><th>Exec Time (ET)</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Broker Alloc Fees</th><th>Fee Status</th></tr></thead>'
                   + '<tbody>' + fillsRows + '</tbody></table>'
                   + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
-                  + '<input type="text" class="note-field tr-tags-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;width:210px;padding:6px 9px;" placeholder="Trade tags (comma-sep)" value="' + esc((tr.tags || []).join(", ")) + '">'
-                  + '<input type="text" class="note-field tr-note-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;flex:1;min-width:220px;padding:6px 9px;" placeholder="Trade note..." value="' + esc(tr.notes || "") + '">'
+                  + '<input type="text" class="note-field tr-tags-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;width:210px;padding:6px 9px;" placeholder="Trade tags (comma-sep)" value="' + esc(dispTrTags) + '">'
+                  + '<input type="text" class="note-field tr-note-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;flex:1;min-width:220px;padding:6px 9px;" placeholder="Trade note..." value="' + esc(dispTrNotes) + '">'
                   + '<button type="button" class="btn btn-subtle save-tr-note-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:5px 11px;font-size:12px;">Save Trade Note</button>'
-                  + '<span class="tr-save-msg" id="trmsg-' + esc(tr.trade_id) + '" style="font-size:11.5px;color:var(--green-fg);"></span>'
+                  + '<span class="tr-save-msg" id="trmsg-' + esc(tr.trade_id) + '" style="font-size:11.5px;color:var(--green-fg);">' + (dirtyTr ? 'Unsaved...' : '') + '</span>'
                   + '</div>'
                   + '<div class="trade-edit-toolbar">'
                   + feeEditorHtml
@@ -22962,7 +24071,30 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       trBody.querySelectorAll(".tr-note-in, .tr-tags-in").forEach(function(inpEl) {
         inpEl.addEventListener("input", function() {
+          const tid = inpEl.getAttribute("data-tid");
+          if (!tid) return;
+          const noteIn = findElByAttr(trBody, ".tr-note-in", "data-tid", tid);
+          const tagsIn = findElByAttr(trBody, ".tr-tags-in", "data-tid", tid);
+          const prevDirty = state.dirtyTradeNotes.get(tid);
+          const base = state.tradeNoteBaseById.get(tid) || { notes: "", tags: "" };
+          state.dirtyTradeNotes.set(tid, {
+            date: data.date,
+            notes: noteIn ? noteIn.value : "",
+            tags: tagsIn ? tagsIn.value : "",
+            baseNotes: prevDirty ? prevDirty.baseNotes : base.notes,
+            baseTags: prevDirty ? prevDirty.baseTags : base.tags,
+            rev: nextNoteRev()
+          });
+          const msgEl = document.getElementById("trmsg-" + tid);
+          if (msgEl) msgEl.textContent = "Unsaved...";
           invalidateAiPromptPreviews("session");
+          scheduleSilentNoteAutosave();
+        });
+        inpEl.addEventListener("blur", function() {
+          const tid = inpEl.getAttribute("data-tid");
+          if (tid && state.dirtyTradeNotes.has(tid) && !state.serverStopped) {
+            persistDirtyNotesQueued(false);
+          }
         });
       });
 
@@ -22975,14 +24107,27 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const msgEl = document.getElementById("trmsg-" + tid);
           const noteVal = noteIn ? noteIn.value : "";
           const tagsVal = tagsIn ? tagsIn.value : "";
+          const existingDirty = state.dirtyTradeNotes.get(tid);
+          const sendRev = existingDirty ? existingDirty.rev : nextNoteRev();
           try {
             await apiCall("/api/trades/" + encodeURIComponent(tid) + "/notes", "POST", {
               notes: noteVal,
-              tags: tagsVal
+              tags: tagsVal,
+              rev: sendRev
             });
+            const normTrTags = normalizeTagsCsv(tagsVal);
+            state.tradeNoteBaseById.set(tid, { notes: noteVal, tags: normTrTags });
+            const liveDirty = state.dirtyTradeNotes.get(tid);
+            if (liveDirty && liveDirty.rev > sendRev) {
+              liveDirty.baseNotes = noteVal;
+              liveDirty.baseTags = normTrTags;
+            } else if (!liveDirty || liveDirty.rev <= sendRev) {
+              state.dirtyTradeNotes.delete(tid);
+            }
+            pruneSavedItemsFromLocalStorageStash(null, new Map([[String(tid), sendRev]]));
             invalidateAiPromptPreviews("both");
             syncTradeNoteDots(tid, hasNonEmptyTradeNoteOrTags(noteVal, tagsVal));
-            if (msgEl) msgEl.textContent = "Saved";
+            if (msgEl && !state.dirtyTradeNotes.has(tid)) msgEl.textContent = "Saved";
           } catch (e) {
             if (!e || !e.isOffline) {
               showStatus("Could not save trade note: " + e.message, "err");
@@ -24708,8 +25853,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function reloadOnDataEpochChange(nextEpoch) {
     state.dataEpoch = String(nextEpoch || "");
+    if (state.noteAutosaveTimer) {
+      clearTimeout(state.noteAutosaveTimer);
+      state.noteAutosaveTimer = null;
+    }
     state.dayNoteDirty = false;
+    state.dailyNoteRev = 0;
+    state.lastKeepaliveFlushedRev = "";
+    state.dirtyTradeNotes.clear();
+    state.tradeNoteBaseById.clear();
     clearStashedDayNoteDraft();
+    clearUnsavedNotesStash();
     clearStashedAiPasteDraft();
     showStatus("Journal data was restored in another tab — reloading latest data...", "warn");
     window.location.reload();
@@ -24739,6 +25893,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.activeDates = boot.active_dates || [];
     state.hasTrades = Boolean(boot.has_trades);
     state.autoFetchChartBars = Boolean(boot.auto_fetch_chart_bars);
+    state.autoStopOnTabClose = boot.auto_stop_on_tab_close !== false;
     state.defaultTosFolder = boot.default_tos_folder || "";
     const emptyCard = document.getElementById("emptyCsvOnboardingCard");
     if (emptyCard) {
@@ -25377,43 +26532,121 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     safeStorageSet("pj_auto_sync_open", autoSyncChk.checked ? "1" : "0");
   });
 
-  // Single-flight Daily Note persistence (prevents blur vs. button / shutdown races)
-  async function persistDayNoteOnce() {
-    const targetDate = state.loadedNoteDate;
-    if (!targetDate || !state.dayNoteDirty) return true;
-    const seqAtStart = state.noteEditSeq;
-    const payload = {
-      notes: document.getElementById("dayNotesInput").value,
-      tags: document.getElementById("dayTagsInput").value,
-      mood_discipline: document.getElementById("dayMoodInput").value
-    };
-    const statusEl = document.getElementById("dayNoteSaveStatus");
-    if (statusEl && state.loadedNoteDate === targetDate) {
-      statusEl.textContent = "Saving...";
+  // Focus-safe single-flight atomic note persistence (daily + trade notes via `/api/notes/flush`)
+  function scheduleSilentNoteAutosave() {
+    if (state.noteAutosaveTimer) {
+      clearTimeout(state.noteAutosaveTimer);
+      state.noteAutosaveTimer = null;
     }
-    try {
-      await apiCall("/api/day/" + encodeURIComponent(targetDate) + "/notes", "POST", payload);
-      if (state.loadedNoteDate === targetDate && state.noteEditSeq === seqAtStart) {
-        state.dayNoteDirty = false;
-        clearStashedDayNoteDraft(targetDate);
-        if (statusEl) statusEl.textContent = "Saved \u2713";
+    if (state.serverStopped || state.shuttingDown) return;
+    state.noteAutosaveTimer = setTimeout(function() {
+      state.noteAutosaveTimer = null;
+      if (!state.serverStopped && !state.shuttingDown && (state.dayNoteDirty || state.dirtyTradeNotes.size > 0)) {
+        persistDirtyNotesQueued(false);
       }
+    }, 1800);
+  }
+
+  async function persistDirtyNotesOnce(showErrors) {
+    if (state.serverStopped) return false;
+    const snap = collectCurrentDirtyNotesSnapshot();
+    if (!snap.daily && snap.trades.length === 0) return true;
+
+    const payload = {};
+    let sentDaily = null;
+    if (snap.daily) {
+      sentDaily = snap.daily;
+      payload.daily_note = {
+        date: sentDaily.date,
+        notes: sentDaily.notes,
+        tags: sentDaily.tags,
+        mood_discipline: sentDaily.mood_discipline,
+        rev: sentDaily.rev
+      };
+      const statusEl = document.getElementById("dayNoteSaveStatus");
+      if (statusEl && state.loadedNoteDate === sentDaily.date) {
+        statusEl.textContent = "Saving...";
+      }
+    }
+    const sentTrades = snap.trades.slice(0, 50);
+    if (sentTrades.length > 0) {
+      payload.trade_notes = sentTrades.map(function(t) {
+        return {
+          trade_id: t.trade_id,
+          notes: t.notes,
+          tags: t.tags,
+          rev: t.rev
+        };
+      });
+      sentTrades.forEach(function(t) {
+        const msgEl = document.getElementById("trmsg-" + t.trade_id);
+        if (msgEl) msgEl.textContent = "Saving...";
+      });
+    }
+
+    try {
+      await apiCall("/api/notes/flush", "POST", payload);
+      const savedTradeRevMap = new Map();
+      if (sentDaily) {
+        const normDailyTags = normalizeTagsCsv(sentDaily.tags);
+        if (state.loadedNoteDate === sentDaily.date) {
+          state.dailyNoteBase = {
+            date: sentDaily.date,
+            notes: sentDaily.notes,
+            tags: normDailyTags,
+            mood_discipline: sentDaily.mood_discipline
+          };
+          if (state.dailyNoteRev === sentDaily.rev) {
+            state.dayNoteDirty = false;
+            clearStashedDayNoteDraft(sentDaily.date);
+            const statusEl = document.getElementById("dayNoteSaveStatus");
+            if (statusEl) statusEl.textContent = "Saved \u2713";
+          }
+        }
+      }
+      sentTrades.forEach(function(t) {
+        const normTrTags = normalizeTagsCsv(t.tags);
+        state.tradeNoteBaseById.set(t.trade_id, { notes: t.notes, tags: normTrTags });
+        syncTradeNoteDots(t.trade_id, hasNonEmptyTradeNoteOrTags(t.notes, t.tags));
+        const live = state.dirtyTradeNotes.get(t.trade_id);
+        if (live && live.rev === t.rev) {
+          state.dirtyTradeNotes.delete(t.trade_id);
+          const msgEl = document.getElementById("trmsg-" + t.trade_id);
+          if (msgEl) msgEl.textContent = "Saved \u2713";
+        } else if (live && live.rev > t.rev) {
+          live.baseNotes = t.notes;
+          live.baseTags = normTrTags;
+        }
+        savedTradeRevMap.set(String(t.trade_id), t.rev);
+      });
+      pruneSavedItemsFromLocalStorageStash(
+        sentDaily ? { date: sentDaily.date, rev: sentDaily.rev } : null,
+        savedTradeRevMap
+      );
       return true;
     } catch (e) {
-      if (state.loadedNoteDate === targetDate) {
+      writeUnsavedNotesStashToLocalStorage();
+      if (sentDaily && state.loadedNoteDate === sentDaily.date) {
         state.dayNoteDirty = true;
+        const statusEl = document.getElementById("dayNoteSaveStatus");
         if (statusEl) statusEl.textContent = "Save failed";
       }
-      if (!e || !e.isOffline) {
-        showStatus("Failed saving daily notes: " + ((e && e.message) || "Request failed"), "err");
+      sentTrades.forEach(function(t) {
+        if (state.dirtyTradeNotes.has(t.trade_id)) {
+          const msgEl = document.getElementById("trmsg-" + t.trade_id);
+          if (msgEl) msgEl.textContent = "Save failed";
+        }
+      });
+      if (showErrors && (!e || !e.isOffline)) {
+        showStatus("Failed saving notes: " + ((e && e.message) || "Request failed"), "err");
       }
       return false;
     }
   }
 
-  function persistDayNote() {
+  function persistDirtyNotesQueued(showErrors) {
     const run = async function() {
-      return await persistDayNoteOnce();
+      return await persistDirtyNotesOnce(Boolean(showErrors));
     };
     const chained = state.noteSavePromise
       ? state.noteSavePromise.then(run, run)
@@ -25427,18 +26660,147 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     return tracked;
   }
 
+  function persistDayNote() {
+    return persistDirtyNotesQueued(true);
+  }
+
   async function flushDayNote() {
+    if (state.noteAutosaveTimer) {
+      clearTimeout(state.noteAutosaveTimer);
+      state.noteAutosaveTimer = null;
+    }
     if (state.noteSavePromise) {
       const okInFlight = await state.noteSavePromise;
       if (!okInFlight) return false;
     }
     let guard = 0;
-    while (state.loadedNoteDate && state.dayNoteDirty && guard < 4) {
+    while (((state.loadedNoteDate && state.dayNoteDirty) || state.dirtyTradeNotes.size > 0) && guard < 4) {
       guard += 1;
-      const ok = await persistDayNote();
+      const ok = await persistDirtyNotesQueued(true);
       if (!ok) return false;
     }
-    return !state.dayNoteDirty;
+    return !(state.dayNoteDirty || state.dirtyTradeNotes.size > 0);
+  }
+
+  function flushNotesOnHide() {
+    const snap = collectCurrentDirtyNotesSnapshot();
+    if (!snap.daily && snap.trades.length === 0) return;
+
+    // 1. Always write synchronous localStorage crash-safety stash (with pre-edit baselines)
+    writeUnsavedNotesStashToLocalStorage(snap);
+
+    if (state.serverStopped || state.shuttingDown) return;
+    const revSig = buildCombinedDirtyRevSig(snap);
+    if (revSig === state.lastKeepaliveFlushedRev) return;
+
+    // 2. Pack UTF-8 payload strictly <= 56,000 bytes for reliable keepalive delivery
+    const maxWireBytes = 56000;
+    const wireDaily = snap.daily ? {
+      date: snap.daily.date,
+      notes: snap.daily.notes,
+      tags: snap.daily.tags,
+      mood_discipline: snap.daily.mood_discipline,
+      rev: snap.daily.rev
+    } : null;
+    const wireTrades = snap.trades.slice(0, 50).map(function(t) {
+      return { trade_id: t.trade_id, notes: t.notes, tags: t.tags, rev: t.rev };
+    });
+
+    let chosenPayload = {};
+    if (wireDaily) chosenPayload.daily_note = wireDaily;
+    if (wireTrades.length > 0) chosenPayload.trade_notes = wireTrades;
+    let utf8Bytes = encodeUtf8Bytes(JSON.stringify(chosenPayload));
+    let includedDaily = wireDaily;
+    let includedTrades = wireTrades.slice();
+
+    if (utf8Bytes.length > maxWireBytes) {
+      // Keep daily_note if it fits on its own, then greedily pack as many trade_notes as fit <= 56 KB
+      includedDaily = null;
+      includedTrades = [];
+      chosenPayload = {};
+      if (wireDaily && encodeUtf8Bytes(JSON.stringify({ daily_note: wireDaily })).length <= maxWireBytes) {
+        includedDaily = wireDaily;
+        chosenPayload.daily_note = wireDaily;
+      }
+      for (let i = 0; i < wireTrades.length; i++) {
+        const cand = Object.assign({}, chosenPayload, { trade_notes: includedTrades.concat([wireTrades[i]]) });
+        if (encodeUtf8Bytes(JSON.stringify(cand)).length <= maxWireBytes) {
+          includedTrades.push(wireTrades[i]);
+        }
+      }
+      if (includedTrades.length > 0) {
+        chosenPayload.trade_notes = includedTrades;
+      }
+      if (!includedDaily && includedTrades.length === 0) {
+        return;
+      }
+      utf8Bytes = encodeUtf8Bytes(JSON.stringify(chosenPayload));
+    }
+
+    state.lastKeepaliveFlushedRev = revSig;
+    const sentDailySnap = includedDaily ? snap.daily : null;
+    const sentTradeSnaps = includedTrades.map(function(wt) {
+      return { trade_id: wt.trade_id, notes: wt.notes, tags: wt.tags, rev: wt.rev };
+    });
+
+    try {
+      fetch("/api/notes/flush", {
+        method: "POST",
+        headers: {
+          "X-Journal-Token": CSRF_TOKEN,
+          "X-Journal-Data-Epoch": String(state.dataEpoch || ""),
+          "Content-Type": "application/json"
+        },
+        body: utf8Bytes,
+        keepalive: true
+      }).then(function(resp) {
+        if (!resp || !resp.ok) {
+          if (state.lastKeepaliveFlushedRev === revSig) state.lastKeepaliveFlushedRev = "";
+          return;
+        }
+        const clearedRevMap = new Map();
+        if (sentDailySnap) {
+          const normDailyTags = normalizeTagsCsv(sentDailySnap.tags);
+          if (state.loadedNoteDate === sentDailySnap.date) {
+            state.dailyNoteBase = {
+              date: sentDailySnap.date,
+              notes: sentDailySnap.notes,
+              tags: normDailyTags,
+              mood_discipline: sentDailySnap.mood_discipline
+            };
+            if (state.dailyNoteRev === sentDailySnap.rev) {
+              state.dayNoteDirty = false;
+              clearStashedDayNoteDraft(sentDailySnap.date);
+              const statusEl = document.getElementById("dayNoteSaveStatus");
+              if (statusEl) statusEl.textContent = "Saved \u2713";
+            }
+          }
+        }
+        sentTradeSnaps.forEach(function(st) {
+          const normTrTags = normalizeTagsCsv(st.tags);
+          state.tradeNoteBaseById.set(st.trade_id, { notes: st.notes, tags: normTrTags });
+          syncTradeNoteDots(st.trade_id, hasNonEmptyTradeNoteOrTags(st.notes, st.tags));
+          const live = state.dirtyTradeNotes.get(st.trade_id);
+          if (live && live.rev === st.rev) {
+            state.dirtyTradeNotes.delete(st.trade_id);
+            const msgEl = document.getElementById("trmsg-" + st.trade_id);
+            if (msgEl) msgEl.textContent = "Saved \u2713";
+          } else if (live && live.rev > st.rev) {
+            live.baseNotes = st.notes;
+            live.baseTags = normTrTags;
+          }
+          clearedRevMap.set(String(st.trade_id), st.rev);
+        });
+        pruneSavedItemsFromLocalStorageStash(
+          sentDailySnap ? { date: sentDailySnap.date, rev: sentDailySnap.rev } : null,
+          clearedRevMap
+        );
+      }).catch(function() {
+        if (state.lastKeepaliveFlushedRev === revSig) state.lastKeepaliveFlushedRev = "";
+      });
+    } catch (_) {
+      if (state.lastKeepaliveFlushedRev === revSig) state.lastKeepaliveFlushedRev = "";
+    }
   }
 
   document.getElementById("saveDayNoteBtn").addEventListener("click", function() {
@@ -25449,14 +26811,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     el.addEventListener("input", function() {
       if (!state.loadedNoteDate) return;
       state.noteEditSeq += 1;
+      state.dailyNoteRev = nextNoteRev();
       state.dayNoteDirty = true;
       invalidateAiPromptPreviews("both");
       const statusEl = document.getElementById("dayNoteSaveStatus");
       if (statusEl) statusEl.textContent = "Unsaved...";
+      scheduleSilentNoteAutosave();
     });
     el.addEventListener("blur", function() {
       if (state.dayNoteDirty && state.loadedNoteDate && !state.serverStopped) {
-        persistDayNote();
+        persistDirtyNotesQueued(false);
       }
     });
   });
@@ -25471,26 +26835,191 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     safeHistoryReplace(updated, buildNavUrl(updated));
   });
 
-  // Best-effort keepalive note flush if user closes tab directly while a note is unblurred & dirty
-  window.addEventListener("pagehide", function() {
-    if (state.serverStopped || !state.loadedNoteDate || !state.dayNoteDirty) return;
-    const payload = JSON.stringify({
-      notes: document.getElementById("dayNotesInput").value,
-      tags: document.getElementById("dayTagsInput").value,
-      mood_discipline: document.getElementById("dayMoodInput").value
-    });
-    if (payload.length > 60000) return;
+  // Tab-lease lifecycle helpers (prerender-safe, multi-tab safe, sleeping-tab safe)
+  function initTabLeaseIds() {
+    let navType = "";
     try {
-      fetch("/api/day/" + encodeURIComponent(state.loadedNoteDate) + "/notes", {
+      const entries = (window.performance && typeof window.performance.getEntriesByType === "function")
+        ? window.performance.getEntriesByType("navigation")
+        : [];
+      if (entries && entries.length > 0 && entries[0].type) {
+        navType = String(entries[0].type);
+      }
+    } catch (_) {}
+    let savedTabId = "";
+    if (navType === "reload" || document.wasDiscarded === true) {
+      try {
+        const cand = String(window.sessionStorage.getItem(TAB_LEASE_ID_STORAGE_KEY) || "");
+        if (/^[a-f0-9]{16,32}$/.test(cand)) savedTabId = cand;
+      } catch (_) {}
+    }
+    state.tabLeaseId = savedTabId || mintRandomHex(32);
+    try {
+      window.sessionStorage.setItem(TAB_LEASE_ID_STORAGE_KEY, state.tabLeaseId);
+    } catch (_) {}
+    state.tabLeaseInstanceId = mintRandomHex(16);
+    state.tabLeaseSeq = 0;
+  }
+
+  function scheduleTabLeaseHeartbeat() {
+    stopTabLeaseHeartbeat();
+    if (!state.tabLeaseStarted || state.serverStopped || state.shuttingDown || state.updatingToVersion) return;
+    const ms = document.visibilityState === "visible" ? 25000 : 60000;
+    state.tabLeaseHeartbeatTimer = setTimeout(function() {
+      state.tabLeaseHeartbeatTimer = null;
+      if (!state.tabLeaseStarted || state.serverStopped || state.shuttingDown || state.updatingToVersion) return;
+      sendTabLeaseEvent("heartbeat", false, document.visibilityState === "visible");
+      scheduleTabLeaseHeartbeat();
+    }, ms);
+  }
+
+  async function handleLeaseAuthMismatchOrOffline(checkOffline) {
+    const ping = await probeServerPing(1200);
+    if (!ping) {
+      if (checkOffline && !state.serverStopped && !state.updatingToVersion) {
+        if (state.autoStopOnTabClose) state.stoppedByUser = true;
+        enterOfflineState();
+      }
+      return;
+    }
+    if (ping.db_id && SERVER_DB_ID && ping.db_id !== SERVER_DB_ID) {
+      enterDbMismatchState();
+      return;
+    }
+    try {
+      const lastReloadTs = Number(window.sessionStorage.getItem(CSRF_RELOAD_TS_KEY) || "0");
+      const nowMs = Date.now();
+      if (nowMs - lastReloadTs > 10000) {
+        stashDirtyDayNoteDraft();
+        window.sessionStorage.setItem(CSRF_RELOAD_TS_KEY, String(nowMs));
+        window.location.reload();
+      }
+    } catch (_) {}
+  }
+
+  function sendTabLeaseEvent(evName, useKeepalive, checkOfflineOnErr, isRekeyRetry) {
+    if (!state.tabLeaseId || !state.tabLeaseInstanceId) return;
+    state.tabLeaseSeq += 1;
+    const vis = (document.visibilityState === "hidden") ? "hidden" : "visible";
+    const bodyStr = JSON.stringify({
+      tab_id: state.tabLeaseId,
+      instance_id: state.tabLeaseInstanceId,
+      seq: state.tabLeaseSeq,
+      event: evName,
+      visibility: vis
+    });
+    try {
+      const p = fetch("/api/tab-lease", {
         method: "POST",
         headers: {
           "X-Journal-Token": CSRF_TOKEN,
-          "Content-Type": "application/json"
+          "Content-Type": "application/json",
+          "Accept": "application/json"
         },
-        body: payload,
-        keepalive: true
-      }).catch(function() {});
+        body: bodyStr,
+        keepalive: Boolean(useKeepalive)
+      });
+      if (useKeepalive) {
+        p.catch(function() {});
+        return;
+      }
+      p.then(async function(resp) {
+        if (state.serverStopped || state.updatingToVersion) return;
+        if (resp.status === 403) {
+          await handleLeaseAuthMismatchOrOffline(Boolean(checkOfflineOnErr));
+          return;
+        }
+        if (resp.status === 409) {
+          if (state.autoStopOnTabClose) state.stoppedByUser = true;
+          enterOfflineState();
+          return;
+        }
+        if (!resp.ok) return;
+        let doc = null;
+        try { doc = await resp.json(); } catch (_) { doc = null; }
+        if (doc && doc.rekey === true && !isRekeyRetry) {
+          state.tabLeaseId = mintRandomHex(32);
+          try { window.sessionStorage.setItem(TAB_LEASE_ID_STORAGE_KEY, state.tabLeaseId); } catch (_) {}
+          state.tabLeaseInstanceId = mintRandomHex(16);
+          state.tabLeaseSeq = 0;
+          sendTabLeaseEvent("open", false, false, true);
+        }
+      }).catch(function() {
+        if (checkOfflineOnErr && !state.serverStopped && !state.updatingToVersion && evName !== "close") {
+          probeServerPing(1200).then(function(ping) {
+            if (!ping && !state.serverStopped && !state.updatingToVersion) {
+              if (state.autoStopOnTabClose) state.stoppedByUser = true;
+              enterOfflineState();
+            }
+          }).catch(function() {});
+        }
+      });
     } catch (_) {}
+  }
+
+  function startTabLeaseLifecycle() {
+    if (state.tabLeaseStarted) return;
+    state.tabLeaseStarted = true;
+    state.tabLeaseClosedInPagehide = false;
+    initTabLeaseIds();
+    sendTabLeaseEvent("open", false, false, false);
+    scheduleTabLeaseHeartbeat();
+  }
+
+  // Atomic dirty-note flush + tab-lease close on pagehide
+  window.addEventListener("pagehide", function() {
+    flushNotesOnHide();
+    if (state.updatingToVersion || state.serverStopped || state.shuttingDown) return;
+    if (state.tabLeaseStarted) {
+      stopTabLeaseHeartbeat();
+      sendTabLeaseEvent("close", true, false, false);
+      state.tabLeaseClosedInPagehide = true;
+      // Rotate instanceId immediately so a genuine BFCache pageshow reopen uses a fresh instance_id
+      state.tabLeaseInstanceId = mintRandomHex(16);
+      state.tabLeaseSeq = 0;
+    }
+  });
+
+  window.addEventListener("pageshow", function(ev) {
+    if (state.serverStopped) {
+      checkOfflineReconnect();
+      return;
+    }
+    if ((ev && ev.persisted) || state.tabLeaseClosedInPagehide) {
+      state.tabLeaseClosedInPagehide = false;
+      if (state.tabLeaseStarted) {
+        state.tabLeaseInstanceId = mintRandomHex(16);
+        state.tabLeaseSeq = 0;
+        sendTabLeaseEvent("open", false, true, false);
+        scheduleTabLeaseHeartbeat();
+      }
+    }
+  });
+
+  document.addEventListener("freeze", function() {
+    flushNotesOnHide();
+    if (state.updatingToVersion || state.serverStopped || state.shuttingDown) return;
+    if (state.tabLeaseStarted) {
+      stopTabLeaseHeartbeat();
+      sendTabLeaseEvent("freeze", true, false, false);
+    }
+  });
+
+  document.addEventListener("resume", function() {
+    if (state.serverStopped) {
+      checkOfflineReconnect();
+      return;
+    }
+    if (state.tabLeaseStarted) {
+      const evType = state.tabLeaseClosedInPagehide ? "open" : "visibility";
+      if (state.tabLeaseClosedInPagehide) {
+        state.tabLeaseClosedInPagehide = false;
+        state.tabLeaseInstanceId = mintRandomHex(16);
+        state.tabLeaseSeq = 0;
+      }
+      sendTabLeaseEvent(evType, false, true, false);
+      scheduleTabLeaseHeartbeat();
+    }
   });
 
   // Tradervue Report Tabs & Hero Cumulative P&L Mode Toggle
@@ -26488,6 +28017,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.autoFetchChartBars = Boolean(prefs.auto_fetch_chart_bars);
     const autoBarsChk = document.getElementById("autoFetchChartBarsChk");
     if (autoBarsChk) autoBarsChk.checked = state.autoFetchChartBars;
+    state.autoStopOnTabClose = prefs.auto_stop_on_tab_close !== false;
+    const autoStopChk = document.getElementById("autoStopServerChk");
+    if (autoStopChk) autoStopChk.checked = state.autoStopOnTabClose;
+    syncAutoStopStatusCaption(state.autoStopOnTabClose);
+    syncQuitServerBtnState();
     const optInHint = document.getElementById("genUpdateOptInHint");
     if (optInHint) {
       optInHint.style.display = (!prefs.auto_check_updates && !prefs.dismissed_update_optin_hint) ? "block" : "none";
@@ -27004,8 +28538,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (data.data_epoch) {
         state.dataEpoch = String(data.data_epoch);
       }
+      if (state.noteAutosaveTimer) {
+        clearTimeout(state.noteAutosaveTimer);
+        state.noteAutosaveTimer = null;
+      }
       state.dayNoteDirty = false;
+      state.dailyNoteRev = 0;
+      state.lastKeepaliveFlushedRev = "";
+      state.dirtyTradeNotes.clear();
+      state.tradeNoteBaseById.clear();
       clearStashedDayNoteDraft();
+      clearUnsavedNotesStash();
       clearStashedAiPasteDraft();
       const preName = String(data.pre_restore_backup || "");
       const notices = Array.isArray(data.notices) ? data.notices : [];
@@ -27085,6 +28628,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
       settingsModal.classList.remove("open");
+      disarmQuitServerBtn();
       collapseSettingsManualFolderRow(false);
       document.getElementById("scAppSecretInput").value = "";
       document.getElementById("scRedirectInput").value = "";
@@ -27646,6 +29190,36 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       setSettingsModalMsg(
         desired ? "Enabled background GitHub Release checks." : "Disabled automatic GitHub Release checks.",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = false;
+    }
+  });
+
+  function syncAutoStopStatusCaption(enabled) {
+    const cap = document.getElementById("genAutoStopStatusText");
+    if (!cap) return;
+    cap.textContent = enabled
+      ? "Enabled by default — waits 12s on tab close for page refreshes, protects sleeping/background tabs, and autosaves dirty notes (with localStorage crash safety). Auto-Sync runs while the dashboard tab is open; if a broker sync, CSV import, or AI review is running when you close the tab, PnL Journal finishes and saves it cleanly before stopping the background server."
+      : "Disabled — the background server stays running after you close all dashboard tabs until you click Quit Server above or run Launch_Journal.bat --stop. Dirty notes still autosave quietly and stay crash-safe in localStorage. Auto-Sync runs while the dashboard tab is open; if a broker sync, CSV import, or AI review is running when you close the tab, PnL Journal finishes and saves it cleanly.";
+  }
+
+  document.getElementById("autoStopServerChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      await apiCall("/api/settings/preferences", "POST", { auto_stop_on_tab_close: desired });
+      state.autoStopOnTabClose = desired;
+      syncAutoStopStatusCaption(desired);
+      setSettingsModalMsg(
+        desired
+          ? "Enabled automatic background server shutdown when all dashboard tabs close."
+          : "Disabled automatic shutdown on tab close — background server will stay running until Quit Server is clicked.",
         "ok"
       );
     } catch (e) {
@@ -29651,7 +31225,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     setAiDrawerMsg(scopeType, "", "");
 
     // Flush unsaved manual session notes first so newly typed notes are included in SQLite digest
-    if (scopeType === "session" && state.dayNoteDirty) {
+    if (scopeType === "session" && (state.dayNoteDirty || state.dirtyTradeNotes.size > 0 || state.noteSavePromise)) {
       const flushed = await flushDayNote();
       if (!flushed) {
         setAiDrawerMsg("session", "Could not save your unsaved session note — fix note save before building prompt.", "err");
@@ -29861,7 +31435,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return;
     }
     setAiDrawerMsg(scopeType, "", "");
-    if (scopeType === "session" && state.dayNoteDirty) {
+    if (scopeType === "session" && (state.dayNoteDirty || state.dirtyTradeNotes.size > 0 || state.noteSavePromise)) {
       const flushed = await flushDayNote();
       if (!flushed) {
         setAiDrawerMsg("session", "Could not save your unsaved session note — fix note save before generating.", "err");
@@ -29892,7 +31466,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const pfx = aiPrefix(scopeType);
     setAiDrawerMsg(scopeType, "", "");
 
-    if (scopeType === "session" && state.dayNoteDirty) {
+    if (scopeType === "session" && (state.dayNoteDirty || state.dirtyTradeNotes.size > 0 || state.noteSavePromise)) {
       const flushed = await flushDayNote();
       if (!flushed) {
         setAiDrawerMsg("session", "Could not save your unsaved session note — fix note save before generating.", "err");
@@ -30787,18 +32361,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       btn.disabled = true;
     }
 
+    function reportQuitFeedback(msg, tone) {
+      showStatus(msg, tone);
+      if (settingsModal && settingsModal.classList.contains("open")) {
+        setSettingsModalMsg(msg, tone);
+      }
+    }
+
     if (!forceQuit) {
       const blockers = collectUnsavedQuitBlockers();
       if (blockers.length > 0) {
         state.quitBusy = false;
         armQuitServerBtn("force");
-        showStatus(
+        reportQuitFeedback(
           "Unsaved changes (" + blockers.join(", ") + ") would be lost on reload — save or clear them first, or click 'Quit Anyway?' to stop without saving.",
           "warn"
         );
         return;
       }
-      if (state.dayNoteDirty && state.loadedNoteDate) {
+      if ((state.dayNoteDirty && state.loadedNoteDate) || state.dirtyTradeNotes.size > 0) {
         const okNote = await flushDayNote();
         if (state.serverStopped) return;
         if (state.updatingToVersion) {
@@ -30809,8 +32390,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!okNote) {
           state.quitBusy = false;
           armQuitServerBtn("force");
-          showStatus(
-            "Could not save your daily session note before quitting — fix/retry saving, or click 'Quit Anyway?' to stop without saving.",
+          reportQuitFeedback(
+            "Could not save your unsaved notes before quitting — fix/retry saving, or click 'Quit Anyway?' to stop without saving.",
             "err"
           );
           return;
@@ -30827,7 +32408,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!okRules) {
           state.quitBusy = false;
           armQuitServerBtn("force");
-          showStatus(
+          reportQuitFeedback(
             "Could not save your Trading Rules before quitting — check Settings > AI Review, or click 'Quit Anyway?' to stop without saving.",
             "err"
           );
@@ -30838,7 +32419,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     state.shuttingDown = true;
     try {
-      await apiCall("/api/shutdown", "POST", {});
+      await apiCall("/api/shutdown", "POST", { reason: "manual_quit" });
       state.stoppedByUser = true;
       enterOfflineState();
     } catch (e) {
@@ -30850,7 +32431,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         state.shuttingDown = false;
         state.quitBusy = false;
         disarmQuitServerBtn();
-        showStatus(
+        reportQuitFeedback(
           (e && e.message) || "Cannot shut down the server right now.",
           e && e.status === 409 ? "warn" : "err"
         );
@@ -30873,14 +32454,34 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   document.addEventListener("visibilitychange", function() {
-    if (!state.serverStopped) return;
-    if (document.hidden) {
-      if (state.offlinePollTimer) {
-        clearTimeout(state.offlinePollTimer);
-        state.offlinePollTimer = null;
+    if (state.serverStopped) {
+      if (document.hidden) {
+        if (state.offlinePollTimer) {
+          clearTimeout(state.offlinePollTimer);
+          state.offlinePollTimer = null;
+        }
+      } else {
+        checkOfflineReconnect();
       }
-    } else {
-      checkOfflineReconnect();
+      return;
+    }
+    if (document.visibilityState === "hidden") {
+      flushNotesOnHide();
+      if (state.tabLeaseStarted && !state.shuttingDown && !state.updatingToVersion) {
+        sendTabLeaseEvent("visibility", true, false, false);
+        scheduleTabLeaseHeartbeat();
+      }
+    } else if (document.visibilityState === "visible") {
+      if (state.tabLeaseStarted && !state.shuttingDown && !state.updatingToVersion) {
+        const evName = state.tabLeaseClosedInPagehide ? "open" : "visibility";
+        if (state.tabLeaseClosedInPagehide) {
+          state.tabLeaseClosedInPagehide = false;
+          state.tabLeaseInstanceId = mintRandomHex(16);
+          state.tabLeaseSeq = 0;
+        }
+        sendTabLeaseEvent(evName, false, true, false);
+        scheduleTabLeaseHeartbeat();
+      }
     }
   });
 
@@ -30890,6 +32491,136 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       ev.preventDefault();
     }
   });
+
+  async function reconcileUnsavedNotesStashOnBoot() {
+    let stash = null;
+    try {
+      const raw = window.localStorage.getItem(UNSAVED_NOTES_STASH_KEY);
+      if (!raw) return false;
+      stash = JSON.parse(raw);
+    } catch (_) {
+      clearUnsavedNotesStash();
+      return false;
+    }
+    if (!stash || typeof stash !== "object") {
+      clearUnsavedNotesStash();
+      return false;
+    }
+    const ageMs = stash.ts ? (Date.now() - Number(stash.ts)) : Infinity;
+    if (
+      !Number.isFinite(ageMs) ||
+      ageMs > 86400000 ||
+      (stash.db_id && SERVER_DB_ID && stash.db_id !== SERVER_DB_ID) ||
+      !stash.data_epoch ||
+      !state.dataEpoch ||
+      stash.data_epoch !== state.dataEpoch
+    ) {
+      clearUnsavedNotesStash();
+      clearStashedDayNoteDraft(null);
+      return false;
+    }
+
+    const datesToFetch = new Set();
+    if (stash.daily_note && isValidIsoDate(stash.daily_note.date)) {
+      datesToFetch.add(stash.daily_note.date);
+    }
+    const stTrades = Array.isArray(stash.trade_notes) ? stash.trade_notes.slice(0, 50) : [];
+    stTrades.forEach(function(item) {
+      if (item && isValidIsoDate(item.date)) datesToFetch.add(item.date);
+    });
+
+    if (datesToFetch.size === 0) {
+      clearUnsavedNotesStash();
+      return false;
+    }
+
+    const fetchedByDate = new Map();
+    const tradesById = new Map();
+    try {
+      for (const d of datesToFetch) {
+        const dayDoc = await apiCall("/api/day/" + encodeURIComponent(d), "GET");
+        fetchedByDate.set(d, dayDoc);
+        if (dayDoc && Array.isArray(dayDoc.trades)) {
+          dayDoc.trades.forEach(function(tr) {
+            if (tr && tr.trade_id) tradesById.set(String(tr.trade_id), tr);
+          });
+        }
+      }
+    } catch (_) {
+      // Leave stash intact if transient read fails
+      return false;
+    }
+
+    const replayPayload = {};
+    let handledDailyDate = "";
+    if (stash.daily_note && isValidIsoDate(stash.daily_note.date)) {
+      const sd = stash.daily_note;
+      handledDailyDate = sd.date;
+      const dayDoc = fetchedByDate.get(sd.date);
+      const curDn = (dayDoc && dayDoc.daily_note) || {};
+      const curNotes = String(curDn.notes || "");
+      const curTags = normalizeTagsCsv(curDn.tags || []);
+      const curMood = String(curDn.mood_discipline || "");
+      const tgtNotes = String(sd.notes || "");
+      const tgtTags = normalizeTagsCsv(sd.tags || "");
+      const tgtMood = String(sd.mood_discipline || "");
+      const baseNotes = String(sd.baseNotes || "");
+      const baseTags = normalizeTagsCsv(sd.baseTags || "");
+      const baseMood = String(sd.baseMood || "");
+      const alreadySaved = (curNotes === tgtNotes && curTags === tgtTags && curMood === tgtMood);
+      const matchesBase = (curNotes === baseNotes && curTags === baseTags && curMood === baseMood);
+      if (!alreadySaved && matchesBase) {
+        replayPayload.daily_note = {
+          date: sd.date,
+          notes: tgtNotes,
+          tags: tgtTags,
+          mood_discipline: tgtMood,
+          rev: nextNoteRev()
+        };
+      }
+    }
+
+    const replayTrades = [];
+    stTrades.forEach(function(st) {
+      if (!st || !st.trade_id) return;
+      const tr = tradesById.get(String(st.trade_id));
+      if (!tr) return;
+      const curNotes = String(tr.notes || "");
+      const curTags = normalizeTagsCsv(tr.tags || []);
+      const tgtNotes = String(st.notes !== undefined ? st.notes : "");
+      const tgtTags = normalizeTagsCsv(st.tags !== undefined ? st.tags : "");
+      const baseNotes = String(st.baseNotes || "");
+      const baseTags = normalizeTagsCsv(st.baseTags || "");
+      const alreadySaved = (curNotes === tgtNotes && curTags === tgtTags);
+      const matchesBase = (curNotes === baseNotes && curTags === baseTags);
+      if (!alreadySaved && matchesBase) {
+        replayTrades.push({
+          trade_id: String(st.trade_id),
+          notes: tgtNotes,
+          tags: tgtTags,
+          rev: nextNoteRev()
+        });
+      }
+    });
+    if (replayTrades.length > 0) {
+      replayPayload.trade_notes = replayTrades;
+    }
+
+    if (replayPayload.daily_note || replayPayload.trade_notes) {
+      try {
+        await apiCall("/api/notes/flush", "POST", replayPayload);
+        clearUnsavedNotesStash();
+        if (handledDailyDate) clearStashedDayNoteDraft(handledDailyDate);
+        showStatus("Recovered unsaved note changes from previous session.", "ok");
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    clearUnsavedNotesStash();
+    if (handledDailyDate) clearStashedDayNoteDraft(handledDailyDate);
+    return false;
+  }
 
   async function restoreStashedDayNoteDraftIfAny() {
     let parsed = null;
@@ -30902,6 +32633,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     if (!parsed || !parsed.date) return false;
     if (parsed.db_id && SERVER_DB_ID && parsed.db_id !== SERVER_DB_ID) return false;
+    if (parsed.data_epoch && state.dataEpoch && parsed.data_epoch !== state.dataEpoch) {
+      clearStashedDayNoteDraft(null);
+      return false;
+    }
     if (parsed.ts && (Date.now() - Number(parsed.ts)) > 43200000) {
       clearStashedDayNoteDraft(null);
       return false;
@@ -30909,10 +32644,30 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     try {
       const opened = await openDayView(parsed.date);
       if (!opened) return false;
-      document.getElementById("dayNotesInput").value = parsed.notes || "";
+      const curNotes = String((state.dailyNoteBase && state.dailyNoteBase.notes) || "");
+      const curTags = normalizeTagsCsv((state.dailyNoteBase && state.dailyNoteBase.tags) || "");
+      const curMood = String((state.dailyNoteBase && state.dailyNoteBase.mood_discipline) || "");
+      const tgtNotes = String(parsed.notes || "");
+      const tgtTags = normalizeTagsCsv(parsed.tags || "");
+      const tgtMood = String(parsed.mood_discipline || "");
+      if (curNotes === tgtNotes && curTags === tgtTags && curMood === tgtMood) {
+        clearStashedDayNoteDraft(parsed.date);
+        return false;
+      }
+      if (parsed.baseNotes !== undefined || parsed.baseTags !== undefined || parsed.baseMood !== undefined) {
+        const bNotes = String(parsed.baseNotes || "");
+        const bTags = normalizeTagsCsv(parsed.baseTags || "");
+        const bMood = String(parsed.baseMood || "");
+        if (curNotes !== bNotes || curTags !== bTags || curMood !== bMood) {
+          clearStashedDayNoteDraft(parsed.date);
+          return false;
+        }
+      }
+      document.getElementById("dayNotesInput").value = tgtNotes;
       document.getElementById("dayTagsInput").value = parsed.tags || "";
-      document.getElementById("dayMoodInput").value = parsed.mood_discipline || "";
+      document.getElementById("dayMoodInput").value = tgtMood;
       state.noteEditSeq += 1;
+      state.dailyNoteRev = nextNoteRev();
       state.dayNoteDirty = true;
       const statusEl = document.getElementById("dayNoteSaveStatus");
       if (statusEl) statusEl.textContent = "Restored draft — saving...";
@@ -30988,6 +32743,24 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const boot = await reloadBootstrapMeta(true);
       syncFilterBarHighlights();
 
+      const shouldAutoSyncOnBoot = Boolean(boot.has_trades && boot.broker_sync_configured && autoSyncChk.checked);
+      let bootAutoSyncTriggered = false;
+      const triggerBootAutoSyncOnce = function() {
+        if (bootAutoSyncTriggered || !shouldAutoSyncOnBoot) return;
+        bootAutoSyncTriggered = true;
+        triggerBrokerSync(true);
+      };
+      const activateLiveTabHooks = function() {
+        startTabLeaseLifecycle();
+        triggerBootAutoSyncOnce();
+      };
+      if (document.prerendering === true) {
+        document.addEventListener("prerenderingchange", activateLiveTabHooks, { once: true });
+      } else {
+        startTabLeaseLifecycle();
+      }
+
+      const reconciledStash = await reconcileUnsavedNotesStashOnBoot();
       const restoredNote = await restoreStashedDayNoteDraftIfAny();
       const restoredAi = await restoreStashedAiPasteDraftsIfAny();
       const restoredDraft = Boolean(restoredNote || restoredAi);
@@ -31103,13 +32876,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         applyPostNavScroll(initialHist.scrollY);
       }
 
-      if (!boot.has_trades && !restoredDraft) {
+      if (!boot.has_trades && !restoredDraft && !reconciledStash) {
         const welcomeMsg = boot.broker_sync_configured
           ? "Welcome to PnL Journal! Click 'Import CSV / Folder' to upload Thinkorswim or Webull CSVs, or click 'Sync Now' to pull recent trades."
           : "Welcome to PnL Journal! Click 'Import CSV / Folder' to drop Thinkorswim or Webull CSVs (or try sample_trades.csv), or open 'Settings' for optional broker sync.";
         showStatus(welcomeMsg, "");
-      } else if (boot.has_trades && boot.broker_sync_configured && autoSyncChk.checked) {
-        triggerBrokerSync(true);
+      } else if (shouldAutoSyncOnBoot && document.prerendering !== true) {
+        triggerBootAutoSyncOnce();
       }
       if (typeof boot.hide_support_prompt === "boolean") {
         applySupportVisibility(boot.hide_support_prompt);
@@ -31254,20 +33027,29 @@ def _fetch_local_csrf_token(port: int, timeout: float = 1.0) -> Optional[str]:
     return None
 
 
-def _request_local_shutdown(port: int, csrf_token: str, timeout: float = 1.5) -> Tuple[int, Dict[str, Any]]:
+def _request_local_shutdown(
+    port: int,
+    csrf_token: str,
+    timeout: float = 1.5,
+    reason: Optional[str] = None,
+) -> Tuple[int, Dict[str, Any]]:
     url = f"http://127.0.0.1:{port}/api/shutdown"
     opener = _build_loopback_opener()
     # Send empty 0-byte body (`Content-Length: 0`, which `_read_json_body` parses as `{}`)
-    # so even legacy servers that reject without reading `rfile` never trigger Winsock TCP RST!
+    # so even legacy servers that reject/accept without reading `rfile` never trigger Winsock TCP RST;
+    # carry the optional shutdown reason safely in `X-Journal-Shutdown-Reason`.
+    hdrs = {
+        "Host": f"127.0.0.1:{port}",
+        "Content-Type": "application/json",
+        "X-Journal-Token": csrf_token,
+    }
+    if reason:
+        hdrs["X-Journal-Shutdown-Reason"] = str(reason).strip().lower()
     req = urllib.request.Request(
         url,
         data=b"",
         method="POST",
-        headers={
-            "Host": f"127.0.0.1:{port}",
-            "Content-Type": "application/json",
-            "X-Journal-Token": csrf_token,
-        },
+        headers=hdrs,
     )
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -31289,6 +33071,59 @@ def _request_local_shutdown(port: int, csrf_token: str, timeout: float = 1.5) ->
         return int(he.code), (doc if isinstance(doc, dict) else {})
     except Exception as exc:
         return 0, {"ok": False, "error": str(exc)}
+
+
+def _notify_local_expect_browser_open(port: int, timeout: float = 1.0) -> str:
+    """Notifies an existing local PnL Journal server that the launcher is about to open a
+    browser tab so any armed 0-tab grace window is cancelled before `webbrowser.open()`.
+    Returns `'ok'` (acknowledged or legacy server lacking endpoint) or `'closing'` (server
+    already latched shutdown or disappeared)."""
+    tok = _fetch_local_csrf_token(port, timeout=timeout)
+    if not tok:
+        ping = _probe_journal_ping(port, timeout=min(0.6, timeout))
+        if ping is None or ping.get("closing"):
+            return "closing"
+        return "ok"
+    url = f"http://127.0.0.1:{port}/api/tab-lease/expect-open"
+    opener = _build_loopback_opener()
+    req = urllib.request.Request(
+        url,
+        data=b"",
+        method="POST",
+        headers={
+            "Host": f"127.0.0.1:{port}",
+            "Content-Type": "application/json",
+            "X-Journal-Token": tok,
+        },
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            _ = resp.read(4096)
+            return "ok"
+    except urllib.error.HTTPError as he:
+        code = int(he.code)
+        try:
+            he.read(4096)
+        except Exception:
+            pass
+        finally:
+            try:
+                he.close()
+            except Exception:
+                pass
+        if code == 409:
+            return "closing"
+        if code in (404, 405):
+            return "ok"
+        ping = _probe_journal_ping(port, timeout=0.5)
+        if ping is None or ping.get("closing"):
+            return "closing"
+        return "ok"
+    except Exception:
+        ping = _probe_journal_ping(port, timeout=0.5)
+        if ping is None or ping.get("closing"):
+            return "closing"
+        return "ok"
 
 
 def _wait_for_port_release(port: int, wait_sec: float) -> bool:
@@ -31426,7 +33261,7 @@ def _resolve_startup_port_and_handoff(
                 continue
             legacy_ports.append(old_p)
             continue
-        st_code, st_doc = _request_local_shutdown(old_p, tok)
+        st_code, st_doc = _request_local_shutdown(old_p, tok, reason="update_takeover")
         if st_code == 200 or (st_code == 0 and _can_exclusively_bind_loopback(old_p)):
             if not _wait_for_port_release(old_p, shutdown_wait_sec):
                 return {
@@ -31514,7 +33349,7 @@ def _resolve_startup_port_and_handoff(
                     f"could not verify reload token; opening active dashboard."
                 ),
             }
-        st_code, st_doc = _request_local_shutdown(sp, tok)
+        st_code, st_doc = _request_local_shutdown(sp, tok, reason="update_takeover")
         if st_code == 200:
             if not _wait_for_port_release(sp, shutdown_wait_sec):
                 return {
@@ -31676,7 +33511,7 @@ def _stop_running_journal_instances(
                 "stopped_ports": stopped_ports,
                 "message": f"Running server on port {p} predates automatic shutdown — please close its terminal window.",
             }
-        st_code, st_doc = _request_local_shutdown(p, tok)
+        st_code, st_doc = _request_local_shutdown(p, tok, reason="cli_stop")
         if st_code == 200 or (st_code == 0 and _can_exclusively_bind_loopback(p)):
             deadline = time.monotonic() + max(0.2, shutdown_wait_sec)
             released = False
@@ -31802,6 +33637,8 @@ def _spawn_detached_background_worker(
     *,
     migrate_legacy_db: bool = False,
     migrate_legacy_aux: bool = False,
+    enable_tab_auto_shutdown: bool = False,
+    update_takeover: bool = False,
 ) -> Any:
     worker_exe = _resolve_windowless_python_executable(sys.executable)
     cmd = [
@@ -31820,12 +33657,16 @@ def _spawn_detached_background_worker(
         cmd.append("--migrate-legacy-db")
     if migrate_legacy_aux:
         cmd.append("--migrate-legacy-aux")
+    child_env = dict(os.environ)
+    child_env["PNL_JOURNAL_TAB_AUTO_SHUTDOWN"] = "1" if enable_tab_auto_shutdown else "0"
+    child_env["PNL_JOURNAL_UPDATE_TAKEOVER"] = "1" if update_takeover else "0"
     popen_kwargs: Dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
         "cwd": os.path.dirname(os.path.abspath(__file__)),
+        "env": child_env,
     }
     if os.name == "nt":
         # CRITICAL Windows CreateProcessW rule: combine CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -31845,6 +33686,8 @@ def _spawn_update_takeover_process(
     log_path: str,
     app_dir: Optional[str] = None,
     popen_fn: Callable[..., Any] = subprocess.Popen,
+    *,
+    enable_tab_auto_shutdown: bool = False,
 ) -> Any:
     """Spawns the freshly installed `journal_server.py` in `--detach --complete-update-takeover`
     mode so `_resolve_startup_port_and_handoff` gracefully shuts down the older running instance,
@@ -31864,12 +33707,16 @@ def _spawn_update_takeover_process(
         "--log-file",
         os.path.abspath(log_path) if log_path else "",
     ]
+    child_env = dict(os.environ)
+    child_env["PNL_JOURNAL_TAB_AUTO_SHUTDOWN"] = "1" if enable_tab_auto_shutdown else "0"
+    child_env["PNL_JOURNAL_UPDATE_TAKEOVER"] = "1"
     popen_kwargs: Dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
         "cwd": target_dir,
+        "env": child_env,
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = (
@@ -31915,6 +33762,10 @@ def create_journal_server(
     ] = None,
     migrate_legacy_db: bool = False,
     migrate_legacy_aux: bool = False,
+    auto_shutdown_on_tab_close: bool = False,
+    tab_close_grace_sec: float = 12.0,
+    visible_tab_lease_ttl_sec: float = 120.0,
+    expect_first_tab_timeout_sec: Optional[float] = None,
 ) -> Tuple[ExclusiveThreadingHTTPServer, JournalAppContext]:
     """Binds `127.0.0.1` under `SO_EXCLUSIVEADDRUSE` FIRST, runs optional Phase-1 copy-first
     legacy migration under `.migrate.lock`, initializes `JournalDB`, activates `listen()`,
@@ -32018,8 +33869,13 @@ def create_journal_server(
                 ai_cloud_post_fn=ai_cloud_post_fn,
                 ai_cloud_get_fn=ai_cloud_get_fn,
                 ai_local_request_fn=ai_local_request_fn,
+                auto_shutdown_on_tab_close=auto_shutdown_on_tab_close,
+                tab_close_grace_sec=tab_close_grace_sec,
+                visible_tab_lease_ttl_sec=visible_tab_lease_ttl_sec,
+                expect_first_tab_timeout_sec=expect_first_tab_timeout_sec,
             )
             ctx.bound_port = actual_port
+            bound_srv._on_server_close = ctx.tab_leases.stop_watchdog
             bound_srv.RequestHandlerClass = make_request_handler(ctx)
             bound_srv.server_activate()
             _confirm_pending_update_boot(ctx.app_dir, APP_VERSION)
@@ -32126,6 +33982,12 @@ def create_journal_server(
                     )
             except Exception:
                 pass
+
+        if ctx.auto_shutdown_on_tab_close:
+            ctx.tab_leases.start_watchdog(
+                jobs=ctx.jobs,
+                on_auto_shutdown=lambda rsn: ctx.execute_post_latch_shutdown(bound_srv, reason=rsn),
+            )
 
         return bound_srv, ctx
     except Exception:
@@ -32328,6 +34190,8 @@ def main(
     if args.background_worker:
         sys.stdout = _NullTextIO()  # type: ignore[assignment]
         sys.stderr = _NullTextIO()  # type: ignore[assignment]
+        tab_auto_stop = os.environ.pop("PNL_JOURNAL_TAB_AUTO_SHUTDOWN", "0") == "1"
+        is_upd_takeover = os.environ.pop("PNL_JOURNAL_UPDATE_TAKEOVER", "0") == "1"
         try:
             server, ctx = create_journal_server(
                 db_path=eff_db_path,
@@ -32339,6 +34203,8 @@ def main(
                 open_folder_fn=_default_open_local_folder,
                 migrate_legacy_db=bool(args.migrate_legacy_db),
                 migrate_legacy_aux=bool(args.migrate_legacy_aux),
+                auto_shutdown_on_tab_close=tab_auto_stop,
+                expect_first_tab_timeout_sec=(180.0 if (tab_auto_stop and is_upd_takeover) else None),
             )
         except RuntimeError as bind_exc:
             if isinstance(bind_exc.__cause__, OSError) and args.port > 0:
@@ -32385,42 +34251,55 @@ def main(
     # ------------------------------------------------------------------
     chosen_port = args.port
     if args.port > 0:
-        plan = _resolve_startup_port_and_handoff(
-            db_path=eff_db_path,
-            preferred_port=args.port,
-            max_port_tries=1 if args.complete_update_takeover else 11,
-            app_version=APP_VERSION,
-            default_db_path=dyn_default_db,
-            legacy_db_ids=legacy_db_ids,
-        )
-        action = plan["action"]
-        if action in ("reuse", "reuse_busy"):
-            url = f"http://127.0.0.1:{plan['port']}/"
-            msg = plan.get("message") or f"Existing server detected at {url} (v{plan.get('version')}) — opening dashboard."
-            print(f"[PnL Journal] {msg}")
-            if not args.no_browser:
-                browser_open_fn(url)
-            return 0
-        if action == "legacy_manual_close":
-            print(f"\n[PnL Journal] {plan['message']}\n")
-            if args.detach:
-                notify_user_fn("PnL Journal — One-Time Terminal Cleanup", plan["message"])
-            return 0
-        if action == "error":
-            if args.complete_update_takeover:
-                _rollback_pending_update_state(_MODULE_DIR, f"Port takeover handoff failed: {plan['message']}")
-            if log_path and os.path.isdir(os.path.dirname(os.path.abspath(log_path))):
-                _append_journal_log(f"Startup port resolution error: {plan['message']}", log_path=log_path)
-            print(f"[ERROR] {plan['message']}", file=sys.stderr)
-            return 1
-        chosen_port = int(plan["port"])
-        if plan.get("reloaded"):
-            print(f"[PnL Journal] Detected updated local code — reloading server on http://127.0.0.1:{chosen_port}/ (v{APP_VERSION}).")
+        for _handoff_attempt in range(2):
+            plan = _resolve_startup_port_and_handoff(
+                db_path=eff_db_path,
+                preferred_port=args.port,
+                max_port_tries=1 if args.complete_update_takeover else 11,
+                app_version=APP_VERSION,
+                default_db_path=dyn_default_db,
+                legacy_db_ids=legacy_db_ids,
+            )
+            action = plan["action"]
+            if action in ("reuse", "reuse_busy"):
+                if not args.no_browser:
+                    expect_st = _notify_local_expect_browser_open(int(plan["port"]))
+                    if expect_st == "closing" and _handoff_attempt == 0:
+                        _wait_for_port_release(int(plan["port"]), 4.0)
+                        continue
+                url = f"http://127.0.0.1:{plan['port']}/"
+                msg = plan.get("message") or f"Existing server detected at {url} (v{plan.get('version')}) — opening dashboard."
+                print(f"[PnL Journal] {msg}")
+                if not args.no_browser:
+                    browser_open_fn(url)
+                return 0
+            if action == "legacy_manual_close":
+                print(f"\n[PnL Journal] {plan['message']}\n")
+                if args.detach:
+                    notify_user_fn("PnL Journal — One-Time Terminal Cleanup", plan["message"])
+                return 0
+            if action == "error":
+                if args.complete_update_takeover:
+                    _rollback_pending_update_state(_MODULE_DIR, f"Port takeover handoff failed: {plan['message']}")
+                if log_path and os.path.isdir(os.path.dirname(os.path.abspath(log_path))):
+                    _append_journal_log(f"Startup port resolution error: {plan['message']}", log_path=log_path)
+                print(f"[ERROR] {plan['message']}", file=sys.stderr)
+                return 1
+            chosen_port = int(plan["port"])
+            if plan.get("reloaded"):
+                print(f"[PnL Journal] Detected updated local code — reloading server on http://127.0.0.1:{chosen_port}/ (v{APP_VERSION}).")
+            break
 
     # ------------------------------------------------------------------
     # Detached Parent Handoff (`Launch_Journal.bat --detach`)
     # ------------------------------------------------------------------
     if args.detach:
+        if args.complete_update_takeover:
+            worker_auto_stop = os.environ.get("PNL_JOURNAL_TAB_AUTO_SHUTDOWN", "0") == "1"
+            worker_is_takeover = True
+        else:
+            worker_auto_stop = not args.no_browser
+            worker_is_takeover = False
         try:
             proc = _spawn_detached_background_worker(
                 port=chosen_port,
@@ -32429,6 +34308,8 @@ def main(
                 popen_fn=popen_fn,
                 migrate_legacy_db=is_default_db_mode,
                 migrate_legacy_aux=True,
+                enable_tab_auto_shutdown=worker_auto_stop,
+                update_takeover=worker_is_takeover,
             )
         except Exception as exc:
             if args.complete_update_takeover:
@@ -32439,6 +34320,8 @@ def main(
                             db_path=rollback_db_path,
                             log_path=rollback_log_path,
                             popen_fn=popen_fn,
+                            enable_tab_auto_shutdown=False,
+                            update_takeover=False,
                         )
                     except Exception:
                         pass
@@ -32478,6 +34361,8 @@ def main(
                             db_path=rollback_db_path,
                             log_path=rollback_log_path,
                             popen_fn=popen_fn,
+                            enable_tab_auto_shutdown=False,
+                            update_takeover=False,
                         )
                     except Exception:
                         pass

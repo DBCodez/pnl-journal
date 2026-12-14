@@ -9604,6 +9604,218 @@ class JournalDB:
             "updated_at_utc": ts,
         }
 
+    def save_notes_batch(
+        self,
+        daily_note: Optional[Dict[str, Any]] = None,
+        trade_notes: Sequence[Dict[str, Any]] = (),
+    ) -> Dict[str, Any]:
+        """Atomically persists an optional daily note and up to 50 trade notes in a single
+        `BEGIN IMMEDIATE ... COMMIT` SQLite transaction. Skips any `trade_id` not present in
+        `trades` instead of inserting NULL-metadata orphan rows into `trade_annotations`."""
+        ts = now_utc_iso()
+
+        norm_daily: Optional[Tuple[str, str, str, str]] = None
+        if daily_note is not None:
+            if not isinstance(daily_note, dict):
+                raise ValueError("daily_note must be an object")
+            d_str = str(daily_note.get("trade_date_et") or daily_note.get("date") or "").strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_str):
+                raise ValueError(f"Invalid trade_date_et: {d_str!r}")
+            try:
+                dt.date.fromisoformat(d_str)
+            except ValueError as exc:
+                raise ValueError(f"Invalid trade_date_et: {d_str!r}") from exc
+            raw_d_tags = daily_note.get("tags")
+            if isinstance(raw_d_tags, str):
+                d_tags_list = [t.strip() for t in raw_d_tags.split(",") if t.strip()]
+            elif isinstance(raw_d_tags, (list, tuple)):
+                d_tags_list = [str(t).strip() for t in raw_d_tags if str(t).strip()]
+            else:
+                d_tags_list = []
+            norm_daily = (
+                d_str,
+                str(daily_note.get("notes") or ""),
+                json.dumps(d_tags_list),
+                str(daily_note.get("mood_discipline") or ""),
+            )
+
+        if trade_notes is None:
+            raw_trade_items: List[Any] = []
+        elif isinstance(trade_notes, (list, tuple)):
+            raw_trade_items = list(trade_notes)
+        else:
+            raise ValueError("trade_notes must be a list")
+
+        if len(raw_trade_items) > 50:
+            raise ValueError("trade_notes exceeds maximum of 50 items")
+
+        norm_trades: List[Tuple[str, Optional[str], Optional[List[str]]]] = []
+        for item in raw_trade_items:
+            if not isinstance(item, dict):
+                raise ValueError("Each trade_notes entry must be an object")
+            tid = str(item.get("trade_id") or "").strip()
+            if not tid:
+                raise ValueError("Missing trade_id in trade_notes entry")
+            raw_notes = item.get("notes")
+            t_notes = str(raw_notes) if raw_notes is not None else None
+            raw_tags = item.get("tags")
+            t_tags: Optional[List[str]] = None
+            if isinstance(raw_tags, str):
+                t_tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+            elif isinstance(raw_tags, (list, tuple)):
+                t_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+            norm_trades.append((tid, t_notes, t_tags))
+
+        if norm_daily is None and not norm_trades:
+            return {
+                "daily_saved": False,
+                "trades_saved": 0,
+                "skipped_trade_ids": [],
+                "updated_at_utc": ts,
+            }
+
+        daily_saved = False
+        trades_saved = 0
+        skipped_missing_trade_ids: List[str] = []
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    if norm_daily is not None:
+                        d_str, d_notes, d_tags_json, d_mood = norm_daily
+                        conn.execute(
+                            """
+                            INSERT INTO daily_notes (trade_date_et, notes, tags_json, mood_discipline, updated_at_utc)
+                            VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(trade_date_et) DO UPDATE SET
+                                notes = excluded.notes,
+                                tags_json = excluded.tags_json,
+                                mood_discipline = excluded.mood_discipline,
+                                updated_at_utc = excluded.updated_at_utc
+                            """,
+                            (d_str, d_notes, d_tags_json, d_mood, ts),
+                        )
+                        daily_saved = True
+
+                    for tid, t_notes, t_tags in norm_trades:
+                        tr_meta = conn.execute(
+                            "SELECT account, symbol, side, entry_time_et, mae, mfe, tags_json, notes FROM trades WHERE trade_id = ?",
+                            (tid,),
+                        ).fetchone()
+                        if tr_meta is None:
+                            skipped_missing_trade_ids.append(tid)
+                            continue
+                        cur = conn.execute(
+                            "SELECT mae, mfe, tags_json, notes FROM trade_annotations WHERE trade_id = ?",
+                            (tid,),
+                        ).fetchone()
+                        if cur is None:
+                            prev_mae = tr_meta["mae"]
+                            prev_mfe = tr_meta["mfe"]
+                            prev_tags = tr_meta["tags_json"]
+                            prev_notes = tr_meta["notes"]
+                        else:
+                            prev_mae = cur["mae"]
+                            prev_mfe = cur["mfe"]
+                            prev_tags = cur["tags_json"]
+                            prev_notes = cur["notes"]
+
+                        new_notes = t_notes if t_notes is not None else prev_notes
+                        new_tags_list = (
+                            t_tags
+                            if t_tags is not None
+                            else json.loads(prev_tags or "[]")
+                        )
+                        new_tags_json = json.dumps(new_tags_list)
+                        conn.execute(
+                            """
+                            INSERT INTO trade_annotations (
+                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(trade_id) DO UPDATE SET
+                                account = COALESCE(excluded.account, trade_annotations.account),
+                                symbol = COALESCE(excluded.symbol, trade_annotations.symbol),
+                                side = COALESCE(excluded.side, trade_annotations.side),
+                                entry_time_et = COALESCE(excluded.entry_time_et, trade_annotations.entry_time_et),
+                                mae = excluded.mae,
+                                mfe = excluded.mfe,
+                                tags_json = excluded.tags_json,
+                                notes = excluded.notes,
+                                updated_at_utc = excluded.updated_at_utc
+                            """,
+                            (
+                                tid,
+                                tr_meta["account"],
+                                tr_meta["symbol"],
+                                tr_meta["side"],
+                                tr_meta["entry_time_et"],
+                                prev_mae,
+                                prev_mfe,
+                                new_tags_json,
+                                new_notes,
+                                ts,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE trades
+                               SET mae = ?, mfe = ?, tags_json = ?, notes = ?
+                             WHERE trade_id = ?
+                            """,
+                            (prev_mae, prev_mfe, new_tags_json, new_notes, tid),
+                        )
+                        trades_saved += 1
+
+                    conn.execute("COMMIT;")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+        return {
+            "daily_saved": daily_saved,
+            "trades_saved": trades_saved,
+            "skipped_trade_ids": skipped_missing_trade_ids,
+            "updated_at_utc": ts,
+        }
+
+    def checkpoint_wal(self, busy_timeout_ms: int = 250) -> bool:
+        """Best-effort bounded WAL TRUNCATE checkpoint for clean server shutdown.
+        Returns `True` on `:memory:` or when `PRAGMA wal_checkpoint(TRUNCATE)` completes with
+        `busy == 0`; catches `sqlite3.Error` and returns `False` so shutdown never stalls."""
+        if self.db_path == ":memory:":
+            return True
+        ms = max(1, min(int(busy_timeout_ms), 5000))
+        with self._write_lock:
+            assert_never_enforcer_path_base(self.db_path)
+            if not os.path.isfile(self.db_path):
+                return True
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = sqlite3.connect(
+                    self.db_path,
+                    timeout=max(0.05, float(ms) / 1000.0),
+                    isolation_level=None,
+                )
+                conn.execute(f"PRAGMA busy_timeout = {ms};")
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                return bool(row is not None and int(row[0]) == 0)
+            except sqlite3.Error:
+                return False
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
     # --------------------------------------------------------------------------
     # Filter Predicate Builders & Account Discovery
     # --------------------------------------------------------------------------
@@ -13952,6 +14164,7 @@ _PNLBAK_ALLOWED_CONFIG_TOP_KEYS = frozenset(
         "schema_version",
         "auto_check_updates",
         "auto_fetch_chart_bars",
+        "auto_stop_on_tab_close",
         "skipped_release_version",
         "dismissed_update_optin_hint",
         "hide_support_prompt",
@@ -15299,6 +15512,8 @@ def sanitize_and_merge_restored_config(
         cleaned.pop("discovered_accounts_cache", None)
     if "disabled_sync_accounts" in cleaned and not isinstance(cleaned["disabled_sync_accounts"], list):
         cleaned.pop("disabled_sync_accounts", None)
+    if "auto_stop_on_tab_close" in cleaned and type(cleaned["auto_stop_on_tab_close"]) is not bool:
+        cleaned.pop("auto_stop_on_tab_close", None)
 
     # 1. Cross-machine `default_tos_folder` check
     raw_tos = cleaned.get("default_tos_folder")

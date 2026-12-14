@@ -207,7 +207,9 @@ from journal_server import (
     SUPPORT_PACKET_APP,
     SUPPORT_PACKET_SCHEMA,
     SUPPORT_PACKET_UPLOAD_URL,
+    SingleFlightJobManager,
     SupportPacketTooLargeError,
+    TabLeaseManager,
     UPDATABLE_FILES,
     _AIProviderError,
     _FOLDER_PICKER_CHILD_SCRIPT,
@@ -226,6 +228,7 @@ from journal_server import (
     _is_public_global_ip,
     _normalize_and_validate_ai_model,
     _normalize_local_folder_input,
+    _notify_local_expect_browser_open,
     _parse_any_semver_tag,
     _parse_strict_semver,
     _parse_version_tuple,
@@ -239,6 +242,7 @@ from journal_server import (
     _sanitize_user_bug_note,
     _semver_sort_key,
     _spawn_detached_background_worker,
+    _spawn_update_takeover_process,
     _stop_running_journal_instances,
     _strip_local_think_prefix,
     _validate_ai_api_key_for_save,
@@ -6314,7 +6318,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.6.5")
+        self.assertEqual(APP_VERSION, "2.6.6")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -21747,6 +21751,859 @@ class TestWebullSlidingWindowPacerAndTargetedFeeBackfill(SandboxedJournalTestCas
         self.assertEqual(ss["explicit_floor_stops"], 1)
         scrubbed_json, acct_hits = _scrub_support_acct_keys(json.dumps(clean_evt))
         self.assertEqual(acct_hits, 0, f"New keys/codes collided with _scrub_support_acct_keys: {scrubbed_json}")
+
+
+class TestAutoStopTabLeaseAndDirtyNoteFlush(SandboxedJournalTestCase):
+    """Verifies Tab-Lease auto-shutdown, OS-sleep immunity, atomic `/api/notes/flush`,
+    mutation gate draining, WAL TRUNCATE checkpointing, active-job/OTA deferral, launcher
+    reuse race recovery, `.pnlbak` config normalization, and Settings Lifecycle UI."""
+
+    def _http_json(
+        self,
+        port: int,
+        path: str,
+        *,
+        method: str = "POST",
+        csrf_token: str = "",
+        body: Any = None,
+        extra_headers: dict[str, str] | None = None,
+        timeout: float = 3.0,
+    ) -> tuple[int, dict[str, Any]]:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        hdrs: dict[str, str] = {"Accept": "application/json"}
+        if csrf_token:
+            hdrs["X-Journal-Token"] = csrf_token
+        data_b: bytes | None = None
+        if method.upper() == "POST":
+            hdrs["Content-Type"] = "application/json"
+            data_b = json.dumps({} if body is None else body).encode("utf-8")
+        if extra_headers:
+            hdrs.update(extra_headers)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=data_b,
+            method=method.upper(),
+            headers=hdrs,
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return int(resp.status), (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as he:
+            raw = he.read().decode("utf-8", errors="replace")
+            he.close()
+            try:
+                doc = json.loads(raw) if raw else {}
+            except Exception:
+                doc = {"raw": raw}
+            return int(he.code), doc
+
+    def _seed_trade(self, db: JournalDB, trade_date: str = "2026-03-10") -> str:
+        db.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_TEST01",
+                    "exec_time_utc": f"{trade_date}T14:30:00Z",
+                    "exec_time_et": f"{trade_date} 10:30:00",
+                    "trade_date_et": trade_date,
+                    "symbol": "AAPL",
+                    "underlying": "AAPL",
+                    "asset_type": "EQUITY",
+                    "multiplier": "1",
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("100"),
+                    "price": Decimal("200.00"),
+                    "commission": Decimal("0.00"),
+                    "fees": Decimal("0.05"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": f"tos_csv|SCHWAB_TEST01|AAPL|BUY|{trade_date}T14:30:00Z|100|200.00",
+                    "raw_ref": "seed_buy",
+                },
+                {
+                    "account": "SCHWAB_TEST01",
+                    "exec_time_utc": f"{trade_date}T14:45:00Z",
+                    "exec_time_et": f"{trade_date} 10:45:00",
+                    "trade_date_et": trade_date,
+                    "symbol": "AAPL",
+                    "underlying": "AAPL",
+                    "asset_type": "EQUITY",
+                    "multiplier": "1",
+                    "side": "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": Decimal("100"),
+                    "price": Decimal("202.00"),
+                    "commission": Decimal("0.00"),
+                    "fees": Decimal("0.05"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": f"tos_csv|SCHWAB_TEST01|AAPL|SELL|{trade_date}T14:45:00Z|100|202.00",
+                    "raw_ref": "seed_sell",
+                },
+            ]
+        )
+        db.rebuild_trades()
+        day = db.get_day_detail(trade_date)
+        self.assertTrue(day["trades"])
+        return str(day["trades"][0]["trade_id"])
+
+    def test_arm_on_first_tab_default_isolation_ota_orphan_and_pnlbak_config_norm(self) -> None:
+        j_cfg = self.tmp_path / "arm_cfg.json"
+
+        # 1. Default isolation: `create_journal_server` defaults `auto_shutdown_on_tab_close=False`
+        srv_def, ctx_def = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+        )
+        try:
+            self.assertFalse(ctx_def.auto_shutdown_on_tab_close)
+            self.assertIsNone(ctx_def.tab_leases._watchdog_thread)
+        finally:
+            srv_def.server_close()
+
+        # 2. Arm-on-first-tab: even with `auto_shutdown_on_tab_close=True`, 0 tabs at boot never shuts down
+        srv_arm, ctx_arm = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            auto_shutdown_on_tab_close=True,
+            tab_close_grace_sec=0.12,
+        )
+        t_arm = threading.Thread(target=srv_arm.serve_forever, daemon=True)
+        t_arm.start()
+        try:
+            time.sleep(0.35)
+            self.assertTrue(t_arm.is_alive())
+            self.assertFalse(ctx_arm.jobs.is_closing())
+            self.assertIsNotNone(_probe_journal_ping(ctx_arm.bound_port))
+        finally:
+            srv_arm.shutdown()
+            t_arm.join(timeout=2.0)
+            srv_arm.server_close()
+
+        # 3. OTA-takeover orphan timeout (`expect_first_tab_timeout_sec`) shuts down cleanly if 0 tabs connect
+        diag_p = str(self.tmp_path / "ota_orphan_diag.jsonl")
+        srv_ota, ctx_ota = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            diagnostics_path=diag_p,
+            auto_shutdown_on_tab_close=True,
+            tab_close_grace_sec=0.1,
+            expect_first_tab_timeout_sec=0.18,
+        )
+        t_ota = threading.Thread(target=srv_ota.serve_forever, daemon=True)
+        t_ota.start()
+        try:
+            t_ota.join(timeout=3.0)
+            self.assertFalse(t_ota.is_alive(), "OTA orphan server should auto-shutdown when no tab connects")
+            self.assertTrue(ctx_ota.jobs.is_closing())
+        finally:
+            try:
+                srv_ota.shutdown()
+            except Exception:
+                pass
+            srv_ota.server_close()
+
+        # 4. `.pnlbak` config allowlist & strict bool normalization for `auto_stop_on_tab_close`
+        merged_false, _ = sanitize_and_merge_restored_config(
+            {"schema_version": 1, "auto_stop_on_tab_close": False},
+            config_present=True,
+            includes_secrets=False,
+        )
+        assert merged_false is not None
+        self.assertIs(merged_false.get("auto_stop_on_tab_close"), False)
+
+        for bad_val in ("false", 0, 1, None, ["true"]):
+            merged_bad, _ = sanitize_and_merge_restored_config(
+                {"schema_version": 1, "auto_stop_on_tab_close": bad_val},
+                config_present=True,
+                includes_secrets=False,
+            )
+            assert merged_bad is not None
+            self.assertNotIn("auto_stop_on_tab_close", merged_bad)
+
+    def test_per_tab_lease_lifecycle_f5_reorder_tombstone_rekey_cap_and_pref_toggle(self) -> None:
+        j_cfg = self.tmp_path / "lease_cfg.json"
+        diag_p = str(self.tmp_path / "lease_diag.jsonl")
+        log_p = str(self.tmp_path / "lease_srv.log")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            diagnostics_path=diag_p,
+            log_path=log_p,
+            auto_shutdown_on_tab_close=True,
+            tab_close_grace_sec=0.2,
+            visible_tab_lease_ttl_sec=60.0,
+        )
+
+        def _serve_and_close() -> None:
+            try:
+                srv.serve_forever()
+            finally:
+                srv.server_close()
+
+        t = threading.Thread(target=_serve_and_close, daemon=True)
+        t.start()
+        try:
+            p = ctx.bound_port
+            tok = ctx.csrf_token
+            tab_a = "a" * 32
+            tab_b = "b" * 32
+            inst_a1 = "11111111aaaa1111"
+            inst_a2 = "22222222aaaa2222"
+            inst_b1 = "33333333bbbb3333"
+            inst_dup = "44444444dddd4444"
+
+            # Open Tab A and Tab B
+            st, r1 = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": tab_a, "instance_id": inst_a1, "seq": 1, "event": "open", "visibility": "visible"
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(r1["active_tabs"], 1)
+
+            st, r2 = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": tab_b, "instance_id": inst_b1, "seq": 1, "event": "open", "visibility": "visible"
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(r2["active_tabs"], 2)
+
+            # Duplicate tab_id with different instance_id on heartbeat -> `rekey: True` without clobbering
+            st, r_dup = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": tab_b, "instance_id": inst_dup, "seq": 2, "event": "heartbeat", "visibility": "visible"
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(r_dup.get("rekey"))
+            self.assertEqual(ctx.tab_leases.leases[tab_b]["instance_id"], inst_b1)
+
+            # Stale seq ignored
+            st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": tab_b, "instance_id": inst_b1, "seq": 5, "event": "heartbeat", "visibility": "visible"
+            })
+            self.assertEqual(st, 200)
+            st, r_stale = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": tab_b, "instance_id": inst_b1, "seq": 4, "event": "visibility", "visibility": "hidden"
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(r_stale.get("ignored"), "stale_seq")
+            self.assertEqual(ctx.tab_leases.leases[tab_b]["visibility"], "visible")
+
+            # F5 reload out-of-order: open(tab_a, inst_a2) BEFORE close(tab_a, inst_a1) MUST NOT delete tab_a!
+            st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": tab_a, "instance_id": inst_a2, "seq": 1, "event": "open", "visibility": "visible"
+            })
+            self.assertEqual(st, 200)
+            st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": tab_a, "instance_id": inst_a1, "seq": 9, "event": "close", "visibility": "visible"
+            })
+            self.assertEqual(st, 200)
+            self.assertIn(tab_a, ctx.tab_leases.leases)
+            self.assertEqual(ctx.tab_leases.leases[tab_a]["instance_id"], inst_a2)
+
+            # Late heartbeat/open with tombstoned inst_a1 is ignored and never resurrects a lease
+            st, r_tomb = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": "c" * 32, "instance_id": inst_a1, "seq": 10, "event": "heartbeat", "visibility": "visible"
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(r_tomb.get("ignored"), "closed_instance")
+            self.assertNotIn("c" * 32, ctx.tab_leases.leases)
+
+            # > 32 tabs cap evicts oldest cleanly
+            extra_tabs = []
+            for idx in range(35):
+                tid_x = f"{idx:032x}"
+                inst_x = f"{idx + 100:016x}"
+                extra_tabs.append((tid_x, inst_x))
+                st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                    "tab_id": tid_x, "instance_id": inst_x, "seq": 1, "event": "open", "visibility": "visible"
+                })
+                self.assertEqual(st, 200)
+            self.assertEqual(len(ctx.tab_leases.leases), 32)
+            # Close all currently tracked tabs except one -> stays alive; then close last with pref OFF -> stays alive!
+            st, _ = self._http_json(p, "/api/settings/preferences", csrf_token=tok, body={
+                "auto_stop_on_tab_close": False
+            })
+            self.assertEqual(st, 200)
+            self.assertFalse(ctx.tab_leases.auto_stop_pref_cached)
+
+            for tid_c, slot_c in list(ctx.tab_leases.leases.items()):
+                st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                    "tab_id": tid_c, "instance_id": slot_c["instance_id"], "seq": 99, "event": "close", "visibility": "visible"
+                })
+                self.assertEqual(st, 200)
+            self.assertEqual(len(ctx.tab_leases.leases), 0)
+            time.sleep(0.35)
+            self.assertTrue(t.is_alive(), "Pref OFF must prevent auto-shutdown at 0 tabs")
+            self.assertFalse(ctx.jobs.is_closing())
+
+            # Toggle pref back ON at 0 tabs (has_ever_had_lease=True) -> arms grace window and shuts down cleanly!
+            st, _ = self._http_json(p, "/api/settings/preferences", csrf_token=tok, body={
+                "auto_stop_on_tab_close": True
+            })
+            self.assertEqual(st, 200)
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive(), "Re-enabling auto_stop_on_tab_close at 0 tabs must trigger shutdown")
+            self.assertTrue(_can_exclusively_bind_loopback(p))
+
+            log_txt = pathlib.Path(log_p).read_text(encoding="utf-8")
+            self.assertIn("Graceful shutdown requested", log_txt)
+            self.assertIn("reason=last_tab_closed", log_txt)
+        finally:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            srv.server_close()
+
+    def test_sleeping_hidden_frozen_tab_and_os_sleep_jump_immunity(self) -> None:
+        clock = [1000.0]
+        jobs = SingleFlightJobManager()
+        mgr = TabLeaseManager(
+            auto_shutdown_enabled=True,
+            auto_stop_pref_initial=True,
+            tab_close_grace_sec=12.0,
+            visible_tab_lease_ttl_sec=120.0,
+            now_mono_fn=lambda: clock[0],
+        )
+
+        # Hidden + frozen tabs survive 6 simulated hours (21,600s) without ever expiring
+        mgr.handle_event(tab_id="a" * 32, instance_id="1111aaaa", seq=1, event="open", visibility="hidden", jobs=jobs)
+        mgr.handle_event(tab_id="b" * 32, instance_id="2222bbbb", seq=1, event="open", visibility="visible", jobs=jobs)
+        mgr.handle_event(tab_id="b" * 32, instance_id="2222bbbb", seq=2, event="freeze", visibility="hidden", jobs=jobs)
+        self.assertEqual(mgr.leases["b" * 32]["visibility"], "frozen")
+
+        for _ in range(100):
+            clock[0] += 216.0  # 21,600s total
+            self.assertIsNone(mgr.tick_once(jobs=jobs))
+        self.assertEqual(len(mgr.leases), 2)
+        self.assertFalse(jobs.is_closing())
+
+        # Close hidden & frozen tabs, open one visible tab
+        mgr.handle_event(tab_id="a" * 32, instance_id="1111aaaa", seq=3, event="close", visibility="hidden", jobs=jobs)
+        mgr.handle_event(tab_id="b" * 32, instance_id="2222bbbb", seq=3, event="close", visibility="hidden", jobs=jobs)
+        mgr.handle_event(tab_id="c" * 32, instance_id="3333cccc", seq=1, event="open", visibility="visible", jobs=jobs)
+        self.assertIsNone(mgr.zero_tabs_deadline_mono)
+
+        # Simulate a 45-minute (2700s) OS sleep jump in a single tick -> credit capped at 2.5s!
+        clock[0] += 2700.0
+        self.assertIsNone(mgr.tick_once(jobs=jobs))
+        self.assertIn("c" * 32, mgr.leases)
+        self.assertAlmostEqual(mgr.leases["c" * 32]["missed_awake_sec"], 2.5, places=3)
+
+        # Simulate crashed visible tab: 59 more 2.0s awake ticks (2.5 + 118.0 = 120.5 >= 120.0) -> evicts & arms grace
+        for _ in range(58):
+            clock[0] += 2.0
+            self.assertIsNone(mgr.tick_once(jobs=jobs))
+        self.assertIn("c" * 32, mgr.leases)
+        clock[0] += 2.0
+        self.assertIsNone(mgr.tick_once(jobs=jobs))
+        self.assertEqual(len(mgr.leases), 0)
+        self.assertIsNotNone(mgr.zero_tabs_deadline_mono)
+        self.assertEqual(mgr.reason_pending, "tab_lease_expired")
+
+        # After 12s grace window -> latches shutdown with `tab_lease_expired`
+        clock[0] += 12.1
+        reason = mgr.tick_once(jobs=jobs)
+        self.assertEqual(reason, "tab_lease_expired")
+        self.assertTrue(jobs.is_closing())
+
+    def test_atomic_notes_flush_mutation_gate_drain_wal_checkpoint_picker_and_support_bundle(self) -> None:
+        j_cfg = self.tmp_path / "flush_cfg.json"
+        diag_p = str(self.tmp_path / "flush_diag.jsonl")
+        log_p = str(self.tmp_path / "flush_srv.log")
+
+        picker_entered = threading.Event()
+        picker_release = threading.Event()
+        picker_killed = threading.Event()
+
+        class _FakePickerProc:
+            def poll(self):
+                return 0 if picker_killed.is_set() else None
+
+            def kill(self):
+                picker_killed.set()
+                picker_release.set()
+
+        fake_proc = _FakePickerProc()
+
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            diagnostics_path=diag_p,
+            log_path=log_p,
+            auto_shutdown_on_tab_close=True,
+            tab_close_grace_sec=0.15,
+        )
+
+        def _blocking_picker(init_dir: str) -> str | None:
+            ctx._set_active_picker_proc(fake_proc)
+            picker_entered.set()
+            picker_release.wait(5.0)
+            ctx._clear_active_picker_proc()
+            return None
+
+        ctx.folder_picker_fn = _blocking_picker
+        tid = self._seed_trade(ctx.db, "2026-03-10")
+        # Seed pre-existing mae/mfe so we prove save_notes_batch preserves them
+        ctx.db.save_trade_annotation(tid, notes="initial", tags=["seed"], mae=-12.5, mfe=45.0)
+
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            p = ctx.bound_port
+            tok = ctx.csrf_token
+            epoch = ctx.data_epoch
+
+            # 1. Missing / mismatched X-Journal-Data-Epoch -> 409 data_epoch_changed
+            st_no_ep, d_no_ep = self._http_json(p, "/api/notes/flush", csrf_token=tok, body={
+                "daily_note": {"date": "2026-03-10", "notes": "no epoch", "tags": "a", "mood_discipline": "calm"}
+            })
+            self.assertEqual(st_no_ep, 409)
+            self.assertEqual(d_no_ep.get("code"), "data_epoch_changed")
+
+            st_bad_ep, d_bad_ep = self._http_json(
+                p, "/api/notes/flush", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": "stale_epoch_xyz"},
+                body={"daily_note": {"date": "2026-03-10", "notes": "bad epoch"}},
+            )
+            self.assertEqual(st_bad_ep, 409)
+            self.assertEqual(d_bad_ep.get("code"), "data_epoch_changed")
+
+            # 2. Valid atomic batch flush: daily note + valid trade + nonexistent trade (skipped, NO orphan row!)
+            st_ok, r_ok = self._http_json(
+                p, "/api/notes/flush", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": epoch},
+                body={
+                    "daily_note": {"date": "2026-03-10", "notes": "Batch day note", "tags": ["plan", "A+"], "mood_discipline": "focused", "rev": 10},
+                    "trade_notes": [
+                        {"trade_id": tid, "notes": "Batch trade note", "tags": "breakout, vwap", "rev": 10},
+                        {"trade_id": "nonexistent_trade_999", "notes": "Orphan attempt", "tags": "ghost", "rev": 10},
+                    ],
+                },
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(r_ok["daily_saved"])
+            self.assertEqual(r_ok["trades_saved"], 1)
+            self.assertEqual(r_ok["skipped_trade_ids"], ["nonexistent_trade_999"])
+
+            conn = sqlite3.connect(self.db_path)
+            try:
+                orphan = conn.execute("SELECT 1 FROM trade_annotations WHERE trade_id = ?", ("nonexistent_trade_999",)).fetchone()
+                self.assertIsNone(orphan, "Nonexistent trade_id must NOT insert a NULL-metadata orphan row")
+                ann = conn.execute("SELECT mae, mfe, notes, tags_json FROM trade_annotations WHERE trade_id = ?", (tid,)).fetchone()
+                self.assertAlmostEqual(float(ann[0]), -12.5)
+                self.assertAlmostEqual(float(ann[1]), 45.0)
+                self.assertEqual(ann[2], "Batch trade note")
+                self.assertEqual(json.loads(ann[3]), ["breakout", "vwap"])
+            finally:
+                conn.close()
+
+            # 3. Stale rev (< 10) ignored across `/api/notes/flush`, `/api/day/:date/notes`, `/api/trades/:id/notes`
+            st_sr, r_sr = self._http_json(
+                p, "/api/notes/flush", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": epoch},
+                body={
+                    "daily_note": {"date": "2026-03-10", "notes": "OLD STALE", "rev": 9},
+                    "trade_notes": [{"trade_id": tid, "notes": "OLD TRADE", "rev": 9}],
+                },
+            )
+            self.assertEqual(st_sr, 200)
+            self.assertEqual(r_sr["skipped_stale_count"], 2)
+            self.assertFalse(r_sr["daily_saved"])
+            self.assertEqual(r_sr["trades_saved"], 0)
+            day_chk = ctx.db.get_day_detail("2026-03-10")
+            self.assertEqual(day_chk["daily_note"]["notes"], "Batch day note")
+            self.assertEqual(day_chk["trades"][0]["notes"], "Batch trade note")
+
+            # 4. Raised exception inside a mutating POST STILL decrements `_in_flight_mutations` to 0
+            st_400, _ = self._http_json(
+                p, "/api/notes/flush", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": epoch},
+                body={"daily_note": {"date": "2026-02-31", "notes": "bad calendar date"}},
+            )
+            self.assertEqual(st_400, 400)
+            self.assertEqual(ctx.jobs._in_flight_mutations, 0)
+
+            # 5. Concurrent in-flight slow `/api/notes/flush` + open `/api/pick-folder` during 0-tab auto-shutdown:
+            #    picker does NOT block auto-shutdown, slow flush finishes committing BEFORE WAL checkpoint & exit!
+            flush_entered = threading.Event()
+            flush_release = threading.Event()
+            orig_batch = ctx.db.save_notes_batch
+
+            def _slow_batch(*args, **kwargs):
+                flush_entered.set()
+                flush_release.wait(3.0)
+                return orig_batch(*args, **kwargs)
+
+            ctx.db.save_notes_batch = _slow_batch  # type: ignore[method-assign]
+            try:
+                # Register 1 tab, open a blocking folder picker, start a slow flush, then close the tab
+                st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                    "tab_id": "d" * 32, "instance_id": "aaaa1111", "seq": 1, "event": "open", "visibility": "visible"
+                })
+                self.assertEqual(st, 200)
+
+                picker_thr = threading.Thread(
+                    target=lambda: self._http_json(p, "/api/pick-folder", csrf_token=tok, body={}),
+                    daemon=True,
+                )
+                picker_thr.start()
+                self.assertTrue(picker_entered.wait(2.0))
+                self.assertEqual(ctx.jobs._in_flight_mutations, 0, "/api/pick-folder must be exempt from mutation gate")
+
+                flush_out: list[tuple[int, dict[str, Any]]] = []
+                flush_thr = threading.Thread(
+                    target=lambda: flush_out.append(
+                        self._http_json(
+                            p, "/api/notes/flush", csrf_token=tok,
+                            extra_headers={"X-Journal-Data-Epoch": epoch},
+                            body={"daily_note": {"date": "2026-03-10", "notes": "Committed before shutdown!", "rev": 20}},
+                        )
+                    ),
+                    daemon=True,
+                )
+                flush_thr.start()
+                self.assertTrue(flush_entered.wait(2.0))
+                self.assertEqual(ctx.jobs._in_flight_mutations, 1)
+
+                # Close the last tab while flush is in-flight; set short busy_settle_sec so test stays fast
+                ctx.tab_leases.busy_settle_sec = 0.1
+                st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                    "tab_id": "d" * 32, "instance_id": "aaaa1111", "seq": 2, "event": "close", "visibility": "visible"
+                })
+                self.assertEqual(st, 200)
+
+                # While flush is still blocked (>0.25s > 0.15s grace), server MUST NOT shut down yet
+                time.sleep(0.25)
+                self.assertTrue(t.is_alive())
+                self.assertFalse(ctx.jobs.is_closing())
+
+                # Release slow flush -> commits to SQLite -> auto-shutdown cancels picker, checkpoints WAL, and stops!
+                flush_release.set()
+                flush_thr.join(timeout=3.0)
+                self.assertEqual(len(flush_out), 1)
+                self.assertEqual(flush_out[0][0], 200)
+
+                t.join(timeout=3.0)
+                self.assertFalse(t.is_alive(), "Server should auto-shutdown once slow flush drains (even with open picker)")
+                self.assertTrue(picker_killed.is_set(), "Open folder picker must be cancelled during auto-shutdown")
+                picker_thr.join(timeout=2.0)
+            finally:
+                ctx.db.save_notes_batch = orig_batch  # type: ignore[method-assign]
+
+            # Verify committed note persisted & WAL was truncated cleanly
+            wal_path = pathlib.Path(f"{self.db_path}-wal")
+            if wal_path.exists():
+                self.assertEqual(wal_path.stat().st_size, 0, "PRAGMA wal_checkpoint(TRUNCATE) should leave 0-byte -wal")
+            fresh_db = JournalDB(self.db_path)
+            self.assertEqual(fresh_db.get_day_detail("2026-03-10")["daily_note"]["notes"], "Committed before shutdown!")
+
+            # Verify Tier-1 diagnostics & Support Bundle pin `server_stopped` with 0 redactions even after >50 INFO events
+            for i in range(55):
+                ctx.diagnostics.record("INFO", "general", "heartbeat_noise", {"repeat_count": i})
+            bundle = ctx.build_sanitized_support_bundle()
+            ev_list = bundle["bundle"]["recent_diagnostic_events"]
+            stop_evs = [e for e in ev_list if e.get("event") == "server_stopped"]
+            self.assertTrue(stop_evs, "Support Bundle must pin latest server_stopped event")
+            self.assertEqual(stop_evs[-1]["detail"].get("reason"), "last_tab_closed")
+            self.assertIs(stop_evs[-1]["detail"].get("wal_checkpointed"), True)
+            self.assertEqual(bundle["redaction_count"], 0)
+
+            # Also verify `manual_quit` and `cli_stop` reasons via `/api/shutdown` + `--stop`
+            for exp_reason, use_cli in (("manual_quit", False), ("cli_stop", True)):
+                d_r = str(self.tmp_path / f"diag_{exp_reason}.jsonl")
+                s_r, c_r = create_journal_server(
+                    db_path=self.db_path,
+                    port=0,
+                    max_port_tries=1,
+                    journal_config_path=str(j_cfg),
+                    diagnostics_path=d_r,
+                )
+                def _serve_r(sr=s_r):
+                    try:
+                        sr.serve_forever()
+                    finally:
+                        sr.server_close()
+                t_r = threading.Thread(target=_serve_r, daemon=True)
+                t_r.start()
+                try:
+                    if use_cli:
+                        res_cli = _stop_running_journal_instances(
+                            db_path=self.db_path,
+                            preferred_port=c_r.bound_port,
+                            max_port_tries=1,
+                        )
+                        self.assertTrue(res_cli["ok"])
+                    else:
+                        st_mq, _ = self._http_json(
+                            c_r.bound_port,
+                            "/api/shutdown",
+                            csrf_token=c_r.csrf_token,
+                            body={"reason": "manual_quit"},
+                        )
+                        self.assertEqual(st_mq, 200)
+                    t_r.join(timeout=3.0)
+                    self.assertFalse(t_r.is_alive())
+                    b_r = c_r.build_sanitized_support_bundle()
+                    s_evs = [e for e in b_r["bundle"]["recent_diagnostic_events"] if e.get("event") == "server_stopped"]
+                    self.assertTrue(s_evs)
+                    self.assertEqual(s_evs[-1]["detail"].get("reason"), exp_reason)
+                    self.assertEqual(b_r["redaction_count"], 0)
+                finally:
+                    try:
+                        s_r.shutdown()
+                    except Exception:
+                        pass
+                    s_r.server_close()
+        finally:
+            picker_release.set()
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            srv.server_close()
+
+    def test_active_job_ota_deferral_expect_open_launcher_race_and_cli_env(self) -> None:
+        j_cfg = self.tmp_path / "defer_cfg.json"
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            auto_shutdown_on_tab_close=True,
+            tab_close_grace_sec=0.12,
+        )
+        ctx.tab_leases.busy_settle_sec = 0.1
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            p = ctx.bound_port
+            tok = ctx.csrf_token
+
+            # Open + close a tab while testing expect-open cancellation
+            st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": "e" * 32, "instance_id": "eeee1111", "seq": 1, "event": "open", "visibility": "visible"
+            })
+            self.assertEqual(st, 200)
+            st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                "tab_id": "e" * 32, "instance_id": "eeee1111", "seq": 2, "event": "close", "visibility": "visible"
+            })
+            self.assertEqual(st, 200)
+            self.assertIsNotNone(ctx.tab_leases.zero_tabs_deadline_mono)
+
+            # `POST /api/tab-lease/expect-open` cancels armed grace window immediately!
+            st_exp, d_exp = self._http_json(p, "/api/tab-lease/expect-open", csrf_token=tok, body={})
+            self.assertEqual(st_exp, 200)
+            self.assertFalse(d_exp["closing"])
+            self.assertIsNone(ctx.tab_leases.zero_tabs_deadline_mono)
+            time.sleep(0.25)
+            self.assertTrue(t.is_alive())
+
+            # Clear hold so we can test busy deferrals deterministically
+            with ctx.tab_leases._lock:
+                ctx.tab_leases.hold_until_mono = 0.0
+
+            # Active OTA update WITH `mark_update_takeover_ready()` MUST STILL defer auto-shutdown (`allow_takeover_ready=False`)!
+            ok_u, _ = ctx.jobs.begin_update()
+            self.assertTrue(ok_u)
+            ctx.jobs.mark_update_takeover_ready()
+            try:
+                st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                    "tab_id": "f" * 32, "instance_id": "ffff1111", "seq": 1, "event": "open", "visibility": "visible"
+                })
+                self.assertEqual(st, 200)
+                st, _ = self._http_json(p, "/api/tab-lease", csrf_token=tok, body={
+                    "tab_id": "f" * 32, "instance_id": "ffff1111", "seq": 2, "event": "close", "visibility": "visible"
+                })
+                self.assertEqual(st, 200)
+                time.sleep(0.3)
+                self.assertTrue(t.is_alive(), "Auto-shutdown must NEVER fire during OTA takeover-ready state")
+                self.assertFalse(ctx.jobs.is_closing())
+            finally:
+                ctx.jobs.finish_update()
+
+            # Test active job deferral -> once job finishes, lock-free wake triggers clean auto-shutdown
+            job_go = threading.Event()
+            job_rel = threading.Event()
+            ok_j, _ = ctx.jobs.start_job("test_defer", lambda: (job_go.set(), job_rel.wait(3.0), {"ok": True})[2])
+            self.assertTrue(ok_j)
+            self.assertTrue(job_go.wait(2.0))
+            time.sleep(0.25)
+            self.assertTrue(t.is_alive())
+            self.assertFalse(ctx.jobs.is_closing())
+            job_rel.set()
+
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive(), "Server should auto-shutdown cleanly after active job completes")
+            self.assertTrue(ctx.jobs.is_closing())
+
+            # Once closing, expect-open returns 409 closing
+            # (server already stopped so verify TabLeaseManager directly too)
+            self.assertFalse(ctx.tab_leases.handle_expect_open(jobs=ctx.jobs))
+        finally:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            srv.server_close()
+
+        # Verify CLI `--detach` vs `--detach --no-browser` & `_spawn_update_takeover_process` env propagation
+        captured_spawns: list[tuple[list[str], dict[str, Any]]] = []
+
+        def _cap_popen(cmd, **kwargs):
+            captured_spawns.append((list(cmd), dict(kwargs)))
+            m = mock.Mock()
+            m.poll.return_value = 0
+            return m
+
+        _spawn_detached_background_worker(8765, self.db_path, "", popen_fn=_cap_popen, enable_tab_auto_shutdown=True)
+        self.assertEqual(captured_spawns[-1][1]["env"]["PNL_JOURNAL_TAB_AUTO_SHUTDOWN"], "1")
+        self.assertEqual(captured_spawns[-1][1]["env"]["PNL_JOURNAL_UPDATE_TAKEOVER"], "0")
+
+        _spawn_detached_background_worker(8765, self.db_path, "", popen_fn=_cap_popen, enable_tab_auto_shutdown=False)
+        self.assertEqual(captured_spawns[-1][1]["env"]["PNL_JOURNAL_TAB_AUTO_SHUTDOWN"], "0")
+
+        _spawn_update_takeover_process(8765, self.db_path, "", popen_fn=_cap_popen, enable_tab_auto_shutdown=True)
+        self.assertEqual(captured_spawns[-1][1]["env"]["PNL_JOURNAL_TAB_AUTO_SHUTDOWN"], "1")
+        self.assertEqual(captured_spawns[-1][1]["env"]["PNL_JOURNAL_UPDATE_TAKEOVER"], "1")
+
+        _spawn_update_takeover_process(8765, self.db_path, "", popen_fn=_cap_popen, enable_tab_auto_shutdown=False)
+        self.assertEqual(captured_spawns[-1][1]["env"]["PNL_JOURNAL_TAB_AUTO_SHUTDOWN"], "0")
+        self.assertEqual(captured_spawns[-1][1]["env"]["PNL_JOURNAL_UPDATE_TAKEOVER"], "1")
+
+        # Verify launcher reuse race: when existing server returns `closing` on expect-open, `main()` waits
+        # for port release and re-resolves handoff once to spawn a fresh worker instead of opening a dead port!
+        p_race = _find_consecutive_free_ports(2)
+        handoff_plans = [
+            {"action": "reuse", "port": p_race, "version": APP_VERSION},
+            {"action": "bind", "port": p_race, "reloaded": False},
+        ]
+        spawned_on_race: list[dict[str, Any]] = []
+        opened_urls: list[str] = []
+
+        def _fake_race_popen(cmd, **kwargs):
+            spawned_on_race.append({"cmd": list(cmd), "env": dict(kwargs.get("env") or {})})
+            m = mock.Mock()
+            m.poll.return_value = None
+            return m
+
+        with (
+            mock.patch.object(journal_server, "_resolve_startup_port_and_handoff", side_effect=handoff_plans) as m_res,
+            mock.patch.object(journal_server, "_notify_local_expect_browser_open", return_value="closing") as m_exp,
+            mock.patch.object(journal_server, "_wait_for_port_release", return_value=True) as m_wait,
+            mock.patch.object(journal_server, "_wait_for_matching_journal_ping", return_value=(True, 0)),
+        ):
+            rc = journal_server_main(
+                argv=["--detach", "--port", str(p_race), "--db", self.db_path, "--log-file", ""],
+                browser_open_fn=lambda u: opened_urls.append(u),
+                popen_fn=_fake_race_popen,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_res.call_count, 2)
+        m_exp.assert_called_once_with(p_race)
+        m_wait.assert_called_once_with(p_race, 4.0)
+        self.assertEqual(len(spawned_on_race), 1)
+        self.assertEqual(spawned_on_race[0]["env"].get("PNL_JOURNAL_TAB_AUTO_SHUTDOWN"), "1")
+        self.assertEqual(opened_urls, [f"http://127.0.0.1:{p_race}/"])
+
+        # Verify `--detach --no-browser` sets `PNL_JOURNAL_TAB_AUTO_SHUTDOWN="0"`
+        spawned_headless: list[dict[str, Any]] = []
+        with (
+            mock.patch.object(journal_server, "_resolve_startup_port_and_handoff", return_value={"action": "bind", "port": p_race, "reloaded": False}),
+            mock.patch.object(journal_server, "_wait_for_matching_journal_ping", return_value=(True, 0)),
+        ):
+            rc_hl = journal_server_main(
+                argv=["--detach", "--no-browser", "--port", str(p_race), "--db", self.db_path, "--log-file", ""],
+                browser_open_fn=lambda u: None,
+                popen_fn=lambda cmd, **kw: (spawned_headless.append(dict(kw.get("env") or {})), mock.Mock(poll=lambda: None))[1],
+            )
+        self.assertEqual(rc_hl, 0)
+        self.assertEqual(spawned_headless[0].get("PNL_JOURNAL_TAB_AUTO_SHUTDOWN"), "0")
+
+    def test_settings_lifecycle_ui_dom_placement_and_js_contracts(self) -> None:
+        j_cfg = self.tmp_path / "ui_cfg.json"
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{ctx.bound_port}/", timeout=3.0) as resp:
+                html_txt = resp.read().decode("utf-8")
+
+            # `#quitServerBtn` moved OUT of `.topbar` and INTO `#spaneGeneral` alongside `#autoStopServerChk`
+            topbar_end = html_txt.find("<!-- ROW 2:")
+            self.assertGreater(topbar_end, 0)
+            self.assertNotIn('id="quitServerBtn"', html_txt[:topbar_end])
+
+            spane_start = html_txt.find('id="spaneGeneral"')
+            spane_end = html_txt.find("<!-- SETTINGS PANE 4:", spane_start)
+            if spane_end < 0:
+                spane_end = html_txt.find("<script>", spane_start)
+            spane_html = html_txt[spane_start:spane_end]
+            self.assertIn('id="autoStopServerChk"', spane_html)
+            self.assertIn('id="genAutoStopStatusText"', spane_html)
+            self.assertIn('id="quitServerBtn"', spane_html)
+            self.assertNotIn("Stop Server", html_txt)
+            self.assertIsNone(re.search(r"__[A-Z0-9_]+__", html_txt))
+
+            for js_sym in (
+                "function flushNotesOnHide(",
+                "async function reconcileUnsavedNotesStashOnBoot(",
+                "function startTabLeaseLifecycle(",
+                "function normalizeTagsCsv(",
+                "bootAutoSyncTriggered",
+                "pj_unsaved_notes_stash_v1",
+                "pj_tab_lease_id",
+                "/api/notes/flush",
+                "/api/tab-lease",
+            ):
+                self.assertIn(js_sym, html_txt)
+
+            # Verify Pass-1 Cold Audit regression #5: `begin_shutdown(allow_takeover_ready=False)` atomically
+            # rejects when `_in_flight_mutations > 0`, and `tick_once` re-arms `busy_settle_sec` on rejection.
+            j_toctou = SingleFlightJobManager()
+            self.assertTrue(j_toctou.begin_mutating_request())
+            acc_auto, _ = j_toctou.begin_shutdown(allow_takeover_ready=False)
+            self.assertFalse(acc_auto, "Auto-shutdown must atomically reject while _in_flight_mutations > 0")
+            self.assertFalse(j_toctou.is_closing())
+            clk = [500.0]
+            mgr_t = TabLeaseManager(
+                auto_shutdown_enabled=True,
+                auto_stop_pref_initial=True,
+                tab_close_grace_sec=1.0,
+                busy_settle_sec=3.0,
+                now_mono_fn=lambda: clk[0],
+            )
+            mgr_t.handle_event(tab_id="a" * 32, instance_id="1111aaaa", seq=1, event="open", visibility="visible", jobs=j_toctou)
+            mgr_t.handle_event(tab_id="a" * 32, instance_id="1111aaaa", seq=2, event="close", visibility="visible", jobs=j_toctou)
+            clk[0] = 502.0
+            with mock.patch.object(j_toctou, "is_busy_for_auto_shutdown", return_value=False):
+                rsn_gap = mgr_t.tick_once(jobs=j_toctou)
+            self.assertIsNone(rsn_gap)
+            self.assertIsNotNone(mgr_t.zero_tabs_deadline_mono)
+            self.assertAlmostEqual(float(mgr_t.zero_tabs_deadline_mono or 0.0), 505.0, places=3)
+            j_toctou.end_mutating_request()
+            clk[0] = 505.1
+            self.assertEqual(mgr_t.tick_once(jobs=j_toctou), "last_tab_closed")
+            self.assertTrue(j_toctou.is_closing())
+        finally:
+            srv.shutdown()
+            t.join(timeout=2.0)
+            srv.server_close()
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):
