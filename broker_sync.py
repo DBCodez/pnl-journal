@@ -77,6 +77,7 @@ from journal_db import (
     JournalDB,
     PRICE_QUANT,
     QTY_QUANT,
+    _WEBULL_STRICT_OCC_RE,
     _decimal_frac_scale,
     _has_windows_ads,
     _paths_point_to_same_target_hardened,
@@ -334,20 +335,26 @@ _WEBULL_TERMINAL_STATUSES = {
     "REJECTED",
 }
 
-# Prefer epoch-ms strings (`filled_time`, `place_time`) ahead of ISO `_at` strings ("first parseable wins")
-_WEBULL_FILL_TIME_KEYS = (
+# Prefer epoch-ms strings (`filled_time`, `place_time`) ahead of ISO `_at` strings ("first parseable wins").
+# Keep true fill timestamps strictly separated from terminal update_time fallbacks (`|ft=update`).
+_WEBULL_TRUE_FILL_TIME_KEYS = (
     "filled_time",
     "filled_time_at",
     "filled_at",
     "last_fill_time",
+)
+_WEBULL_UPDATE_TIME_KEYS = (
     "update_time",
     "updated_time",
 )
+_WEBULL_FILL_TIME_KEYS = _WEBULL_TRUE_FILL_TIME_KEYS + _WEBULL_UPDATE_TIME_KEYS
 _WEBULL_PLACE_TIME_KEYS = (
     "place_time",
     "place_time_at",
     "placed_time",
+    "order_time",
     "create_time",
+    "create_time_at",
     "created_at",
     "created_time",
 )
@@ -7749,6 +7756,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         frontier_cache: Dict[str, List[List[Any]]] = {}
         incomplete_cache: Dict[str, List[List[Any]]] = {}
         attempted_fee_cache: Dict[str, Dict[str, int]] = {}
+        needs_att_ver_reset = False
         try:
             f_conn = db._connect()
             try:
@@ -7763,11 +7771,19 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 if inc_row and inc_row["meta_value"]:
                     incomplete_cache = _parse_window_meta_dict(inc_row["meta_value"])
                 if fee_backfill:
-                    att_row = f_conn.execute(
-                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
+                    att_ver_row = f_conn.execute(
+                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_app_ver'"
                     ).fetchone()
-                    if att_row and att_row["meta_value"]:
-                        attempted_fee_cache = _parse_fee_attempted_meta_dict(att_row["meta_value"])
+                    stored_att_ver = str(att_ver_row["meta_value"] or "").strip() if att_ver_row else ""
+                    if self._app_version and stored_att_ver != self._app_version:
+                        attempted_fee_cache = {}
+                        needs_att_ver_reset = True
+                    else:
+                        att_row = f_conn.execute(
+                            "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
+                        ).fetchone()
+                        if att_row and att_row["meta_value"]:
+                            attempted_fee_cache = _parse_fee_attempted_meta_dict(att_row["meta_value"])
             finally:
                 f_conn.close()
         except Exception:
@@ -7775,29 +7791,75 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             incomplete_cache = {}
             attempted_fee_cache = {}
 
-        # Targeted 58d fee backfill: query exact missing-fee dates per account, subtract active 24h
-        # attempted unfillable dates, and cluster oldest-first into <= 6d inclusive windows.
+        if fee_backfill and needs_att_ver_reset and self._app_version:
+            try:
+                with db._write_lock:
+                    rv_conn = db._connect()
+                    try:
+                        rv_conn.execute("BEGIN IMMEDIATE;")
+                        rv_conn.execute(
+                            "DELETE FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
+                        )
+                        rv_conn.execute(
+                            """
+                            INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                            VALUES ('webull_fee_attempted_app_ver', ?, ?)
+                            """,
+                            (self._app_version, now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")),
+                        )
+                        rv_conn.execute("COMMIT;")
+                    except Exception:
+                        try:
+                            if rv_conn.in_transaction:
+                                rv_conn.execute("ROLLBACK;")
+                        except Exception:
+                            pass
+                    finally:
+                        rv_conn.close()
+            except Exception:
+                pass
+
+        # Targeted 58d fee backfill: keep targeted fill dates (`include_placed_dates=False`) strictly
+        # separated from query cluster dates (which include each unattempted fill's placed_et_d or
+        # `max(max_api_start_d, td - 1d)` fallback even when placed_et_d itself is in `att_active_set`,
+        # strictly clamped to `[max_api_start_str .. yesterday_et_str]`).
         fee_target_dates_by_acct: Dict[str, List[str]] = {}
+        fee_required_query_dates_by_acct: Dict[str, Dict[str, set[str]]] = {}
         fee_clusters_by_acct: Dict[str, List[Tuple[str, str]]] = {}
         fee_backfill_dates_targeted = 0
         fee_backfill_dates_remaining = 0
         if fee_backfill:
-            missing_by_acct = db.get_missing_webull_fee_dates(
-                max_api_start_str, yesterday_et_str, include_placed_dates=True
+            missing_fill_by_acct = db.get_missing_webull_fee_dates(
+                max_api_start_str, yesterday_et_str, include_placed_dates=False
+            )
+            fill_to_query_by_acct = db.get_missing_webull_fee_fill_to_placed_dates(
+                max_api_start_str, yesterday_et_str
             )
             for a_ent in target_accounts:
                 c_key = str(a_ent["account"]).strip().upper()
                 att_active_set = set(attempted_fee_cache.get(c_key, {}).keys())
-                rem_ds = sorted(
-                    d for d in missing_by_acct.get(c_key, set())
+                target_fill_ds = sorted(
+                    d for d in missing_fill_by_acct.get(c_key, set())
                     if max_api_start_str <= d <= yesterday_et_str and d not in att_active_set
                 )
-                fee_target_dates_by_acct[c_key] = rem_ds
-                fee_backfill_dates_targeted += len(rem_ds)
+                fee_target_dates_by_acct[c_key] = target_fill_ds
+                fee_backfill_dates_targeted += len(target_fill_ds)
+                query_ds_set: set[str] = set()
+                req_map: Dict[str, set[str]] = {}
+                acct_qmap = fill_to_query_by_acct.get(c_key, {})
+                for td in target_fill_ds:
+                    q_for_td = {
+                        qd
+                        for qd in (set(acct_qmap.get(td, ())) | {td})
+                        if max_api_start_str <= qd <= yesterday_et_str
+                    }
+                    req_map[td] = q_for_td
+                    query_ds_set.update(q_for_td)
+                fee_required_query_dates_by_acct[c_key] = req_map
                 clusters: List[Tuple[str, str]] = []
                 c_start_d: Optional[dt.date] = None
                 c_end_d: Optional[dt.date] = None
-                for ds in rem_ds:
+                for ds in sorted(query_ds_set):
                     d_obj = dt.date.fromisoformat(ds)
                     if c_start_d is None:
                         c_start_d = d_obj
@@ -8826,18 +8888,32 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             warnings=warnings,
         )
 
-        # Re-query remaining missing-fee dates after ingest when in fee_backfill mode (H3)
+        post_heal_info = summary.pop("webull_post_heal", None)
+        if isinstance(post_heal_info, dict) and int(post_heal_info.get("healed_duplicates") or 0) > 0:
+            for hk in (
+                "healed_duplicates",
+                "tier0_placed_matches",
+                "tier0b_placed_fallback_matches",
+                "tier1_exec_time_matches",
+                "tier1a_exec_time_matches",
+                "tier1b_exec_time_matches",
+                "tier1c_subpenny_60s_matches",
+                "tier2_same_day_matches",
+                "subpenny_price_matches",
+            ):
+                hv = int(post_heal_info.get(hk) or 0)
+                if hv > 0:
+                    wb_sync_stats[hk] = hv
+
+        # Re-query remaining missing-fee dates after ingest (and post-ingest heal) over the exact
+        # targeted fill-date set so targeted -> remaining is strictly apples-to-apples.
         remaining_missing_after_ingest: Dict[str, set[str]] = {}
-        remaining_missing_with_placed: Dict[str, set[str]] = {}
         if fee_backfill:
             remaining_missing_after_ingest = db.get_missing_webull_fee_dates(
                 max_api_start_str, yesterday_et_str, include_placed_dates=False
             )
-            remaining_missing_with_placed = db.get_missing_webull_fee_dates(
-                max_api_start_str, yesterday_et_str, include_placed_dates=True
-            )
             fee_backfill_dates_remaining = sum(
-                len(remaining_missing_after_ingest.get(a_k, set()))
+                len(set(fee_target_dates_by_acct.get(a_k, ())) & remaining_missing_after_ingest.get(a_k, set()))
                 for a_k in fee_target_dates_by_acct.keys()
             )
             wb_sync_stats["fee_backfill_dates_remaining"] = int(fee_backfill_dates_remaining)
@@ -8932,15 +9008,17 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 _parse_fee_attempted_meta_dict(cur_att_row["meta_value"]) if cur_att_row else {}
                             )
                             for fa_k, clean_days in clean_fee_days_by_acct.items():
-                                rem_for_acct = (
-                                    remaining_missing_after_ingest.get(fa_k, set())
-                                    if acct_fee_partial_by_acct.get(fa_k)
-                                    else remaining_missing_with_placed.get(fa_k, set())
-                                )
+                                target_set = set(fee_target_dates_by_acct.get(fa_k, ()))
+                                req_q_map = fee_required_query_dates_by_acct.get(fa_k, {})
+                                rem_for_acct = remaining_missing_after_ingest.get(fa_k, set())
                                 acct_att = dict(fresh_attempted.get(fa_k, {}))
                                 for d_c in clean_days:
+                                    if d_c not in target_set:
+                                        continue
                                     if d_c in rem_for_acct:
-                                        acct_att[d_c] = now_epoch
+                                        req_ds = req_q_map.get(d_c) or {d_c}
+                                        if req_ds.issubset(clean_days):
+                                            acct_att[d_c] = now_epoch
                                     else:
                                         acct_att.pop(d_c, None)
                                 if acct_att:
@@ -8954,6 +9032,14 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 """,
                                 (json.dumps(fresh_attempted, separators=(",", ":")), ts_meta_iso),
                             )
+                            if self._app_version:
+                                fw_conn.execute(
+                                    """
+                                    INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                                    VALUES ('webull_fee_attempted_app_ver', ?, ?)
+                                    """,
+                                    (self._app_version, ts_meta_iso),
+                                )
 
                         fw_conn.execute("COMMIT;")
                     except Exception:
@@ -9727,16 +9813,17 @@ def _classify_webull_api_instrument(
     item: Dict[str, Any]
 ) -> Tuple[Optional[str], str, str, Decimal, Optional[str]]:
     """Classifies a Webull OpenAPI order or leg dict into `(asset_type, canon_sym, underlying, mult, quarantine_reason)`."""
+    ticker_dict = item.get("ticker") if isinstance(item.get("ticker"), dict) else {}
     sym_raw = str(
         item.get("symbol")
-        or (item.get("ticker") or {}).get("symbol")
-        if isinstance(item.get("ticker"), dict)
-        else item.get("symbol") or item.get("ticker_symbol") or ""
+        or ticker_dict.get("symbol")
+        or item.get("ticker_symbol")
+        or ""
     ).strip().upper()
     name_raw = str(
         item.get("instrument_name")
         or item.get("name")
-        or ((item.get("ticker") or {}).get("name") if isinstance(item.get("ticker"), dict) else "")
+        or ticker_dict.get("name")
         or ""
     ).strip()
     inst_type = str(
@@ -9746,7 +9833,28 @@ def _classify_webull_api_instrument(
         or ""
     ).strip().upper()
 
-    # Check explicit option fields when symbol is underlying rather than OCC
+    if inst_type and inst_type not in ("EQUITY", "STOCK", "ETF", "OPTION"):
+        return None, (sym_raw or "UNKNOWN"), (sym_raw or "UNKNOWN"), DEC_ONE, f"unsupported_asset_type:{inst_type}"
+
+    # OCC-first classification: check explicit contract-symbol fields (then sym_raw) against
+    # `_WEBULL_STRICT_OCC_RE` BEFORE synthesizing from `(sym_raw, expire, strike, type)` so
+    # roots like `SPXW` vs `SPX` (and 6-letter roots) are preserved verbatim.
+    for occ_cand in (
+        item.get("occ_symbol"),
+        item.get("option_symbol"),
+        item.get("contract_symbol"),
+        ticker_dict.get("occ_symbol"),
+        ticker_dict.get("option_symbol"),
+        ticker_dict.get("contract_symbol"),
+        sym_raw,
+    ):
+        cand_s = str(occ_cand or "").strip().upper()
+        if cand_s and _WEBULL_STRICT_OCC_RE.match(cand_s):
+            asset_t, canon_s, und_s, mult_d, q_reason = classify_webull_symbol_fail_closed(cand_s, name_raw)
+            if asset_t == "OPTION" and q_reason is None:
+                return asset_t, canon_s, und_s, mult_d, None
+
+    # Fallback: synthesize option symbol from explicit option fields when symbol is underlying rather than OCC
     opt_type = str(item.get("option_type") or item.get("right") or "").strip().upper()
     opt_exp = str(item.get("option_expire_date") or item.get("expiration_date") or item.get("expire_date") or "").strip()
     opt_strike = to_decimal(item.get("option_exercise_price") or item.get("strike_price") or item.get("strike"))
@@ -9759,9 +9867,6 @@ def _classify_webull_api_instrument(
             if re.match(r"^[A-Z]{1,6}$", und_root):
                 canon_opt, und = format_canonical_option_symbol(und_root, yymmdd, opt_type[0], opt_strike)
                 return "OPTION", canon_opt, und, DEC_HUNDRED, None
-
-    if inst_type and inst_type not in ("EQUITY", "STOCK", "ETF", "OPTION"):
-        return None, (sym_raw or "UNKNOWN"), (sym_raw or "UNKNOWN"), DEC_ONE, f"unsupported_asset_type:{inst_type}"
 
     asset_t, canon_s, und_s, mult_d, q_reason = classify_webull_symbol_fail_closed(sym_raw, name_raw)
     if asset_t == "EQUITY" and inst_type == "OPTION":
@@ -9786,6 +9891,15 @@ def _first_parseable_webull_timestamp(
     return None
 
 
+_WEBULL_KNOWN_FEE_VALUE_KEYS: Tuple[str, ...] = (
+    "actual_value",
+    "receivable_value",
+    "value",
+    "amount",
+    "fee_amount",
+)
+
+
 def _parse_webull_fee_dict(
     d_obj: Dict[str, Any],
 ) -> Tuple[Optional[Decimal], bool, Optional[str]]:
@@ -9794,11 +9908,22 @@ def _parse_webull_fee_dict(
     if not d_obj:
         return DEC_ZERO, False, None
 
-    has_act = "actual_value" in d_obj and d_obj.get("actual_value") not in (None, "")
-    has_rec = "receivable_value" in d_obj and d_obj.get("receivable_value") not in (None, "")
+    has_act = "actual_value" in d_obj and d_obj.get("actual_value") not in (None, "") and not (
+        isinstance(d_obj.get("actual_value"), str) and not d_obj.get("actual_value").strip()
+    )
+    has_rec = "receivable_value" in d_obj and d_obj.get("receivable_value") not in (None, "") and not (
+        isinstance(d_obj.get("receivable_value"), str) and not d_obj.get("receivable_value").strip()
+    )
     if has_act or has_rec:
-        act_d = abs(to_decimal(d_obj.get("actual_value")) or DEC_ZERO) if has_act else None
-        rec_d = abs(to_decimal(d_obj.get("receivable_value")) or DEC_ZERO) if has_rec else None
+        try:
+            act_raw = to_decimal(d_obj.get("actual_value")) if has_act else None
+            rec_raw = to_decimal(d_obj.get("receivable_value")) if has_rec else None
+        except ValueError:
+            return None, True, None
+        if (has_act and act_raw is None) or (has_rec and rec_raw is None):
+            return None, True, None
+        act_d = abs(act_raw) if act_raw is not None else None
+        rec_d = abs(rec_raw) if rec_raw is not None else None
         if act_d is not None and act_d > DEC_ZERO:
             differ = bool(rec_d is not None and rec_d > DEC_ZERO and act_d != rec_d)
             return act_d, differ, None
@@ -9808,10 +9933,23 @@ def _parse_webull_fee_dict(
         return DEC_ZERO, False, None
 
     for k in ("value", "amount", "fee_amount"):
-        if k in d_obj and d_obj.get(k) not in (None, ""):
-            val_d = to_decimal(d_obj.get(k))
+        raw_v = d_obj.get(k)
+        if k in d_obj and raw_v not in (None, "") and not (isinstance(raw_v, str) and not raw_v.strip()):
+            try:
+                val_d = to_decimal(raw_v)
+            except ValueError:
+                return None, True, None
             if val_d is not None:
                 return abs(val_d), False, None
+            return None, True, None
+
+    # Recognized Webull value key(s) present, all null/empty -> explicit $0.00 (caller handles intraday provisional)
+    present_known = [k for k in _WEBULL_KNOWN_FEE_VALUE_KEYS if k in d_obj]
+    if present_known and all(
+        d_obj.get(k) is None or (isinstance(d_obj.get(k), str) and not d_obj.get(k).strip())
+        for k in present_known
+    ):
+        return DEC_ZERO, False, None
 
     unk_keys = ",".join(sorted(str(k) for k in d_obj.keys())[:8])
     return None, True, unk_keys
@@ -9823,18 +9961,36 @@ def _extract_webull_api_commission_and_fees(
     today_et_str: str,
     warnings_out: List[str],
     seen_warn_keys: set[str],
+    *,
+    asset_type: str = "",
+    side: str = "",
+    parse_abort_out: Optional[List[bool]] = None,
 ) -> Tuple[Optional[Decimal], Optional[Decimal], str]:
     """Fail-closed extractor for Webull OpenAPI v2/v3 structured `commission` (`dict` or scalar)
     and `fees` (`list` of fee dicts, `dict`, or scalar):
       - `{}` / `[]` -> explicit `$0.00`.
-      - Non-empty dicts with unrecognized keys -> `(None, None, 'provisional')` + 1 key-only warning.
+      - Scalar `commission: ""` / `fees: ""` -> treated as absent without aborting sibling field.
+      - Non-empty dicts with zero recognized value keys -> `(None, None, 'provisional')` + 1 key-only warning.
       - Sums `COMMISSION`-typed entries in `fees[]` separately so they never leak into `fees_d` or double-count.
-      - Marks `'final'` ONLY when `trade_date_et < today_et_str` (historical settled days) and no receivable/actual mismatch exists."""
-    has_comm = "commission" in item and item.get("commission") is not None
-    if "fees" in item and item.get("fees") is not None:
+      - Marks `'final'` ONLY when `trade_date_et < today_et_str` (historical settled days) and no receivable/actual mismatch exists;
+        absent/null/blank fee fields remain `(None, None, 'provisional')` so leg/order/parent-container allocation and
+        batch-level settled `$0.00` `EQUITY` `BUY` finalization run in `_parse_webull_api_orders()`."""
+    def _mark_abort() -> None:
+        if parse_abort_out is not None:
+            parse_abort_out[:] = [True]
+
+    def _is_present_nonblank(val: Any) -> bool:
+        if val is None:
+            return False
+        if isinstance(val, str) and not val.strip():
+            return False
+        return True
+
+    has_comm = "commission" in item and _is_present_nonblank(item.get("commission"))
+    if "fees" in item and _is_present_nonblank(item.get("fees")):
         raw_fees_field: Any = item.get("fees")
         has_fees = True
-    elif "regulatory_fees" in item and item.get("regulatory_fees") is not None:
+    elif "regulatory_fees" in item and _is_present_nonblank(item.get("regulatory_fees")):
         raw_fees_field = item.get("regulatory_fees")
         has_fees = True
     else:
@@ -9858,16 +10014,22 @@ def _extract_webull_api_commission_and_fees(
                     warnings_out.append(
                         f"Unrecognized Webull commission dict keys [{unk_k}]; keeping fees provisional."
                     )
+                _mark_abort()
                 return None, None, "provisional"
             comm_from_field = c_val
             if c_prov:
                 force_prov = True
         elif isinstance(rc, (int, float, str, Decimal)) and not isinstance(rc, bool):
-            c_parsed = to_decimal(rc)
+            try:
+                c_parsed = to_decimal(rc)
+            except ValueError:
+                c_parsed = None
             if c_parsed is None:
+                _mark_abort()
                 return None, None, "provisional"
             comm_from_field = abs(c_parsed)
         else:
+            _mark_abort()
             return None, None, "provisional"
 
     list_comm_d = DEC_ZERO
@@ -9887,6 +10049,7 @@ def _extract_webull_api_commission_and_fees(
                             warnings_out.append(
                                 f"Unrecognized Webull fee dict keys [{unk_fk}]; keeping fees provisional."
                             )
+                        _mark_abort()
                         return None, None, "provisional"
                     if f_prov:
                         force_prov = True
@@ -9897,11 +10060,16 @@ def _extract_webull_api_commission_and_fees(
                     else:
                         reg_fees_d += f_val
                 elif isinstance(fe, (int, float, str, Decimal)) and not isinstance(fe, bool):
-                    f_parsed = to_decimal(fe)
+                    try:
+                        f_parsed = to_decimal(fe)
+                    except ValueError:
+                        f_parsed = None
                     if f_parsed is None:
+                        _mark_abort()
                         return None, None, "provisional"
                     reg_fees_d += abs(f_parsed)
                 else:
+                    _mark_abort()
                     return None, None, "provisional"
         elif isinstance(raw_fees_field, dict):
             f_val, f_prov, unk_fk = _parse_webull_fee_dict(raw_fees_field)
@@ -9912,16 +10080,22 @@ def _extract_webull_api_commission_and_fees(
                     warnings_out.append(
                         f"Unrecognized Webull fee dict keys [{unk_fk}]; keeping fees provisional."
                     )
+                _mark_abort()
                 return None, None, "provisional"
             if f_prov:
                 force_prov = True
             reg_fees_d = f_val
         elif isinstance(raw_fees_field, (int, float, str, Decimal)) and not isinstance(raw_fees_field, bool):
-            f_parsed = to_decimal(raw_fees_field)
+            try:
+                f_parsed = to_decimal(raw_fees_field)
+            except ValueError:
+                f_parsed = None
             if f_parsed is None:
+                _mark_abort()
                 return None, None, "provisional"
             reg_fees_d = abs(f_parsed)
         else:
+            _mark_abort()
             return None, None, "provisional"
 
     if comm_from_field is not None and comm_from_field > DEC_ZERO:
@@ -9948,10 +10122,25 @@ _WEBULL_FILL_PRICE_KEYS: Tuple[str, ...] = (
 )
 
 
-def _unwrap_webull_orders(orders: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Unwraps Webull combo/OTO/bracket container orders whose `orders` array holds the executable sub-orders."""
+def _webull_dict_has_nonblank_fee(obj: Dict[str, Any]) -> bool:
+    for k in ("commission", "fees", "regulatory_fees"):
+        v = obj.get(k)
+        if v is not None and not (isinstance(v, str) and not v.strip()):
+            return True
+    return False
+
+
+def _unwrap_webull_orders(
+    orders: Sequence[Dict[str, Any]],
+    warnings_out: Optional[List[str]] = None,
+    seen_warn_keys: Optional[set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Unwraps Webull combo/OTO/bracket container orders whose `orders` array holds the executable sub-orders.
+    When an unwrapped parent container carries `commission`/`fees`/`regulatory_fees` and none of its terminal
+    filled children carry their own fee fields, attaches a transient `_parent_fee_group` descriptor onto sibling
+    children so `_parse_webull_api_orders()` allocates the parent fee once pro-rata by filled qty."""
     flat: List[Dict[str, Any]] = []
-    for ord_obj in orders:
+    for ord_idx, ord_obj in enumerate(orders):
         if not isinstance(ord_obj, dict):
             continue
         sub_orders = ord_obj.get("orders")
@@ -9970,6 +10159,59 @@ def _unwrap_webull_orders(orders: Sequence[Dict[str, Any]]) -> List[Dict[str, An
         )
         if isinstance(sub_orders, list) and sub_orders and (top_filled <= DEC_ZERO or not has_top_symbol_and_price):
             parent_status = ord_obj.get("status") or ord_obj.get("order_status")
+            parent_has_fee_keys = any(k in ord_obj for k in ("commission", "fees", "regulatory_fees"))
+            any_terminal_filled_child_has_fee = False
+            if parent_has_fee_keys:
+                for child in sub_orders:
+                    if not isinstance(child, dict):
+                        continue
+                    c_stat_u = (
+                        str(child.get("status") or child.get("order_status") or parent_status or "")
+                        .strip()
+                        .upper()
+                        .replace("_", " ")
+                    )
+                    if c_stat_u not in _WEBULL_TERMINAL_STATUSES:
+                        continue
+                    try:
+                        c_fq = to_decimal(
+                            child.get("filled_qty")
+                            or child.get("filled_quantity")
+                            or child.get("total_filled_quantity"),
+                            DEC_ZERO,
+                        ) or DEC_ZERO
+                    except ValueError:
+                        c_fq = DEC_ZERO
+                    c_legs = child.get("legs") if isinstance(child.get("legs"), list) else (
+                        child.get("items") if isinstance(child.get("items"), list) else None
+                    )
+                    if c_fq <= DEC_ZERO and c_legs:
+                        for lg in c_legs:
+                            if isinstance(lg, dict):
+                                try:
+                                    lq = to_decimal(lg.get("filled_qty") or lg.get("filled_quantity") or lg.get("qty"), DEC_ZERO) or DEC_ZERO
+                                except ValueError:
+                                    lq = DEC_ZERO
+                                if lq > c_fq:
+                                    c_fq = lq
+                    if c_fq <= DEC_ZERO:
+                        continue
+                    if _webull_dict_has_nonblank_fee(child) or (
+                        c_legs and any(isinstance(lg, dict) and _webull_dict_has_nonblank_fee(lg) for lg in c_legs)
+                    ):
+                        any_terminal_filled_child_has_fee = True
+                        break
+
+            pfg_descriptor: Optional[Dict[str, Any]] = None
+            if parent_has_fee_keys and not any_terminal_filled_child_has_fee:
+                p_oid = str(ord_obj.get("order_id") or ord_obj.get("client_order_id") or ord_idx).strip()
+                pfg_descriptor = {
+                    "group_id": f"pfg|{ord_idx}|{p_oid}",
+                    "parent_fee_carrier": {
+                        k: ord_obj[k] for k in ("commission", "fees", "regulatory_fees") if k in ord_obj
+                    },
+                }
+
             for child in sub_orders:
                 if not isinstance(child, dict):
                     continue
@@ -9981,13 +10223,37 @@ def _unwrap_webull_orders(orders: Sequence[Dict[str, Any]]) -> List[Dict[str, An
                         if ord_obj.get(k) not in (None, ""):
                             merged[k] = ord_obj[k]
                             break
-                if not any(merged.get(k) not in (None, "") for k in _WEBULL_FILL_TIME_KEYS):
-                    for k in _WEBULL_FILL_TIME_KEYS:
+                if not any(merged.get(k) not in (None, "") for k in _WEBULL_TRUE_FILL_TIME_KEYS):
+                    copied_true_ft = False
+                    for k in _WEBULL_TRUE_FILL_TIME_KEYS:
                         if ord_obj.get(k) not in (None, ""):
                             merged[k] = ord_obj[k]
+                            copied_true_ft = True
                             break
+                    if not copied_true_ft and not any(merged.get(k) not in (None, "") for k in _WEBULL_UPDATE_TIME_KEYS):
+                        for k in _WEBULL_UPDATE_TIME_KEYS:
+                            if ord_obj.get(k) not in (None, ""):
+                                merged[k] = ord_obj[k]
+                                break
+                if pfg_descriptor is not None:
+                    merged["_parent_fee_group"] = pfg_descriptor
                 flat.append(merged)
         else:
+            if (
+                isinstance(sub_orders, list)
+                and len(sub_orders) > 1
+                and top_filled > DEC_ZERO
+                and has_top_symbol_and_price
+                and warnings_out is not None
+            ):
+                sig_c = "container_with_top_fill_and_suborders"
+                if seen_warn_keys is None or sig_c not in seen_warn_keys:
+                    if seen_warn_keys is not None:
+                        seen_warn_keys.add(sig_c)
+                    top_keys = ",".join(sorted(str(k) for k in ord_obj.keys())[:10])
+                    warnings_out.append(
+                        f"Webull container_with_top_fill_and_suborders detected (keys=[{top_keys}]); keeping parent order."
+                    )
             flat.append(ord_obj)
     return flat
 
@@ -10030,23 +10296,75 @@ def _extract_webull_best_fill_price(item: Dict[str, Any]) -> Optional[Decimal]:
     return best_d
 
 
+def _resolve_webull_fill_ts_preferring_true(
+    *objs: Optional[Dict[str, Any]],
+) -> Tuple[Optional[Tuple[str, str, str, int]], bool]:
+    """Tries `_WEBULL_TRUE_FILL_TIME_KEYS` across `objs` in order first; falls back to
+    `_WEBULL_UPDATE_TIME_KEYS` only when no true fill timestamp exists, returning `(parsed_ts, used_update_fallback)`."""
+    for obj in objs:
+        if isinstance(obj, dict):
+            ts = _first_parseable_webull_timestamp(obj, _WEBULL_TRUE_FILL_TIME_KEYS)
+            if ts is not None:
+                return ts, False
+    for obj in objs:
+        if isinstance(obj, dict):
+            ts = _first_parseable_webull_timestamp(obj, _WEBULL_UPDATE_TIME_KEYS)
+            if ts is not None:
+                return ts, True
+    return None, False
+
+
 def _parse_webull_api_orders(
     orders: Sequence[Dict[str, Any]],
     canon_acct: str,
     min_trade_date_et: Optional[str] = None,
     today_et_str: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[str], bool]:
-    execs: List[Dict[str, Any]] = []
+    raw_emitted_execs: List[Dict[str, Any]] = []
     quarantined: List[Dict[str, Any]] = []
     pending_partials: List[Dict[str, Any]] = []
     warnings: List[str] = []
     seen_warn_keys: set[str] = set()
     had_order_errors = False
     eff_today_et = today_et_str or now_et_date_str()
+    try:
+        settled_cutoff_2d = (dt.date.fromisoformat(eff_today_et) - dt.timedelta(days=2)).isoformat()
+    except Exception:
+        settled_cutoff_2d = ""
 
-    for order in _unwrap_webull_orders(orders):
+    parent_fee_groups: Dict[str, Dict[str, Any]] = {}
+    batch_any_explicit_fee_key = False
+    aborted_exec_ids_local: set[int] = set()
+
+    def _get_or_init_pfg(pfg: Dict[str, Any]) -> Dict[str, Any]:
+        gid = str(pfg["group_id"])
+        return parent_fee_groups.setdefault(
+            gid,
+            {
+                "carrier": pfg["parent_fee_carrier"],
+                "execs": [],
+                "any_child_own_fee": False,
+                "any_child_fee_abort": False,
+                "has_unemitted_filled_sibling": False,
+            },
+        )
+
+    for order in _unwrap_webull_orders(orders, warnings_out=warnings, seen_warn_keys=seen_warn_keys):
         oid = str(order.get("order_id") or order.get("client_order_id") or "").strip()
+        pfg_info = order.get("_parent_fee_group") if isinstance(order.get("_parent_fee_group"), dict) else None
         if not oid:
+            if pfg_info is not None:
+                try:
+                    no_oid_fq = to_decimal(
+                        order.get("filled_qty")
+                        or order.get("filled_quantity")
+                        or order.get("total_filled_quantity"),
+                        DEC_ZERO,
+                    ) or DEC_ZERO
+                except ValueError:
+                    no_oid_fq = DEC_ZERO
+                if no_oid_fq > DEC_ZERO:
+                    _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
             continue
         oid_tail = oid[-6:] if len(oid) > 6 else oid
 
@@ -10078,9 +10396,16 @@ def _parse_webull_api_orders(
             # Terminal-only ingestion rule: working partials are surfaced in `pending_partials`, never frozen early
             if status_u not in _WEBULL_TERMINAL_STATUSES:
                 if top_filled_q is not None and top_filled_q > DEC_ZERO:
-                    p_ts = _first_parseable_webull_timestamp(order, _WEBULL_FILL_TIME_KEYS) or _first_parseable_webull_timestamp(
-                        order, _WEBULL_PLACE_TIME_KEYS
-                    )
+                    if pfg_info is not None:
+                        _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                    first_leg = sub_legs[0] if (sub_legs and len(sub_legs) == 1 and isinstance(sub_legs[0], dict)) else None
+                    p_ts, _ = _resolve_webull_fill_ts_preferring_true(order, first_leg)
+                    if p_ts is None:
+                        p_ts = _first_parseable_webull_timestamp(order, _WEBULL_PLACE_TIME_KEYS) or (
+                            _first_parseable_webull_timestamp(first_leg, _WEBULL_PLACE_TIME_KEYS)
+                            if first_leg is not None
+                            else None
+                        )
                     p_date_et = p_ts[2] if p_ts is not None else ""
                     if min_trade_date_et and p_date_et and p_date_et < min_trade_date_et:
                         continue
@@ -10098,30 +10423,28 @@ def _parse_webull_api_orders(
             if top_filled_q is None or top_filled_q <= DEC_ZERO:
                 continue
 
-            fill_ts_parsed = _first_parseable_webull_timestamp(order, _WEBULL_FILL_TIME_KEYS)
-            if fill_ts_parsed is None:
-                warnings.append(f"Skipped Webull order ...{oid_tail} with missing/invalid filled_time")
-                continue
-            utc_iso, et_str, date_et, epoch_us = fill_ts_parsed
-
-            if min_trade_date_et and date_et < min_trade_date_et:
-                continue
-
-            place_ts_parsed = _first_parseable_webull_timestamp(order, _WEBULL_PLACE_TIME_KEYS)
-            placed_utc = place_ts_parsed[0] if place_ts_parsed is not None else ""
-            placed_sfx = f"|placed={placed_utc}" if placed_utc else ""
-
-            # Multi-leg order handling (`len(sub_legs) > 1`)
+            # Multi-leg order handling (`len(sub_legs) > 1`): check leg-level timestamps first before parent fallback
             if sub_legs and len(sub_legs) > 1:
                 valid_legs = [lg for lg in sub_legs if isinstance(lg, dict)]
                 leg_prices = [_extract_webull_best_fill_price(lg) for lg in valid_legs]
+                parent_place_ts = _first_parseable_webull_timestamp(order, _WEBULL_PLACE_TIME_KEYS)
+
                 if not valid_legs or any(lp is None or lp <= DEC_ZERO for lp in leg_prices):
+                    if pfg_info is not None:
+                        _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                    q_fill_ts, _ = _resolve_webull_fill_ts_preferring_true(order, *valid_legs)
+                    if q_fill_ts is None:
+                        warnings.append(f"Skipped Webull order ...{oid_tail} with missing/invalid filled_time")
+                        continue
+                    _, q_et_str, q_date_et, _ = q_fill_ts
+                    if min_trade_date_et and q_date_et < min_trade_date_et:
+                        continue
                     net_p = _extract_webull_best_fill_price(order) or DEC_ZERO
                     quarantined.append(
                         {
                             "account": canon_acct,
-                            "exec_time_et": et_str,
-                            "trade_date_et": date_et,
+                            "exec_time_et": q_et_str,
+                            "trade_date_et": q_date_et,
                             "symbol": str(order.get("symbol") or "COMBO").strip().upper() or "COMBO",
                             "asset_type": "OPTION",
                             "side": str(order.get("side") or "COMBO").strip().upper() or "COMBO",
@@ -10137,6 +10460,8 @@ def _parse_webull_api_orders(
 
                 emitted_legs: List[Dict[str, Any]] = []
                 any_leg_has_own_fees = False
+                any_leg_fee_abort = False
+                any_leg_unemitted = False
                 for l_idx, (lg, lp_d) in enumerate(zip(valid_legs, leg_prices)):
                     assert lp_d is not None
                     l_id = str(lg.get("leg_id") or lg.get("id") or l_idx).strip()
@@ -10146,83 +10471,176 @@ def _parse_webull_api_orders(
                     ) or top_filled_q
                     if l_qty <= DEC_ZERO:
                         continue
+
+                    leg_fill_ts, leg_used_upd = _resolve_webull_fill_ts_preferring_true(lg, order)
+                    if leg_fill_ts is None:
+                        any_leg_unemitted = True
+                        warnings.append(f"Skipped Webull order ...{oid_tail}:L{l_id} with missing/invalid filled_time")
+                        continue
+                    l_utc_iso, l_et_str, l_date_et, l_epoch_us = leg_fill_ts
+                    leg_place_ts = _first_parseable_webull_timestamp(lg, _WEBULL_PLACE_TIME_KEYS) or parent_place_ts
+                    l_placed_utc = leg_place_ts[0] if leg_place_ts is not None else ""
+                    l_placed_sfx = f"|placed={l_placed_utc}" if l_placed_utc else ""
+                    l_ft_upd_sfx = "|ft=update" if leg_used_upd else ""
+
                     l_side = normalize_webull_side_fail_closed(lg.get("side") or lg.get("action"))
                     asset_t, canon_sym, underlying, mult, q_reason = _classify_webull_api_instrument(lg)
                     if l_side is None or asset_t is None:
-                        quarantined.append(
-                            {
-                                "account": canon_acct,
-                                "exec_time_et": et_str,
-                                "trade_date_et": date_et,
-                                "symbol": canon_sym or "UNKNOWN",
-                                "asset_type": asset_t or "UNKNOWN",
-                                "side": l_side or str(lg.get("side") or "UNKNOWN").upper(),
-                                "pos_effect": None,
-                                "qty": l_qty,
-                                "price": lp_d,
-                                "reason": q_reason or "webull_unrecognized_side",
-                                "source": "webull_api",
-                                "raw_ref": f"webull_api:...{oid_tail}:L{l_id}",
-                            }
-                        )
+                        any_leg_unemitted = True
+                        if not min_trade_date_et or l_date_et >= min_trade_date_et:
+                            quarantined.append(
+                                {
+                                    "account": canon_acct,
+                                    "exec_time_et": l_et_str,
+                                    "trade_date_et": l_date_et,
+                                    "symbol": canon_sym or "UNKNOWN",
+                                    "asset_type": asset_t or "UNKNOWN",
+                                    "side": l_side or str(lg.get("side") or "UNKNOWN").upper(),
+                                    "pos_effect": None,
+                                    "qty": l_qty,
+                                    "price": lp_d,
+                                    "reason": q_reason or "webull_unrecognized_side",
+                                    "source": "webull_api",
+                                    "raw_ref": f"webull_api:...{oid_tail}:L{l_id}",
+                                }
+                            )
                         continue
 
                     pos_intent = str(lg.get("position_intent") or lg.get("position_effect") or "").strip().upper()
                     pos_eff = "TO OPEN" if "OPEN" in pos_intent else ("TO CLOSE" if "CLOS" in pos_intent else None)
+                    lg_abort = [False]
                     lg_c, lg_f, lg_fs = _extract_webull_api_commission_and_fees(
-                        lg, date_et, eff_today_et, warnings, seen_warn_keys
+                        lg,
+                        l_date_et,
+                        eff_today_et,
+                        warnings,
+                        seen_warn_keys,
+                        asset_type=asset_t,
+                        side=l_side,
+                        parse_abort_out=lg_abort,
                     )
+                    if lg_abort[0]:
+                        any_leg_fee_abort = True
+                    elif any(k in lg for k in ("commission", "fees", "regulatory_fees")):
+                        batch_any_explicit_fee_key = True
                     if lg_c is not None or lg_f is not None:
                         any_leg_has_own_fees = True
 
-                    emitted_legs.append(
-                        {
-                            "account": canon_acct,
-                            "exec_time_utc": utc_iso,
-                            "exec_time_et": et_str,
-                            "trade_date_et": date_et,
-                            "_sort_key": (epoch_us, l_idx, f"{oid}|{l_id}"),
-                            "symbol": canon_sym,
-                            "underlying": underlying,
-                            "asset_type": asset_t,
-                            "multiplier": mult,
-                            "side": l_side,
-                            "pos_effect": pos_eff,
-                            "qty": l_qty,
-                            "price": lp_d,
-                            "commission": lg_c,
-                            "fees": lg_f,
-                            "fees_status": lg_fs,
-                            "source": "webull_api",
-                            "source_key": f"wb_api1|{canon_acct}|{oid}|{l_id}",
-                            "raw_ref": f"webull_api:...{oid_tail}:L{l_id}{placed_sfx}",
-                        }
-                    )
+                    leg_exec = {
+                        "account": canon_acct,
+                        "exec_time_utc": l_utc_iso,
+                        "exec_time_et": l_et_str,
+                        "trade_date_et": l_date_et,
+                        "_sort_key": (l_epoch_us, l_idx, f"{oid}|{l_id}"),
+                        "symbol": canon_sym,
+                        "underlying": underlying,
+                        "asset_type": asset_t,
+                        "multiplier": mult,
+                        "side": l_side,
+                        "pos_effect": pos_eff,
+                        "qty": l_qty,
+                        "price": lp_d,
+                        "commission": lg_c,
+                        "fees": lg_f,
+                        "fees_status": lg_fs,
+                        "source": "webull_api",
+                        "source_key": f"wb_api1|{canon_acct}|{oid}|{l_id}",
+                        "raw_ref": f"webull_api:...{oid_tail}:L{l_id}{l_placed_sfx}{l_ft_upd_sfx}",
+                    }
+                    if lg_abort[0]:
+                        aborted_exec_ids_local.add(id(leg_exec))
+                    emitted_legs.append(leg_exec)
 
-                if emitted_legs and not any_leg_has_own_fees:
+                ord_allocated_fees = False
+                if emitted_legs and not any_leg_has_own_fees and not any_leg_fee_abort:
+                    ord_max_date = max(el["trade_date_et"] for el in emitted_legs)
+                    ord_all_eq_buy = all(el["asset_type"] == "EQUITY" and el["side"] == "BUY" for el in emitted_legs)
+                    ord_fee_abort = [False]
                     ord_c, ord_f, ord_fs = _extract_webull_api_commission_and_fees(
-                        order, date_et, eff_today_et, warnings, seen_warn_keys
+                        order,
+                        ord_max_date,
+                        eff_today_et,
+                        warnings,
+                        seen_warn_keys,
+                        asset_type=("EQUITY" if ord_all_eq_buy else "OPTION"),
+                        side=("BUY" if ord_all_eq_buy else ""),
+                        parse_abort_out=ord_fee_abort,
                     )
-                    if ord_c is not None or ord_f is not None:
-                        weights = [el["qty"] for el in emitted_legs]
-                        c_splits = allocate_pro_rata(ord_c or DEC_ZERO, weights, FEE_QUANT)
-                        f_splits = allocate_pro_rata(ord_f or DEC_ZERO, weights, FEE_QUANT)
-                        for el, cs, fs in zip(emitted_legs, c_splits, f_splits):
-                            el["commission"] = cs
-                            el["fees"] = fs
-                            el["fees_status"] = ord_fs
+                    if ord_fee_abort[0]:
+                        any_leg_fee_abort = True
+                        for el in emitted_legs:
+                            aborted_exec_ids_local.add(id(el))
+                    else:
+                        if any(k in order for k in ("commission", "fees", "regulatory_fees")):
+                            batch_any_explicit_fee_key = True
+                        if ord_c is not None or ord_f is not None:
+                            weights = [el["qty"] for el in emitted_legs]
+                            c_splits = allocate_pro_rata(ord_c if ord_c is not None else DEC_ZERO, weights, FEE_QUANT)
+                            f_splits = allocate_pro_rata(ord_f if ord_f is not None else DEC_ZERO, weights, FEE_QUANT)
+                            for el, cs, fs in zip(emitted_legs, c_splits, f_splits):
+                                el["commission"] = cs
+                                el["fees"] = fs
+                                el["fees_status"] = ord_fs
+                            ord_allocated_fees = True
 
-                execs.extend(emitted_legs)
+                if pfg_info is not None:
+                    g_ent = _get_or_init_pfg(pfg_info)
+                    g_ent["execs"].extend(emitted_legs)
+                    if any_leg_has_own_fees or ord_allocated_fees:
+                        g_ent["any_child_own_fee"] = True
+                    if any_leg_fee_abort:
+                        g_ent["any_child_fee_abort"] = True
+                    if any_leg_unemitted or not emitted_legs:
+                        g_ent["has_unemitted_filled_sibling"] = True
+
+                raw_emitted_execs.extend(emitted_legs)
                 continue
 
-            # Single-order / 1-leg extraction
+            # Single-order / 1-leg extraction: merge missing top-level fields from `sub_legs[0]`
+            # BEFORE resolving `fill_ts_parsed` and `place_ts_parsed` so single-leg orders carrying
+            # timestamps inside `legs[0]`/`items[0]` never miss `filled_time` or `|placed=`.
             eff_item = dict(order)
+            eff_item.pop("_parent_fee_group", None)
             single_leg_dict: Optional[Dict[str, Any]] = None
             if sub_legs and len(sub_legs) == 1 and isinstance(sub_legs[0], dict):
                 single_leg_dict = sub_legs[0]
                 for k_l, v_l in single_leg_dict.items():
                     if eff_item.get(k_l) in (None, "") and v_l not in (None, ""):
                         eff_item[k_l] = v_l
+                # Preserve explicit OCC contract symbol from `legs[0]` when parent `order["symbol"]` is
+                # only the underlying (e.g. parent "SPX" vs leg "SPXW260515C05500000").
+                if not eff_item.get("occ_symbol") and not _WEBULL_STRICT_OCC_RE.match(
+                    str(eff_item.get("symbol") or "").strip().upper()
+                ):
+                    leg_tkr = single_leg_dict.get("ticker") if isinstance(single_leg_dict.get("ticker"), dict) else {}
+                    for leg_occ_raw in (
+                        single_leg_dict.get("occ_symbol"),
+                        single_leg_dict.get("option_symbol"),
+                        single_leg_dict.get("contract_symbol"),
+                        single_leg_dict.get("symbol"),
+                        leg_tkr.get("symbol"),
+                    ):
+                        leg_occ_s = str(leg_occ_raw or "").strip().upper()
+                        if leg_occ_s and _WEBULL_STRICT_OCC_RE.match(leg_occ_s):
+                            eff_item["occ_symbol"] = leg_occ_s
+                            break
+
+            fill_ts_parsed, used_update_fallback = _resolve_webull_fill_ts_preferring_true(
+                eff_item, single_leg_dict
+            )
+            if fill_ts_parsed is None:
+                if pfg_info is not None:
+                    _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                warnings.append(f"Skipped Webull order ...{oid_tail} with missing/invalid filled_time")
+                continue
+            utc_iso, et_str, date_et, epoch_us = fill_ts_parsed
+
+            place_ts_parsed = _first_parseable_webull_timestamp(eff_item, _WEBULL_PLACE_TIME_KEYS)
+            if place_ts_parsed is None and single_leg_dict is not None:
+                place_ts_parsed = _first_parseable_webull_timestamp(single_leg_dict, _WEBULL_PLACE_TIME_KEYS)
+            placed_utc = place_ts_parsed[0] if place_ts_parsed is not None else ""
+            placed_sfx = f"|placed={placed_utc}" if placed_utc else ""
+            ft_upd_sfx = "|ft=update" if used_update_fallback else ""
 
             price_d = _extract_webull_best_fill_price(eff_item)
             if single_leg_dict is not None:
@@ -10235,62 +10653,165 @@ def _parse_webull_api_orders(
                     if l_sc > p_sc and abs(leg_best_d - price_d) < (Decimal(10) ** (-max(2, p_sc))):
                         price_d = leg_best_d
             if price_d is None or price_d <= DEC_ZERO:
+                if pfg_info is not None:
+                    _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                if not min_trade_date_et or date_et >= min_trade_date_et:
+                    warnings.append(
+                        f"Skipped filled Webull order ...{oid_tail} with missing/non-positive fill price"
+                    )
                 continue
 
             side = normalize_webull_side_fail_closed(eff_item.get("side") or eff_item.get("action"))
             asset_t, canon_sym, underlying, mult, q_reason = _classify_webull_api_instrument(eff_item)
             if side is None or asset_t is None:
-                quarantined.append(
-                    {
-                        "account": canon_acct,
-                        "exec_time_et": et_str,
-                        "trade_date_et": date_et,
-                        "symbol": canon_sym or "UNKNOWN",
-                        "asset_type": asset_t or "UNKNOWN",
-                        "side": side or str(eff_item.get("side") or "UNKNOWN").upper(),
-                        "pos_effect": None,
-                        "qty": top_filled_q,
-                        "price": price_d,
-                        "reason": q_reason or "webull_unrecognized_side",
-                        "source": "webull_api",
-                        "raw_ref": f"webull_api:...{oid_tail}",
-                    }
-                )
+                if pfg_info is not None:
+                    _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                if not min_trade_date_et or date_et >= min_trade_date_et:
+                    quarantined.append(
+                        {
+                            "account": canon_acct,
+                            "exec_time_et": et_str,
+                            "trade_date_et": date_et,
+                            "symbol": canon_sym or "UNKNOWN",
+                            "asset_type": asset_t or "UNKNOWN",
+                            "side": side or str(eff_item.get("side") or "UNKNOWN").upper(),
+                            "pos_effect": None,
+                            "qty": top_filled_q,
+                            "price": price_d,
+                            "reason": q_reason or "webull_unrecognized_side",
+                            "source": "webull_api",
+                            "raw_ref": f"webull_api:...{oid_tail}",
+                        }
+                    )
                 continue
 
             pos_intent = str(eff_item.get("position_intent") or eff_item.get("position_effect") or "").strip().upper()
             pos_eff = "TO OPEN" if "OPEN" in pos_intent else ("TO CLOSE" if "CLOS" in pos_intent else None)
 
+            ord_abort = [False]
             comm_d, fees_d, fee_status_s = _extract_webull_api_commission_and_fees(
-                eff_item, date_et, eff_today_et, warnings, seen_warn_keys
+                eff_item,
+                date_et,
+                eff_today_et,
+                warnings,
+                seen_warn_keys,
+                asset_type=asset_t,
+                side=side,
+                parse_abort_out=ord_abort,
             )
+            if not ord_abort[0] and any(k in eff_item for k in ("commission", "fees", "regulatory_fees")):
+                batch_any_explicit_fee_key = True
 
-            execs.append(
-                {
-                    "account": canon_acct,
-                    "exec_time_utc": utc_iso,
-                    "exec_time_et": et_str,
-                    "trade_date_et": date_et,
-                    "_sort_key": (epoch_us, 0, oid),
-                    "symbol": canon_sym,
-                    "underlying": underlying,
-                    "asset_type": asset_t,
-                    "multiplier": mult,
-                    "side": side,
-                    "pos_effect": pos_eff,
-                    "qty": top_filled_q,
-                    "price": price_d,
-                    "commission": comm_d,
-                    "fees": fees_d,
-                    "fees_status": fee_status_s,
-                    "source": "webull_api",
-                    "source_key": f"wb_api1|{canon_acct}|{oid}",
-                    "raw_ref": f"webull_api:...{oid_tail}{placed_sfx}",
-                }
-            )
+            single_exec = {
+                "account": canon_acct,
+                "exec_time_utc": utc_iso,
+                "exec_time_et": et_str,
+                "trade_date_et": date_et,
+                "_sort_key": (epoch_us, 0, oid),
+                "symbol": canon_sym,
+                "underlying": underlying,
+                "asset_type": asset_t,
+                "multiplier": mult,
+                "side": side,
+                "pos_effect": pos_eff,
+                "qty": top_filled_q,
+                "price": price_d,
+                "commission": comm_d,
+                "fees": fees_d,
+                "fees_status": fee_status_s,
+                "source": "webull_api",
+                "source_key": f"wb_api1|{canon_acct}|{oid}",
+                "raw_ref": f"webull_api:...{oid_tail}{placed_sfx}{ft_upd_sfx}",
+            }
+            if ord_abort[0]:
+                aborted_exec_ids_local.add(id(single_exec))
+
+            if pfg_info is not None:
+                g_ent = _get_or_init_pfg(pfg_info)
+                g_ent["execs"].append(single_exec)
+                if comm_d is not None or fees_d is not None:
+                    g_ent["any_child_own_fee"] = True
+                if ord_abort[0]:
+                    g_ent["any_child_fee_abort"] = True
+
+            raw_emitted_execs.append(single_exec)
         except Exception as exc:
             had_order_errors = True
+            if pfg_info is not None:
+                _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
             warnings.append(f"Skipped malformed Webull order ...{oid_tail} ({type(exc).__name__}: {exc})")
             continue
 
+    # Allocate unwrapped parent container fees once pro-rata by filled qty across emitted sibling children
+    deferred_pfg_exec_ids: set[int] = set()
+    for g_ent in parent_fee_groups.values():
+        grp_execs = g_ent["execs"]
+        if g_ent.get("has_unemitted_filled_sibling"):
+            for e in grp_execs:
+                deferred_pfg_exec_ids.add(id(e))
+            continue
+        if not grp_execs or g_ent["any_child_own_fee"] or g_ent["any_child_fee_abort"]:
+            continue
+        carrier = g_ent["carrier"]
+        grp_max_date = max(e["trade_date_et"] for e in grp_execs)
+        grp_all_eq_buy = all(e["asset_type"] == "EQUITY" and e["side"] == "BUY" for e in grp_execs)
+        pfg_abort = [False]
+        p_c, p_f, p_fs = _extract_webull_api_commission_and_fees(
+            carrier,
+            grp_max_date,
+            eff_today_et,
+            warnings,
+            seen_warn_keys,
+            asset_type=("EQUITY" if grp_all_eq_buy else "OPTION"),
+            side=("BUY" if grp_all_eq_buy else ""),
+            parse_abort_out=pfg_abort,
+        )
+        if pfg_abort[0]:
+            for e in grp_execs:
+                aborted_exec_ids_local.add(id(e))
+            continue
+        if any(k in carrier for k in ("commission", "fees", "regulatory_fees")):
+            batch_any_explicit_fee_key = True
+        if p_c is not None or p_f is not None:
+            weights = [e["qty"] for e in grp_execs]
+            c_splits = allocate_pro_rata(p_c if p_c is not None else DEC_ZERO, weights, FEE_QUANT)
+            f_splits = allocate_pro_rata(p_f if p_f is not None else DEC_ZERO, weights, FEE_QUANT)
+            for e, cs, fs in zip(grp_execs, c_splits, f_splits):
+                e["commission"] = cs
+                e["fees"] = fs
+                e["fees_status"] = p_fs
+
+    # Data-driven settled $0.00 fee finalization for EQUITY BUY orders ONLY when the same account
+    # sync payload proves Webull's fee schema is active and zero Equity BUYs had non-zero fees.
+    batch_any_equity_buy_nonzero_fee = False
+    for e in raw_emitted_execs:
+        if e["asset_type"] == "EQUITY" and e["side"] == "BUY":
+            if id(e) in aborted_exec_ids_local:
+                batch_any_equity_buy_nonzero_fee = True
+                break
+            c_v = e.get("commission")
+            f_v = e.get("fees")
+            if (c_v is not None and c_v > DEC_ZERO) or (f_v is not None and f_v > DEC_ZERO):
+                batch_any_equity_buy_nonzero_fee = True
+                break
+
+    if batch_any_explicit_fee_key and not batch_any_equity_buy_nonzero_fee and settled_cutoff_2d:
+        for e in raw_emitted_execs:
+            if (
+                e["asset_type"] == "EQUITY"
+                and e["side"] == "BUY"
+                and e.get("commission") is None
+                and e.get("fees") is None
+                and e.get("fees_status") == "provisional"
+                and id(e) not in aborted_exec_ids_local
+                and id(e) not in deferred_pfg_exec_ids
+                and e["trade_date_et"] <= settled_cutoff_2d
+            ):
+                e["commission"] = DEC_ZERO
+                e["fees"] = DEC_ZERO
+                e["fees_status"] = "final"
+
+    execs = [
+        e for e in raw_emitted_execs if not min_trade_date_et or e["trade_date_et"] >= min_trade_date_et
+    ]
     return execs, quarantined, pending_partials, warnings, had_order_errors

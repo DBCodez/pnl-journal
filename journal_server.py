@@ -365,7 +365,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.6.6"
+APP_VERSION = "2.6.7"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -5265,6 +5265,8 @@ _SUPPORT_SAFE_LOWER_ENUM_TOKENS = frozenset(
         "schwab_oauth_network_error",
         "webull_all_accounts_disabled",
         "schwab_all_accounts_disabled",
+        "container_with_top_fill_and_suborders",
+        "filled_order_missing_price",
     }
 )
 
@@ -5332,9 +5334,14 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
         "fee_backfill_dates_remaining",
         "explicit_floor_stops",
         "healed_count",
+        "healed_duplicates",
         "tier0_placed_matches",
+        "tier0b_placed_fallback_matches",
         "tier1_exec_time_matches",
         "tier1a_exec_time_matches",
+        "tier1b_exec_time_matches",
+        "tier1c_subpenny_60s_matches",
+        "tier2_same_day_matches",
         "subpenny_price_matches",
         "paired_webull_cross_source_count",
         "unpaired_webull_api_count",
@@ -6948,6 +6955,49 @@ class JournalAppContext:
         self.db = db
         self.db_id = _compute_db_id(self.db.db_path)
         self.data_epoch: str = self.db.get_or_init_data_epoch()
+        # Version-gated startup invalidation of `webull_fee_attempted_dates_v1` so upgrading
+        # immediately re-enables 58d fee backfill on the first calendar load.
+        try:
+            _v_conn = self.db._connect()
+            try:
+                _v_row = _v_conn.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_app_ver'"
+                ).fetchone()
+                _cur_att_ver = str(_v_row["meta_value"] or "").strip() if _v_row else ""
+            finally:
+                _v_conn.close()
+            if _cur_att_ver != APP_VERSION:
+                with self.db._write_lock:
+                    _w_conn = self.db._connect()
+                    try:
+                        _w_conn.execute("BEGIN IMMEDIATE;")
+                        _w_row = _w_conn.execute(
+                            "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_app_ver'"
+                        ).fetchone()
+                        if (str(_w_row["meta_value"] or "").strip() if _w_row else "") != APP_VERSION:
+                            _w_conn.execute(
+                                "DELETE FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
+                            )
+                            _w_conn.execute(
+                                """
+                                INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                                VALUES ('webull_fee_attempted_app_ver', ?, ?)
+                                """,
+                                (APP_VERSION, dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+                            )
+                            _w_conn.execute("COMMIT;")
+                        else:
+                            _w_conn.execute("ROLLBACK;")
+                    except Exception:
+                        try:
+                            if _w_conn.in_transaction:
+                                _w_conn.execute("ROLLBACK;")
+                        except Exception:
+                            pass
+                    finally:
+                        _w_conn.close()
+        except Exception:
+            pass
         self.build_id = _BOOT_BUILD_ID
         self.log_path = log_path
         self.app_dir = os.path.abspath(app_dir or _MODULE_DIR)
@@ -11703,6 +11753,8 @@ def make_request_handler(ctx: JournalAppContext):
                                     "synced_account_count": len(res.get("synced_accounts") or []),
                                     "skipped_account_count": len(res.get("skipped_accounts") or []),
                                 }
+                                if int(res.get("healed_duplicates") or 0) > 0:
+                                    sync_diag_det["healed_duplicates"] = int(res.get("healed_duplicates") or 0)
                                 if isinstance(sync_stats_d, dict):
                                     sync_diag_det["sync_stats"] = sync_stats_d
                                 if isinstance(ref_outcome_d, dict):
@@ -33968,17 +34020,28 @@ def create_journal_server(
                 )
                 wb_heal_meta = getattr(ctx.db, "last_webull_dedup_heal", None)
                 if isinstance(wb_heal_meta, dict) and int(wb_heal_meta.get("healed_duplicates") or 0) > 0:
+                    wb_heal_det: Dict[str, Any] = {
+                        "healed_count": int(wb_heal_meta.get("healed_duplicates") or 0),
+                        "healed_duplicates": int(wb_heal_meta.get("healed_duplicates") or 0),
+                        "tier0_placed_matches": int(wb_heal_meta.get("tier0_placed_matches") or 0),
+                        "tier1_exec_time_matches": int(wb_heal_meta.get("tier1_exec_time_matches") or 0),
+                        "tier1a_exec_time_matches": int(wb_heal_meta.get("tier1a_exec_time_matches") or 0),
+                        "subpenny_price_matches": int(wb_heal_meta.get("subpenny_price_matches") or 0),
+                    }
+                    for _opt_hk in (
+                        "tier0b_placed_fallback_matches",
+                        "tier1b_exec_time_matches",
+                        "tier1c_subpenny_60s_matches",
+                        "tier2_same_day_matches",
+                    ):
+                        _opt_hv = int(wb_heal_meta.get(_opt_hk) or 0)
+                        if _opt_hv > 0:
+                            wb_heal_det[_opt_hk] = _opt_hv
                     ctx.diagnostics.record(
                         "INFO",
                         "server",
                         "webull_cross_source_dedup_healed",
-                        {
-                            "healed_count": int(wb_heal_meta.get("healed_duplicates") or 0),
-                            "tier0_placed_matches": int(wb_heal_meta.get("tier0_placed_matches") or 0),
-                            "tier1_exec_time_matches": int(wb_heal_meta.get("tier1_exec_time_matches") or 0),
-                            "tier1a_exec_time_matches": int(wb_heal_meta.get("tier1a_exec_time_matches") or 0),
-                            "subpenny_price_matches": int(wb_heal_meta.get("subpenny_price_matches") or 0),
-                        },
+                        wb_heal_det,
                     )
             except Exception:
                 pass

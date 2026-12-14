@@ -6318,7 +6318,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.6.6")
+        self.assertEqual(APP_VERSION, "2.6.7")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -22604,6 +22604,1241 @@ class TestAutoStopTabLeaseAndDirtyNoteFlush(SandboxedJournalTestCase):
             srv.shutdown()
             t.join(timeout=2.0)
             srv.server_close()
+
+
+class TestWebullCrossSourceTwinSelfHealSettledFeesAndTelemetry(SandboxedJournalTestCase):
+    """Regression suite for Webull cross-source Tier 1C/0B/2 self-healer, settled $0/combo
+    fee extraction, OCC-first symbol classification, version-gated 58d fee backfill, and
+    zero-PII `wb_reconciliation_58d` telemetry."""
+
+    @staticmethod
+    def _mk_exec(
+        acct: str,
+        date_et: str,
+        hhmmss_et: str,
+        sym: str,
+        side: str,
+        qty: str,
+        price: str,
+        *,
+        asset_type: str = "EQUITY",
+        underlying: str = "",
+        mult: str = "1",
+        source: str = "webull_csv",
+        source_key: str = "",
+        raw_ref: str = "",
+        comm=None,
+        fees=None,
+        fees_status: str = "provisional",
+    ) -> dict:
+        et_s = f"{date_et} {hhmmss_et}"
+        utc_s = et_str_to_utc_iso(et_s)
+        und = underlying or (sym.split()[0] if " " in sym else sym)
+        sk = source_key or f"{source}|{acct}|{utc_s}|{sym}|{side}|{qty}|{price}|{raw_ref}"
+        return {
+            "account": acct,
+            "exec_time_utc": utc_s,
+            "exec_time_et": et_s,
+            "trade_date_et": date_et,
+            "symbol": sym,
+            "underlying": und,
+            "asset_type": asset_type,
+            "multiplier": mult,
+            "side": side,
+            "pos_effect": None,
+            "qty": qty,
+            "price": price,
+            "commission": comm,
+            "fees": fees,
+            "fees_status": fees_status,
+            "source": source,
+            "source_key": sk,
+            "raw_ref": raw_ref,
+        }
+
+    def test_webull_3fce73_0dte_tier1c_tier2_startup_post_ingest_heal_and_symmetric_vs_false_merge(self) -> None:
+        from decimal import Decimal
+        from journal_db import (
+            _extract_placed_utc_from_wb_csv_key,
+            _match_webull_cross_source_tier,
+        )
+
+        acct = "WEBULL_3FCE73AA"
+        fake_today = "2026-12-14"
+
+        # 0. Pure classifier checks: Tier 1C (rank 3) + |ft=update block + wb_csv1 placed extraction
+        self.assertEqual(
+            _match_webull_cross_source_tier("10.0045", "10.00", True, False, e_diff=25.0, p_diff=None, allow_tier1c=True),
+            (3, 25.0),
+        )
+        self.assertIsNone(
+            _match_webull_cross_source_tier("10.0045", "10.00", True, False, e_diff=25.0, p_diff=None, allow_tier1c=False),
+        )
+        self.assertIsNone(
+            _match_webull_cross_source_tier(
+                "10.0045", "10.00", True, False, e_diff=2.0, p_diff=None, ft_is_update_fallback=True
+            ),
+        )
+        self.assertEqual(
+            _extract_placed_utc_from_wb_csv_key(
+                f"wb_csv1|{acct}|2026-11-18T14:31:00Z|2026-11-18T14:30:55Z|SPY 261118C600|OPTION|BUY|10|2.50|0"
+            ),
+            "2026-11-18T14:30:55Z",
+        )
+        self.assertIsNone(_extract_placed_utc_from_wb_csv_key("wb_csv1|bad|key"))
+
+        # 1. Exact WEBULL_3fce73 pattern on 0DTE options (settled historical day 2026-11-18):
+        #    (a) Tier 1C: 25s e_diff + 4-dp CSV vs 2-dp API sub-penny price, CSV raw_ref lacks |placed=
+        #        (recovered from wb_csv1| alias key!) -> heals automatically!
+        #    (b) Fresh |ft=update CANCELLED partial fill with 3-hour update_time drift -> heals automatically
+        #        on post-ingest heal inside ingest_executions(), preserving CSV Filled Time & sub-penny price,
+        #        deleting stale webull_fee_attempted_dates_v1, taking 1 backup per session, restoring closed trade!
+        opt_t1c = "SPXW 261118C5900"
+        opt_upd = "SPXW 261118P5850"
+        db_p = str(self.tmp_path / "wb_3fce73.db")
+        with mock.patch("journal_db.now_et_date_str", return_value=fake_today):
+            db = JournalDB(db_p)
+            p_t1c_utc = et_str_to_utc_iso("2026-11-18 09:30:00")
+            f_t1c_utc = et_str_to_utc_iso("2026-11-18 09:31:00")
+            p_upd_utc = et_str_to_utc_iso("2026-11-18 09:40:00")
+            f_upd_utc = et_str_to_utc_iso("2026-11-18 09:41:00")
+            db.ingest_executions(
+                [
+                    # Contract 1: closed 0DTE CSV BUY + SELL (BUY has 4-dp price, raw_ref missing |placed=)
+                    self._mk_exec(
+                        acct, "2026-11-18", "09:31:00", opt_t1c, "BUY", "5", "4.1045",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_csv",
+                        source_key=f"wb_csv1|{acct}|{f_t1c_utc}|{p_t1c_utc}|{opt_t1c}|OPTION|BUY|5|4.1045|0",
+                        raw_ref="Webull_Orders.csv:L2",
+                    ),
+                    self._mk_exec(
+                        acct, "2026-11-18", "09:35:00", opt_t1c, "SELL", "5", "4.50",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_csv",
+                        raw_ref=f"Webull_Orders.csv:L3|placed={et_str_to_utc_iso('2026-11-18 09:34:58')}",
+                    ),
+                    # Contract 2: closed 0DTE CSV BUY (partial fill cancelled hours later in API) + SELL
+                    self._mk_exec(
+                        acct, "2026-11-18", "09:41:00", opt_upd, "BUY", "4", "3.2035",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_csv",
+                        source_key=f"wb_csv1|{acct}|{f_upd_utc}|{p_upd_utc}|{opt_upd}|OPTION|BUY|4|3.2035|0",
+                        raw_ref="Webull_Orders.csv:L4",
+                    ),
+                    self._mk_exec(
+                        acct, "2026-11-18", "09:50:00", opt_upd, "SELL", "4", "3.80",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_csv",
+                        raw_ref=f"Webull_Orders.csv:L5|placed={et_str_to_utc_iso('2026-11-18 09:49:55')}",
+                    ),
+                ],
+                source_label="webull_csv",
+            )
+            # Pre-seed stale 24h fee attempted lock to prove post-ingest heal clears it!
+            conn_a = db._connect()
+            try:
+                conn_a.execute(
+                    "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_fee_attempted_dates_v1', ?, '2026-12-14T15:00:00Z')",
+                    (json.dumps({acct: {"2026-11-18": int(time.time())}}),),
+                )
+                conn_a.commit()
+            finally:
+                conn_a.close()
+
+            # Check Tier 1C is strictly EXCLUDED from check_cross_account_webull_twins!
+            cross_warns = db.check_cross_account_webull_twins(
+                [
+                    self._mk_exec(
+                        "WEBULL_OTHER999", "2026-11-18", "09:31:25", opt_t1c, "BUY", "5", "4.10",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_api", source_key="wb_api1|other|t1c_x",
+                        raw_ref="webull_api:...x",
+                    )
+                ]
+            )
+            self.assertEqual(cross_warns, [])
+
+            # Now ingest Webull API twins:
+            # - opt_t1c BUY: e_diff=25s, 2-dp price 4.10 vs 4.1045, no |placed= -> Tier 1C online match!
+            # - opt_upd BUY: 3h later (12:45:00) with |ft=update & p_diff=4s (>2s Tier 0, <=5s Tier 2) -> Tier 2 post-ingest heal!
+            # - opt_t1c SELL & opt_upd SELL: exact Tier 0 matches!
+            ing = db.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, "2026-11-18", "09:31:25", opt_t1c, "BUY", "5", "4.10",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_api", source_key=f"wb_api1|{acct}|ORD_T1C_B",
+                        raw_ref="webull_api:...T1C_B",
+                        comm=Decimal("0"), fees=Decimal("0.35"), fees_status="final",
+                    ),
+                    self._mk_exec(
+                        acct, "2026-11-18", "09:35:00", opt_t1c, "SELL", "5", "4.50",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_api", source_key=f"wb_api1|{acct}|ORD_T1C_S",
+                        raw_ref=f"webull_api:...T1C_S|placed={et_str_to_utc_iso('2026-11-18 09:34:58')}",
+                        comm=Decimal("0"), fees=Decimal("0.40"), fees_status="final",
+                    ),
+                    self._mk_exec(
+                        acct, "2026-11-18", "12:45:00", opt_upd, "BUY", "4", "3.20",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_api", source_key=f"wb_api1|{acct}|ORD_UPD_B",
+                        raw_ref=f"webull_api:...UPD_B|placed={et_str_to_utc_iso('2026-11-18 09:40:04')}|ft=update",
+                        comm=Decimal("0"), fees=Decimal("0.28"), fees_status="final",
+                    ),
+                    self._mk_exec(
+                        acct, "2026-11-18", "09:50:00", opt_upd, "SELL", "4", "3.80",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_api", source_key=f"wb_api1|{acct}|ORD_UPD_S",
+                        raw_ref=f"webull_api:...UPD_S|placed={et_str_to_utc_iso('2026-11-18 09:49:55')}",
+                        comm=Decimal("0"), fees=Decimal("0.32"), fees_status="final",
+                    ),
+                ],
+                source_label="webull_api",
+            )
+            self.assertEqual(ing["healed_duplicates"], 1)
+            self.assertEqual(ing["webull_post_heal"]["tier2_same_day_matches"], 1)
+
+            # Verify zero open past-expiry options, 2 clean closed trades, preserved CSV sub-penny price & Filled Time,
+            # preserved |placed= on keep.raw_ref, pending_wb_dedup_rebuild cleared, and stale 24h lock cleared!
+            health = db.get_diagnostic_db_health()
+            self.assertEqual(health["open_past_expiry_options_count"], 0)
+            self.assertEqual(health["closed_trades_count"], 2)
+            self.assertEqual(health["open_trades_count"], 0)
+            day_d = db.get_day_detail("2026-11-18", account=acct)
+            self.assertEqual(len(day_d["trades"]), 2)
+            by_sym = {t["symbol"]: t for t in day_d["trades"]}
+            self.assertAlmostEqual(by_sym[opt_t1c]["avg_entry"], 4.1045, places=4)
+            self.assertAlmostEqual(by_sym[opt_upd]["avg_entry"], 3.2035, places=4)
+            self.assertEqual(by_sym[opt_upd]["entry_time_et"], "2026-11-18 09:41:00")
+            self.assertEqual(by_sym[opt_upd]["fees_status"], "final")
+
+            conn_chk = db._connect()
+            try:
+                upd_row = conn_chk.execute(
+                    "SELECT exec_time_et, price, raw_ref, fees_status FROM executions WHERE symbol = ? AND side = 'BUY'",
+                    (opt_upd,),
+                ).fetchone()
+                self.assertEqual(upd_row["exec_time_et"], "2026-11-18 09:41:00")
+                self.assertEqual(upd_row["price"], "3.2035")
+                self.assertIn(f"|placed={p_upd_utc}", upd_row["raw_ref"])
+                self.assertNotIn("|ft=update", upd_row["raw_ref"])
+                self.assertIsNone(
+                    conn_chk.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'pending_wb_dedup_rebuild'").fetchone()
+                )
+                self.assertIsNone(
+                    conn_chk.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'").fetchone()
+                )
+            finally:
+                conn_chk.close()
+
+            # Session backup throttle: exactly 1 pre-wb_cross_dedup backup created in db's dir
+            first_bak = db.last_webull_dedup_heal.get("backup_path")
+            self.assertTrue(first_bak and os.path.isfile(first_bak))
+            bak_dir = os.path.dirname(first_bak)
+            pre_baks = [f for f in os.listdir(bak_dir) if "pre-wb_cross_dedup" in f]
+            self.assertEqual(len(pre_baks), 1)
+            # Trigger a second Tier 2 heal in the same JournalDB session -> MUST reuse session throttle (still 1 backup!)
+            opt_t2_second = "SPXW 261118C5920"
+            db.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, "2026-11-18", "10:00:00", opt_t2_second, "BUY", "2", "1.2025",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_csv", raw_ref="Webull_Orders.csv:L20",
+                    ),
+                    self._mk_exec(
+                        acct, "2026-11-18", "10:10:00", opt_t2_second, "SELL", "2", "1.50",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_csv", raw_ref="Webull_Orders.csv:L21",
+                    ),
+                ],
+                source_label="webull_csv",
+            )
+            ing2 = db.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, "2026-11-18", "13:00:00", opt_t2_second, "BUY", "2", "1.20",
+                        asset_type="OPTION", underlying="SPXW", mult="100",
+                        source="webull_api", source_key=f"wb_api1|{acct}|ORD_T2_SEC",
+                        raw_ref="webull_api:...T2SEC|ft=update",
+                        comm=Decimal("0"), fees=Decimal("0.14"), fees_status="final",
+                    ),
+                ],
+                source_label="webull_api",
+            )
+            self.assertEqual(ing2["healed_duplicates"], 1)
+            pre_baks_after = [f for f in os.listdir(bak_dir) if "pre-wb_cross_dedup" in f]
+            self.assertEqual(len(pre_baks_after), 1)
+
+            # 2. Legacy pre-v2.6.7 untagged E_api row (inserted FIRST with lower source_seq, NO |ft=update,
+            #    timestamp 3h after CSV authentic Filled Time) + symmetric opposite-side BUY+SELL twins
+            #    (pre_net == 0 -> post_net == 0) + single-sided false merge rejection (BUY 10 + BUY 10 vs SELL 20)
+            #    + Tier 0B one-sided causal placed fallback!
+            leg_db_p = str(self.tmp_path / "wb_legacy_startup.db")
+            db_leg0 = JournalDB(leg_db_p)
+            opt_leg = "SPXW 261119C5950"
+            opt_sym = "SPXW 261119P5800"
+            opt_false = "SPXW 261119C6000"
+            conn_l = db_leg0._connect()
+            try:
+                conn_l.execute("BEGIN IMMEDIATE;")
+                seed_rows = [
+                    # (a) Legacy untagged E_api inserted BEFORE CSV (source_seq 1 < 2), timestamp 12:30 vs CSV 09:35!
+                    ("leg_api_b", 1, opt_leg, "OPTION", "100", "BUY", "3", "2.10", "0", "0.21", "final", "webull_api",
+                     et_str_to_utc_iso("2026-11-19 12:30:00"), "2026-11-19 12:30:00", "2026-11-19",
+                     "webull_api:...LEG1", f"wb_api1|{acct}|LEG1"),
+                    ("leg_csv_b", 2, opt_leg, "OPTION", "100", "BUY", "3", "2.1045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-19 09:35:00"), "2026-11-19 09:35:00", "2026-11-19",
+                     "Webull_Orders.csv:L10", f"wb_csv1|{acct}|{et_str_to_utc_iso('2026-11-19 09:35:00')}|{et_str_to_utc_iso('2026-11-19 09:34:55')}|{opt_leg}|OPTION|BUY|3|2.1045|0"),
+                    # Paired SELL closing opt_leg (also gives CSV coverage >= 12:30 via 15:00 CSV fill!)
+                    ("leg_s", 3, opt_leg, "OPTION", "100", "SELL", "3", "2.60", "0", "0.22", "final", "webull_csv",
+                     et_str_to_utc_iso("2026-11-19 15:00:00"), "2026-11-19 15:00:00", "2026-11-19",
+                     "Webull_Orders.csv:L11", f"wb_csv1|{acct}|leg_s"),
+                    # (b) Symmetric BUY+SELL wide-drift twins (pre_net == 0 -> post_net == 0, len(M_contract) == 2 -> ACCEPTED!)
+                    ("sym_csv_b", 4, opt_sym, "OPTION", "100", "BUY", "2", "1.5025", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-19 10:00:00"), "2026-11-19 10:00:00", "2026-11-19",
+                     "Webull_Orders.csv:L12", f"wb_csv1|{acct}|sym_b"),
+                    ("sym_api_b", 5, opt_sym, "OPTION", "100", "BUY", "2", "1.50", "0", "0.14", "final", "webull_api",
+                     et_str_to_utc_iso("2026-11-19 11:30:00"), "2026-11-19 11:30:00", "2026-11-19",
+                     "webull_api:...SYMB|ft=update", f"wb_api1|{acct}|SYMB"),
+                    ("sym_csv_s", 6, opt_sym, "OPTION", "100", "SELL", "2", "1.9035", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-19 10:15:00"), "2026-11-19 10:15:00", "2026-11-19",
+                     "Webull_Orders.csv:L13", f"wb_csv1|{acct}|sym_s"),
+                    ("sym_api_s", 7, opt_sym, "OPTION", "100", "SELL", "2", "1.90", "0", "0.15", "final", "webull_api",
+                     et_str_to_utc_iso("2026-11-19 12:00:00"), "2026-11-19 12:00:00", "2026-11-19",
+                     "webull_api:...SYMS|ft=update", f"wb_api1|{acct}|SYMS"),
+                    # (c) Single-sided false merge: BUY 10 (CSV) + BUY 10 (API) vs SELL 20 (paired) -> pre_net == 0,
+                    #     merging BUY 10 would shift net 0 -> -10 -> MUST BE 100% BLOCKED!
+                    ("fls_csv_b", 8, opt_false, "OPTION", "100", "BUY", "10", "1.00", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-19 10:00:00"), "2026-11-19 10:00:00", "2026-11-19",
+                     "Webull_Orders.csv:L14", f"wb_csv1|{acct}|fls_b"),
+                    ("fls_api_b", 9, opt_false, "OPTION", "100", "BUY", "10", "1.00", "0", "0.50", "final", "webull_api",
+                     et_str_to_utc_iso("2026-11-19 11:00:00"), "2026-11-19 11:00:00", "2026-11-19",
+                     "webull_api:...FLSB|ft=update", f"wb_api1|{acct}|FLSB"),
+                    ("fls_s", 10, opt_false, "OPTION", "100", "SELL", "20", "1.20", "0", "1.00", "final", "webull_csv",
+                     et_str_to_utc_iso("2026-11-19 13:00:00"), "2026-11-19 13:00:00", "2026-11-19",
+                     "Webull_Orders.csv:L15", f"wb_csv1|{acct}|fls_s"),
+                    # (d) Tier 0B one-sided causal placed fallback (c_pdt is None, a_pdt is 09:30:00, c_dt is 09:30:02, a_dt is 09:35:00)
+                    ("t0b_csv", 11, "AMD", "EQUITY", "1", "BUY", "10", "150.0045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-19 09:30:02"), "2026-11-19 09:30:02", "2026-11-19",
+                     "Webull_Orders.csv:L16", f"wb_csv1|{acct}|t0b"),
+                    ("t0b_api", 12, "AMD", "EQUITY", "1", "BUY", "10", "150.00", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso("2026-11-19 09:35:00"), "2026-11-19 09:35:00", "2026-11-19",
+                     f"webull_api:...T0B|placed={et_str_to_utc_iso('2026-11-19 09:30:00')}", f"wb_api1|{acct}|T0B"),
+                ]
+                for eid, seq, sym, at, mult, side, qty, prc, cm, fe, fs, src, utc, et, det, rref, sk in seed_rows:
+                    und = sym.split()[0] if " " in sym else sym
+                    conn_l.execute(
+                        """
+                        INSERT INTO executions (
+                            exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                            source_seq, symbol, underlying, asset_type, multiplier,
+                            side, pos_effect, qty, price, commission, fees, fees_status, source, raw_ref
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (eid, acct, utc, et, det, seq, sym, und, at, mult, side, qty, prc, cm, fe, fs, src, rref),
+                    )
+                    conn_l.execute(
+                        "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                        (src, sk, eid, "2026-11-19T20:00:00Z"),
+                    )
+                # Also attach webull_api alias onto paired SELL rows (leg_s and fls_s)
+                conn_l.execute(
+                    "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('webull_api', ?, 'leg_s', '2026-11-19T20:00:00Z')",
+                    (f"wb_api1|{acct}|LEGS",),
+                )
+                conn_l.execute(
+                    "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('webull_api', ?, 'fls_s', '2026-11-19T20:00:00Z')",
+                    (f"wb_api1|{acct}|FLSS",),
+                )
+                conn_l.execute("COMMIT;")
+            finally:
+                conn_l.close()
+
+            # Re-open DB -> startup self-heal runs automatically!
+            db_leg = JournalDB(leg_db_p)
+            hm = db_leg.last_webull_dedup_heal
+            self.assertEqual(hm["healed_duplicates"], 4)  # leg_b + sym_b + sym_s + t0b (fls_b BLOCKED!)
+            self.assertEqual(hm["tier2_same_day_matches"], 3)
+            self.assertEqual(hm["tier0b_placed_fallback_matches"], 1)
+            self.assertTrue(hm["rebuilt"])
+
+            leg_health = db_leg.get_diagnostic_db_health()
+            self.assertEqual(leg_health["open_past_expiry_options_count"], 0)
+            self.assertEqual(leg_health["closed_trades_count"], 3)  # opt_leg, opt_sym, opt_false
+
+            conn_lv = db_leg._connect()
+            try:
+                # Legacy untagged E_api row kept its exec_id (seq 1) BUT adopted CSV's authentic Filled Time (09:35:00) & 2.1045!
+                r_leg = conn_lv.execute(
+                    "SELECT exec_time_et, price, fees_status, raw_ref FROM executions WHERE exec_id = 'leg_api_b'"
+                ).fetchone()
+                self.assertIsNotNone(r_leg)
+                self.assertEqual(r_leg["exec_time_et"], "2026-11-19 09:35:00")
+                self.assertEqual(r_leg["price"], "2.1045")
+                self.assertEqual(r_leg["fees_status"], "final")
+                self.assertIn(f"|placed={et_str_to_utc_iso('2026-11-19 09:34:55')}", r_leg["raw_ref"])
+
+                # False merge BUY 10 + BUY 10 rows MUST BOTH still exist!
+                fls_cnt = conn_lv.execute(
+                    "SELECT COUNT(*) AS c FROM executions WHERE symbol = ? AND side = 'BUY'",
+                    (opt_false,),
+                ).fetchone()["c"]
+                self.assertEqual(fls_cnt, 2)
+            finally:
+                conn_lv.close()
+
+    def test_webull_parser_timestamps_occ_first_parent_container_fees_and_settled_zero_equity_buys(self) -> None:
+        from decimal import Decimal
+        from broker_sync import (
+            _classify_webull_api_instrument,
+            _parse_webull_api_orders,
+            _parse_webull_fee_dict,
+        )
+        from journal_db import classify_import_warning_code
+
+        acct = "WEBULL_AABBCC11"
+        today_et = "2026-12-14"
+
+        # 1. OCC-first symbol classification preserves SPXW vs SPX and 6-letter roots
+        at_spxw, sym_spxw, und_spxw, mult_spxw, qr_spxw = _classify_webull_api_instrument(
+            {
+                "symbol": "SPX",
+                "occ_symbol": "SPXW260515C05500000",
+                "instrument_type": "OPTION",
+                "option_type": "CALL",
+                "option_expire_date": "2026-05-15",
+                "option_exercise_price": "5500",
+            }
+        )
+        self.assertEqual((at_spxw, sym_spxw, und_spxw, mult_spxw, qr_spxw), ("OPTION", "SPXW 260515C5500", "SPXW", Decimal("100"), None))
+
+        # 2. _parse_webull_fee_dict: known null/empty value keys -> $0 without unk_keys; unknown keys -> fail-closed
+        self.assertEqual(
+            _parse_webull_fee_dict({"type": "COMMISSION", "actual_value": None, "receivable_value": ""}),
+            (Decimal("0"), False, None),
+        )
+        v_unk, prov_unk, keys_unk = _parse_webull_fee_dict({"type": "COMMISSION", "currency": "USD"})
+        self.assertIsNone(v_unk)
+        self.assertTrue(prov_unk)
+        self.assertEqual(keys_unk, "currency,type")
+
+        # 3. Single-leg legs[0] timestamp merge, update_time |ft=update tagging, multi-leg leg-first timestamps,
+        #    missing fill-price warning, container_with_top_fill_and_suborders warning, pro-rata parent container
+        #    fee inheritance, scalar empty-string commission tolerance, and data-driven settled $0 EQUITY BUY!
+        orders_payload = [
+            # Single-leg order with timestamps inside legs[0] (beats parent update_time, gets |placed= from order_time)
+            {
+                "order_id": "ORD_1LEG_TS",
+                "status": "FILLED",
+                "filled_qty": "10",
+                "update_time": "2026-11-18T19:00:00Z",
+                "legs": [
+                    {
+                        "symbol": "AAPL",
+                        "instrument_type": "EQUITY",
+                        "side": "SELL",
+                        "filled_price": "225.50",
+                        "filled_time": "2026-11-18T14:35:00Z",
+                        "order_time": "2026-11-18T14:34:55Z",
+                        "commission": "",
+                        "fees": [{"type": "SEC_FEE", "actual_value": "0.02"}],
+                    }
+                ],
+            },
+            # Terminal cancelled partial fill falling back to update_time -> |ft=update tag
+            {
+                "order_id": "ORD_UPD_FB",
+                "symbol": "NVDA",
+                "instrument_type": "EQUITY",
+                "side": "BUY",
+                "status": "CANCELLED",
+                "filled_qty": "5",
+                "filled_price": "135.00",
+                "create_time_at": "2026-11-18T14:30:00Z",
+                "update_time": "2026-11-18T17:30:00Z",
+                "commission": "",
+                "fees": [],
+            },
+            # Settled EQUITY BUY omitting all fee keys in a batch where fee schema is proven active -> $0 final!
+            {
+                "order_id": "ORD_EQ_BUY_ZERO",
+                "symbol": "MSFT",
+                "instrument_type": "EQUITY",
+                "side": "BUY",
+                "status": "FILLED",
+                "filled_qty": "10",
+                "filled_price": "410.00",
+                "filled_time": "2026-11-18T15:00:00Z",
+            },
+            # Unsettled EQUITY BUY (yesterday: 2026-12-13 > today - 2d) omitting fee keys -> stays provisional!
+            {
+                "order_id": "ORD_EQ_BUY_YEST",
+                "symbol": "MSFT",
+                "instrument_type": "EQUITY",
+                "side": "BUY",
+                "status": "FILLED",
+                "filled_qty": "10",
+                "filled_price": "412.00",
+                "filled_time": "2026-12-13T15:00:00Z",
+            },
+            # Settled OPTION BUY omitting all fee keys -> MUST stay fail-closed provisional!
+            {
+                "order_id": "ORD_OPT_OMIT",
+                "symbol": "SPY261118C00600000",
+                "instrument_type": "OPTION",
+                "side": "BUY",
+                "status": "FILLED",
+                "filled_qty": "2",
+                "filled_price": "1.50",
+                "filled_time": "2026-11-18T15:05:00Z",
+            },
+            # Multi-leg order with leg-level filled_time / place_time overriding parent timestamps
+            {
+                "order_id": "ORD_MLEG",
+                "status": "FILLED",
+                "filled_qty": "2",
+                "update_time": "2026-11-18T19:00:00Z",
+                "commission": "1.00",
+                "fees": "0.20",
+                "legs": [
+                    {
+                        "leg_id": "A",
+                        "symbol": "SPY261118C00600000",
+                        "side": "BUY",
+                        "filled_qty": "2",
+                        "filled_price": "2.00",
+                        "filled_time": "2026-11-18T15:10:00Z",
+                        "place_time": "2026-11-18T15:09:50Z",
+                    },
+                    {
+                        "leg_id": "B",
+                        "symbol": "SPY261118C00605000",
+                        "side": "SELL",
+                        "filled_qty": "2",
+                        "filled_price": "1.10",
+                        "filled_time": "2026-11-18T15:10:01Z",
+                        "place_time": "2026-11-18T15:09:50Z",
+                    },
+                ],
+            },
+            # Unwrapped parent container carrying fees for 2 filled children (qty 1 and qty 3 -> 1:3 pro-rata split!)
+            {
+                "order_id": "CONT_PFG",
+                "status": "FILLED",
+                "commission": "2.00",
+                "fees": [{"type": "ORF", "actual_value": "0.40"}],
+                "orders": [
+                    {
+                        "order_id": "CONT_C1",
+                        "symbol": "QQQ261118C00500000",
+                        "side": "BUY",
+                        "status": "FILLED",
+                        "filled_qty": "1",
+                        "filled_price": "3.00",
+                        "filled_time": "2026-11-18T15:20:00Z",
+                    },
+                    {
+                        "order_id": "CONT_C2",
+                        "symbol": "QQQ261118C00505000",
+                        "side": "SELL",
+                        "status": "FILLED",
+                        "filled_qty": "3",
+                        "filled_price": "1.50",
+                        "filled_time": "2026-11-18T15:20:00Z",
+                    },
+                ],
+            },
+            # Container with top fill AND >1 sub_orders -> keeps parent & logs container_with_top_fill_and_suborders!
+            {
+                "order_id": "CONT_TOP_FILL",
+                "symbol": "META",
+                "instrument_type": "EQUITY",
+                "side": "SELL",
+                "status": "FILLED",
+                "filled_qty": "5",
+                "filled_price": "580.00",
+                "filled_time": "2026-11-18T15:25:00Z",
+                "fees": [{"type": "SEC_FEE", "actual_value": "0.05"}],
+                "orders": [
+                    {"order_id": "SUB_1", "symbol": "META", "filled_qty": "5", "filled_price": "580.00"},
+                    {"order_id": "SUB_2", "symbol": "META", "filled_qty": "0", "filled_price": "0"},
+                ],
+            },
+            # Terminal filled order with missing fill price -> redacted warning!
+            {
+                "order_id": "ORD_NO_PRICE",
+                "symbol": "TSLA",
+                "instrument_type": "EQUITY",
+                "side": "BUY",
+                "status": "FILLED",
+                "filled_qty": "10",
+                "filled_time": "2026-11-18T15:30:00Z",
+            },
+        ]
+
+        execs, quar, partials, warns, had_err = _parse_webull_api_orders(
+            orders_payload, canon_acct=acct, today_et_str=today_et
+        )
+        self.assertFalse(had_err)
+        self.assertEqual(len(quar), 0)
+        by_sk = {e["source_key"]: e for e in execs}
+
+        # Check single-leg timestamp merge + empty scalar commission tolerance
+        e_1leg = by_sk[f"wb_api1|{acct}|ORD_1LEG_TS"]
+        self.assertEqual(e_1leg["exec_time_utc"], "2026-11-18T14:35:00Z")
+        self.assertIn("|placed=2026-11-18T14:34:55Z", e_1leg["raw_ref"])
+        self.assertNotIn("|ft=update", e_1leg["raw_ref"])
+        self.assertEqual((e_1leg["commission"], e_1leg["fees"], e_1leg["fees_status"]), (Decimal("0"), Decimal("0.02"), "final"))
+
+        # Check update_time fallback tagging + empty string commission / [] fees
+        e_upd = by_sk[f"wb_api1|{acct}|ORD_UPD_FB"]
+        self.assertIn("|ft=update", e_upd["raw_ref"])
+        self.assertIn("|placed=2026-11-18T14:30:00Z", e_upd["raw_ref"])
+        self.assertEqual((e_upd["commission"], e_upd["fees"], e_upd["fees_status"]), (Decimal("0"), Decimal("0"), "final"))
+
+        # Check data-driven settled $0 EQUITY BUY vs unsettled EQUITY BUY vs OPTION fail-closed
+        e_eq0 = by_sk[f"wb_api1|{acct}|ORD_EQ_BUY_ZERO"]
+        self.assertEqual((e_eq0["commission"], e_eq0["fees"], e_eq0["fees_status"]), (Decimal("0"), Decimal("0"), "final"))
+        e_eq_y = by_sk[f"wb_api1|{acct}|ORD_EQ_BUY_YEST"]
+        self.assertEqual((e_eq_y["commission"], e_eq_y["fees"], e_eq_y["fees_status"]), (None, None, "provisional"))
+        e_opt = by_sk[f"wb_api1|{acct}|ORD_OPT_OMIT"]
+        self.assertEqual((e_opt["commission"], e_opt["fees"], e_opt["fees_status"]), (None, None, "provisional"))
+
+        # Check multi-leg leg-first timestamps
+        e_ml_a = by_sk[f"wb_api1|{acct}|ORD_MLEG|A"]
+        self.assertEqual(e_ml_a["exec_time_utc"], "2026-11-18T15:10:00Z")
+        self.assertNotIn("|ft=update", e_ml_a["raw_ref"])
+        self.assertIn("|placed=2026-11-18T15:09:50Z", e_ml_a["raw_ref"])
+
+        # Check pro-rata parent container fee inheritance (qty 1 vs 3 of $2.00 comm / $0.40 fees -> $0.50/$0.10 & $1.50/$0.30)
+        e_c1 = by_sk[f"wb_api1|{acct}|CONT_C1"]
+        e_c2 = by_sk[f"wb_api1|{acct}|CONT_C2"]
+        self.assertEqual((e_c1["commission"], e_c1["fees"], e_c1["fees_status"]), (Decimal("0.50"), Decimal("0.10"), "final"))
+        self.assertEqual((e_c2["commission"], e_c2["fees"], e_c2["fees_status"]), (Decimal("1.50"), Decimal("0.30"), "final"))
+
+        # Check warning codes
+        w_codes = {classify_import_warning_code(w) for w in warns}
+        self.assertIn("container_with_top_fill_and_suborders", w_codes)
+        self.assertIn("filled_order_missing_price", w_codes)
+
+        # Check standalone explicit null fee key on settled EQUITY BUY -> $0 final; no fee keys anywhere -> provisional;
+        # batch with non-zero EQUITY BUY fee -> omitted EQUITY BUY stays provisional!
+        ex_null, _, _, _, _ = _parse_webull_api_orders(
+            [
+                {
+                    "order_id": "EQ_NULL_ONLY",
+                    "symbol": "AMD",
+                    "instrument_type": "EQUITY",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "filled_qty": "10",
+                    "filled_price": "150.00",
+                    "filled_time": "2026-11-18T15:00:00Z",
+                    "commission": None,
+                }
+            ],
+            canon_acct=acct,
+            today_et_str=today_et,
+        )
+        self.assertEqual((ex_null[0]["commission"], ex_null[0]["fees"], ex_null[0]["fees_status"]), (Decimal("0"), Decimal("0"), "final"))
+
+        ex_no_schema, _, _, _, _ = _parse_webull_api_orders(
+            [
+                {
+                    "order_id": "EQ_NO_KEYS",
+                    "symbol": "AMD",
+                    "instrument_type": "EQUITY",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "filled_qty": "10",
+                    "filled_price": "150.00",
+                    "filled_time": "2026-11-18T15:00:00Z",
+                }
+            ],
+            canon_acct=acct,
+            today_et_str=today_et,
+        )
+        self.assertEqual((ex_no_schema[0]["commission"], ex_no_schema[0]["fees"], ex_no_schema[0]["fees_status"]), (None, None, "provisional"))
+
+        ex_nz_eq, _, _, _, _ = _parse_webull_api_orders(
+            [
+                {
+                    "order_id": "EQ_NZ_1",
+                    "symbol": "AMD",
+                    "instrument_type": "EQUITY",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "filled_qty": "10",
+                    "filled_price": "150.00",
+                    "filled_time": "2026-11-18T15:00:00Z",
+                    "commission": "0.50",
+                },
+                {
+                    "order_id": "EQ_NZ_2",
+                    "symbol": "NVDA",
+                    "instrument_type": "EQUITY",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "filled_qty": "10",
+                    "filled_price": "130.00",
+                    "filled_time": "2026-11-18T15:05:00Z",
+                },
+            ],
+            canon_acct=acct,
+            today_et_str=today_et,
+        )
+        by_nz = {e["source_key"]: e for e in ex_nz_eq}
+        self.assertEqual(by_nz[f"wb_api1|{acct}|EQ_NZ_2"]["fees_status"], "provisional")
+        self.assertIsNone(by_nz[f"wb_api1|{acct}|EQ_NZ_2"]["commission"])
+
+    def test_pass1a_raw_ref_refresh_zero_fee_upgrade_version_gate_gtc_clamp_window_prune_and_bundle_telemetry(self) -> None:
+        from decimal import Decimal
+        from journal_server import (
+            APP_VERSION,
+            JournalAppContext,
+            _assert_safe_support_packet_envelope,
+            _sanitize_support_bundle_event,
+            _scrub_support_acct_keys,
+        )
+
+        raw_aid = "WB_TELEM_99"
+        acct = canonicalize_webull_account(raw_aid)
+        cfg_p = self.tmp_path / "wb_telem_cfg.json"
+        cfg_p.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "K" * 16,
+                            "app_secret": "S" * 16,
+                            "selected_account_id": raw_aid,
+                            "cached_accounts": [{"id": raw_aid, "label": "Webull Margin (...9999)"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_now = dt.datetime(2026, 12, 14, 16, 0, 0, tzinfo=dt.timezone.utc)
+        fake_today = "2026-12-14"
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        db_p = str(self.tmp_path / "wb_telem.db")
+        with mock.patch("journal_db.now_et_date_str", return_value=fake_today), mock.patch("journal_db.dt.datetime", _FakeDT):
+            db = JournalDB(db_p)
+
+            # 1. Pass 1A raw_ref tag refresh + Decimal("0.00") final fee upgrade!
+            sk_api = f"wb_api1|{acct}|ORD_REF_1"
+            db.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, "2026-11-20", "10:00:00", "AAPL", "BUY", "10", "220.00",
+                        source="webull_api", source_key=sk_api, raw_ref="webull_api:...REF_1",
+                        comm=None, fees=None, fees_status="provisional",
+                    )
+                ],
+                source_label="webull_api",
+            )
+            upg_res = db.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, "2026-11-20", "10:00:00", "AAPL", "BUY", "10", "220.00",
+                        source="webull_api", source_key=sk_api,
+                        raw_ref=f"webull_api:...REF_1|placed={et_str_to_utc_iso('2026-11-20 09:59:55')}|ft=update",
+                        comm=Decimal("0.00"), fees=Decimal("0.00"), fees_status="final",
+                    )
+                ],
+                source_label="webull_api",
+            )
+            self.assertEqual(upg_res["upgraded_fills"], 1)
+            conn_1 = db._connect()
+            try:
+                r1 = conn_1.execute("SELECT commission, fees, fees_status, raw_ref FROM executions").fetchone()
+                self.assertEqual((r1["commission"], r1["fees"], r1["fees_status"]), ("0", "0", "final"))
+                self.assertIn("|placed=", r1["raw_ref"])
+                self.assertIn("|ft=update", r1["raw_ref"])
+            finally:
+                conn_1.close()
+
+            # 2. CSV import on settled date prunes overlapping range in webull_synced_windows_v1 (keeps non-overlapping!)
+            conn_w = db._connect()
+            try:
+                conn_w.execute(
+                    "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_synced_windows_v1', ?, '2026-12-14T15:00:00Z')",
+                    (json.dumps({acct: [["2026-11-01", "2026-11-05", int(fake_now.timestamp())], ["2026-11-10", "2026-11-15", int(fake_now.timestamp())]]}),),
+                )
+                conn_w.commit()
+            finally:
+                conn_w.close()
+
+            # Seed CSV fills:
+            # - 2026-11-12 GTC order placed > 58d ago (2026-09-01) -> prunes 11-10..11-15 window AND must NEVER query < max_api_start_str!
+            # - 2026-11-25 order placed on 2026-11-22 (even if 2026-11-22 is locked in attempted_dates, 2026-11-22 MUST still be queried!)
+            db.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, "2026-11-12", "10:00:00", "GTCOLD", "BUY", "10", "50.00",
+                        source="webull_csv", raw_ref=f"wb.csv:L2|placed={et_str_to_utc_iso('2026-09-01 09:30:00')}",
+                    ),
+                    self._mk_exec(
+                        acct, "2026-11-25", "10:00:00", "GTCIN", "BUY", "10", "60.00",
+                        source="webull_csv", raw_ref=f"wb.csv:L3|placed={et_str_to_utc_iso('2026-11-22 09:30:00')}",
+                    ),
+                    self._mk_exec(
+                        acct, "2026-11-22", "10:00:00", "LOCKED", "BUY", "10", "70.00",
+                        source="webull_csv", raw_ref=f"wb.csv:L4|placed={et_str_to_utc_iso('2026-11-22 09:59:58')}",
+                    ),
+                ],
+                source_label="webull_csv",
+            )
+            conn_w2 = db._connect()
+            try:
+                w_after = json.loads(
+                    conn_w2.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_synced_windows_v1'").fetchone()["meta_value"]
+                )[acct]
+                self.assertEqual(len(w_after), 1)
+                self.assertEqual(w_after[0][:2], ["2026-11-01", "2026-11-05"])
+                # Lock 2026-11-22 in attempted_dates under current APP_VERSION
+                conn_w2.execute(
+                    "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_fee_attempted_dates_v1', ?, '2026-12-14T15:00:00Z')",
+                    (json.dumps({acct: {"2026-11-22": int(fake_now.timestamp())}}),),
+                )
+                conn_w2.execute(
+                    "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_fee_attempted_app_ver', ?, '2026-12-14T15:00:00Z')",
+                    (APP_VERSION,),
+                )
+                conn_w2.commit()
+            finally:
+                conn_w2.close()
+
+            # Run fee_backfill with matching app_version:
+            # - Targeted fill dates: 2026-11-12 and 2026-11-25 (2 dates; 2026-11-22 is locked!)
+            # - Query clusters MUST include 2026-11-22 (placed_et_d of 2026-11-25) even though locked,
+            #   and MUST clamp/filter 2026-09-01 so start_date >= max_api_start_str (2026-10-18)!
+            queried_ranges: list[tuple[str, str]] = []
+
+            def _mock_wb_bf(_uri, params, _hdrs):
+                queried_ranges.append((str(params.get("start_date")), str(params.get("end_date"))))
+                return 200, {"has_next": False, "data": []}
+
+            ad_same = WebullSyncAdapter(
+                config_path=str(cfg_p),
+                http_get_fn=_mock_wb_bf,
+                enforcer_running_fn=lambda: False,
+                sleep_fn=lambda _s: None,
+                app_version=APP_VERSION,
+            )
+            with mock.patch("broker_sync.now_et_date_str", return_value=fake_today), mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res_bf = ad_same.sync_recent(db, lookback_days=58, fee_backfill=True)
+            self.assertEqual(res_bf["sync_stats"]["fee_backfill_dates_targeted"], 2)
+            self.assertEqual(res_bf["sync_stats"]["fee_backfill_dates_remaining"], 2)
+            self.assertTrue(all(ws >= "2026-10-18" for ws, _ in queried_ranges), f"Out-of-range GTC query: {queried_ranges}")
+            self.assertTrue(any(ws <= "2026-11-22" <= we for ws, we in queried_ranges), f"Missing placed_et_d cluster: {queried_ranges}")
+
+            # 3. Version-gated invalidation: upgrading app_version ("9.9.9") clears attempted_dates and targets all 3 dates!
+            queried_upg: list[tuple[str, str]] = []
+            ad_upg = WebullSyncAdapter(
+                config_path=str(cfg_p),
+                http_get_fn=lambda _u, p, _h: (queried_upg.append((str(p.get("start_date")), str(p.get("end_date")))) or (200, {"has_next": False, "data": []})),
+                enforcer_running_fn=lambda: False,
+                sleep_fn=lambda _s: None,
+                app_version="9.9.9",
+            )
+            with mock.patch("broker_sync.now_et_date_str", return_value=fake_today), mock.patch("broker_sync.dt.datetime", _FakeDT):
+                res_upg = ad_upg.sync_recent(db, lookback_days=58, fee_backfill=True)
+            self.assertEqual(res_upg["sync_stats"]["fee_backfill_dates_targeted"], 3)
+
+            # And JournalAppContext startup sees stored "9.9.9" != APP_VERSION -> deletes attempted_dates & stamps APP_VERSION!
+            ctx = JournalAppContext(
+                db=db,
+                config_path=str(cfg_p),
+                journal_config_path=str(self.tmp_path / "j_cfg.json"),
+                journal_token_path=str(self.tmp_path / "j_tok.json"),
+                diagnostics_path=str(self.tmp_path / "diag.jsonl"),
+                bug_buffer_path=str(self.tmp_path / "bug.json"),
+                enforcer_running_fn=lambda: False,
+            )
+            conn_v = db._connect()
+            try:
+                self.assertIsNone(
+                    conn_v.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'").fetchone()
+                )
+                self.assertEqual(
+                    conn_v.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_app_ver'").fetchone()["meta_value"],
+                    APP_VERSION,
+                )
+            finally:
+                conn_v.close()
+
+            # 4. Closed Zero-PII `wb_reconciliation_58d` telemetry + Support Bundle & Packet tripwire checks!
+            health = db.get_diagnostic_db_health()
+            rec58 = health["wb_reconciliation_58d"]
+            self.assertEqual(rec58["missing_fee_exec_count"], 3)
+            self.assertEqual(rec58["missing_fee_date_count"], 3)
+            self.assertEqual(
+                sum(rec58["missing_fee_reason_counts"].values()),
+                rec58["missing_fee_exec_count"],
+            )
+            self.assertEqual(rec58["missing_fee_reason_counts"]["no_api_order_on_date"], 3)
+
+            # Record new diagnostic event with all new tier counters & verify zero redactions in Support Bundle + Packet!
+            ctx.diagnostics.record(
+                "INFO",
+                "server",
+                "webull_cross_source_dedup_healed",
+                {
+                    "healed_count": 4,
+                    "healed_duplicates": 4,
+                    "tier0_placed_matches": 1,
+                    "tier0b_placed_fallback_matches": 1,
+                    "tier1_exec_time_matches": 1,
+                    "tier1a_exec_time_matches": 0,
+                    "tier1b_exec_time_matches": 0,
+                    "tier1c_subpenny_60s_matches": 1,
+                    "tier2_same_day_matches": 1,
+                    "subpenny_price_matches": 3,
+                },
+            )
+            bundle_res = ctx.build_sanitized_support_bundle(raw_user_note="")
+            self.assertEqual(bundle_res["redaction_count"], 0, f"Unexpected redactions: {bundle_res}")
+            self.assertIn("wb_reconciliation_58d", bundle_res["bundle"]["database_health"])
+            pkt_res = ctx.build_sanitized_support_packet(raw_user_note="")
+            self.assertEqual(pkt_res["redaction_count"], 0)
+            self.assertGreater(pkt_res["packet_wire_bytes"], 0)
+            _assert_safe_support_packet_envelope(json.loads(pkt_res["packet_pretty_json"]))
+
+            # Also verify new warning codes & sync_stats keys survive _sanitize_support_bundle_event with 0 redactions
+            ev_sync = {
+                "ts_utc": "2026-12-14T16:00:00Z",
+                "version": APP_VERSION,
+                "level": "INFO",
+                "category": "broker_sync",
+                "event": "sync_completed",
+                "pid": 10,
+                "detail": {
+                    "broker": "webull",
+                    "status": "synced",
+                    "ok": True,
+                    "healed_duplicates": 2,
+                    "warning_codes": {
+                        "container_with_top_fill_and_suborders": 1,
+                        "filled_order_missing_price": 1,
+                    },
+                    "sync_stats": {
+                        "healed_duplicates": 2,
+                        "tier0b_placed_fallback_matches": 1,
+                        "tier1b_exec_time_matches": 0,
+                        "tier1c_subpenny_60s_matches": 0,
+                        "tier2_same_day_matches": 1,
+                    },
+                },
+            }
+            clean_ev, red_n = _sanitize_support_bundle_event(ev_sync, {}, [])
+            self.assertEqual(red_n, 0, f"Unexpected redactions: {clean_ev}")
+            _, acct_hits = _scrub_support_acct_keys(json.dumps(clean_ev))
+            self.assertEqual(acct_hits, 0)
+
+    def test_cold_audit_regressions_h1_h2_h3_h4_m1_m2_m3_l1_l2(self) -> None:
+        from decimal import Decimal
+        from broker_sync import _parse_webull_api_orders
+        from journal_db import classify_import_warning_code
+
+        acct = "WEBULL_AUD99911"
+        fake_today = "2026-12-14"
+
+        # M1 + H2 + L2 (broker_sync.py)
+        ex_m1_h2_l2, _, pend_l2, warns_m2, _ = _parse_webull_api_orders(
+            [
+                # M1: 1-leg order where parent symbol is underlying "SPX" and legs[0] carries SPXW OCC
+                {
+                    "order_id": "M1_SPXW",
+                    "symbol": "SPX",
+                    "status": "FILLED",
+                    "filled_qty": "1",
+                    "legs": [
+                        {
+                            "symbol": "SPXW260515C05500000",
+                            "side": "BUY",
+                            "filled_qty": "1",
+                            "filled_price": "5.00",
+                            "filled_time": "2026-11-18T14:35:00Z",
+                        }
+                    ],
+                },
+                # H2a: Unwrapped container with parent fees where child 1 is settled EQUITY BUY with commission: None
+                {
+                    "order_id": "H2_CONT",
+                    "status": "FILLED",
+                    "fees": [{"type": "SEC_FEE", "actual_value": "0.10"}],
+                    "orders": [
+                        {
+                            "order_id": "H2_C1",
+                            "symbol": "AAPL",
+                            "instrument_type": "EQUITY",
+                            "side": "BUY",
+                            "status": "FILLED",
+                            "filled_qty": "10",
+                            "filled_price": "220.00",
+                            "filled_time": "2026-11-18T14:40:00Z",
+                            "commission": None,
+                        },
+                        {
+                            "order_id": "H2_C2",
+                            "symbol": "AAPL",
+                            "instrument_type": "EQUITY",
+                            "side": "SELL",
+                            "status": "FILLED",
+                            "filled_qty": "10",
+                            "filled_price": "221.00",
+                            "filled_time": "2026-11-18T14:45:00Z",
+                        },
+                    ],
+                },
+                # L2: Unwrapped container with child 1 FILLED + child 2 WORKING partial -> MUST NOT over-allocate parent fee!
+                {
+                    "order_id": "L2_CONT",
+                    "status": "PARTIAL_FILLED",
+                    "commission": "2.00",
+                    "orders": [
+                        {
+                            "order_id": "L2_C1",
+                            "symbol": "NVDA",
+                            "instrument_type": "EQUITY",
+                            "side": "SELL",
+                            "status": "FILLED",
+                            "filled_qty": "5",
+                            "filled_price": "135.00",
+                            "filled_time": "2026-11-18T14:50:00Z",
+                        },
+                        {
+                            "order_id": "L2_C2",
+                            "symbol": "NVDA",
+                            "instrument_type": "EQUITY",
+                            "side": "SELL",
+                            "status": "WORKING",
+                            "filled_qty": "5",
+                            "filled_price": "136.00",
+                            "filled_time": "2026-11-18T14:55:00Z",
+                        },
+                    ],
+                },
+                # M2: Container with combo_id key triggering container_with_top_fill_and_suborders
+                {
+                    "order_id": "M2_CONT",
+                    "combo_id": "C99",
+                    "combo_type": "VERTICAL",
+                    "symbol": "META",
+                    "instrument_type": "EQUITY",
+                    "side": "SELL",
+                    "status": "FILLED",
+                    "filled_qty": "1",
+                    "filled_price": "580.00",
+                    "filled_time": "2026-11-18T15:00:00Z",
+                    "orders": [{"order_id": "S1"}, {"order_id": "S2"}],
+                },
+            ],
+            canon_acct=acct,
+            today_et_str=fake_today,
+        )
+        by_sk = {e["source_key"]: e for e in ex_m1_h2_l2}
+        # M1 check
+        self.assertEqual(by_sk[f"wb_api1|{acct}|M1_SPXW"]["asset_type"], "OPTION")
+        self.assertEqual(by_sk[f"wb_api1|{acct}|M1_SPXW"]["symbol"], "SPXW 260515C5500")
+        # H2a check: parent $0.10 fees split pro-rata ($0.05 + $0.05), neither child dropped!
+        self.assertEqual(by_sk[f"wb_api1|{acct}|H2_C1"]["fees"], Decimal("0.05"))
+        self.assertEqual(by_sk[f"wb_api1|{acct}|H2_C2"]["fees"], Decimal("0.05"))
+        self.assertEqual(by_sk[f"wb_api1|{acct}|H2_C2"]["fees_status"], "final")
+        # L2 check: L2_C2 deferred to pending_partials, L2_C1 stays provisional (not over-allocated $2.00!)
+        self.assertEqual(len(pend_l2), 1)
+        self.assertIsNone(by_sk[f"wb_api1|{acct}|L2_C1"]["commission"])
+        self.assertEqual(by_sk[f"wb_api1|{acct}|L2_C1"]["fees_status"], "provisional")
+        # M2 check: warning with `combo_id` in keys still classifies as `container_with_top_fill_and_suborders`!
+        self.assertIn("container_with_top_fill_and_suborders", {classify_import_warning_code(w) for w in warns_m2})
+
+        # H2b: Non-zero EQUITY BUY in batch blocks eager $0 finalization of sibling EQUITY BUY with commission: None
+        ex_h2b, _, _, _, _ = _parse_webull_api_orders(
+            [
+                {
+                    "order_id": "H2B_1",
+                    "symbol": "AMD",
+                    "instrument_type": "EQUITY",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "filled_qty": "10",
+                    "filled_price": "150.00",
+                    "filled_time": "2026-11-18T14:30:00Z",
+                    "commission": "0.50",
+                },
+                {
+                    "order_id": "H2B_2",
+                    "symbol": "MSFT",
+                    "instrument_type": "EQUITY",
+                    "side": "BUY",
+                    "status": "FILLED",
+                    "filled_qty": "10",
+                    "filled_price": "410.00",
+                    "filled_time": "2026-11-18T14:35:00Z",
+                    "commission": None,
+                },
+            ],
+            canon_acct=acct,
+            today_et_str=fake_today,
+        )
+        by_h2b = {e["source_key"]: e for e in ex_h2b}
+        self.assertIsNone(by_h2b[f"wb_api1|{acct}|H2B_2"]["commission"])
+        self.assertEqual(by_h2b[f"wb_api1|{acct}|H2B_2"]["fees_status"], "provisional")
+
+        # H1 + M3 + H3 + H4 + L1 (journal_db.py)
+        with mock.patch("journal_db.now_et_date_str", return_value=fake_today):
+            # H1: import_csv_files() rebuilds trades when Pass 2B only repairs timestamp (same price, final fees)
+            db_h1 = JournalDB(str(self.tmp_path / "h1.db"))
+            p_buy = et_str_to_utc_iso("2026-11-18 09:30:55")
+            p_sell = et_str_to_utc_iso("2026-11-18 09:50:00")
+            db_h1.ingest_executions(
+                [
+                    # API BUY stored late at 12:30:00 via |ft=update (AFTER the 09:50:00 SELL -> flips short!)
+                    self._mk_exec(
+                        acct, "2026-11-18", "12:30:00", "TSLA", "BUY", "10", "250.00",
+                        source="webull_api", source_key=f"wb_api1|{acct}|H1_B",
+                        raw_ref=f"webull_api:...H1B|placed={p_buy}|ft=update",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                    self._mk_exec(
+                        acct, "2026-11-18", "09:50:00", "TSLA", "SELL", "10", "255.00",
+                        source="webull_api", source_key=f"wb_api1|{acct}|H1_S",
+                        raw_ref=f"webull_api:...H1S|placed={p_sell}",
+                        comm="0", fees="0.02", fees_status="final",
+                    ),
+                ],
+                source_label="webull_api",
+            )
+            # Before CSV import, trade is mis-ordered as Short (entry 09:50 -> exit 12:30)!
+            self.assertEqual(db_h1.get_day_detail("2026-11-18", account=acct)["trades"][0]["side"], "Short")
+            csv_bytes = (
+                "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n"
+                "TSLA,TSLA,Buy,Cancelled,10,20,@250.00,250.00,DAY,11/18/2026 09:30:55 EST,11/18/2026 09:31:00 EST\n"
+            ).encode("utf-8")
+            imp_h1 = db_h1.import_csv_files([("wb_h1.csv", csv_bytes)], webull_account=acct)
+            self.assertEqual(imp_h1["new_fills"], 0)
+            self.assertEqual(imp_h1["upgraded_fills"], 0)
+            self.assertEqual(imp_h1["price_upgraded_fills"], 0)
+            self.assertEqual(imp_h1["time_repaired_fills"], 1)
+            # Rebuilt immediately as Long with authentic 09:31:00 entry!
+            t_h1 = db_h1.get_day_detail("2026-11-18", account=acct)["trades"][0]
+            self.assertEqual(t_h1["side"], "Long")
+            self.assertEqual(t_h1["entry_time_et"], "2026-11-18 09:31:00")
+
+            # M3: Pass 1A strips |ft=update + repairs timestamp when authentic filled_time arrives;
+            #     does NOT falsely slap |ft=update onto an authentic row with different exec_time_utc.
+            db_m3 = JournalDB(str(self.tmp_path / "m3.db"))
+            sk_m3 = f"wb_api1|{acct}|M3_ORD"
+            db_m3.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, "2026-11-18", "12:45:00", "NVDA", "BUY", "5", "130.00",
+                        source="webull_api", source_key=sk_m3, raw_ref="webull_api:...M3|ft=update",
+                        comm="0", fees="0", fees_status="final",
+                    )
+                ],
+                source_label="webull_api",
+            )
+            r_m3 = db_m3.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, "2026-11-18", "09:41:00", "NVDA", "BUY", "5", "130.00",
+                        source="webull_api", source_key=sk_m3, raw_ref="webull_api:...M3",
+                        comm="0", fees="0", fees_status="final",
+                    )
+                ],
+                source_label="webull_api",
+            )
+            self.assertEqual(r_m3["time_repaired_fills"], 1)
+            # Re-sending a stale |ft=update with different timestamp MUST NOT overwrite or tag |ft=update!
+            db_m3.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, "2026-11-18", "12:45:00", "NVDA", "BUY", "5", "130.00",
+                        source="webull_api", source_key=sk_m3, raw_ref="webull_api:...M3|ft=update",
+                        comm="0", fees="0", fees_status="final",
+                    )
+                ],
+                source_label="webull_api",
+            )
+            conn_m3 = db_m3._connect()
+            try:
+                row_m3 = conn_m3.execute("SELECT exec_time_et, raw_ref FROM executions").fetchone()
+                self.assertEqual(row_m3["exec_time_et"], "2026-11-18 09:41:00")
+                self.assertNotIn("|ft=update", row_m3["raw_ref"])
+            finally:
+                conn_m3.close()
+
+            # H3 + H4 + L1: All four false-merge scenarios MUST remain 100% blocked!
+            db_neg = JournalDB(str(self.tmp_path / "neg_guards.db"))
+            conn_n = db_neg._connect()
+            try:
+                conn_n.execute("BEGIN IMMEDIATE;")
+                neg_seed = [
+                    # H3a: Cross-day GTC (21 days apart) with c_dt near a_pdt
+                    ("h3a_csv", 1, "GTC1", "BUY", "10", "100.00", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-18 09:30:02"), "2026-11-18 09:30:02", "2026-11-18", "wb.csv:L1", "wb_csv1|h3a"),
+                    ("h3a_api", 2, "GTC1", "BUY", "10", "100.00", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso("2026-12-09 10:00:00"), "2026-12-09 10:00:00", "2026-12-09",
+                     f"webull_api:...H3A|placed={et_str_to_utc_iso('2026-11-18 09:30:00')}", "wb_api1|h3a"),
+                    # H3b: Same-day reversed fill on unsettled day (isolates Tier 0B: CSV placed 09:30, authentic fill 10:00; API no placed, fill 09:30:02)
+                    ("h3b_csv", 3, "REV1", "BUY", "10", "100.00", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-12-13 10:00:00"), "2026-12-13 10:00:00", "2026-12-13",
+                     f"wb.csv:L2|placed={et_str_to_utc_iso('2026-12-13 09:30:00')}", "wb_csv1|h3b"),
+                    ("h3b_api", 4, "REV1", "BUY", "10", "100.00", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso("2026-12-13 09:30:02"), "2026-12-13 09:30:02", "2026-12-13", "webull_api:...H3B", "wb_api1|h3b"),
+                    # H4a: Tier 2 equity A at 10:00 (no a_pdt) vs C placed 14:00, filled 14:05 (plus late 15:00 CSV cov)
+                    ("h4a_api", 5, "EQCAUS", "BUY", "100", "225.00", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso("2026-11-18 10:00:00"), "2026-11-18 10:00:00", "2026-11-18", "webull_api:...H4A", "wb_api1|h4a"),
+                    ("h4a_csv", 6, "EQCAUS", "BUY", "100", "225.00", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-18 14:05:00"), "2026-11-18 14:05:00", "2026-11-18",
+                     f"wb.csv:L3|placed={et_str_to_utc_iso('2026-11-18 14:00:00')}", "wb_csv1|h4a"),
+                    # H4b: Tier 2 |ft=update with a_pdt=None where CSV fill (14:00) is AFTER API update_time (10:00)!
+                    ("h4b_api", 7, "EQUPD", "BUY", "100", "50.00", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso("2026-11-18 10:00:00"), "2026-11-18 10:00:00", "2026-11-18", "webull_api:...H4B|ft=update", "wb_api1|h4b"),
+                    ("h4b_csv", 8, "EQUPD", "BUY", "100", "50.00", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-18 14:00:00"), "2026-11-18 14:00:00", "2026-11-18", "wb.csv:L4", "wb_csv1|h4b"),
+                    # L1: Tier 1C physically impossible causality (C1 filled 09:31:00 vs A1 placed 09:31:15, filled 09:31:20)
+                    ("l1_csv", 9, "SCALP1", "BUY", "10", "4.1045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-18 09:31:00"), "2026-11-18 09:31:00", "2026-11-18",
+                     f"wb.csv:L5|placed={et_str_to_utc_iso('2026-11-18 09:30:00')}", "wb_csv1|l1"),
+                    ("l1_api", 10, "SCALP1", "BUY", "10", "4.10", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso("2026-11-18 09:31:20"), "2026-11-18 09:31:20", "2026-11-18",
+                     f"webull_api:...L1|placed={et_str_to_utc_iso('2026-11-18 09:31:15')}", "wb_api1|l1"),
+                    # Late 15:00 CSV row to give full account CSV coverage for Gate 5
+                    ("cov_csv", 11, "ZZZ", "BUY", "1", "10.00", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso("2026-11-18 15:00:00"), "2026-11-18 15:00:00", "2026-11-18", "wb.csv:L6", "wb_csv1|cov"),
+                ]
+                for eid, seq, sym, side, qty, prc, cm, fe, fs, src, utc, et, det, rref, sk in neg_seed:
+                    conn_n.execute(
+                        """
+                        INSERT INTO executions (
+                            exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                            source_seq, symbol, underlying, asset_type, multiplier,
+                            side, pos_effect, qty, price, commission, fees, fees_status, source, raw_ref
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'EQUITY', '1', ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (eid, acct, utc, et, det, seq, sym, sym, side, qty, prc, cm, fe, fs, src, rref),
+                    )
+                    conn_n.execute(
+                        "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                        (src, sk, eid, "2026-11-18T20:00:00Z"),
+                    )
+                conn_n.execute("COMMIT;")
+            finally:
+                conn_n.close()
+
+            heal_neg = db_neg.heal_webull_cross_source_duplicates()
+            self.assertEqual(heal_neg["healed_duplicates"], 0, f"False merge occurred: {heal_neg}")
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):
