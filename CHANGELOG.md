@@ -9,7 +9,7 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
-## [2.6.3] - 2026-12-13
+## [2.6.4] - 2026-12-13
 
 ### Friendly Summary
 - **Smarter, Faster Webull `Backfill 58d Fees` & Anti-429 Sliding-Window Pacer:** Clicking **Backfill 58d Fees** on the Calendar now fetches *only* the exact older days still missing Webull regulatory fees (skipping already-finalized recent weeks and clustering missing dates oldest-first), while a deterministic `9 req / 31s` sliding-window pacer and automatic in-place HTTP `429` cooldown retries (`12s` / `32s` / `62s`) keep high-volume 58-day syncs moving smoothly with live status-bar progress updates — and immediately pause if PnL Enforcer opens mid-sync.
@@ -33,7 +33,7 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   - Added CSRF/Origin/Host-protected `POST /api/support/send-bundle` (allowed during active broker sync/CSV/AI jobs, blocked `409` during maintenance/update/shutdown or concurrent upload, pre-dispatch 30s cooldown with upstream `429` `Retry-After` clamping `[max(cd, 30s), 300s]` and `<= 5s` immediate connect-failure relaxation, UTF-8 `secrets.compare_digest` frozen preview parity with `data_epoch` + 300s staleness guard) and pure-stdlib TLS 1.2+ `ProxyHandler({})` + `_NoRedirectHandler()` `default_support_packet_https_post()` mapping upstream `403` to `502` and catching `http.client.HTTPException` cleanly.
 - **Phase 4 — Settings 1-Click UX, `beta_logs/` Triage Parity & Verification (`journal_server.py`, `.gitignore`, `test_journal.py`):**
   - Upgraded the Settings > General Diagnostics card with `#supportTesterTagBadge`, 400-char note input + counter, **Send Sanitized Debug Packet** with live cooldown countdown, **Download Support Bundle (.json)** emitting canonical `journal_support_packet_v1` (aligned with `#bugReportModal`), `textContent`-only confirmation banner with 1-click **Copy ID**, collapsible **Preview exact sanitized JSON** drawer with debounced sequence-guarded updates, and zero external URLs in `/`.
-  - Added `beta_logs/` to `.gitignore`, updated `triage_logs.py` to unwrap `journal_support_packet_v1`, installed import-time Cloudflare network safety tripwires, and added `TestSendSanitizedDebugPacketAndTesterTag` covering all scrubber, Enforcer-probe, backup/restore, transport, redirect, cooldown, frozen-parity, and Pass-1 Cold Diff Audit regression invariants.
+  - Added `beta_logs/` to `.gitignore`, updated `triage_logs.py` to unwrap `journal_support_packet_v1`, installed import-time Cloudflare network safety tripwires, and added `TestSendSanitizedDebugPacketAndTesterTag` (with `importlib.util.find_spec("triage_logs")` guard for clean CI checkouts) covering all scrubber, Enforcer-probe, backup/restore, transport, redirect, cooldown, frozen-parity, and Pass-1 Cold Diff Audit regression invariants.
 
 ## [2.6.2] - 2026-12-11
 
