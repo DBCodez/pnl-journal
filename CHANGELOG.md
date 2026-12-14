@@ -9,6 +9,23 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.6.5] - 2026-12-14
+
+### Friendly Summary
+- **Reliable Windows HTTPS Connections Out of the Box:** Manual debug packet uploads, GitHub update checks, and BYOK cloud AI requests now share a hardened TLS 1.2+ SSL context that preserves your Windows/enterprise certificate store while adding all 7 official Cloudflare Universal SSL Root CAs (Let's Encrypt, Google Trust Services, and SSL.com) plus optional memoized `certifi` support — eliminating false "missing root certificate" failures on clean Windows 11 installs without ever weakening TLS verification.
+- **Clearer, Privacy-Safe Upload Error Codes & Diagnostics:** If a manual **Send Sanitized Debug Packet** upload fails due to TLS, firewall/antivirus HTTPS scanning, or network issues, the error banner now displays a concise, zero-leak diagnostic code (such as `(code: tls/unknown_issuer/20)` or `(code: net/dns_failure)`) alongside offline fallback guidance, and records a sanitized breadcrumb plus your OpenSSL runtime version directly into the Support Bundle.
+- **Instant Preview Refresh on Upload Failures Without Overwriting Your Original Issue:** When an upload fails, your preview drawer and **Copy JSON** / **Download Support Bundle (.json)** buttons automatically refresh to include the upload failure breadcrumb while keeping the red error banner visible and preserving the original broker or app warning in `summary.last_warn_or_error`.
+
+### Detailed Summary
+- **Hardened Shared Outbound WebPKI SSL Context (`journal_server.py`):**
+  - Embedded `_SUPPLEMENTAL_WEBPKI_ROOT_CA_PEMS` with all 7 programmatically extracted, SHA-256-pinned self-signed Root CA PEMs (`ISRG Root X1`, `ISRG Root X2`, `GTS Root R1`, `GTS Root R4`, `SSL.com TLS ECC Root CA 2022`, `SSL.com Root Certification Authority ECC`, `SSL.com EV Root Certification Authority ECC`).
+  - Added lock-protected, process-memoized fail-open `_get_optional_certifi_pem()` (checking `sys.modules.get("certifi", True) is None` on line 1, validating `<= 2 MiB` file bounds, stripping UTF-8 BOM / non-ASCII CA comments so CPython `cadata=str` never raises `TypeError`, and failing open cleanly if `certifi` is absent or broken).
+  - Added `_build_outbound_ssl_context()` (`CERT_REQUIRED`, `check_hostname=True`, `TLSv1_2`, preserving OS/enterprise stores) and routed `_build_support_ssl_context()`, `default_github_https_fetch()`, `_ai_cloud_https_request()`, and `default_bug_report_https_post()` through it while leaving `broker_sync.py` untouched.
+- **Zero-Leak Transport & TLS Sub-Classifier, Failure Breadcrumbs & Preview Sync (`journal_server.py`, `test_journal.py`):**
+  - Added `_classify_support_transport_error(exc, *, during_connect)` unwrapping `URLError` on line 1, mapping closed `tls_reason` / `net_reason` enums and bounded integer X.509 `tls_verify_code` (`0..9999`, covering `unknown_issuer`, `self_signed`, `hostname_mismatch`, `cert_time_invalid`, OpenSSL 3.x `strict_x509_violation`, `unexpected_eof`, `not_tls_response`, `protocol_version`, `handshake_alert`, `conn_reset`, `conn_refused`, `dns_failure`, `unreachable`), enforcing exact pre-send vs post-send `connect_failed` cooldown rules, and emitting zero-leak `(code: ...)` guidance.
+  - Added `"tls_verify_code"` to `_SUPPORT_SCALAR_INT_BOOL_KEYS` and `"tls_reason"`, `"net_reason"` to `_SUPPORT_CODE_KEYS`; funneled all post-dispatch failure exits in `send_sanitized_support_packet()` through `_finish_failed_upload(...)` (recording closed `WARN` `support_upload/upload_failed` and clearing `_support_packet_preview_slot`, while recording zero events on pre-network `400`/`409`/`413`/local `429` gates); excluded `category == "support_upload"` from `summary["last_warn_or_error"]` and added allowlist-sanitized `environment["openssl"]` in `build_sanitized_support_bundle()`.
+  - Updated frontend `refreshSettingsSupportPacketPreview(opts)` with `{ keepStatus: true }` and `sendSupportPacketBtn`'s failure path to invalidate cached preview state and refresh an open preview drawer without clearing the error banner; added full root-CA, `certifi` memoization/BOM/fallback, transport classifier matrix, and end-to-end HTTP breadcrumb tests in `TestSendSanitizedDebugPacketAndTesterTag`.
+
 ## [2.6.4] - 2026-12-13
 
 ### Friendly Summary

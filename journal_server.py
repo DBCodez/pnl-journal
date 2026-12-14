@@ -15,6 +15,7 @@ import binascii
 import contextlib
 import ctypes
 import datetime as dt
+import errno
 import hashlib
 import html
 import http.client
@@ -363,7 +364,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.6.4"
+APP_VERSION = "2.6.5"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -1641,6 +1642,241 @@ def build_verified_release_bundle(
     }
 
 
+# ==============================================================================
+# Hardened Outbound WebPKI SSL Context (Stdlib OS Store + Optional Memoized `certifi`
+# + 7 Official Self-Signed Cloudflare Universal SSL Pool Root CAs)
+# ==============================================================================
+# Extracted programmatically from official Mozilla/certifi roots (`subject == issuer`),
+# pinned with DER SHA-256 fingerprints so clean Windows 11 installs with unprimed
+# `AuthRoot` stores and zero third-party packages can always verify Cloudflare, GitHub,
+# and cloud AI endpoints over TLS 1.2+ without ever disabling verification.
+_SUPPLEMENTAL_WEBPKI_ROOT_CA_PEMS: Tuple[Tuple[str, str, str], ...] = (
+    (
+        "ISRG Root X1",
+        "96BCEC06264976F37460779ACF28C5A7CFE8A3C0AAE11A8FFCEE05C0BDDF08C6",
+        "-----BEGIN CERTIFICATE-----\n"
+        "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\n"
+        "-----END CERTIFICATE-----\n",
+    ),
+    (
+        "ISRG Root X2",
+        "69729B8E15A86EFC177A57AFB7171DFC64ADD28C2FCA8CF1507E34453CCB1470",
+        "-----BEGIN CERTIFICATE-----\n"
+        "MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw\n"
+        "CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg\n"
+        "R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00\n"
+        "MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT\n"
+        "ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw\n"
+        "EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW\n"
+        "+1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9\n"
+        "ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T\n"
+        "AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI\n"
+        "zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW\n"
+        "tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1\n"
+        "/q4AaOeMSQ+2b1tbFfLn\n"
+        "-----END CERTIFICATE-----\n",
+    ),
+    (
+        "GTS Root R1",
+        "D947432ABDE7B7FA90FC2E6B59101B1280E0E1C7E4E40FA3C6887FFF57A7F4CF",
+        "-----BEGIN CERTIFICATE-----\n"
+        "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\n"
+        "bP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c\n"
+        "-----END CERTIFICATE-----\n",
+    ),
+    (
+        "GTS Root R4",
+        "349DFA4058C5E263123B398AE795573C4E1313C83FE68F93556CD5E8031B3C7D",
+        "-----BEGIN CERTIFICATE-----\n"
+        "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD\n"
+        "VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG\n"
+        "A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw\n"
+        "WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz\n"
+        "IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi\n"
+        "AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi\n"
+        "QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR\n"
+        "HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW\n"
+        "BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D\n"
+        "9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8\n"
+        "p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD\n"
+        "-----END CERTIFICATE-----\n",
+    ),
+    (
+        "SSL.com TLS ECC Root CA 2022",
+        "C32FFD9F46F936D16C3673990959434B9AD60AAFBB9E7CF33654F144CC1BA143",
+        "-----BEGIN CERTIFICATE-----\n"
+        "MIICOjCCAcCgAwIBAgIQFAP1q/s3ixdAW+JDsqXRxDAKBggqhkjOPQQDAzBOMQsw\n"
+        "CQYDVQQGEwJVUzEYMBYGA1UECgwPU1NMIENvcnBvcmF0aW9uMSUwIwYDVQQDDBxT\n"
+        "U0wuY29tIFRMUyBFQ0MgUm9vdCBDQSAyMDIyMB4XDTIyMDgyNTE2MzM0OFoXDTQ2\n"
+        "MDgxOTE2MzM0N1owTjELMAkGA1UEBhMCVVMxGDAWBgNVBAoMD1NTTCBDb3Jwb3Jh\n"
+        "dGlvbjElMCMGA1UEAwwcU1NMLmNvbSBUTFMgRUNDIFJvb3QgQ0EgMjAyMjB2MBAG\n"
+        "ByqGSM49AgEGBSuBBAAiA2IABEUpNXP6wrgjzhR9qLFNoFs27iosU8NgCTWyJGYm\n"
+        "acCzldZdkkAZDsalE3D07xJRKF3nzL35PIXBz5SQySvOkkJYWWf9lCcQZIxPBLFN\n"
+        "SeR7T5v15wj4A4j3p8OSSxlUgaNjMGEwDwYDVR0TAQH/BAUwAwEB/zAfBgNVHSME\n"
+        "GDAWgBSJjy+j6CugFFR781a4Jl9nOAuc0DAdBgNVHQ4EFgQUiY8vo+groBRUe/NW\n"
+        "uCZfZzgLnNAwDgYDVR0PAQH/BAQDAgGGMAoGCCqGSM49BAMDA2gAMGUCMFXjIlbp\n"
+        "15IkWE8elDIPDAI2wv2sdDJO4fscgIijzPvX6yv/N33w7deedWo1dlJF4AIxAMeN\n"
+        "b0Igj762TVntd00pxCAgRWSGOlDGxK0tk/UYfXLtqc/ErFc2KAhl3zx5Zn6g6g==\n"
+        "-----END CERTIFICATE-----\n",
+    ),
+    (
+        "SSL.com Root Certification Authority ECC",
+        "3417BB06CC6007DA1B961C920B8AB4CE3FAD820E4AA30B9ACBC4A74EBDCEBC65",
+        "-----BEGIN CERTIFICATE-----\n"
+        "MIICjTCCAhSgAwIBAgIIdebfy8FoW6gwCgYIKoZIzj0EAwIwfDELMAkGA1UEBhMC\n"
+        "VVMxDjAMBgNVBAgMBVRleGFzMRAwDgYDVQQHDAdIb3VzdG9uMRgwFgYDVQQKDA9T\n"
+        "U0wgQ29ycG9yYXRpb24xMTAvBgNVBAMMKFNTTC5jb20gUm9vdCBDZXJ0aWZpY2F0\n"
+        "aW9uIEF1dGhvcml0eSBFQ0MwHhcNMTYwMjEyMTgxNDAzWhcNNDEwMjEyMTgxNDAz\n"
+        "WjB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0\n"
+        "b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8GA1UEAwwoU1NMLmNvbSBS\n"
+        "b290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IEVDQzB2MBAGByqGSM49AgEGBSuB\n"
+        "BAAiA2IABEVuqVDEpiM2nl8ojRfLliJkP9x6jh3MCLOicSS6jkm5BBtHllirLZXI\n"
+        "7Z4INcgn64mMU1jrYor+8FsPazFSY0E7ic3s7LaNGdM0B9y7xgZ/wkWV7Mt/qCPg\n"
+        "CemB+vNH06NjMGEwHQYDVR0OBBYEFILRhXMw5zUE044CkvvlpNHEIejNMA8GA1Ud\n"
+        "EwEB/wQFMAMBAf8wHwYDVR0jBBgwFoAUgtGFczDnNQTTjgKS++Wk0cQh6M0wDgYD\n"
+        "VR0PAQH/BAQDAgGGMAoGCCqGSM49BAMCA2cAMGQCMG/n61kRpGDPYbCWe+0F+S8T\n"
+        "kdzt5fxQaxFGRrMcIQBiu77D5+jNB5n5DQtdcj7EqgIwH7y6C+IwJPt8bYBVCpk+\n"
+        "gA0z5Wajs6O7pdWLjwkspl1+4vAHCGht0nxpbl/f5Wpl\n"
+        "-----END CERTIFICATE-----\n",
+    ),
+    (
+        "SSL.com EV Root Certification Authority ECC",
+        "22A2C1F7BDED704CC1E701B5F408C310880FE956B5DE2A4A44F99C873A25A7C8",
+        "-----BEGIN CERTIFICATE-----\n"
+        "MIIClDCCAhqgAwIBAgIILCmcWxbtBZUwCgYIKoZIzj0EAwIwfzELMAkGA1UEBhMC\n"
+        "VVMxDjAMBgNVBAgMBVRleGFzMRAwDgYDVQQHDAdIb3VzdG9uMRgwFgYDVQQKDA9T\n"
+        "U0wgQ29ycG9yYXRpb24xNDAyBgNVBAMMK1NTTC5jb20gRVYgUm9vdCBDZXJ0aWZp\n"
+        "Y2F0aW9uIEF1dGhvcml0eSBFQ0MwHhcNMTYwMjEyMTgxNTIzWhcNNDEwMjEyMTgx\n"
+        "NTIzWjB/MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hv\n"
+        "dXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjE0MDIGA1UEAwwrU1NMLmNv\n"
+        "bSBFViBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IEVDQzB2MBAGByqGSM49\n"
+        "AgEGBSuBBAAiA2IABKoSR5CYG/vvw0AHgyBO8TCCogbR8pKGYfL2IWjKAMTH6kMA\n"
+        "VIbc/R/fALhBYlzccBYy3h+Z1MzFB8gIH2EWB1E9fVwHU+M1OIzfzZ/ZLg1Kthku\n"
+        "WnBaBu2+8KGwytAJKaNjMGEwHQYDVR0OBBYEFFvKXuXe0oGqzagtZFG22XKbl+ZP\n"
+        "MA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0jBBgwFoAUW8pe5d7SgarNqC1kUbbZcpuX\n"
+        "5k8wDgYDVR0PAQH/BAQDAgGGMAoGCCqGSM49BAMCA2gAMGUCMQCK5kCJN+vp1RPZ\n"
+        "ytRrJPOwPYdGWBrssd9v+1a6cGvHOMzosYxPD/fxZ3YOg9AeUY8CMD32IygmTMZg\n"
+        "h5Mmm7I1HrrW9zzRHM76JTymGoEVW/MSD2zuZYrJh6j5B+BimoxcSg==\n"
+        "-----END CERTIFICATE-----\n",
+    ),
+)
+
+_CERTIFI_PEM_LOCK = threading.Lock()
+_CERTIFI_PEM_UNSET = object()
+_CERTIFI_PEM_CACHE: Any = _CERTIFI_PEM_UNSET
+
+
+def _get_optional_certifi_pem() -> Optional[str]:
+    """Fail-open, process-memoized loader for optional `certifi` CA bundle.
+    Honors `sys.modules['certifi'] = None` on line 1 so tests can reliably exercise
+    the stdlib-only fallback path regardless of execution order."""
+    if sys.modules.get("certifi", True) is None:
+        return None
+    global _CERTIFI_PEM_CACHE
+    cached = _CERTIFI_PEM_CACHE
+    if cached is not _CERTIFI_PEM_UNSET:
+        return cached
+    with _CERTIFI_PEM_LOCK:
+        if _CERTIFI_PEM_CACHE is not _CERTIFI_PEM_UNSET:
+            return _CERTIFI_PEM_CACHE
+        loaded: Optional[str] = None
+        try:
+            import certifi  # type: ignore[import-not-found]
+
+            p = certifi.where()
+            if isinstance(p, str) and os.path.isfile(p):
+                sz = os.path.getsize(p)
+                if 0 < sz <= 2_097_152:
+                    with open(p, "r", encoding="utf-8-sig", errors="ignore") as fh:
+                        txt = fh.read()
+                    # CPython `load_verify_locations(cadata=str)` requires strictly ASCII text;
+                    # PEM headers & Base64 blocks are pure ASCII, so stripping non-ASCII comment
+                    # bytes (e.g. BOM or accented CA names) preserves all certs and prevents TypeError.
+                    txt = txt.encode("ascii", errors="ignore").decode("ascii")
+                    if txt and "-----BEGIN CERTIFICATE-----" in txt:
+                        loaded = txt
+        except Exception:
+            loaded = None
+        _CERTIFI_PEM_CACHE = loaded
+        return loaded
+
+
+def _build_outbound_ssl_context() -> ssl.SSLContext:
+    """Hardened TLS 1.2+ outbound SSLContext preserving OS/enterprise trust stores
+    plus optional memoized `certifi` and all 7 embedded WebPKI Root CAs."""
+    ctx = ssl.create_default_context()
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    certifi_pem = _get_optional_certifi_pem()
+    if certifi_pem:
+        try:
+            ctx.load_verify_locations(cadata=certifi_pem)
+        except (ssl.SSLError, TypeError, ValueError):
+            pass
+    for _ca_name, _ca_sha256, _ca_pem in _SUPPLEMENTAL_WEBPKI_ROOT_CA_PEMS:
+        try:
+            ctx.load_verify_locations(cadata=_ca_pem)
+        except ssl.SSLError:
+            pass
+    return ctx
+
+
 def _validate_allowlisted_github_url(url: str, is_redirect: bool = False) -> urllib.parse.SplitResult:
     if not isinstance(url, str) or not url.strip() or not url.isascii():
         raise ValueError("Invalid GitHub release URL.")
@@ -1693,7 +1929,7 @@ def default_github_https_fetch(url: str, max_bytes: int, timeout_sec: float = 12
     HTTPS redirects, zero Authorization headers, wall-clock read deadline, and hard byte cap)."""
     _validate_allowlisted_github_url(url, is_redirect=False)
     opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    opener.add_handler(urllib.request.HTTPSHandler(context=_build_outbound_ssl_context()))
     opener.add_handler(_GitHubAllowlistRedirectHandler(max_redirects=3))
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     opener.add_handler(urllib.request.HTTPErrorProcessor())
@@ -3316,7 +3552,7 @@ def _ai_cloud_https_request(
             host_norm,
             port=443,
             timeout=min(15.0, total_timeout),
-            context=ssl.create_default_context(),
+            context=_build_outbound_ssl_context(),
         )
         conn.connect()
         sock = conn.sock
@@ -4594,6 +4830,7 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
     {
         "http_status",
         "upstream_status",
+        "tls_verify_code",
         "interval_min",
         "retries",
         "transient_retries",
@@ -4697,6 +4934,8 @@ _SUPPORT_CODE_KEYS = frozenset(
         "provider",
         "stage",
         "error_code",
+        "tls_reason",
+        "net_reason",
         "latch_kind",
         "api_version",
         "w0_mode",
@@ -5203,7 +5442,7 @@ def default_bug_report_https_post(relay_url: str, payload_bytes: bytes, timeout_
         host,
         port=443,
         timeout=max(1.0, float(timeout_sec)),
-        context=ssl.create_default_context(),
+        context=_build_outbound_ssl_context(),
     )
     try:
         conn.connect()
@@ -5318,11 +5557,218 @@ def _assert_safe_support_packet_envelope(packet_obj: Dict[str, Any]) -> bytes:
     return wire_bytes
 
 
+_STRICT_X509_VERIFY_CODES = frozenset(range(79, 95)) | frozenset({24, 32, 37, 41})
+_UNREACHABLE_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "EHOSTDOWN", None),
+        10051,  # WSAENETUNREACH
+        10064,  # WSAEHOSTDOWN
+        10065,  # WSAEHOSTUNREACH
+    )
+    if isinstance(code, int)
+)
+_OPENSSL_VERSION_SAFE_RE = re.compile(
+    r"\b((?:OpenSSL|LibreSSL|BoringSSL)\s+[0-9]+(?:\.[0-9]+){1,3}[A-Za-z0-9._-]{0,16})"
+)
+
+
+def _sanitize_openssl_version_str(raw: Any = None) -> str:
+    """Extracts a strictly allowlisted TLS library + version string (e.g. 'OpenSSL 3.5.9')."""
+    src = ssl.OPENSSL_VERSION if raw is None else raw
+    if not isinstance(src, str):
+        return "unknown"
+    m = _OPENSSL_VERSION_SAFE_RE.search(src)
+    return m.group(1)[:40] if m else "unknown"
+
+
 def _build_support_ssl_context() -> ssl.SSLContext:
-    """Pure stdlib TLS 1.2+ SSLContext matching `broker_sync.py`."""
-    ctx = ssl.create_default_context()
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    return ctx
+    """Hardened TLS 1.2+ outbound SSLContext for manual sanitized support uploads."""
+    return _build_outbound_ssl_context()
+
+
+def _classify_support_transport_error(
+    exc: BaseException,
+    *,
+    during_connect: bool,
+) -> Dict[str, Any]:
+    """Zero-leak transport and TLS sub-classifier for manual support packet uploads.
+    Unwraps `URLError`, classifies strictly against closed sub-reason enums and bounded
+    integer X.509 verify codes, and enforces pre-send vs post-send `connect_failed` rules
+    so the 30s cooldown is never relaxed to 5s after bytes may have been transmitted."""
+    was_url_error = isinstance(exc, urllib.error.URLError)
+    core = exc.reason if was_url_error and isinstance(exc.reason, BaseException) else exc
+
+    if isinstance(core, ssl.SSLError):
+        tls_verify_code: Optional[int] = None
+        if isinstance(core, ssl.SSLCertVerificationError):
+            if hasattr(core, "verify_code"):
+                vc_raw = getattr(core, "verify_code", None)
+            else:
+                err_no = getattr(core, "errno", None)
+                if isinstance(err_no, int) and not isinstance(err_no, bool) and err_no != 1:
+                    vc_raw = err_no
+                elif (
+                    core.args
+                    and isinstance(core.args[0], int)
+                    and not isinstance(core.args[0], bool)
+                    and core.args[0] != 1
+                ):
+                    vc_raw = core.args[0]
+                else:
+                    vc_raw = None
+            if isinstance(vc_raw, int) and not isinstance(vc_raw, bool) and 0 <= vc_raw <= 9999:
+                tls_verify_code = vc_raw
+
+            if tls_verify_code in (2, 20, 21, 27):
+                tls_reason = "unknown_issuer"
+            elif tls_verify_code in (18, 19):
+                tls_reason = "self_signed"
+            elif tls_verify_code == 62:
+                tls_reason = "hostname_mismatch"
+            elif tls_verify_code in (9, 10):
+                tls_reason = "cert_time_invalid"
+            elif tls_verify_code in _STRICT_X509_VERIFY_CODES:
+                tls_reason = "strict_x509_violation"
+            else:
+                tls_reason = "cert_verify_failed"
+        else:
+            reason_u = str(getattr(core, "reason", None) or "").upper()
+            msg_u = str(core).upper()
+            if (
+                isinstance(core, ssl.SSLEOFError)
+                or "UNEXPECTED_EOF_WHILE_READING" in reason_u
+                or "UNEXPECTED_EOF_WHILE_READING" in msg_u
+                or "EOF OCCURRED IN VIOLATION OF PROTOCOL" in msg_u
+            ):
+                tls_reason = "unexpected_eof"
+            elif "WRONG_VERSION_NUMBER" in reason_u or "WRONG_VERSION_NUMBER" in msg_u:
+                tls_reason = "not_tls_response"
+            elif (
+                "PROTOCOL_VERSION" in reason_u
+                or "UNSUPPORTED_PROTOCOL" in reason_u
+                or "NO_PROTOCOLS_AVAILABLE" in reason_u
+                or "PROTOCOL_VERSION" in msg_u
+                or "UNSUPPORTED_PROTOCOL" in msg_u
+                or "NO_PROTOCOLS_AVAILABLE" in msg_u
+            ):
+                tls_reason = "protocol_version"
+            elif (
+                "ALERT" in reason_u
+                or "HANDSHAKE" in reason_u
+                or "ALERT" in msg_u
+                or "HANDSHAKE_FAILURE" in msg_u
+            ):
+                tls_reason = "handshake_alert"
+            else:
+                tls_reason = "tls_other"
+
+        connect_failed = bool(
+            during_connect
+            and (isinstance(core, ssl.SSLCertVerificationError) or was_url_error)
+        )
+        tag = f"tls/{tls_reason}/{tls_verify_code}" if tls_verify_code is not None else f"tls/{tls_reason}"
+        tls_msgs = {
+            "unknown_issuer": (
+                "TLS certificate verification failed (missing or untrusted root certificate on this system) "
+                "while contacting the support upload relay. "
+            ),
+            "self_signed": (
+                "TLS certificate verification failed (self-signed certificate or local TLS proxy detected) "
+                "while contacting the support upload relay. "
+            ),
+            "hostname_mismatch": (
+                "TLS certificate verification failed (server certificate hostname mismatch) "
+                "while contacting the support upload relay. "
+            ),
+            "cert_time_invalid": (
+                "TLS certificate verification failed (check that your system clock and date are accurate) "
+                "while contacting the support upload relay. "
+            ),
+            "strict_x509_violation": (
+                "TLS certificate verification failed (certificate chain rejected by strict X.509 checks, "
+                "e.g. corporate TLS inspection proxy) while contacting the support upload relay. "
+            ),
+            "cert_verify_failed": (
+                "TLS certificate verification failed while contacting the support upload relay. "
+            ),
+            "unexpected_eof": (
+                "TLS connection closed unexpectedly while contacting the support upload relay "
+                "(firewall, antivirus HTTPS scanning, or network interruption). "
+            ),
+            "not_tls_response": (
+                "Support upload relay returned a non-TLS response (captive portal, proxy, or firewall interception). "
+            ),
+            "protocol_version": (
+                "TLS protocol version negotiation failed while contacting the support upload relay. "
+            ),
+            "handshake_alert": (
+                "TLS handshake was rejected while contacting the support upload relay "
+                "(check firewall or network security software). "
+            ),
+            "tls_other": "TLS connection failed while contacting the support upload relay. ",
+        }
+        out: Dict[str, Any] = {
+            "ok": False,
+            "http_code": 502,
+            "code": "tls_error",
+            "tls_reason": tls_reason,
+            "connect_failed": connect_failed,
+            "error": f"{tls_msgs[tls_reason]}(code: {tag}) Use 'Download Support Bundle (.json)' to save and share it offline.",
+        }
+        if tls_verify_code is not None:
+            out["tls_verify_code"] = tls_verify_code
+        return out
+
+    err_no_net = getattr(core, "errno", None)
+    win_err_net = getattr(core, "winerror", None)
+    msg_net_u = str(core).upper()
+    if isinstance(core, ConnectionResetError):
+        net_reason = "conn_reset"
+    elif isinstance(core, ConnectionRefusedError):
+        net_reason = "conn_refused"
+    elif isinstance(core, socket.gaierror):
+        net_reason = "dns_failure"
+    elif (
+        (isinstance(err_no_net, int) and err_no_net in _UNREACHABLE_ERRNOS)
+        or (isinstance(win_err_net, int) and win_err_net in _UNREACHABLE_ERRNOS)
+        or "UNREACHABLE" in msg_net_u
+    ):
+        net_reason = "unreachable"
+    else:
+        net_reason = "other"
+
+    connect_failed = bool(
+        during_connect
+        and (
+            isinstance(core, (socket.gaierror, ConnectionRefusedError))
+            or (was_url_error and net_reason == "unreachable")
+        )
+    )
+    net_tag = f"net/{net_reason}"
+    net_msgs = {
+        "dns_failure": (
+            "Could not resolve the support upload relay address (DNS lookup failed — check your internet connection). "
+        ),
+        "conn_refused": (
+            "Connection to the support upload relay was refused (firewall or local security software may be blocking HTTPS). "
+        ),
+        "conn_reset": "Connection to the support upload relay was reset by the network or firewall. ",
+        "unreachable": (
+            "Could not reach the support upload relay (network or host is unreachable — check your internet connection). "
+        ),
+        "other": "Could not reach the support upload relay (check your internet connection). ",
+    }
+    return {
+        "ok": False,
+        "http_code": 502,
+        "code": "network_error",
+        "net_reason": net_reason,
+        "connect_failed": connect_failed,
+        "error": f"{net_msgs[net_reason]}(code: {net_tag}) Use 'Download Support Bundle (.json)' to save and share it offline.",
+    }
 
 
 def _read_support_response_bounded(resp: Any, max_bytes: int, deadline_mono: float) -> bytes:
@@ -5372,6 +5818,7 @@ def default_support_packet_https_post(
     eff_timeout = max(1.0, float(timeout_sec))
     wall_deadline = time.monotonic() + SUPPORT_PACKET_WALL_DEADLINE_SEC
 
+    during_connect = True
     try:
         if urllib.request.urlopen is _ORIG_URLOPEN:
             opener = urllib.request.build_opener(
@@ -5383,6 +5830,7 @@ def default_support_packet_https_post(
         else:
             resp_cm = urllib.request.urlopen(req, timeout=eff_timeout, context=ssl_ctx)
         with resp_cm as resp:
+            during_connect = False
             status = int(getattr(resp, "status", None) or getattr(resp, "code", None) or resp.getcode() or 200)
             raw_body = _read_support_response_bounded(resp, 65_536, wall_deadline)
     except urllib.error.HTTPError as he:
@@ -5472,17 +5920,6 @@ def default_support_packet_https_post(
                 "Use 'Download Support Bundle (.json)' to save and share it offline."
             ),
         }
-    except ssl.SSLError:
-        return {
-            "ok": False,
-            "http_code": 502,
-            "code": "tls_error",
-            "connect_failed": True,
-            "error": (
-                "TLS/certificate verification failed while contacting the support upload relay. "
-                "Use 'Download Support Bundle (.json)' to save and share it offline."
-            ),
-        }
     except (socket.timeout, TimeoutError):
         return {
             "ok": False,
@@ -5496,17 +5933,6 @@ def default_support_packet_https_post(
         }
     except urllib.error.URLError as ue:
         reason = getattr(ue, "reason", None)
-        if isinstance(reason, ssl.SSLError):
-            return {
-                "ok": False,
-                "http_code": 502,
-                "code": "tls_error",
-                "connect_failed": True,
-                "error": (
-                    "TLS/certificate verification failed while contacting the support upload relay. "
-                    "Use 'Download Support Bundle (.json)' to save and share it offline."
-                ),
-            }
         if isinstance(reason, (socket.timeout, TimeoutError)):
             return {
                 "ok": False,
@@ -5518,16 +5944,9 @@ def default_support_packet_https_post(
                     "Use 'Download Support Bundle (.json)' to save and share it offline."
                 ),
             }
-        return {
-            "ok": False,
-            "http_code": 502,
-            "code": "network_error",
-            "connect_failed": True,
-            "error": (
-                "Could not reach the support upload relay (check your internet connection). "
-                "Use 'Download Support Bundle (.json)' to save and share it offline."
-            ),
-        }
+        return _classify_support_transport_error(ue, during_connect=during_connect)
+    except ssl.SSLError as se:
+        return _classify_support_transport_error(se, during_connect=during_connect)
     except http.client.HTTPException:
         return {
             "ok": False,
@@ -5539,17 +5958,8 @@ def default_support_packet_https_post(
                 "Use 'Download Support Bundle (.json)' to save and share it offline."
             ),
         }
-    except OSError:
-        return {
-            "ok": False,
-            "http_code": 502,
-            "code": "network_error",
-            "connect_failed": False,
-            "error": (
-                "Network error while contacting the support upload relay. "
-                "Use 'Download Support Bundle (.json)' to save and share it offline."
-            ),
-        }
+    except OSError as oe:
+        return _classify_support_transport_error(oe, during_connect=during_connect)
 
     if status != 200:
         return {
@@ -8053,7 +8463,11 @@ class JournalAppContext:
                 "adapter_partial_sync",
             ):
                 last_sync_ev = ev
-            if last_warn_ev is None and ev.get("level") in ("WARN", "ERROR"):
+            if (
+                last_warn_ev is None
+                and ev.get("level") in ("WARN", "ERROR")
+                and ev.get("category") != "support_upload"
+            ):
                 last_warn_ev = ev
             if last_sync_ev is not None and last_warn_ev is not None:
                 break
@@ -8131,6 +8545,7 @@ class JournalAppContext:
                 "os_release": platform.release(),
                 "arch": platform.machine(),
                 "python": platform.python_version(),
+                "openssl": _sanitize_openssl_version_str(),
                 "broker_mode": str(mode_info.get("mode") or "csv_only"),
                 "git_checkout_detected": bool(upd_snap.get("git_checkout_detected")),
                 "disk_logging_enabled": bool(self.diagnostics.diagnostics_path or self.log_path),
@@ -8436,108 +8851,127 @@ class JournalAppContext:
             # Stamp cooldown BEFORE network dispatch to prevent duplicate uploads on post-accept timeout
             self._next_support_send_allowed_mono = time.monotonic() + self.support_send_cooldown_sec
 
+            def _finish_failed_upload(
+                http_code: int,
+                payload: Dict[str, Any],
+                *,
+                connect_failed: bool = False,
+            ) -> Tuple[int, Dict[str, Any]]:
+                if connect_failed:
+                    now_m = time.monotonic()
+                    self._next_support_send_allowed_mono = min(
+                        self._next_support_send_allowed_mono,
+                        now_m + min(5.0, self.support_send_cooldown_sec),
+                    )
+                out_body = dict(payload)
+                out_body.pop("http_code", None)
+                out_body.pop("connect_failed", None)
+                out_body["ok"] = False
+                if not str(out_body.get("error") or "").strip():
+                    out_body["error"] = (
+                        "Support upload failed. Use 'Download Support Bundle (.json)' to save and share it offline."
+                    )
+                diag_detail: Dict[str, Any] = {}
+                raw_ec = str(out_body.get("code") or "upload_failed").strip().lower()
+                diag_detail["error_code"] = raw_ec if _SUPPORT_CODE_RE.fullmatch(raw_ec) else "upload_failed"
+                raw_tr = out_body.get("tls_reason")
+                if isinstance(raw_tr, str):
+                    tr_s = raw_tr.strip().lower()
+                    if tr_s and _SUPPORT_CODE_RE.fullmatch(tr_s):
+                        diag_detail["tls_reason"] = tr_s
+                raw_vc = out_body.get("tls_verify_code")
+                if isinstance(raw_vc, int) and not isinstance(raw_vc, bool) and 0 <= raw_vc <= 9999:
+                    diag_detail["tls_verify_code"] = raw_vc
+                raw_nr = out_body.get("net_reason")
+                if isinstance(raw_nr, str):
+                    nr_s = raw_nr.strip().lower()
+                    if nr_s and _SUPPORT_CODE_RE.fullmatch(nr_s):
+                        diag_detail["net_reason"] = nr_s
+                raw_us = out_body.get("upstream_status")
+                if isinstance(raw_us, int) and not isinstance(raw_us, bool) and 100 <= raw_us <= 599:
+                    diag_detail["upstream_status"] = raw_us
+                try:
+                    self.diagnostics.record("WARN", "support_upload", "upload_failed", diag_detail)
+                except Exception:
+                    pass
+                with self._support_packet_preview_lock:
+                    self._support_packet_preview_slot = None
+                return (http_code, out_body)
+
             try:
                 post_res = self._support_packet_post_fn(wire_bytes, tester_tag)
             except SupportPacketTooLargeError as big_e:
                 return (413, {"ok": False, "code": "payload_too_large", "error": str(big_e)})
-            except ssl.SSLError:
-                now_m = time.monotonic()
-                self._next_support_send_allowed_mono = min(
-                    self._next_support_send_allowed_mono,
-                    now_m + min(5.0, self.support_send_cooldown_sec),
-                )
-                return (
-                    502,
-                    {
-                        "ok": False,
-                        "code": "tls_error",
-                        "error": (
-                            "TLS/certificate verification failed while contacting the support upload relay. "
-                            "Use 'Download Support Bundle (.json)' to save and share it offline."
-                        ),
-                    },
-                )
             except (socket.timeout, TimeoutError):
-                return (
+                return _finish_failed_upload(
                     502,
                     {
-                        "ok": False,
                         "code": "timeout",
                         "error": (
                             "Timed out while uploading the sanitized debug packet. "
                             "Use 'Download Support Bundle (.json)' to save and share it offline."
                         ),
                     },
+                    connect_failed=False,
                 )
             except http.client.HTTPException:
-                return (
+                return _finish_failed_upload(
                     502,
                     {
-                        "ok": False,
                         "code": "upstream_unavailable",
                         "error": (
                             "Support upload relay closed or returned an incomplete HTTP response. "
                             "Use 'Download Support Bundle (.json)' to save and share it offline."
                         ),
                     },
+                    connect_failed=False,
                 )
             except urllib.error.URLError as ue:
                 reason = getattr(ue, "reason", None)
                 if isinstance(reason, (socket.timeout, TimeoutError)):
-                    return (
+                    return _finish_failed_upload(
                         502,
                         {
-                            "ok": False,
                             "code": "timeout",
                             "error": (
                                 "Timed out while uploading the sanitized debug packet. "
                                 "Use 'Download Support Bundle (.json)' to save and share it offline."
                             ),
                         },
+                        connect_failed=False,
                     )
-                now_m = time.monotonic()
-                self._next_support_send_allowed_mono = min(
-                    self._next_support_send_allowed_mono,
-                    now_m + min(5.0, self.support_send_cooldown_sec),
+                classified = _classify_support_transport_error(ue, during_connect=True)
+                return _finish_failed_upload(
+                    int(classified.get("http_code") or 502),
+                    classified,
+                    connect_failed=bool(classified.get("connect_failed", False)),
                 )
-                err_code = "tls_error" if isinstance(reason, ssl.SSLError) else "network_error"
-                err_msg = (
-                    "TLS/certificate verification failed while contacting the support upload relay. "
-                    if err_code == "tls_error"
-                    else "Could not reach the support upload relay (check your internet connection). "
+            except ssl.SSLError as se:
+                classified = _classify_support_transport_error(se, during_connect=True)
+                return _finish_failed_upload(
+                    int(classified.get("http_code") or 502),
+                    classified,
+                    connect_failed=bool(classified.get("connect_failed", False)),
                 )
-                return (
-                    502,
-                    {
-                        "ok": False,
-                        "code": err_code,
-                        "error": err_msg + "Use 'Download Support Bundle (.json)' to save and share it offline.",
-                    },
-                )
-            except OSError:
-                return (
-                    502,
-                    {
-                        "ok": False,
-                        "code": "network_error",
-                        "error": (
-                            "Network error while contacting the support upload relay. "
-                            "Use 'Download Support Bundle (.json)' to save and share it offline."
-                        ),
-                    },
+            except OSError as oe:
+                classified = _classify_support_transport_error(oe, during_connect=True)
+                return _finish_failed_upload(
+                    int(classified.get("http_code") or 502),
+                    classified,
+                    connect_failed=bool(classified.get("connect_failed", False)),
                 )
 
             if not isinstance(post_res, dict):
-                return (
+                return _finish_failed_upload(
                     502,
                     {
-                        "ok": False,
                         "code": "upstream_unavailable",
                         "error": (
                             "Support upload relay returned an unexpected response. "
                             "Use 'Download Support Bundle (.json)' to save and share it offline."
                         ),
                     },
+                    connect_failed=False,
                 )
 
             if post_res.get("ok") is True:
@@ -8579,10 +9013,9 @@ class JournalAppContext:
                     eff_wait = min(300.0, min_cd)
                 self._next_support_send_allowed_mono = time.monotonic() + eff_wait
                 retry_int = max(1, int(math.ceil(eff_wait)))
-                return (
+                return _finish_failed_upload(
                     429,
                     {
-                        "ok": False,
                         "code": "upstream_rate_limited",
                         "upstream_status": int(res_copy.get("upstream_status") or 429),
                         "retry_after_sec": retry_int,
@@ -8591,21 +9024,10 @@ class JournalAppContext:
                             f"Please wait {retry_int}s and try again, or use 'Download Support Bundle (.json)'."
                         ),
                     },
+                    connect_failed=False,
                 )
 
-            if connect_failed:
-                now_m = time.monotonic()
-                self._next_support_send_allowed_mono = min(
-                    self._next_support_send_allowed_mono,
-                    now_m + min(5.0, self.support_send_cooldown_sec),
-                )
-
-            res_copy["ok"] = False
-            if "error" not in res_copy or not str(res_copy["error"]).strip():
-                res_copy["error"] = (
-                    "Support upload failed. Use 'Download Support Bundle (.json)' to save and share it offline."
-                )
-            return (raw_http, res_copy)
+            return _finish_failed_upload(raw_http, res_copy, connect_failed=connect_failed)
         finally:
             self._support_send_lock.release()
 
@@ -27608,7 +28030,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
-  async function refreshSettingsSupportPacketPreview() {
+  async function refreshSettingsSupportPacketPreview(opts) {
+    const keepStatus = Boolean(opts && opts.keepStatus);
     const seq = ++supportPacketPreviewSeq;
     const noteEl = document.getElementById("supportPacketNoteInput");
     const noteVal = noteEl ? (noteEl.value || "") : "";
@@ -27618,12 +28041,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const res = await apiCall("/api/diagnostics/bundle", "POST", { user_note: noteVal });
       if (seq !== supportPacketPreviewSeq) return res;
       applySupportPacketSnapshotToUi(res, noteVal);
-      setSupportPacketStatusMsg("", "");
+      if (!keepStatus) setSupportPacketStatusMsg("", "");
       return res;
     } catch (e) {
       if (seq !== supportPacketPreviewSeq) return null;
       if (pre && !supportPacketState.loaded) pre.textContent = "{}";
-      if (!e || !e.isOffline) {
+      if (!keepStatus && (!e || !e.isOffline)) {
         setSupportPacketStatusMsg((e && e.message) || "Could not build sanitized debug packet preview.", "err");
       }
       throw e;
@@ -27784,6 +28207,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           (e && e.message) || "Could not send debug packet. Use 'Download Support Bundle (.json)' instead.",
           "err"
         );
+      }
+      const errStatus = (e && typeof e.status === "number") ? e.status : 0;
+      const errCode = (e && e.data && typeof e.data.code === "string") ? e.data.code : "";
+      const isPreDispatchGate = (
+        errStatus === 409 ||
+        (errStatus === 429 && errCode === "cooldown_active") ||
+        Boolean(e && e.isOffline)
+      );
+      if (!isPreDispatchGate) {
+        supportPacketState.loaded = false;
+        supportPacketState.previewHash = "";
+        const detailsEl = document.getElementById("supportPacketPreviewDetails");
+        if (detailsEl && detailsEl.open) {
+          refreshSettingsSupportPacketPreview({ keepStatus: true }).catch(function() {});
+        }
       }
     } finally {
       supportPacketSending = false;

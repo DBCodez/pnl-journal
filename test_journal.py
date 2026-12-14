@@ -6314,7 +6314,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.6.4")
+        self.assertEqual(APP_VERSION, "2.6.5")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -8871,7 +8871,9 @@ class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
                             "status": "FILLED",
                             "filled_qty": "10",
                             "filled_price": "200.00",
-                            "filled_time": "2026-12-07T15:00:00Z",
+                            "filled_time": (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=2)).strftime(
+                                "%Y-%m-%dT15:00:00Z"
+                            ),
                             "fee": "0.00",
                         }
                     ]
@@ -20515,6 +20517,390 @@ class TestSendSanitizedDebugPacketAndTesterTag(SandboxedJournalTestCase):
             self.assertEqual(st_m6, 200, f"M6 failed: {d_m6}")
             self.assertIn("post_send_new_error", d_m6["packet_pretty_json"])
             self.assertNotEqual(d_m6["packet_preview_hash"], first_hash)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_hardened_outbound_ssl_context_embedded_roots_and_certifi_memoization(self) -> None:
+        pinned_roots = [
+            ("ISRG Root X1", "96BCEC06264976F37460779ACF28C5A7CFE8A3C0AAE11A8FFCEE05C0BDDF08C6"),
+            ("ISRG Root X2", "69729B8E15A86EFC177A57AFB7171DFC64ADD28C2FCA8CF1507E34453CCB1470"),
+            ("GTS Root R1", "D947432ABDE7B7FA90FC2E6B59101B1280E0E1C7E4E40FA3C6887FFF57A7F4CF"),
+            ("GTS Root R4", "349DFA4058C5E263123B398AE795573C4E1313C83FE68F93556CD5E8031B3C7D"),
+            ("SSL.com TLS ECC Root CA 2022", "C32FFD9F46F936D16C3673990959434B9AD60AAFBB9E7CF33654F144CC1BA143"),
+            ("SSL.com Root Certification Authority ECC", "3417BB06CC6007DA1B961C920B8AB4CE3FAD820E4AA30B9ACBC4A74EBDCEBC65"),
+            ("SSL.com EV Root Certification Authority ECC", "22A2C1F7BDED704CC1E701B5F408C310880FE956B5DE2A4A44F99C873A25A7C8"),
+        ]
+        embedded = journal_server._SUPPLEMENTAL_WEBPKI_ROOT_CA_PEMS
+        self.assertEqual(len(embedded), 7)
+        self.assertEqual([(n, s) for n, s, _ in embedded], pinned_roots)
+
+        # 1. Every embedded root loads into a fresh SSLContext, is self-signed, matches pinned SHA-256,
+        #    and has notAfter > 180 days in the future.
+        min_expiry = time.time() + 180 * 86400
+        fresh_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        for idx, (ca_name, pinned_sha, ca_pem) in enumerate(embedded):
+            fresh_ctx.load_verify_locations(cadata=ca_pem)
+            der_bytes = ssl.PEM_cert_to_DER_cert(ca_pem)
+            actual_sha = hashlib.sha256(der_bytes).hexdigest().upper()
+            self.assertEqual(actual_sha, pinned_sha, f"SHA-256 mismatch for {ca_name}")
+            pem_file = self.tmp_path / f"root_{idx}.pem"
+            pem_file.write_text(ca_pem, encoding="utf-8")
+            cert_info = ssl._ssl._test_decode_cert(str(pem_file))
+            self.assertEqual(cert_info.get("subject"), cert_info.get("issuer"), f"{ca_name} must be self-signed")
+            subj_map = dict(item[0] for item in cert_info.get("subject", ()))
+            self.assertEqual(subj_map.get("commonName"), ca_name)
+            not_after_epoch = ssl.cert_time_to_seconds(cert_info["notAfter"])
+            self.assertGreater(not_after_epoch, min_expiry, f"{ca_name} expires within 180 days")
+        self.assertGreaterEqual(fresh_ctx.cert_store_stats().get("x509_ca", 0), 7)
+
+        # 2. Memoized fail-open `certifi` loader reads disk at most once across repeated calls,
+        #    and patching `sys.modules["certifi"] = None` bypasses the warmed cache cleanly.
+        fake_ca_bundle = self.tmp_path / "fake_certifi_cacert.pem"
+        fake_ca_bundle.write_text(embedded[0][2], encoding="utf-8")
+        where_calls = 0
+        open_calls = 0
+        real_open = open
+
+        class _FakeCertifiModule:
+            @staticmethod
+            def where() -> str:
+                nonlocal where_calls
+                where_calls += 1
+                return str(fake_ca_bundle)
+
+        def _counting_open(file, *args, **kwargs):
+            nonlocal open_calls
+            if isinstance(file, (str, os.PathLike)) and os.path.abspath(str(file)) == os.path.abspath(str(fake_ca_bundle)):
+                open_calls += 1
+            return real_open(file, *args, **kwargs)
+
+        orig_cache = journal_server._CERTIFI_PEM_CACHE
+        try:
+            journal_server._CERTIFI_PEM_CACHE = journal_server._CERTIFI_PEM_UNSET
+            with mock.patch.dict(sys.modules, {"certifi": _FakeCertifiModule()}), mock.patch(
+                "builtins.open", side_effect=_counting_open
+            ):
+                ctx1 = journal_server._build_outbound_ssl_context()
+                ctx2 = journal_server._build_outbound_ssl_context()
+                ctx3 = journal_server._build_support_ssl_context()
+            self.assertEqual(where_calls, 1)
+            self.assertEqual(open_calls, 1)
+            for c_obj in (ctx1, ctx2, ctx3):
+                self.assertIsInstance(c_obj, ssl.SSLContext)
+                self.assertEqual(c_obj.verify_mode, ssl.CERT_REQUIRED)
+                self.assertTrue(c_obj.check_hostname)
+                self.assertEqual(c_obj.minimum_version, ssl.TLSVersion.TLSv1_2)
+                self.assertGreaterEqual(c_obj.cert_store_stats().get("x509_ca", 0), 7)
+
+            # Even with cache already warmed, `sys.modules["certifi"] = None` MUST return None and succeed via stdlib + 7 roots
+            with mock.patch.dict(sys.modules, {"certifi": None}):
+                self.assertIsNone(journal_server._get_optional_certifi_pem())
+                ctx_no_certifi = journal_server._build_outbound_ssl_context()
+            self.assertEqual(ctx_no_certifi.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(ctx_no_certifi.check_hostname)
+            self.assertEqual(ctx_no_certifi.minimum_version, ssl.TLSVersion.TLSv1_2)
+            self.assertGreaterEqual(ctx_no_certifi.cert_store_stats().get("x509_ca", 0), 7)
+
+            # Non-ASCII certifi bundle (UTF-8 BOM + accented CA comment) MUST strip non-ASCII
+            # cleanly so `load_verify_locations(cadata=...)` never raises TypeError!
+            bom_ca_bundle = self.tmp_path / "bom_nonascii_cacert.pem"
+            bom_ca_bundle.write_text(
+                "\ufeff# Issuer: NetLock Arany F\u0151tan\u00fas\u00edtv\u00e1ny \u2014 M\u00fcnchen\n" + embedded[0][2],
+                encoding="utf-8",
+            )
+
+            class _NonAsciiCertifiModule:
+                @staticmethod
+                def where() -> str:
+                    return str(bom_ca_bundle)
+
+            journal_server._CERTIFI_PEM_CACHE = journal_server._CERTIFI_PEM_UNSET
+            with mock.patch.dict(sys.modules, {"certifi": _NonAsciiCertifiModule()}):
+                pem_ascii = journal_server._get_optional_certifi_pem()
+                self.assertIsNotNone(pem_ascii)
+                self.assertTrue(pem_ascii.isascii())
+                ctx_bom = journal_server._build_outbound_ssl_context()
+            self.assertEqual(ctx_bom.verify_mode, ssl.CERT_REQUIRED)
+            self.assertEqual(ctx_bom.minimum_version, ssl.TLSVersion.TLSv1_2)
+            self.assertGreaterEqual(ctx_bom.cert_store_stats().get("x509_ca", 0), 7)
+
+            # Broken `certifi.where()` fails open without breaking stdlib TLS context construction
+            class _BrokenCertifiModule:
+                @staticmethod
+                def where() -> str:
+                    raise RuntimeError("corrupt certifi install")
+
+            journal_server._CERTIFI_PEM_CACHE = journal_server._CERTIFI_PEM_UNSET
+            with mock.patch.dict(sys.modules, {"certifi": _BrokenCertifiModule()}):
+                self.assertIsNone(journal_server._get_optional_certifi_pem())
+                ctx_broken = journal_server._build_outbound_ssl_context()
+            self.assertEqual(ctx_broken.verify_mode, ssl.CERT_REQUIRED)
+            self.assertEqual(ctx_broken.minimum_version, ssl.TLSVersion.TLSv1_2)
+        finally:
+            journal_server._CERTIFI_PEM_CACHE = orig_cache
+
+        # 3. OpenSSL version allowlist sanitizer
+        self.assertEqual(journal_server._sanitize_openssl_version_str("OpenSSL 3.5.9 29 Sep 2026"), "OpenSSL 3.5.9")
+        self.assertEqual(journal_server._sanitize_openssl_version_str("LibreSSL 3.3.6"), "LibreSSL 3.3.6")
+        self.assertEqual(journal_server._sanitize_openssl_version_str("Custom /Users/alice/libssl"), "unknown")
+
+    def test_support_transport_classifier_matrix_and_e2e_failure_breadcrumbs(self) -> None:
+        clf = journal_server._classify_support_transport_error
+
+        # 1. SSLCertVerificationError matrix (raw, URLError-wrapped, and C-style `verify_code` attr)
+        def _mk_vcert(vc: int, *, set_attr: bool = False) -> ssl.SSLCertVerificationError:
+            err = ssl.SSLCertVerificationError(1 if set_attr else vc, "secret-peer.corp.local CN=InternalCA")
+            if set_attr:
+                err.verify_code = vc
+            return err
+
+        for vc, exp_reason in (
+            (2, "unknown_issuer"),
+            (20, "unknown_issuer"),
+            (21, "unknown_issuer"),
+            (27, "unknown_issuer"),
+            (18, "self_signed"),
+            (19, "self_signed"),
+            (62, "hostname_mismatch"),
+            (9, "cert_time_invalid"),
+            (10, "cert_time_invalid"),
+            (85, "strict_x509_violation"),
+            (89, "strict_x509_violation"),
+            (92, "strict_x509_violation"),
+            (32, "strict_x509_violation"),
+            (50, "cert_verify_failed"),
+        ):
+            for wrapped in (False, True):
+                raw_exc = _mk_vcert(vc, set_attr=(vc == 20 and wrapped))
+                exc = urllib.error.URLError(raw_exc) if wrapped else raw_exc
+                res = clf(exc, during_connect=True)
+                self.assertEqual(res["code"], "tls_error")
+                self.assertEqual(res["tls_reason"], exp_reason)
+                self.assertEqual(res["tls_verify_code"], vc)
+                self.assertTrue(res["connect_failed"])
+                self.assertIn(f"(code: tls/{exp_reason}/{vc})", res["error"])
+                self.assertTrue(res["error"].endswith("Use 'Download Support Bundle (.json)' to save and share it offline."))
+                self.assertNotIn("secret-peer", res["error"])
+                self.assertNotIn("InternalCA", res["error"])
+
+        # Boolean or out-of-range verify_code must be rejected cleanly
+        for bad_vc in (True, -1, 10000):
+            bad_e = ssl.SSLCertVerificationError(1, "bad vc")
+            bad_e.verify_code = bad_vc
+            r_bad = clf(bad_e, during_connect=True)
+            self.assertEqual(r_bad["tls_reason"], "cert_verify_failed")
+            self.assertNotIn("tls_verify_code", r_bad)
+            self.assertIn("(code: tls/cert_verify_failed)", r_bad["error"])
+
+        # 2. Non-verify SSLError sub-reasons + URLError-wrapped handshake SSLEOFError vs raw mid-read SSLEOFError
+        r_wvn = clf(ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number"), during_connect=True)
+        self.assertEqual(r_wvn["code"], "tls_error")
+        self.assertEqual(r_wvn["tls_reason"], "not_tls_response")
+        self.assertIn("(code: tls/not_tls_response)", r_wvn["error"])
+
+        r_pv = clf(urllib.error.URLError(ssl.SSLError(1, "[SSL: TLSV1_ALERT_PROTOCOL_VERSION] protocol version")), during_connect=True)
+        self.assertEqual(r_pv["tls_reason"], "protocol_version")
+        self.assertTrue(r_pv["connect_failed"])
+
+        r_np = clf(ssl.SSLError(1, "[SSL: NO_PROTOCOLS_AVAILABLE] no protocols available"), during_connect=True)
+        self.assertEqual(r_np["tls_reason"], "protocol_version")
+        self.assertIn("(code: tls/protocol_version)", r_np["error"])
+
+        r_alert = clf(urllib.error.URLError(ssl.SSLError(1, "[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE] handshake failure")), during_connect=True)
+        self.assertEqual(r_alert["tls_reason"], "handshake_alert")
+        self.assertTrue(r_alert["connect_failed"])
+
+        r_eof_hs = clf(urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol")), during_connect=True)
+        self.assertEqual(r_eof_hs["code"], "tls_error")
+        self.assertEqual(r_eof_hs["tls_reason"], "unexpected_eof")
+        self.assertTrue(r_eof_hs["connect_failed"])
+        self.assertIn("(code: tls/unexpected_eof)", r_eof_hs["error"])
+
+        for dc_flag in (True, False):
+            r_eof_raw = clf(ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING"), during_connect=dc_flag)
+            self.assertEqual(r_eof_raw["code"], "tls_error")
+            self.assertEqual(r_eof_raw["tls_reason"], "unexpected_eof")
+            self.assertFalse(r_eof_raw["connect_failed"])
+
+        # Bare SSLError zero-leak guarantee
+        r_leak = clf(ssl.SSLError("secret-host.internal 10.99.88.77 C:\\Users\\Bob\\cert.pem"), during_connect=True)
+        self.assertEqual(r_leak["code"], "tls_error")
+        self.assertEqual(r_leak["tls_reason"], "tls_other")
+        self.assertIn("(code: tls/tls_other)", r_leak["error"])
+        for sensitive in ("secret-host.internal", "10.99.88.77", "Bob", "cert.pem"):
+            self.assertNotIn(sensitive, json.dumps(r_leak))
+
+        # 3. Non-TLS network error matrix
+        r_rst = clf(ConnectionResetError("peer reset from secret.lan"), during_connect=True)
+        self.assertEqual(r_rst["code"], "network_error")
+        self.assertEqual(r_rst["net_reason"], "conn_reset")
+        self.assertFalse(r_rst["connect_failed"])
+        self.assertIn("(code: net/conn_reset)", r_rst["error"])
+        self.assertNotIn("secret.lan", r_rst["error"])
+
+        r_ref_c = clf(ConnectionRefusedError("refused"), during_connect=True)
+        self.assertEqual(r_ref_c["net_reason"], "conn_refused")
+        self.assertTrue(r_ref_c["connect_failed"])
+        self.assertFalse(clf(ConnectionRefusedError("refused"), during_connect=False)["connect_failed"])
+
+        r_dns_c = clf(socket.gaierror(11001, "getaddrinfo failed"), during_connect=True)
+        self.assertEqual(r_dns_c["net_reason"], "dns_failure")
+        self.assertTrue(r_dns_c["connect_failed"])
+        self.assertFalse(clf(socket.gaierror(11001, "getaddrinfo failed"), during_connect=False)["connect_failed"])
+
+        r_unr = clf(urllib.error.URLError(OSError(errno.ENETUNREACH, "Network is unreachable")), during_connect=True)
+        self.assertEqual(r_unr["net_reason"], "unreachable")
+        self.assertTrue(r_unr["connect_failed"])
+
+        # Mid-read SSLEOFError inside `default_support_packet_https_post` sets connect_failed=False
+        class _MidReadEofResp:
+            status = 200
+
+            def read(self, n: int = -1) -> bytes:
+                raise ssl.SSLEOFError(8, "EOF during body read")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=None, context=None: _MidReadEofResp()):
+            r_mid = _ORIG_DEFAULT_SUPPORT_PACKET_POST(b"{}", "CSV_aabbcc")
+        self.assertFalse(r_mid["ok"])
+        self.assertEqual(r_mid["code"], "tls_error")
+        self.assertEqual(r_mid["tls_reason"], "unexpected_eof")
+        self.assertFalse(r_mid["connect_failed"])
+
+        # 4. End-to-end HTTP test: failed /api/support/send-bundle -> `(code: tls/unknown_issuer/20)`,
+        #    records `support_upload/upload_failed`, invalidates frozen preview slot, preserves prior
+        #    `summary["last_warn_or_error"]`, exposes `"openssl"`, and logs zero events on 409 / local 429 gates.
+        j_dir = self.tmp_path / ".pnl_journal_tls_e2e"
+        j_dir.mkdir(parents=True, exist_ok=True)
+
+        def _failing_tls_post(payload_b: bytes, tester_tag: str) -> dict:
+            err_20 = ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+            err_20.verify_code = 20
+            with mock.patch(
+                "urllib.request.urlopen",
+                side_effect=urllib.error.URLError(err_20),
+            ):
+                return _ORIG_DEFAULT_SUPPORT_PACKET_POST(payload_b, tester_tag)
+
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_dir / "pnl_journal_config.json"),
+            journal_token_path=str(j_dir / "pnl_journal_schwab_token.json"),
+            config_path=str(self.tmp_path / "no_enf_tls.json"),
+            token_path=str(self.tmp_path / "no_enf_tok_tls.json"),
+            diagnostics_path=str(j_dir / "diag_tls_e2e.jsonl"),
+            enforcer_running_fn=lambda: False,
+            support_packet_post_fn=_failing_tls_post,
+            support_send_cooldown_sec=30.0,
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+
+            # Seed an underlying broker warning that must stay preserved in `summary["last_warn_or_error"]`
+            ctx.diagnostics.record(
+                "WARN",
+                "broker_sync",
+                "adapter_partial_sync",
+                {"broker": "webull", "status": "partial_rate_limited"},
+            )
+
+            # Populate frozen preview slot
+            st_p, prev_d = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": "TLS test"})
+            self.assertEqual(st_p, 200)
+            self.assertIsNotNone(ctx._support_packet_preview_slot)
+            self.assertEqual(prev_d["bundle"]["summary"]["last_warn_or_error"]["event"], "adapter_partial_sync")
+            self.assertEqual(prev_d["bundle"]["summary"]["last_warn_or_error"]["status"], "partial_rate_limited")
+            openssl_env = prev_d["bundle"]["environment"].get("openssl", "")
+            self.assertTrue(
+                openssl_env == "unknown" or journal_server._OPENSSL_VERSION_SAFE_RE.fullmatch(openssl_env) is not None,
+                f"Unexpected environment.openssl value: {openssl_env!r}",
+            )
+
+            # Trigger failed upload
+            st_fail, fail_d = self._http_post_json(
+                base,
+                "/api/support/send-bundle",
+                ctx.csrf_token,
+                {"user_note": "TLS test", "preview_hash": prev_d["packet_preview_hash"]},
+            )
+            self.assertEqual(st_fail, 502)
+            self.assertFalse(fail_d["ok"])
+            self.assertEqual(fail_d["code"], "tls_error")
+            self.assertEqual(fail_d["tls_reason"], "unknown_issuer")
+            self.assertEqual(fail_d["tls_verify_code"], 20)
+            self.assertIn("(code: tls/unknown_issuer/20)", fail_d["error"])
+            self.assertIn("Download Support Bundle (.json)", fail_d["error"])
+            # Frozen preview slot MUST be cleared immediately on post-dispatch failure
+            self.assertIsNone(ctx._support_packet_preview_slot)
+            # Cooldown relaxed from 30s -> <= 5s on connect_failed=True
+            self.assertLessEqual(ctx._next_support_send_allowed_mono - time.monotonic(), 5.5)
+
+            # Fresh `/api/diagnostics/bundle` immediately includes the closed breadcrumb & preserves summary warning
+            st_after, after_d = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": "TLS test"})
+            self.assertEqual(st_after, 200)
+            self.assertNotEqual(after_d["packet_preview_hash"], prev_d["packet_preview_hash"])
+            upload_evs = [
+                ev
+                for ev in after_d["bundle"]["recent_diagnostic_events"]
+                if ev.get("category") == "support_upload" and ev.get("event") == "upload_failed"
+            ]
+            self.assertEqual(len(upload_evs), 1)
+            self.assertEqual(upload_evs[0]["level"], "WARN")
+            self.assertEqual(
+                upload_evs[0]["detail"],
+                {"error_code": "tls_error", "tls_reason": "unknown_issuer", "tls_verify_code": 20},
+            )
+            # Underlying broker warning preserved in `summary["last_warn_or_error"]`
+            self.assertEqual(after_d["bundle"]["summary"]["last_warn_or_error"]["category"], "broker_sync")
+            self.assertEqual(after_d["bundle"]["summary"]["last_warn_or_error"]["event"], "adapter_partial_sync")
+            self.assertEqual(after_d["bundle"]["summary"]["last_warn_or_error"]["status"], "partial_rate_limited")
+            # Envelope safety validator passes with zero forbidden keys / zero account-key collisions
+            _assert_safe_support_packet_envelope(json.loads(after_d["packet_pretty_json"]))
+
+            # Pre-network 429 local cooldown, 409 server_busy, and 400 invalid_request record ZERO events
+            ctx._next_support_send_allowed_mono = time.monotonic() + 25.0
+            st_429_loc, d_429_loc = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_429_loc, 429)
+            self.assertEqual(d_429_loc["code"], "cooldown_active")
+
+            ok_m, _, _ = ctx.jobs.begin_maintenance("restore")
+            self.assertTrue(ok_m)
+            try:
+                st_409, d_409 = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+                self.assertEqual(st_409, 409)
+                self.assertEqual(d_409["code"], "server_busy")
+            finally:
+                ctx.jobs.finish_maintenance()
+
+            st_400, _ = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"bad_key": 1})
+            self.assertEqual(st_400, 400)
+
+            _, check_d = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": ""})
+            upload_evs_after = [
+                ev
+                for ev in check_d["bundle"]["recent_diagnostic_events"]
+                if ev.get("category") == "support_upload" and ev.get("event") == "upload_failed"
+            ]
+            self.assertEqual(len(upload_evs_after), 1)
+
+            # Verify frontend preview-sync contract in `/` HTML
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"{base}/", timeout=4.0) as r_html:
+                html_txt = r_html.read().decode("utf-8")
+            self.assertIn("async function refreshSettingsSupportPacketPreview(opts)", html_txt)
+            self.assertIn("refreshSettingsSupportPacketPreview({ keepStatus: true })", html_txt)
+            self.assertIn("supportPacketState.loaded = false;", html_txt)
         finally:
             srv.shutdown()
             srv.server_close()
