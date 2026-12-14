@@ -20371,31 +20371,34 @@ class TestSendSanitizedDebugPacketAndTesterTag(SandboxedJournalTestCase):
             redir_srv.shutdown()
             redir_srv.server_close()
 
-        # 12. `triage_logs.triage_json_bundle` unwraps `journal_support_packet_v1` cleanly
-        import triage_logs
+        # 12. `triage_logs.triage_json_bundle` unwraps `journal_support_packet_v1` cleanly (when local gitignored `triage_logs.py` is present)
+        import importlib.util
 
-        sample_pkt_file = self.tmp_path / "sample_packet.json"
-        sample_pkt_file.write_text(
-            json.dumps(
-                {
-                    "app": SUPPORT_PACKET_APP,
-                    "schema": SUPPORT_PACKET_SCHEMA,
-                    "version": APP_VERSION,
-                    "tester_tag": "WEBULL_04d8b1",
-                    "mode": "manual",
-                    "user_note_sanitized": "Sync stalled after v2.6.2",
-                    "bundle": {"app_version": APP_VERSION, "database_health": {"executions_count": 42}},
-                }
-            ),
-            encoding="utf-8",
-        )
-        buf_out = io.StringIO()
-        with contextlib.redirect_stdout(buf_out):
-            triage_logs.triage_json_bundle(sample_pkt_file)
-        out_s = buf_out.getvalue()
-        self.assertIn("WEBULL_04d8b1", out_s)
-        self.assertIn("Sync stalled after v2.6.2", out_s)
-        self.assertIn("executions_count", out_s)
+        if importlib.util.find_spec("triage_logs") is not None:
+            import triage_logs
+
+            sample_pkt_file = self.tmp_path / "sample_packet.json"
+            sample_pkt_file.write_text(
+                json.dumps(
+                    {
+                        "app": SUPPORT_PACKET_APP,
+                        "schema": SUPPORT_PACKET_SCHEMA,
+                        "version": APP_VERSION,
+                        "tester_tag": "WEBULL_04d8b1",
+                        "mode": "manual",
+                        "user_note_sanitized": "Sync stalled after v2.6.2",
+                        "bundle": {"app_version": APP_VERSION, "database_health": {"executions_count": 42}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf_out = io.StringIO()
+            with contextlib.redirect_stdout(buf_out):
+                triage_logs.triage_json_bundle(sample_pkt_file)
+            out_s = buf_out.getvalue()
+            self.assertIn("WEBULL_04d8b1", out_s)
+            self.assertIn("Sync stalled after v2.6.2", out_s)
+            self.assertIn("executions_count", out_s)
 
     def test_cold_audit_regressions_h1_m1_m6_l1_l3(self) -> None:
         # H1: Email containing OS username or hostname MUST NOT leak domain
