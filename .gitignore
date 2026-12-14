@@ -22,6 +22,7 @@ pnl_journal_config.json
 !/sample_trades.csv
 csv_exports/
 sample_csvs/
+beta_logs/
 
 # Private Dev / Architect Council Workflow & Scratch State
 AGENTS.md

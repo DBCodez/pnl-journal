@@ -26,12 +26,15 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import copy
 import datetime as dt
 import errno
 import gzip
 import hashlib
 import http.client
+import http.server
+import io
 import json
 import math
 import os
@@ -40,6 +43,7 @@ import re
 import shutil
 import sqlite3
 import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -47,6 +51,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any
 import unittest
 from unittest import mock
 import urllib.error
@@ -101,6 +106,7 @@ from broker_sync import (
     is_protected_enforcer_path,
     is_valid_webull_credential,
     parse_schwab_redirect_input,
+    probe_enforcer_support_tester_id,
     resolve_broker_mode,
     resolve_enforcer_config_path,
     resolve_enforcer_schwab_token_path,
@@ -123,10 +129,14 @@ def _schwab_oauth_network_tripwire(*args, **kwargs):
 
 def setUpModule() -> None:
     broker_sync.default_schwab_oauth_post = _schwab_oauth_network_tripwire
+    journal_server.default_support_packet_https_post = _support_packet_network_tripwire
+    urllib.request.urlopen = _guarded_test_urlopen
 
 
 def tearDownModule() -> None:
     broker_sync.default_schwab_oauth_post = _ORIG_DEFAULT_SCHWAB_OAUTH_POST
+    journal_server.default_support_packet_https_post = _ORIG_DEFAULT_SUPPORT_PACKET_POST
+    urllib.request.urlopen = _ORIG_TEST_URLOPEN
 import journal_db
 from journal_db import (
     BackupValidationError,
@@ -181,6 +191,7 @@ from journal_db import (
     to_decimal,
     utc_naive_to_et,
 )
+import journal_server
 from journal_server import (
     ACCEPTED_APP_SIGNATURES,
     APP_SIGNATURE,
@@ -192,11 +203,20 @@ from journal_server import (
     FolderPickerUnavailable,
     KEEP_LOG_TAIL_BYTES,
     MAX_LOG_BYTES,
+    MAX_SUPPORT_PACKET_BYTES,
+    SUPPORT_PACKET_APP,
+    SUPPORT_PACKET_SCHEMA,
+    SUPPORT_PACKET_UPLOAD_URL,
+    SupportPacketTooLargeError,
     UPDATABLE_FILES,
     _AIProviderError,
     _FOLDER_PICKER_CHILD_SCRIPT,
+    _NoRedirectHandler,
     _append_journal_log,
+    _assert_safe_support_packet_envelope,
+    _build_support_ssl_context,
     _can_exclusively_bind_loopback,
+    _clamp_redacted_note,
     _compute_db_id,
     _compute_ollama_num_ctx,
     _ensure_safe_stdio,
@@ -230,9 +250,33 @@ from journal_server import (
     default_ai_cloud_https_post,
     default_ai_local_http_request,
     default_bug_report_https_post,
+    default_support_packet_https_post,
     main as journal_server_main,
     validate_bug_report_relay_url,
 )
+
+_ORIG_DEFAULT_SUPPORT_PACKET_POST = journal_server.default_support_packet_https_post
+_ORIG_TEST_URLOPEN = urllib.request.urlopen
+
+
+def _support_packet_network_tripwire(*args, **kwargs):
+    raise AssertionError(
+        "NETWORK SAFETY TRIPWIRE: Unmocked test attempted a real support packet POST to Cloudflare Workers!"
+    )
+
+
+def _guarded_test_urlopen(url, *args, **kwargs):
+    raw_u = url.full_url if hasattr(url, "full_url") else str(url)
+    host = (urllib.parse.urlparse(raw_u).hostname or "").lower()
+    if host == "pnl-journal-logs.dbcodez-logs.workers.dev":
+        raise AssertionError(
+            "NETWORK SAFETY TRIPWIRE: Unmocked test attempted urlopen() to pnl-journal-logs.dbcodez-logs.workers.dev!"
+        )
+    return _ORIG_TEST_URLOPEN(url, *args, **kwargs)
+
+
+journal_server.default_support_packet_https_post = _support_packet_network_tripwire
+urllib.request.urlopen = _guarded_test_urlopen
 
 _PROTECTED_REAL_HOME_FILENAMES = (
     "enforcer_journal.db",
@@ -4111,6 +4155,7 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 ".update_state.json",
                 "private_statement.csv",
                 "journal_backup.pnlbak",
+                "beta_logs/sample_packet.json",
             )
             for ign_target in must_ignore:
                 res_ign = subprocess.run(
@@ -6269,7 +6314,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.6.2")
+        self.assertEqual(APP_VERSION, "2.6.3")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -12781,9 +12826,9 @@ class TestWebullMultiAccountResilienceAndPartialSyncUX(SandboxedJournalTestCase)
 
             return (lambda host, port, timeout, ctx: _FakeConn()), idx_box
 
-        # Case A: Retry-After: 30 (> 8s cap) -> MUST NOT retry (only 1 call made, zero retry sleep)
+        # Case A1: Idle mode Retry-After: 90 (> 65s idle cap) -> MUST NOT retry (only 1 call made, zero retry sleep)
         sleeps_hi: list[float] = []
-        fac_hi, calls_hi = _make_conn_factory([(429, {"Retry-After": "30"}, b'{"message":"slow down"}')])
+        fac_hi, calls_hi = _make_conn_factory([(429, {"Retry-After": "90"}, b'{"message":"slow down"}')])
         ad_hi = WebullSyncAdapter(
             config_path=str(cfg_file),
             http_conn_factory=fac_hi,
@@ -12795,7 +12840,23 @@ class TestWebullMultiAccountResilienceAndPartialSyncUX(SandboxedJournalTestCase)
         self.assertEqual(res_hi["status"], "rate_limited")
         self.assertEqual(calls_hi[0], 1)
         self.assertEqual(sleeps_hi, [])
-        self.assertIn("Retry-After 30s", res_hi["message"])
+        self.assertIn("Retry-After 90s", res_hi["message"])
+
+        # Case A2: Enforcer-open mode Retry-After: 30 (> 8s Enforcer-open cap) -> MUST NOT retry
+        sleeps_enf_hi: list[float] = []
+        fac_enf_hi, calls_enf_hi = _make_conn_factory([(429, {"Retry-After": "30"}, b'{"message":"slow down"}')])
+        ad_enf_hi = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_conn_factory=fac_enf_hi,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda s: sleeps_enf_hi.append(s),
+        )
+        res_enf_hi = ad_enf_hi.sync_recent(self.db, lookback_days=7)
+        self.assertFalse(res_enf_hi["ok"])
+        self.assertEqual(res_enf_hi["status"], "rate_limited")
+        self.assertEqual(calls_enf_hi[0], 1)
+        self.assertEqual(sleeps_enf_hi, [])
+        self.assertIn("Retry-After 30s", res_enf_hi["message"])
 
         # Case B: Retry-After: 4 (<= 8s cap) -> retries once after sleeping >= 4.0s and succeeds
         sleeps_ok: list[float] = []
@@ -19429,6 +19490,1874 @@ console.log(JSON.stringify(results));
             self.assertAlmostEqual(float(me_cnt["q"]), 5.0, places=4)
         finally:
             conn_l4.close()
+
+
+class TestSendSanitizedDebugPacketAndTesterTag(SandboxedJournalTestCase):
+    """Comprehensive verification for manual-only 1-click Send Sanitized Debug Packet,
+    persistent anonymous `support_tester_id`, Enforcer probe safety, hardened note scrubber,
+    frozen preview-to-send parity, cooldown/transport guards, and `beta_logs/` triage parity."""
+
+    @staticmethod
+    def _http_post_json(
+        base_url: str,
+        path: str,
+        csrf_token: str,
+        payload: dict,
+        *,
+        include_csrf: bool = True,
+    ) -> tuple[int, dict]:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        hdrs = {"Content-Type": "application/json"}
+        if include_csrf:
+            hdrs["X-Journal-Token"] = csrf_token
+        req = urllib.request.Request(
+            f"{base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers=hdrs,
+        )
+        try:
+            with opener.open(req, timeout=5.0) as resp:
+                return int(resp.status), json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            try:
+                body = json.loads(he.read().decode("utf-8"))
+            except Exception:
+                body = {}
+            finally:
+                he.close()
+            return int(he.code), body
+
+    @staticmethod
+    def _http_get_json(base_url: str, path: str, csrf_token: str) -> tuple[int, dict]:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            f"{base_url}{path}",
+            method="GET",
+            headers={"X-Journal-Token": csrf_token},
+        )
+        with opener.open(req, timeout=5.0) as resp:
+            return int(resp.status), json.loads(resp.read().decode("utf-8"))
+
+    def test_note_scrubber_edge_cases_and_post_sweep_tag_safe_clamp(self) -> None:
+        # 1. Comprehensive PII / path / zero-width / URL / price / ID edge cases
+        raw = (
+            "On 2026-12-11 (12/11/2026, 12.11.2026) at 09:31:05.123 in v2.6.2 and v2.10.12 (2.10.12): "
+            "Alice exported C:\\Users\\Alice\\Desktop\\fills.csv and /Users/alice/docs/a.csv and /home/alice/b.csv "
+            "and \\\\fileserver\\share\\secret.csv and //nasbox/pub/x.csv from %USERPROFILE%\\dir and $HOME/dir "
+            "on TRADERPC (not localhost; annual cannot fail). "
+            "Bypass tests: 123\u200b45678 and sk-\u200babcdefghijklmnop123456. "
+            "URLs: https://hooks.slack.com/services/T00/B00/SECRETXXX and https://example.com/cb?code=abc#access_token=xyz "
+            "Email: trader@example.com "
+            "Secrets: Bearer tok_abc12345 Basic dXNlcjpwYXNz ghp_abcdefghijklmnopqrstuvwxyz123456 "
+            "github_pat_11ABCDEF1234567890_XYZ AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz "
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI5OTk5In0.abcdef1234567890 "
+            "Dollars: $1,250.50 -$1.2k 500 USD 250 dollars "
+            "Prices: filled at 187.25. Range 10.50-11.25 and 187.25/share price:187.25 and 4,250.50 "
+            "IDs: SSN 123-45-6789 dashed 1234-5678 acct12345678 ID_887766 comma 123,456 and 1,234,567 bare 998877"
+        )
+        scrubbed, red_cnt = _sanitize_user_bug_note(
+            raw,
+            known_home_dir="C:\\Users\\Alice",
+            known_username="Alice",
+            known_hostname="TRADERPC",
+        )
+        self.assertGreaterEqual(red_cnt, 15)
+
+        # Must preserve safe versions, dates, timestamps, localhost, non-boundary words
+        for keep in (
+            "2026-12-11",
+            "12/11/2026",
+            "12.11.2026",
+            "09:31:05.123",
+            "v2.6.2",
+            "v2.10.12",
+            "2.10.12",
+            "localhost",
+            "annual",
+            "cannot",
+        ):
+            self.assertIn(keep, scrubbed, f"Safe token {keep!r} was over-scrubbed: {scrubbed}")
+
+        # Must redact every secret/path/URL/price/ID
+        for forbid in (
+            "Alice",
+            "alice",
+            "TRADERPC",
+            "fileserver",
+            "nasbox",
+            "%USERPROFILE%",
+            "$HOME",
+            "12345678",
+            "123\u200b45678",
+            "abcdefghijklmnop",
+            "hooks.slack.com",
+            "SECRETXXX",
+            "example.com",
+            "access_token=xyz",
+            "trader@example.com",
+            "tok_abc12345",
+            "dXNlcjpwYXNz",
+            "ghp_abcdef",
+            "github_pat_",
+            "AIzaSy",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "1,250.50",
+            "$1.2k",
+            "500 USD",
+            "250 dollars",
+            "187.25",
+            "10.50",
+            "11.25",
+            "4,250.50",
+            "123-45-6789",
+            "1234-5678",
+            "887766",
+            "123,456",
+            "1,234,567",
+            "998877",
+        ):
+            self.assertNotIn(forbid, scrubbed, f"Forbidden token {forbid!r} leaked in: {scrubbed}")
+        self.assertIn("[URL_REDACTED]", scrubbed)
+        self.assertIn("[EMAIL_REDACTED]", scrubbed)
+        self.assertIn("[UNC_PATH_REDACTED]", scrubbed)
+
+        # 2. > 2000-char raw note MUST raise ValueError (never pre-slice before regexes)
+        with self.assertRaises(ValueError):
+            _sanitize_user_bug_note("x" * 2001)
+
+        # 3. Post-sweep tag-safe clamp <= 480 chars never half-cuts `[...REDACTED]`
+        tricky = ("a" * 472) + "[EMAIL_REDACTED]"
+        clamped = _clamp_redacted_note(tricky, 480)
+        self.assertLessEqual(len(clamped), 480)
+        self.assertEqual(clamped, "a" * 472)
+        self.assertNotIn("[EMAIL", clamped)
+
+        tricky_dollar = ("b" * 470) + "$[AMOUNT_REDACTED]"
+        clamped_d = _clamp_redacted_note(tricky_dollar, 480)
+        self.assertLessEqual(len(clamped_d), 480)
+        self.assertEqual(clamped_d, "b" * 470)
+
+        # 4. Known-Value Tripwire + post-sweep clamp equality in full packet + HTTP 400 on > 2000 chars
+        self.db.ingest_executions(
+            [
+                {
+                    "exec_id": "sp_e1",
+                    "source_key": "sp_sk_1",
+                    "account": "WEBULL_776655",
+                    "exec_time_utc": "2026-12-10T14:35:00Z",
+                    "exec_time_et": "2026-12-10 09:35:00",
+                    "trade_date_et": "2026-12-10",
+                    "symbol": "PLTR",
+                    "underlying": "PLTR",
+                    "asset_type": "EQUITY",
+                    "multiplier": 1.0,
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": "20",
+                    "price": "45.67",
+                    "commission": "0",
+                    "fees": "0",
+                    "fees_status": "final",
+                    "source": "webull_api",
+                    "source_seq": 1,
+                }
+            ],
+            source_label="webull_api",
+        )
+        j_dir = self.tmp_path / ".pnl_journal"
+        j_dir.mkdir(parents=True, exist_ok=True)
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_dir / "pnl_journal_config.json"),
+            journal_token_path=str(j_dir / "pnl_journal_schwab_token.json"),
+            config_path=str(self.tmp_path / ".pnl_enforcer" / "enforcer_config.json"),
+            token_path=str(self.tmp_path / ".pnl_enforcer" / "schwab_token.json"),
+            enforcer_running_fn=lambda: False,
+            support_packet_post_fn=lambda b, t: {"ok": True, "http_code": 200, "reference_id": t, "filename": "ok.json"},
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            # Note that expands past 480 chars after redaction
+            long_redacting_note = ("PLTR WEBULL_776655 trader@example.com " * 25).strip()
+            self.assertLessEqual(len(long_redacting_note), 2000)
+            st, doc = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": long_redacting_note})
+            self.assertEqual(st, 200)
+            self.assertTrue(doc["ok"])
+            self.assertLessEqual(len(doc["user_note_sanitized"]), 480)
+            self.assertEqual(doc["user_note_sanitized"], doc["bundle"]["user_note"])
+            self.assertNotIn("PLTR", doc["packet_pretty_json"])
+            self.assertNotIn("WEBULL_776655", doc["packet_pretty_json"])
+            self.assertNotIn("trader@example.com", doc["packet_pretty_json"])
+            # Ensure no half-cut `[` tag at end of clamped note
+            tail_open = doc["user_note_sanitized"].rfind("[")
+            tail_close = doc["user_note_sanitized"].rfind("]")
+            self.assertLessEqual(tail_open, tail_close)
+
+            # > 2000 chars rejected with HTTP 400 on /api/diagnostics/bundle, /api/support/send-bundle, /api/bug-report/preview
+            for ep in ("/api/diagnostics/bundle", "/api/support/send-bundle", "/api/bug-report/preview"):
+                st400, err400 = self._http_post_json(base, ep, ctx.csrf_token, {"user_note": "z" * 2001})
+                self.assertEqual(st400, 400, f"Expected 400 on {ep}, got {st400}: {err400}")
+                self.assertFalse(err400.get("ok", True))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_persistent_tester_id_enforcer_adoption_backup_restore_and_dynamic_prefix(self) -> None:
+        # 1. Enforcer adoption (6-hex, 8-hex, tag fallback, nested support dict, invalid fallback, and zero token file reads)
+        h1 = self.tmp_path / "home_adopt_6"
+        enf1 = h1 / ".pnl_enforcer"
+        enf1.mkdir(parents=True)
+        (enf1 / "enforcer_config.json").write_text(
+            json.dumps({"anonymous_tester_id": "04D8B1", "brokers": {"SCHWAB": {"app_key": "DO_NOT_READ"}}}),
+            encoding="utf-8",
+        )
+        # Plant corrupt/canary secret files that MUST NEVER be opened
+        tok_canary = enf1 / "schwab_token.json"
+        tok_canary.write_text("{CORRUPT_CANARY", encoding="utf-8")
+        conf_dir = enf1 / "conf"
+        conf_dir.mkdir()
+        wb_tok_canary = conf_dir / "token.txt"
+        wb_tok_canary.write_text("SECRET_WB_TOKEN", encoding="utf-8")
+
+        opened_paths: list[str] = []
+        orig_read_bytes = pathlib.Path.read_bytes
+
+        def _spy_read_bytes(p_self: pathlib.Path) -> bytes:
+            opened_paths.append(str(p_self))
+            return orig_read_bytes(p_self)
+
+        with mock.patch.object(pathlib.Path, "read_bytes", _spy_read_bytes):
+            self.assertEqual(probe_enforcer_support_tester_id(str(h1)), "04d8b1")
+        for p_opened in opened_paths:
+            self.assertNotIn("schwab_token.json", p_opened)
+            self.assertNotIn("token.txt", p_opened)
+
+        # 8-hex adoption
+        h2 = self.tmp_path / "home_adopt_8"
+        enf2 = h2 / ".pnl_enforcer"
+        enf2.mkdir(parents=True)
+        (enf2 / "enforcer_config.json").write_text(json.dumps({"anonymous_tester_id": "ABCDEF01"}), encoding="utf-8")
+        self.assertEqual(probe_enforcer_support_tester_id(str(h2)), "abcdef01")
+
+        # Tag fallback & nested support dict
+        h3 = self.tmp_path / "home_adopt_tag"
+        enf3 = h3 / ".pnl_enforcer"
+        enf3.mkdir(parents=True)
+        (enf3 / "support_state.json").write_text(json.dumps({"support_tester_tag": "WEBULL_a1b2c3"}), encoding="utf-8")
+        self.assertEqual(probe_enforcer_support_tester_id(str(h3)), "a1b2c3")
+
+        h4 = self.tmp_path / "home_adopt_nested"
+        enf4 = h4 / ".pnl_enforcer"
+        enf4.mkdir(parents=True)
+        (enf4 / "enforcer_state.json").write_text(json.dumps({"support": {"tester_id": "99aa11bb"}}), encoding="utf-8")
+        self.assertEqual(probe_enforcer_support_tester_id(str(h4)), "99aa11bb")
+
+        # Invalid values MUST return None and fall back to 6-hex random ID
+        for bad_val in ("12345", "zzzzzz", "abcdef012", "<script>", "", 123456):
+            hb = self.tmp_path / f"home_bad_{abs(hash(str(bad_val)))}"
+            enfb = hb / ".pnl_enforcer"
+            enfb.mkdir(parents=True, exist_ok=True)
+            (enfb / "enforcer_config.json").write_text(json.dumps({"anonymous_tester_id": bad_val}), encoding="utf-8")
+            self.assertIsNone(probe_enforcer_support_tester_id(str(hb)))
+
+        # First-creation only: once persisted, candidate_fn is NEVER called again
+        probe_calls = []
+        db_adopt = JournalDB(db_path=str(self.tmp_path / "adopt.db"))
+        self.assertIsNone(db_adopt.peek_support_tester_id())
+        tid1 = db_adopt.get_or_init_support_tester_id(
+            candidate_fn=lambda: (probe_calls.append(1) or probe_enforcer_support_tester_id(str(h1)))
+        )
+        self.assertEqual(tid1, "04d8b1")
+        self.assertEqual(len(probe_calls), 1)
+        # Change Enforcer ID on disk -> DB MUST keep "04d8b1" without even calling candidate_fn
+        (enf1 / "enforcer_config.json").write_text(json.dumps({"anonymous_tester_id": "ffffff"}), encoding="utf-8")
+        tid2 = db_adopt.get_or_init_support_tester_id(
+            candidate_fn=lambda: (probe_calls.append(2) or "ffffff")
+        )
+        self.assertEqual(tid2, "04d8b1")
+        self.assertEqual(len(probe_calls), 1)
+
+        # Fallback random 6-hex when no Enforcer ID exists
+        db_gen = JournalDB(db_path=str(self.tmp_path / "gen.db"))
+        gen_id = db_gen.get_or_init_support_tester_id(candidate_fn=lambda: None)
+        self.assertRegex(gen_id, r"^[a-f0-9]{6}$")
+        self.assertEqual(db_gen.peek_support_tester_id(), gen_id)
+
+        # 2. `.pnlbak` sanitized export strips `support_tester_id`; restore preserves live machine's `support_tester_id`
+        bak_path = str(self.tmp_path / "sanitized_export.pnlbak")
+        write_journal_backup_file(db_adopt, bak_path, include_secrets=False, passphrase="")
+        # Stage the exported backup and inspect its snapshot DB directly
+        stage_dir_strip = str(self.tmp_path / "stage_strip")
+        staged = stage_journal_backup_restore(
+            bak_path, stage_dir_strip, passphrase="", target_page_size=db_adopt.get_page_size()
+        )
+        try:
+            staged_db = JournalDB(db_path=staged["staged_db_path"])
+            self.assertIsNone(staged_db.peek_support_tester_id())
+            # Restore this backup onto `db_gen` (which has established `gen_id`) -> `gen_id` MUST survive!
+            apply_staged_db_restore(db_gen, staged["staged_db_path"], backups_dir=str(self.tmp_path / "bak_keep"))
+            self.assertEqual(db_gen.peek_support_tester_id(), gen_id)
+        finally:
+            shutil.rmtree(stage_dir_strip, ignore_errors=True)
+
+        # 3. GET /api/settings MUST NOT write journal_meta; dynamic <PREFIX> transitions CSV -> WEBULL -> SCHWAB -> MULTI
+        #    and Webull-only Enforcer config stays WEBULL (not MULTI)!
+        home_dyn = self.tmp_path / "home_dyn"
+        j_dir = home_dyn / ".pnl_journal"
+        e_dir = home_dyn / ".pnl_enforcer"
+        j_dir.mkdir(parents=True)
+        e_dir.mkdir(parents=True)
+        j_cfg = j_dir / "pnl_journal_config.json"
+        e_cfg = e_dir / "enforcer_config.json"
+        e_tok = e_dir / "schwab_token.json"
+        # Enforcer has anonymous_tester_id + ONLY Webull config (no Schwab token/accounts)
+        e_cfg.write_text(
+            json.dumps(
+                {
+                    "anonymous_tester_id": "cafe01",
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "wb_app_k_1234",
+                            "app_secret": "wb_app_s_5678",
+                            "selected_account_id": "WB_ACC_1",
+                            "cached_accounts": [{"id": "WB_ACC_1", "label": "Webull (...1234)"}],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Initially standalone CSV-only (`use_enforcer_credentials: False`)
+        j_cfg.write_text(json.dumps({"use_enforcer_credentials": False}), encoding="utf-8")
+        db_dyn = JournalDB(db_path=str(j_dir / "pnl_journal.db"))
+        srv, ctx = create_journal_server(
+            db_path=db_dyn.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(j_dir / "pnl_journal_schwab_token.json"),
+            config_path=str(e_cfg),
+            token_path=str(e_tok),
+            enforcer_running_fn=lambda: False,
+            support_packet_post_fn=lambda b, t: {"ok": True, "http_code": 200, "reference_id": t, "filename": "ok.json"},
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            # GET /api/settings BEFORE preview/send -> support_tester_tag is None and journal_meta untouched!
+            st_s, s_doc = self._http_get_json(base, "/api/settings", ctx.csrf_token)
+            self.assertEqual(st_s, 200)
+            self.assertIsNone(s_doc["settings"]["bug_reporting"]["support_tester_tag"])
+            self.assertIsNone(ctx.db.peek_support_tester_id())
+
+            # First preview in CSV-only mode adopts Enforcer's `cafe01` with `CSV_cafe01`!
+            st_p1, p1 = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_p1, 200)
+            self.assertEqual(p1["tester_tag"], "CSV_cafe01")
+            # GET /api/settings now reflects `CSV_cafe01` read-only
+            _, s_doc2 = self._http_get_json(base, "/api/settings", ctx.csrf_token)
+            self.assertEqual(s_doc2["settings"]["bug_reporting"]["support_tester_tag"], "CSV_cafe01")
+
+            # Enable Enforcer Link with Webull-only Enforcer config -> MUST be `WEBULL_cafe01`, NOT `MULTI_cafe01`!
+            j_cfg.write_text(json.dumps({"use_enforcer_credentials": True}), encoding="utf-8")
+            ctx.reload_adapters()
+            st_p2, p2 = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_p2, 200)
+            self.assertEqual(p2["tester_tag"], "WEBULL_cafe01")
+            # Verify outer packet preserves WEBULL_cafe01 while inner bundle has ZERO unredacted account keys
+            parsed_pkt = json.loads(p2["packet_pretty_json"])
+            self.assertEqual(parsed_pkt["tester_tag"], "WEBULL_cafe01")
+            self.assertEqual(parsed_pkt["app"], SUPPORT_PACKET_APP)
+            self.assertEqual(parsed_pkt["schema"], SUPPORT_PACKET_SCHEMA)
+            self.assertEqual(parsed_pkt["mode"], "manual")
+            self.assertNotIn("WEBULL_cafe01", json.dumps(parsed_pkt["bundle"]))
+
+            # Switch back to standalone Schwab only -> `SCHWAB_cafe01`
+            j_cfg.write_text(
+                json.dumps(
+                    {
+                        "use_enforcer_credentials": False,
+                        "brokers": {"SCHWAB": {"app_key": "sc_app_key_123456"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ctx.reload_adapters()
+            st_p3, p3 = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_p3, 200)
+            self.assertEqual(p3["tester_tag"], "SCHWAB_cafe01")
+
+            # Add a Webull execution in DB alongside Schwab config -> `MULTI_cafe01`
+            ctx.db.ingest_executions(
+                [
+                    {
+                        "exec_id": "dyn_wb1",
+                        "source_key": "dyn_wb_sk1",
+                        "account": "WEBULL_12345678",
+                        "exec_time_utc": "2026-12-10T15:00:00Z",
+                        "exec_time_et": "2026-12-10 10:00:00",
+                        "trade_date_et": "2026-12-10",
+                        "symbol": "NVDA",
+                        "underlying": "NVDA",
+                        "asset_type": "EQUITY",
+                        "multiplier": 1.0,
+                        "side": "BUY",
+                        "pos_effect": "TO OPEN",
+                        "qty": "5",
+                        "price": "100.00",
+                        "commission": "0",
+                        "fees": "0",
+                        "fees_status": "final",
+                        "source": "webull_api",
+                        "source_seq": 1,
+                    }
+                ],
+                source_label="webull_api",
+            )
+            st_p4, p4 = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_p4, 200)
+            self.assertEqual(p4["tester_tag"], "MULTI_cafe01")
+
+            # DB busy on first-creation returns HTTP 503 (never ephemeral ID)
+            with mock.patch.object(ctx.db, "get_or_init_support_tester_id", side_effect=JournalDBBusyError("busy")):
+                st_503, b_503 = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": ""})
+                self.assertEqual(st_503, 503)
+                self.assertEqual(b_503.get("code"), "db_busy")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_send_bundle_guards_transport_redirects_errors_cooldown_and_frozen_parity(self) -> None:
+        # 1. Verify import-time network safety tripwires fire on unmocked calls
+        with self.assertRaises(AssertionError):
+            journal_server.default_support_packet_https_post(b"{}", "CSV_aabbcc")
+        with self.assertRaises(AssertionError):
+            urllib.request.urlopen(SUPPORT_PACKET_UPLOAD_URL, timeout=1.0)
+
+        # 2. Envelope safety validator catches forbidden PII keys, account leaks, and > 500 KB cap
+        j_dir = self.tmp_path / ".pnl_journal"
+        j_dir.mkdir(parents=True, exist_ok=True)
+        sent_calls: list[tuple[bytes, str]] = []
+        post_behavior: dict[str, Any] = {
+            "fn": lambda b, t: (
+                sent_calls.append((b, t))
+                or {"ok": True, "http_code": 200, "reference_id": t, "filename": "packet_ok.json"}
+            )
+        }
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_dir / "pnl_journal_config.json"),
+            journal_token_path=str(j_dir / "pnl_journal_schwab_token.json"),
+            config_path=str(self.tmp_path / "no_enf.json"),
+            token_path=str(self.tmp_path / "no_enf_tok.json"),
+            diagnostics_path=str(j_dir / "diag_send_test.jsonl"),
+            enforcer_running_fn=lambda: False,
+            support_packet_post_fn=lambda b, t: post_behavior["fn"](b, t),
+            support_send_cooldown_sec=30.0,
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+
+            # Build one clean packet to test `_assert_safe_support_packet_envelope` mutations
+            clean_built = ctx.build_sanitized_support_packet(raw_user_note="Testing validator")
+            base_pkt = json.loads(clean_built["packet_pretty_json"])
+            self.assertLessEqual(len(_assert_safe_support_packet_envelope(base_pkt)), MAX_SUPPORT_PACKET_BYTES)
+
+            # Forbidden PII keys inside `bundle` MUST be rejected
+            for bad_k in ("symbol", "PNL", "access_token", "pid", "account_number"):
+                bad_pkt = copy.deepcopy(base_pkt)
+                bad_pkt["bundle"]["summary"][bad_k] = "leak"
+                with self.assertRaises(ValueError, msg=f"Expected forbidden key {bad_k!r} to fail"):
+                    _assert_safe_support_packet_envelope(bad_pkt)
+
+            # Unredacted account key inside `bundle` MUST be rejected
+            bad_acct_pkt = copy.deepcopy(base_pkt)
+            bad_acct_pkt["bundle"]["summary"]["broker_mode"] = "WEBULL_1A2B3C4D"
+            with self.assertRaises(ValueError):
+                _assert_safe_support_packet_envelope(bad_acct_pkt)
+
+            # > 500_000 bytes MUST raise SupportPacketTooLargeError -> HTTP 413 with zero uploads & zero cooldown
+            oversized_pkt = copy.deepcopy(base_pkt)
+            oversized_pkt["bundle"]["recent_diagnostic_events"] = [{"pad": "a" * 520_000}]
+            with self.assertRaises(SupportPacketTooLargeError):
+                _assert_safe_support_packet_envelope(oversized_pkt)
+            with mock.patch.object(
+                ctx,
+                "build_sanitized_support_packet",
+                side_effect=SupportPacketTooLargeError("too large"),
+            ):
+                st_413, d_413 = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+                self.assertEqual(st_413, 413)
+                self.assertEqual(d_413.get("code"), "payload_too_large")
+                self.assertEqual(len(sent_calls), 0)
+                self.assertEqual(ctx._next_support_send_allowed_mono, 0.0)
+
+            # 3. CSRF missing/bad -> 403; unknown keys / bad types -> 400
+            st_csrf, _ = self._http_post_json(
+                base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""}, include_csrf=False
+            )
+            self.assertEqual(st_csrf, 403)
+            st_bad_csrf, _ = self._http_post_json(
+                base, "/api/support/send-bundle", "wrong_token", {"user_note": ""}
+            )
+            self.assertEqual(st_bad_csrf, 403)
+            for bad_body in (
+                {"user_note": "ok", "extra_field": 1},
+                {"user_note": 123},
+                {"user_note": "ok", "preview_hash": 999},
+            ):
+                st_b, _ = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, bad_body)
+                self.assertEqual(st_b, 400)
+
+            # 4. Frozen preview-to-send byte-for-byte parity + allowed while a broker sync job is running!
+            st_prev, prev_doc = self._http_post_json(
+                base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": "Sync hung on v2.6.2"}
+            )
+            self.assertEqual(st_prev, 200)
+            expected_wire = json.dumps(
+                json.loads(prev_doc["packet_pretty_json"]), ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            self.assertEqual(len(expected_wire), prev_doc["packet_wire_bytes"])
+
+            # Start an active background broker sync job while sending -> MUST be allowed (200)!
+            sync_release = threading.Event()
+            sync_started = threading.Event()
+
+            def _slow_sync_job():
+                sync_started.set()
+                sync_release.wait(timeout=5.0)
+                return {"ok": True}
+
+            ok_start, _ = ctx.jobs.start_job("sync_brokers", _slow_sync_job)
+            self.assertTrue(ok_start)
+            self.assertTrue(sync_started.wait(timeout=2.0))
+            try:
+                st_send, send_doc = self._http_post_json(
+                    base,
+                    "/api/support/send-bundle",
+                    ctx.csrf_token,
+                    {"user_note": "Sync hung on v2.6.2", "preview_hash": prev_doc["packet_preview_hash"]},
+                )
+                self.assertEqual(st_send, 200)
+                self.assertTrue(send_doc["ok"])
+                self.assertEqual(send_doc["reference_id"], prev_doc["tester_tag"])
+                self.assertEqual(len(sent_calls), 1)
+                self.assertEqual(sent_calls[0][0], expected_wire)
+            finally:
+                sync_release.set()
+                for _ in range(50):
+                    if not ctx.jobs.get_state().get("running"):
+                        break
+                    time.sleep(0.02)
+
+            # 5. 30s local cooldown blocks immediate retry with 429 `cooldown_active`
+            st_cd, cd_doc = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_cd, 429)
+            self.assertEqual(cd_doc.get("code"), "cooldown_active")
+            self.assertGreaterEqual(int(cd_doc.get("retry_after_sec") or 0), 1)
+            self.assertIn("Download Support Bundle (.json)", cd_doc.get("error", ""))
+
+            # 6. Advancing `data_epoch` after preview triggers automatic fresh rebuild instead of stale frozen bytes
+            ctx._next_support_send_allowed_mono = 0.0
+            st_p2, p2 = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": "Before epoch"})
+            self.assertEqual(st_p2, 200)
+            ctx.db.rotate_data_epoch()
+            ctx.diagnostics.record("WARN", "broker_sync", "after_epoch_event", {"status": "ok"})
+            st_s2, s2 = self._http_post_json(
+                base,
+                "/api/support/send-bundle",
+                ctx.csrf_token,
+                {"user_note": "Before epoch", "preview_hash": p2["packet_preview_hash"]},
+            )
+            self.assertEqual(st_s2, 200)
+            self.assertNotEqual(s2["packet_preview_hash"], p2["packet_preview_hash"])
+            self.assertIn("after_epoch_event", s2["packet_pretty_json"])
+            self.assertEqual(len(sent_calls), 2)
+
+            # 7. Blocked (409) during maintenance, update, shutdown, and concurrent in-flight send
+            ctx._next_support_send_allowed_mono = 0.0
+            ok_m, _, _ = ctx.jobs.begin_maintenance("restore")
+            self.assertTrue(ok_m)
+            try:
+                st_m, d_m = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+                self.assertEqual(st_m, 409)
+                self.assertEqual(d_m.get("code"), "server_busy")
+            finally:
+                ctx.jobs.finish_maintenance()
+
+            ok_u, _ = ctx.jobs.begin_update()
+            self.assertTrue(ok_u)
+            try:
+                st_u, d_u = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+                self.assertEqual(st_u, 409)
+                self.assertEqual(d_u.get("code"), "server_busy")
+            finally:
+                ctx.jobs.finish_update()
+
+            # Concurrent in-flight send -> second caller gets 409 `send_in_progress`
+            in_flight_entered = threading.Event()
+            in_flight_release = threading.Event()
+
+            def _blocking_post(b: bytes, tag: str) -> dict:
+                in_flight_entered.set()
+                in_flight_release.wait(timeout=5.0)
+                return {"ok": True, "http_code": 200, "reference_id": tag, "filename": "ok.json"}
+
+            post_behavior["fn"] = _blocking_post
+            first_res: list[tuple[int, dict]] = []
+            t_first = threading.Thread(
+                target=lambda: first_res.append(
+                    self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": "first"})
+                )
+            )
+            t_first.start()
+            self.assertTrue(in_flight_entered.wait(timeout=3.0))
+            try:
+                st_dup, dup_doc = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": "second"})
+                self.assertEqual(st_dup, 409)
+                self.assertEqual(dup_doc.get("code"), "send_in_progress")
+            finally:
+                in_flight_release.set()
+                t_first.join(timeout=5.0)
+            self.assertEqual(first_res[0][0], 200)
+
+            # 8. Upstream 429 Retry-After clamping & 5s connect-failure relaxation vs TimeoutError no-relaxation
+            ctx._next_support_send_allowed_mono = 0.0
+            post_behavior["fn"] = lambda _b, _t: {
+                "ok": False,
+                "http_code": 429,
+                "code": "upstream_rate_limited",
+                "upstream_status": 429,
+                "retry_after_sec": 90.0,
+            }
+            st_429, d_429 = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_429, 429)
+            self.assertEqual(d_429.get("code"), "upstream_rate_limited")
+            self.assertGreaterEqual(int(d_429.get("retry_after_sec") or 0), 88)
+            self.assertLessEqual(int(d_429.get("retry_after_sec") or 0), 91)
+
+            ctx._next_support_send_allowed_mono = 0.0
+            post_behavior["fn"] = lambda _b, _t: {
+                "ok": False,
+                "http_code": 429,
+                "code": "upstream_rate_limited",
+                "upstream_status": 429,
+                "retry_after_sec": 9999.0,
+            }
+            st_429_cap, d_429_cap = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_429_cap, 429)
+            self.assertLessEqual(int(d_429_cap.get("retry_after_sec") or 0), 300)
+
+            # Connect failure relaxes cooldown from 30s down to <= 5s
+            ctx._next_support_send_allowed_mono = 0.0
+            post_behavior["fn"] = lambda _b, _t: {
+                "ok": False,
+                "http_code": 502,
+                "code": "network_error",
+                "connect_failed": True,
+                "error": "Offline. Use 'Download Support Bundle (.json)'.",
+            }
+            st_net, _ = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_net, 502)
+            rem_after_net = ctx._next_support_send_allowed_mono - time.monotonic()
+            self.assertLessEqual(rem_after_net, 5.5)
+
+            # Timeout does NOT relax 30s cooldown
+            ctx._next_support_send_allowed_mono = 0.0
+            post_behavior["fn"] = lambda _b, _t: {
+                "ok": False,
+                "http_code": 502,
+                "code": "timeout",
+                "connect_failed": False,
+                "error": "Timed out. Use 'Download Support Bundle (.json)'.",
+            }
+            st_to, _ = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_to, 502)
+            rem_after_to = ctx._next_support_send_allowed_mono - time.monotonic()
+            self.assertGreater(rem_after_to, 20.0)
+
+            # Shutdown gate -> 409 `server_busy`
+            ok_sd, _ = ctx.jobs.begin_shutdown()
+            self.assertTrue(ok_sd)
+            st_sd, d_sd = self._http_post_json(base, "/api/support/send-bundle", ctx.csrf_token, {"user_note": ""})
+            self.assertEqual(st_sd, 409)
+            self.assertEqual(d_sd.get("code"), "server_busy")
+
+            # 9. Dashboard HTML/JS zero external URLs & new DOM IDs + node --check
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"{base}/", timeout=4.0) as r_html:
+                html_txt = r_html.read().decode("utf-8")
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_txt), [])
+            for new_id in (
+                "supportTesterTagBadge",
+                "supportPacketNoteInput",
+                "supportPacketNoteCount",
+                "sendSupportPacketBtn",
+                "downloadSupportPacketJsonBtn",
+                "supportPacketSentBanner",
+                "supportPacketRefIdText",
+                "copySupportRefIdBtn",
+                "supportPacketStatusMsg",
+                "supportPacketPreviewDetails",
+                "supportPacketSizeBadge",
+                "supportPacketRedactionBadge",
+                "copySupportPacketJsonBtn",
+                "supportPacketPreviewPre",
+            ):
+                self.assertIn(f'id="{new_id}"', html_txt)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 10. Direct `default_support_packet_https_post` transport tests via `mock.patch("urllib.request.urlopen")`
+        captured_reqs: list[tuple[Any, Any, Any]] = []
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes):
+                self.status = status
+                self._bio = io.BytesIO(body)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        # 200 OK with spoofed reference_id -> forced back to expected_tester_tag; unsafe filename cleared
+        def _mock_200(req, timeout=None, context=None):
+            captured_reqs.append((req, timeout, context))
+            return _FakeResp(
+                200,
+                json.dumps({"ok": True, "reference_id": "<SPOOFED>", "filename": "../evil.json"}).encode("utf-8"),
+            )
+
+        with mock.patch("urllib.request.urlopen", _mock_200):
+            res_200 = _ORIG_DEFAULT_SUPPORT_PACKET_POST(b'{"app":"pnl_journal"}', "WEBULL_04d8b1")
+        self.assertTrue(res_200["ok"])
+        self.assertEqual(res_200["http_code"], 200)
+        self.assertEqual(res_200["reference_id"], "WEBULL_04d8b1")
+        self.assertEqual(res_200["filename"], "")
+        req0, to0, ctx0 = captured_reqs[0]
+        self.assertEqual(req0.full_url, SUPPORT_PACKET_UPLOAD_URL)
+        self.assertEqual(req0.get_method(), "POST")
+        self.assertEqual(req0.get_header("Content-type"), "application/json; charset=utf-8")
+        self.assertEqual(req0.get_header("Accept"), "application/json")
+        self.assertIn(f"PnL-Journal/{APP_VERSION}", req0.get_header("User-agent"))
+        self.assertEqual(to0, 12.0)
+        self.assertIsInstance(ctx0, ssl.SSLContext)
+        self.assertEqual(ctx0.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+        # Valid filename preserved on 200
+        with mock.patch(
+            "urllib.request.urlopen",
+            lambda req, timeout=None, context=None: _FakeResp(
+                200,
+                json.dumps({"ok": True, "reference_id": "WEBULL_04d8b1", "filename": "WEBULL_04d8b1_20261213.json"}).encode("utf-8"),
+            ),
+        ):
+            res_fn = _ORIG_DEFAULT_SUPPORT_PACKET_POST(b'{"app":"pnl_journal"}', "WEBULL_04d8b1")
+        self.assertEqual(res_fn["filename"], "WEBULL_04d8b1_20261213.json")
+
+        # HTTPError matrix: 400, 403 (MUST map to 502, NEVER 403!), 413, 429, 502, fp=None, HTML Cloudflare body
+        def _make_http_err(code: int, body: bytes | None, hdrs: dict | None = None) -> urllib.error.HTTPError:
+            fp = io.BytesIO(body) if body is not None else None
+            msg_hdrs = http.client.HTTPMessage()
+            for hk, hv in (hdrs or {}).items():
+                msg_hdrs[hk] = hv
+            return urllib.error.HTTPError(SUPPORT_PACKET_UPLOAD_URL, code, "Err", msg_hdrs, fp)
+
+        for up_code, body, hdrs, exp_http, exp_code in (
+            (400, b'{"error":"bad schema"}', None, 502, "upstream_rejected"),
+            (403, b"<html><body>Cloudflare 403 Forbidden</body></html>", None, 502, "upstream_rejected"),
+            (413, None, None, 413, "payload_too_large"),
+            (429, b'{"error":"slow down"}', {"Retry-After": "45"}, 429, "upstream_rate_limited"),
+            (502, b"<html><body>Bad Gateway</body></html>", None, 502, "upstream_unavailable"),
+        ):
+            def _raise_he(req, timeout=None, context=None, _c=up_code, _b=body, _h=hdrs):
+                raise _make_http_err(_c, _b, _h)
+
+            with mock.patch("urllib.request.urlopen", _raise_he):
+                r_err = _ORIG_DEFAULT_SUPPORT_PACKET_POST(b"{}", "CSV_aabbcc")
+            self.assertFalse(r_err["ok"])
+            self.assertEqual(r_err["http_code"], exp_http, f"For upstream {up_code}: {r_err}")
+            self.assertEqual(r_err["code"], exp_code)
+            self.assertNotIn("<html>", r_err["error"].lower())
+            self.assertIn("Download Support Bundle (.json)", r_err["error"])
+            if up_code == 429:
+                self.assertEqual(r_err.get("retry_after_sec"), 45.0)
+
+        # URLError, SSLError, TimeoutError -> distinct 502 codes + offline fallback guidance
+        for exc_obj, exp_code in (
+            (urllib.error.URLError("DNS lookup failed"), "network_error"),
+            (ssl.SSLError("cert verify failed"), "tls_error"),
+            (urllib.error.URLError(ssl.SSLError("wrapped tls")), "tls_error"),
+            (TimeoutError("timed out"), "timeout"),
+            (urllib.error.URLError(socket.timeout("sock timeout")), "timeout"),
+        ):
+            def _raise_net(req, timeout=None, context=None, _e=exc_obj):
+                raise _e
+
+            with mock.patch("urllib.request.urlopen", _raise_net):
+                r_net = _ORIG_DEFAULT_SUPPORT_PACKET_POST(b"{}", "CSV_aabbcc")
+            self.assertFalse(r_net["ok"])
+            self.assertEqual(r_net["http_code"], 502)
+            self.assertEqual(r_net["code"], exp_code)
+            self.assertIn("Download Support Bundle (.json)", r_net["error"])
+
+        # 11. `_NoRedirectHandler` refuses 302 captive-portal redirects on real 127.0.0.1 server
+        target_hits: list[str] = []
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                try:
+                    n_len = int(self.headers.get("Content-Length") or 0)
+                    if n_len > 0:
+                        self.rfile.read(n_len)
+                except Exception:
+                    pass
+                if self.path == "/portal":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/steal")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                target_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                target_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        redir_srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        t_rd = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        t_rd.start()
+        try:
+            rd_port = redir_srv.server_address[1]
+            no_redir_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                _NoRedirectHandler(),
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_rd:
+                no_redir_opener.open(
+                    urllib.request.Request(f"http://127.0.0.1:{rd_port}/portal", data=b"{}", method="POST"),
+                    timeout=3.0,
+                )
+            self.assertEqual(cm_rd.exception.code, 302)
+            cm_rd.exception.close()
+            self.assertEqual(target_hits, [])
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+
+        # 12. `triage_logs.triage_json_bundle` unwraps `journal_support_packet_v1` cleanly
+        import triage_logs
+
+        sample_pkt_file = self.tmp_path / "sample_packet.json"
+        sample_pkt_file.write_text(
+            json.dumps(
+                {
+                    "app": SUPPORT_PACKET_APP,
+                    "schema": SUPPORT_PACKET_SCHEMA,
+                    "version": APP_VERSION,
+                    "tester_tag": "WEBULL_04d8b1",
+                    "mode": "manual",
+                    "user_note_sanitized": "Sync stalled after v2.6.2",
+                    "bundle": {"app_version": APP_VERSION, "database_health": {"executions_count": 42}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        buf_out = io.StringIO()
+        with contextlib.redirect_stdout(buf_out):
+            triage_logs.triage_json_bundle(sample_pkt_file)
+        out_s = buf_out.getvalue()
+        self.assertIn("WEBULL_04d8b1", out_s)
+        self.assertIn("Sync stalled after v2.6.2", out_s)
+        self.assertIn("executions_count", out_s)
+
+    def test_cold_audit_regressions_h1_m1_m6_l1_l3(self) -> None:
+        # H1: Email containing OS username or hostname MUST NOT leak domain
+        s_h1, _ = _sanitize_user_bug_note(
+            "Contact alice@private-hedgefund.com or bob@traderpc.corp.local (Alice on TRADERPC)",
+            known_home_dir="C:\\Users\\Alice",
+            known_username="Alice",
+            known_hostname="TRADERPC",
+        )
+        for leak in ("alice", "private-hedgefund", "bob@", "traderpc", "corp.local"):
+            self.assertNotIn(leak, s_h1.lower(), f"H1 leak {leak!r} in {s_h1!r}")
+        self.assertGreaterEqual(s_h1.count("[EMAIL_REDACTED]"), 2)
+
+        # M1: Backslash UNC path immediately after `:` or alphanumeric MUST redact
+        s_m1, _ = _sanitize_user_bug_note(
+            "error:\\\\fileserver\\share\\secret.csv dir:\\\\nas01\\payroll\\a.csv https://hooks.slack.com/services/A/B/C",
+            known_home_dir="C:\\Users\\Alice",
+            known_username="Alice",
+            known_hostname="TRADERPC",
+        )
+        for leak in ("fileserver", "nas01", "payroll", "hooks.slack.com"):
+            self.assertNotIn(leak, s_m1.lower(), f"M1 leak {leak!r} in {s_m1!r}")
+        self.assertGreaterEqual(s_m1.count("[UNC_PATH_REDACTED]"), 2)
+        self.assertIn("[URL_REDACTED]", s_m1)
+
+        # L1: 3+ segment dashed numbers fully redacted (no trailing `-9012` / `-4444` leak)
+        s_l1, _ = _sanitize_user_bug_note("Cards 1234-5678-9012 and 4111-2222-3333-4444 on 2026-12-11")
+        for leak in ("1234", "5678", "9012", "4111", "2222", "3333", "4444"):
+            self.assertNotIn(leak, s_l1, f"L1 leak {leak!r} in {s_l1!r}")
+        self.assertIn("2026-12-11", s_l1)
+
+        # L3a: Dangling `$` or `~/` right at `max_chars` boundary cleanly trimmed
+        self.assertEqual(_clamp_redacted_note(("a" * 479) + "$[AMOUNT_REDACTED]", 480), "a" * 479)
+        self.assertEqual(_clamp_redacted_note(("a" * 478) + "~/[PATH_REDACTED]", 480), "a" * 478)
+
+        # M3: `http.client.HTTPException` -> 502 upstream_unavailable (connect_failed=False);
+        #     bare `OSError` -> connect_failed=False (does NOT relax 30s cooldown)
+        for exc_obj, exp_code in (
+            (http.client.IncompleteRead(b"partial"), "upstream_unavailable"),
+            (http.client.BadStatusLine("corrupt"), "upstream_unavailable"),
+            (ConnectionResetError("peer reset"), "network_error"),
+        ):
+            def _raise_e(req, timeout=None, context=None, _e=exc_obj):
+                raise _e
+
+            with mock.patch("urllib.request.urlopen", _raise_e):
+                r_m3 = _ORIG_DEFAULT_SUPPORT_PACKET_POST(b"{}", "CSV_aabbcc")
+            self.assertFalse(r_m3["ok"])
+            self.assertEqual(r_m3["http_code"], 502)
+            self.assertEqual(r_m3["code"], exp_code)
+            self.assertFalse(r_m3.get("connect_failed", False))
+            self.assertIn("Download Support Bundle (.json)", r_m3["error"])
+
+        # M5: `_connect()` raising locked OperationalError converts cleanly to JournalDBBusyError
+        with mock.patch.object(self.db, "_connect", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(JournalDBBusyError):
+                self.db.get_data_epoch()
+            with self.assertRaises(JournalDBBusyError):
+                self.db.peek_support_tester_id()
+            with self.assertRaises(JournalDBBusyError):
+                self.db.get_or_init_support_tester_id()
+
+        # M2, M4, M6 via live localhost server
+        j_dir = self.tmp_path / ".pnl_journal_audit"
+        j_dir.mkdir(parents=True, exist_ok=True)
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_dir / "pnl_journal_config.json"),
+            journal_token_path=str(j_dir / "pnl_journal_schwab_token.json"),
+            config_path=str(self.tmp_path / "no_enf_a.json"),
+            token_path=str(self.tmp_path / "no_enf_tok_a.json"),
+            diagnostics_path=str(j_dir / "diag_audit.jsonl"),
+            enforcer_running_fn=lambda: False,
+            support_packet_post_fn=lambda b, t: {"ok": True, "http_code": 200, "reference_id": t, "filename": "ok.json"},
+            support_send_cooldown_sec=30.0,
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+
+            # M4: Note whose post-redaction clamp bisects `webull_sync` -> `webull_syn` MUST succeed (200)
+            #     by re-scrubbing the truncated token to `[ACCT]` instead of failing envelope check (400)!
+            pad_note = ("x" * 469) + " webull_sync failed"
+            st_m4, d_m4 = self._http_post_json(base, "/api/diagnostics/bundle", ctx.csrf_token, {"user_note": pad_note})
+            self.assertEqual(st_m4, 200, f"M4 failed: {d_m4}")
+            self.assertLessEqual(len(d_m4["user_note_sanitized"]), 480)
+            self.assertEqual(d_m4["user_note_sanitized"], d_m4["bundle"]["user_note"])
+            self.assertNotIn("webull_syn", d_m4["user_note_sanitized"])
+
+            # M2: Non-ASCII `preview_hash` MUST NOT crash `secrets.compare_digest` with 500
+            st_m2, d_m2 = self._http_post_json(
+                base,
+                "/api/support/send-bundle",
+                ctx.csrf_token,
+                {"user_note": "ascii note", "preview_hash": "caf\u00e9_non_ascii"},
+            )
+            self.assertEqual(st_m2, 200, f"M2 failed: {d_m2}")
+            first_hash = d_m2["packet_preview_hash"]
+
+            # M6: Successful 200 send consumed the frozen preview slot, so a later send with the
+            #     previous hash rebuilds fresh and captures newly recorded Tier-1 diagnostic events!
+            ctx._next_support_send_allowed_mono = 0.0
+            ctx.diagnostics.record("WARN", "broker_sync", "post_send_new_error", {"status": "failed"})
+            st_m6, d_m6 = self._http_post_json(
+                base,
+                "/api/support/send-bundle",
+                ctx.csrf_token,
+                {"user_note": "ascii note", "preview_hash": first_hash},
+            )
+            self.assertEqual(st_m6, 200, f"M6 failed: {d_m6}")
+            self.assertIn("post_send_new_error", d_m6["packet_pretty_json"])
+            self.assertNotEqual(d_m6["packet_preview_hash"], first_hash)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestWebullSlidingWindowPacerAndTargetedFeeBackfill(SandboxedJournalTestCase):
+    """Regression suite for Webull 58d sliding-window pacer (9 req / 31s), in-place HTTP 429
+    cooldown retries, mid-run Enforcer abort, targeted `fee_backfill=True` clustering/isolation,
+    24h attempt ledger, density-gated bisection, live job progress, and Support Bundle schema."""
+
+    def _write_wb_cfg(self, cfg_path: pathlib.Path, accounts: list[dict], selected_id: str = "") -> None:
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "wb_app_key_pacer_123456",
+                            "app_secret": "wb_app_sec_pacer_789012",
+                            "selected_account_id": selected_id or (accounts[0]["id"] if accounts else ""),
+                            "cached_accounts": accounts,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _mk_wb_csv_exec(
+        self,
+        canon_acct: str,
+        date_et: str,
+        hhmmss_et: str,
+        sym: str,
+        side: str,
+        qty: str,
+        price: str,
+        *,
+        raw_ref: str = "Webull_Orders.csv",
+        source: str = "webull_csv",
+        comm=None,
+        fees=None,
+        fees_status: str = "provisional",
+    ) -> dict:
+        et_s = f"{date_et} {hhmmss_et}"
+        utc_s = et_str_to_utc_iso(et_s)
+        eid = hashlib.sha256(f"{canon_acct}|{utc_s}|{sym}|{side}|{qty}|{price}|{raw_ref}".encode()).hexdigest()[:24]
+        return {
+            "exec_id": eid,
+            "source_key": f"{source}:{eid}",
+            "account": canon_acct,
+            "exec_time_utc": utc_s,
+            "exec_time_et": et_s,
+            "trade_date_et": date_et,
+            "symbol": sym,
+            "underlying": sym,
+            "asset_type": "EQUITY",
+            "multiplier": "1",
+            "side": side,
+            "pos_effect": None,
+            "qty": qty,
+            "price": price,
+            "commission": comm,
+            "fees": fees,
+            "fees_status": fees_status,
+            "source": source,
+            "source_seq": 0,
+            "raw_ref": raw_ref,
+        }
+
+    def _mk_wb_api_order(
+        self,
+        oid: str,
+        date_et: str,
+        hhmmss_et: str,
+        sym: str,
+        side: str,
+        qty: str,
+        price: str,
+        fee: str = "0.03",
+        placed_date_et: str = "",
+    ) -> dict:
+        fill_utc = et_str_to_utc_iso(f"{date_et} {hhmmss_et}")
+        placed_utc = et_str_to_utc_iso(f"{placed_date_et or date_et} {hhmmss_et}")
+        return {
+            "order_id": oid,
+            "client_order_id": oid,
+            "symbol": sym,
+            "instrument_type": "EQUITY",
+            "side": side,
+            "status": "FILLED",
+            "filled_qty": qty,
+            "filled_price": price,
+            "placed_time": placed_utc,
+            "filled_time": fill_utc,
+            "commission": "0.00",
+            "fees": fee,
+        }
+
+    def _assert_rolling_9_per_31s(self, timestamps: list[float]) -> None:
+        self.assertGreaterEqual(len(timestamps), 10)
+        for i in range(9, len(timestamps)):
+            span = timestamps[i] - timestamps[i - 9]
+            self.assertGreaterEqual(
+                span,
+                31.0 - 1e-6,
+                f"Violated 9 req / 31.0s invariant between req {i - 9} ({timestamps[i - 9]}) and req {i} ({timestamps[i]}): span={span}",
+            )
+
+    def test_rolling_limiter_property_deep_pages_cross_window_transitions_fast_7d_and_explicit_floor_stop(self) -> None:
+        cfg_p = self.tmp_path / "wb_roll.json"
+        raw_aid = "WB_ROLL_1"
+        canon_wb = canonicalize_webull_account(raw_aid)
+        self._write_wb_cfg(cfg_p, [{"id": raw_aid, "label": "Webull CASH (...1001)"}])
+        fake_now = dt.datetime(2026, 12, 12, 16, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        # 1. Fast 1-2 page 7d sync stays at 1.55s spacing
+        sleeps_7d: list[float] = []
+        p7_calls = [0]
+
+        def _mock_7d(_uri, params, _hdrs):
+            p7_calls[0] += 1
+            if p7_calls[0] == 1:
+                return 200, {
+                    "has_next": True,
+                    "last_client_order_id": "CUR_7D_1",
+                    "data": [self._mk_wb_api_order("O7_1", "2026-12-11", "09:35:00", "AAPL", "BUY", "10", "200.00")],
+                }
+            return 200, {
+                "has_next": False,
+                "data": [self._mk_wb_api_order("O7_2", "2026-12-11", "09:40:00", "AAPL", "SELL", "10", "201.00")],
+            }
+
+        ad_7d = WebullSyncAdapter(
+            config_path=str(cfg_p), http_get_fn=_mock_7d, enforcer_running_fn=lambda: False, sleep_fn=lambda s: sleeps_7d.append(s)
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_7d = ad_7d.sync_recent(self.db, lookback_days=7)
+        self.assertTrue(res_7d["ok"])
+        self.assertEqual(sleeps_7d, [1.55])
+
+        # 2. 42 deep pages inside a single window: replay virtual clock, assert <= 9 req in EVERY 31.0s window
+        vclock = [0.0]
+        req_ts_deep: list[float] = []
+        progress_deep: list[str] = []
+        pg_cnt = [0]
+
+        def _sleep_deep(s: float) -> None:
+            vclock[0] += s
+
+        def _mock_deep(_uri, params, _hdrs):
+            req_ts_deep.append(vclock[0])
+            pg_cnt[0] += 1
+            n = pg_cnt[0]
+            has_more = n < 42
+            return 200, {
+                "has_next": has_more,
+                "last_client_order_id": f"DEEP_CUR_{n}" if has_more else "",
+                "data": [self._mk_wb_api_order(f"OD_{n}", "2026-12-11", f"10:{n % 60:02d}:00", "MSFT", "BUY", "1", "400.00")],
+            }
+
+        ad_deep = WebullSyncAdapter(
+            config_path=str(cfg_p), http_get_fn=_mock_deep, enforcer_running_fn=lambda: False, sleep_fn=_sleep_deep
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_deep = ad_deep.sync_recent(self.db, lookback_days=7, progress_fn=progress_deep.append)
+        self.assertTrue(res_deep["ok"])
+        self.assertEqual(len(req_ts_deep), 42)
+        self._assert_rolling_9_per_31s(req_ts_deep)
+        # Proactive rolling-window pause (>= 4.0s) emitted live progress feedback!
+        self.assertTrue(any("Pacing Webull API quota" in p for p in progress_deep), f"Missing quota progress: {progress_deep}")
+
+        # 3. 13 consecutive 1-page fee_backfill windows (page_idx == 0 transitions) MUST ALSO obey <= 9 req / 31.0s
+        #    AND test explicit-window v2 overflow floor-stop on page_idx >= 1!
+        db_cw = JournalDB(str(self.tmp_path / "cw.db"))
+        # Seed 13 widely-spaced dates (7 days apart across 2 months? Wait: within 58d max is 57 days ->
+        # pick 9 clusters of 1-day separated by 6+ days? Actually 57 / 6 = 9.5 -> 10 clusters; add a 2nd account
+        # with 4 more clusters -> 14 consecutive 1-page page_idx==0 windows across windows & accounts!)
+        raw_aid2 = "WB_ROLL_2"
+        canon_wb2 = canonicalize_webull_account(raw_aid2)
+        cfg_p2 = self.tmp_path / "wb_roll2.json"
+        self._write_wb_cfg(
+            cfg_p2,
+            [
+                {"id": raw_aid, "label": "Webull CASH (...1001)"},
+                {"id": raw_aid2, "label": "Webull MARGIN (...1002)"},
+            ],
+        )
+        base_d = dt.date(2026, 10, 16)
+        execs_cw = []
+        for idx_c in range(9):
+            d_s = (base_d + dt.timedelta(days=idx_c * 6)).isoformat()
+            execs_cw.append(self._mk_wb_csv_exec(canon_wb, d_s, "09:35:00", "NVDA", "BUY", "10", "120.00", raw_ref=f"cw1_{idx_c}"))
+            execs_cw.append(self._mk_wb_csv_exec(canon_wb, d_s, "09:40:00", "NVDA", "SELL", "10", "121.00", raw_ref=f"cw1_{idx_c}"))
+        for idx_c in range(4):
+            d_s = (base_d + dt.timedelta(days=idx_c * 7 + 1)).isoformat()
+            execs_cw.append(self._mk_wb_csv_exec(canon_wb2, d_s, "09:35:00", "AMD", "BUY", "10", "140.00", raw_ref=f"cw2_{idx_c}"))
+            execs_cw.append(self._mk_wb_csv_exec(canon_wb2, d_s, "09:40:00", "AMD", "SELL", "10", "141.00", raw_ref=f"cw2_{idx_c}"))
+        db_cw.ingest_executions(execs_cw, source_label="webull_csv")
+
+        vclock_cw = [0.0]
+        req_ts_cw: list[float] = []
+        win_starts_seen: list[str] = []
+
+        def _mock_cw(_uri, params, _hdrs):
+            req_ts_cw.append(vclock_cw[0])
+            ws = params.get("start_date")
+            cur = params.get("last_client_order_id")
+            if not cur:
+                win_starts_seen.append(ws)
+            # On the very first window, simulate v2 ignoring start_date and overflowing on page 1 -> explicit_floor_stops!
+            if len(win_starts_seen) == 1 and params.get("account_id") == raw_aid:
+                if not cur:
+                    return 200, {
+                        "has_next": True,
+                        "last_client_order_id": "OVF_CUR_1",
+                        "data": [self._mk_wb_api_order("OVF_0", ws, "09:35:00", "NVDA", "BUY", "10", "120.00", fee="0.02")],
+                    }
+                # Page 1 has orders strictly older than ws - 1d -> triggers explicit_floor_stops!
+                old_d = (dt.date.fromisoformat(ws) - dt.timedelta(days=3)).isoformat()
+                return 200, {
+                    "has_next": True,
+                    "last_client_order_id": "OVF_CUR_2",
+                    "data": [self._mk_wb_api_order("OVF_OLD", old_d, "09:35:00", "NVDA", "BUY", "10", "110.00", fee="0.02")],
+                }
+            return 200, {"has_next": False, "data": []}
+
+        ad_cw = WebullSyncAdapter(
+            config_path=str(cfg_p2),
+            http_get_fn=_mock_cw,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda s: vclock_cw.__setitem__(0, vclock_cw[0] + s),
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_cw = ad_cw.sync_recent(db_cw, lookback_days=58, fee_backfill=True)
+        self.assertTrue(res_cw["ok"])
+        self.assertEqual(len(win_starts_seen), 13)  # 9 clusters on acct1 + 4 clusters on acct2
+        self.assertEqual(len(req_ts_cw), 14)  # 13 windows + 1 overflow page
+        self._assert_rolling_9_per_31s(req_ts_cw)
+        self.assertEqual(res_cw["sync_stats"]["explicit_floor_stops"], 1)
+
+    def test_high_volume_58d_livelock_repro_fee_backfill_skips_december_drains_429_isolates_h4_and_upgrades_all_26_days(self) -> None:
+        cfg_p = self.tmp_path / "wb_livelock.json"
+        raw_aid = "WB_LIVE_26"
+        canon_wb = canonicalize_webull_account(raw_aid)
+        self._write_wb_cfg(cfg_p, [{"id": raw_aid, "label": "Webull MARGIN (...2626)"}])
+        fake_now = dt.datetime(2026, 12, 12, 16, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        # Seed 26 Oct/Nov trading days missing fees (webull_csv) + December already-finalized fills
+        # (so December has ZERO missing-fee dates, while API would have 600+ December orders if queried!)
+        oct_nov_dates: list[str] = []
+        d_cur = dt.date(2026, 10, 19)
+        while len(oct_nov_dates) < 26:
+            if d_cur.weekday() < 5:
+                oct_nov_dates.append(d_cur.isoformat())
+            d_cur += dt.timedelta(days=1)
+        self.assertTrue(all(d < "2026-12-01" for d in oct_nov_dates))
+
+        csv_execs = []
+        api_orders_by_date: dict[str, list[dict]] = {}
+        for i, d_s in enumerate(oct_nov_dates):
+            csv_execs.append(self._mk_wb_csv_exec(canon_wb, d_s, "09:35:00", "TSLA", "BUY", "10", "250.00", raw_ref=f"oct_{i}_b"))
+            csv_execs.append(self._mk_wb_csv_exec(canon_wb, d_s, "09:40:00", "TSLA", "SELL", "10", "252.00", raw_ref=f"oct_{i}_s"))
+            api_orders_by_date[d_s] = [
+                self._mk_wb_api_order(f"API_B_{i}", d_s, "09:35:00", "TSLA", "BUY", "10", "250.00", fee="0.02"),
+                self._mk_wb_api_order(f"API_S_{i}", d_s, "09:40:00", "TSLA", "SELL", "10", "252.00", fee="0.04"),
+            ]
+        # Already-final December fills (should NOT be queried by fee_backfill!)
+        csv_execs.append(
+            self._mk_wb_csv_exec(
+                canon_wb, "2026-12-10", "09:35:00", "SPY", "BUY", "10", "600.00",
+                source="webull_api", comm="0", fees="0.02", fees_status="final", raw_ref="dec_fin_b",
+            )
+        )
+        csv_execs.append(
+            self._mk_wb_csv_exec(
+                canon_wb, "2026-12-10", "09:40:00", "SPY", "SELL", "10", "602.00",
+                source="webull_api", comm="0", fees="0.03", fees_status="final", raw_ref="dec_fin_s",
+            )
+        )
+        self.db.ingest_executions(csv_execs, source_label="webull_csv")
+
+        # Seed a pre-existing webull_incomplete_backfill_v1 entry to prove fee_backfill does NOT touch it
+        seed_incomp = {canon_wb: [["2026-12-01", "2026-12-05", int(fake_now.timestamp())]]}
+        conn_s = self.db._connect()
+        try:
+            conn_s.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_incomplete_backfill_v1', ?, '2026-12-12T16:00:00Z')",
+                (json.dumps(seed_incomp),),
+            )
+            conn_s.commit()
+        finally:
+            conn_s.close()
+
+        # Simulate API:
+        # - Fails test if December or omitted-date Window 0 is EVER queried!
+        # - Returns 2 pages per cluster, injects 2 consecutive HTTP 429s on cluster #2 page 1 (same cursor!)
+        #   to prove in-place (12s, 32s) cooldown retries preserve page 0 orders & resume exact cursor!
+        # - Injects an extra pad-day order on `we + 1d` AND `ws - 1d` (when outside any cluster) to prove H4 seam isolation!
+        vclock = [0.0]
+        sleeps_recorded: list[float] = []
+        progress_msgs: list[str] = []
+        queried_windows: list[tuple[str, str]] = []
+        c2_p1_429s = [0]
+        pad_leak_day = "2026-11-26"  # strictly after last Oct/Nov date (Nov 23) and before Dec!
+        self.assertNotIn(pad_leak_day, oct_nov_dates)
+        self.assertGreater(pad_leak_day, oct_nov_dates[-1])
+
+        def _sleep_rec(s: float) -> None:
+            sleeps_recorded.append(round(s, 2))
+            vclock[0] += s
+
+        def _mock_backfill(_uri, params, _hdrs):
+            ws = params.get("start_date")
+            we = params.get("end_date")
+            cur = params.get("last_client_order_id")
+            # NEVER omitted-date Window 0 and NEVER December!
+            self.assertIsNotNone(ws, "fee_backfill must never run omitted-date Window 0")
+            self.assertIsNotNone(we)
+            self.assertLess(ws, "2026-12-01", f"fee_backfill must skip December! Got {ws}..{we}")
+            if not cur:
+                queried_windows.append((ws, we))
+
+            # Inject 2 consecutive 429s on the 2nd cluster's 2nd page (cur == "P1_CUR")
+            if len(queried_windows) == 2 and cur == "P1_CUR" and c2_p1_429s[0] < 2:
+                c2_p1_429s[0] += 1
+                return 429, {"message": "Too Many Requests"}
+
+            ws_d = dt.date.fromisoformat(ws)
+            we_d = dt.date.fromisoformat(we)
+            # Logical cluster dates matching ws..we
+            matching_days = [d for d in oct_nov_dates if ws <= d <= we]
+            half = max(1, len(matching_days) // 2)
+            if not cur:
+                p0_orders = []
+                for md in matching_days[:half]:
+                    p0_orders.extend(api_orders_by_date[md])
+                # Also inject a ws - 1d bleed fill on cluster 1 (outside oct_nov_dates)
+                if len(queried_windows) == 1:
+                    bleed_prev = (ws_d - dt.timedelta(days=1)).isoformat()
+                    p0_orders.append(
+                        self._mk_wb_api_order("BLEED_PREV_DAY", bleed_prev, "19:55:00", "QQQ", "BUY", "5", "500.00", fee="0.01")
+                    )
+                return 200, {"has_next": True, "last_client_order_id": "P1_CUR", "data": p0_orders}
+            else:
+                p1_orders = []
+                for md in matching_days[half:]:
+                    p1_orders.extend(api_orders_by_date[md])
+                # Inject a pad-day bleed fill on we (which is logical_we + 2d) on the last cluster!
+                if we >= oct_nov_dates[-1]:
+                    p1_orders.append(
+                        self._mk_wb_api_order("BLEED_PAD_DAY", we_d.isoformat(), "09:35:00", "QQQ", "BUY", "5", "500.00", fee="0.01")
+                    )
+                return 200, {"has_next": False, "data": p1_orders}
+
+        ad = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=_mock_backfill,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=_sleep_rec,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res = ad.sync_recent(self.db, lookback_days=58, fee_backfill=True, progress_fn=progress_msgs.append)
+
+        self.assertTrue(res["ok"], f"Backfill failed: {res}")
+        self.assertEqual(res["status"], "synced")
+        self.assertFalse(res["partial_history"])
+        self.assertEqual(res["upgraded_fills"], 52)  # All 26 days x 2 fills upgraded to final!
+        self.assertEqual(res["new_fills"], 0)  # H4 seam isolation blocked BOTH bleed fills!
+        self.assertEqual(res["sync_stats"]["fee_backfill"], True)
+        self.assertEqual(res["sync_stats"]["retried_429_count"], 2)
+        self.assertGreaterEqual(res["sync_stats"]["first_429_page_idx"], 0)
+        self.assertGreaterEqual(res["sync_stats"]["cooldown_sleep_sec_total"], 44.0)  # 12s + 32s!
+        self.assertEqual(res["sync_stats"]["fee_backfill_dates_targeted"], 26)
+        self.assertEqual(res["sync_stats"]["fee_backfill_dates_remaining"], 0)
+
+        # Clusters must be oldest-first!
+        ws_list = [w[0] for w in queried_windows]
+        self.assertEqual(ws_list, sorted(ws_list))
+        # Cooldown progress emitted on both 429 retries!
+        self.assertTrue(any("retry 1/3" in m for m in progress_msgs))
+        self.assertTrue(any("retry 2/3" in m for m in progress_msgs))
+        self.assertTrue(any("Backfilling Webull fees" in m for m in progress_msgs))
+        # Verify 12.0s and 32.0s cooldown sleeps occurred
+        self.assertIn(12.0, sleeps_recorded)
+        self.assertIn(32.0, sleeps_recorded)
+
+        # Verify ZERO missing Webull fee dates remain
+        rem_missing = self.db.get_missing_webull_fee_dates("2026-10-16", "2026-12-11", include_placed_dates=True)
+        self.assertEqual(rem_missing, {})
+
+        # Verify webull_synced_windows_v1 recorded strictly logical (ws, we) — NEVER pad_end_d (`we + 2d`) —
+        # AND webull_incomplete_backfill_v1 was NOT touched!
+        conn_c = self.db._connect()
+        try:
+            f_doc = json.loads(
+                conn_c.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_synced_windows_v1'").fetchone()["meta_value"]
+            )
+            for ent in f_doc.get(canon_wb, []):
+                self.assertLessEqual(ent[1], oct_nov_dates[-1], f"Pad day leaked into synced_windows frontier: {ent}")
+            inc_doc = json.loads(
+                conn_c.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'").fetchone()["meta_value"]
+            )
+            self.assertEqual(inc_doc, seed_incomp)
+        finally:
+            conn_c.close()
+
+    def test_safety_and_ux_edge_cases_c1_h2_h3_h5_h6_live_progress_and_support_bundle(self) -> None:
+        from journal_server import _sanitize_support_bundle_event, _scrub_support_acct_keys
+
+        cfg_p = self.tmp_path / "wb_edge.json"
+        raw_aid = "WB_EDGE_1"
+        canon_wb = canonicalize_webull_account(raw_aid)
+        self._write_wb_cfg(cfg_p, [{"id": raw_aid, "label": "Webull CASH (...3030)"}])
+        fake_now = dt.datetime(2026, 12, 12, 16, 0, 0, tzinfo=dt.timezone.utc)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+        # --- H2: Zero-request fee_backfill clean ok: True exit + GTC placed-date + calendar >58d / T+0 exclusion ---
+        db_h2 = JournalDB(str(self.tmp_path / "h2.db"))
+        # 1) Swing entry 70 days ago (missing fees) closed 5 days ago (final fees) -> NOT countable in 58d!
+        # 2) Today's T+0 CSV import (2026-12-12), INCLUDING a T+0 GTC order placed 5d ago (2026-12-07) ->
+        #    MUST NOT leak 2026-12-07 into settled backfill or poison tomorrow's 24h attempt ledger (MEDIUM-1)!
+        t0_gtc_placed_utc = et_str_to_utc_iso("2026-12-07 09:30:00")
+        db_h2.ingest_executions(
+            [
+                self._mk_wb_csv_exec(canon_wb, "2026-09-20", "09:35:00", "OLDW", "BUY", "10", "50.00", raw_ref="old_open"),
+                self._mk_wb_csv_exec(
+                    canon_wb, "2026-12-07", "09:40:00", "OLDW", "SELL", "10", "55.00",
+                    source="webull_api", comm="0", fees="0.02", fees_status="final", raw_ref="old_close",
+                ),
+                self._mk_wb_csv_exec(
+                    canon_wb, "2026-12-12", "09:35:00", "TZERO", "BUY", "10", "100.00",
+                    raw_ref=f"t0_b|placed={t0_gtc_placed_utc}",
+                ),
+                self._mk_wb_csv_exec(canon_wb, "2026-12-12", "09:40:00", "TZERO", "SELL", "10", "101.00", raw_ref="t0_s"),
+            ],
+            source_label="webull_csv",
+        )
+        self.assertEqual(
+            db_h2.get_missing_webull_fee_dates("2026-10-16", "2026-12-11", include_placed_dates=True),
+            {},
+        )
+        with mock.patch("journal_db.now_et_date_str", return_value="2026-12-12"), mock.patch("journal_db.dt.datetime", _FakeDT):
+            cal_h2 = db_h2.get_calendar_month(2026, 12)
+        self.assertEqual(cal_h2["missing_webull_fee_days_58d"], 0)
+        self.assertEqual(cal_h2["actionable_webull_fee_days_58d"], 0)
+        self.assertEqual(cal_h2["webull_fee_backfill_blocked_reason"], "")
+
+        # Zero-request fee_backfill exits cleanly with 0 HTTP calls!
+        h2_http_calls = [0]
+        ad_h2 = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=lambda *a: (h2_http_calls.__setitem__(0, h2_http_calls[0] + 1) or (200, {"data": []})),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_h2 = ad_h2.sync_recent(db_h2, lookback_days=58, fee_backfill=True)
+        self.assertTrue(res_h2["ok"])
+        self.assertEqual(res_h2["status"], "synced")
+        self.assertEqual(h2_http_calls[0], 0)
+
+        # GTC placed-date extraction via raw_ref `|placed=<UTC_ISO>`
+        gtc_placed_utc = et_str_to_utc_iso("2026-11-10 09:30:00")
+        db_h2.ingest_executions(
+            [
+                self._mk_wb_csv_exec(
+                    canon_wb, "2026-11-18", "10:00:00", "GTCX", "BUY", "10", "20.00",
+                    raw_ref=f"wb.csv#L2|placed={gtc_placed_utc}",
+                ),
+                self._mk_wb_csv_exec(canon_wb, "2026-11-18", "10:05:00", "GTCX", "SELL", "10", "21.00", raw_ref="wb.csv#L3"),
+            ],
+            source_label="webull_csv",
+        )
+        with_placed = db_h2.get_missing_webull_fee_dates("2026-10-16", "2026-12-11", include_placed_dates=True)
+        no_placed = db_h2.get_missing_webull_fee_dates("2026-10-16", "2026-12-11", include_placed_dates=False)
+        self.assertEqual(with_placed[canon_wb], {"2026-11-10", "2026-11-18"})
+        self.assertEqual(no_placed[canon_wb], {"2026-11-18"})
+
+        # MEDIUM-2: Interrupted/partial fee_backfill where placed-date cluster (2026-11-10) succeeded
+        # but fill-date cluster (2026-11-18) failed MUST NOT stamp 2026-11-10 into 24h attempted ledger!
+        part_calls = [0]
+
+        def _mock_h3_partial(_uri, params, _hdrs):
+            part_calls[0] += 1
+            if part_calls[0] == 1:
+                return 200, {"has_next": False, "data": []}
+            return 500, {"message": "cluster2 failed"}
+
+        ad_h3_part = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=_mock_h3_partial,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_h3_part = ad_h3_part.sync_recent(db_h2, lookback_days=58, fee_backfill=True)
+        self.assertTrue(res_h3_part["partial_history"])
+        conn_p2 = db_h2._connect()
+        try:
+            att_p2_row = conn_p2.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
+            ).fetchone()
+            att_p2 = json.loads(att_p2_row["meta_value"]) if att_p2_row else {}
+            self.assertNotIn("2026-11-10", att_p2.get(canon_wb, {}))
+        finally:
+            conn_p2.close()
+
+        # --- H3: Unfillable 24h attempt ledger + Calendar disablement reasons (attempted_24h & account_disabled) ---
+        # Full clean fee_backfill where API returns empty (no fees for 2026-11-18) -> stamps 24h ledger!
+        ad_h3 = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=lambda *a: (200, {"has_next": False, "data": []}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_h3 = ad_h3.sync_recent(db_h2, lookback_days=58, fee_backfill=True)
+        self.assertTrue(res_h3["ok"])
+        self.assertEqual(res_h3["sync_stats"]["fee_backfill_dates_remaining"], 1)
+
+        # Immediately re-running fee_backfill makes ZERO HTTP calls because 2026-11-18 & 2026-11-10 are in 24h ledger!
+        h3_re_calls = [0]
+        ad_h3_re = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=lambda *a: (h3_re_calls.__setitem__(0, h3_re_calls[0] + 1) or (200, {"data": []})),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_h3_re = ad_h3_re.sync_recent(db_h2, lookback_days=58, fee_backfill=True)
+        self.assertTrue(res_h3_re["ok"])
+        self.assertEqual(h3_re_calls[0], 0)
+
+        with mock.patch("journal_db.now_et_date_str", return_value="2026-12-12"), mock.patch("journal_db.dt.datetime", _FakeDT):
+            cal_att = db_h2.get_calendar_month(2026, 11)
+        self.assertEqual(cal_att["missing_webull_fee_days_58d"], 1)
+        self.assertEqual(cal_att["actionable_webull_fee_days_58d"], 0)
+        self.assertEqual(cal_att["webull_fee_backfill_blocked_reason"], "attempted_24h")
+        # Clear attempted ledger to test pure account_disabled + unmappable WEBULL_DEFAULT
+        conn_cl = db_h2._connect()
+        try:
+            conn_cl.execute("DELETE FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'")
+            conn_cl.commit()
+        finally:
+            conn_cl.close()
+        with mock.patch("journal_db.now_et_date_str", return_value="2026-12-12"), mock.patch("journal_db.dt.datetime", _FakeDT):
+            cal_dis_only = db_h2.get_calendar_month(2026, 11, disabled_sync_accounts=[canon_wb])
+        self.assertEqual(cal_dis_only["missing_webull_fee_days_58d"], 1)
+        self.assertEqual(cal_dis_only["actionable_webull_fee_days_58d"], 0)
+        self.assertEqual(cal_dis_only["webull_fee_backfill_blocked_reason"], "account_disabled")
+
+        # --- C1: Mid-run PnL Enforcer launch abort during page fetch AND during 429 cooldown sleep ---
+        db_c1 = JournalDB(str(self.tmp_path / "c1.db"))
+        enf_live = [False]
+        c1_calls = [0]
+
+        def _mock_c1_fetch(_uri, params, _hdrs):
+            c1_calls[0] += 1
+            if c1_calls[0] == 1:
+                # Window 0 finishes cleanly
+                return 200, {
+                    "has_next": False,
+                    "data": [
+                        self._mk_wb_api_order("C1_W0_B", "2026-12-11", "09:35:00", "AAPL", "BUY", "10", "200.00", fee="0.01"),
+                        self._mk_wb_api_order("C1_W0_S", "2026-12-11", "09:40:00", "AAPL", "SELL", "10", "205.00", fee="0.01"),
+                    ],
+                }
+            if c1_calls[0] == 2:
+                # Window 1 page 0 returns partial page, then Enforcer opens before page 1!
+                enf_live[0] = True
+                return 200, {
+                    "has_next": True,
+                    "last_client_order_id": "C1_CUR",
+                    "data": [self._mk_wb_api_order("C1_W1_DROP", "2026-12-03", "09:35:00", "NVDA", "BUY", "5", "120.00", fee="0.01")],
+                }
+            raise AssertionError("Must NOT issue another HTTP GET after PnL Enforcer opened mid-run!")
+
+        ad_c1 = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=_mock_c1_fetch,
+            enforcer_running_fn=lambda: enf_live[0],
+            sleep_fn=lambda _s: None,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_c1 = ad_c1.sync_recent(db_c1, lookback_days=21)
+        self.assertTrue(res_c1["ok"])
+        self.assertTrue(res_c1["partial_history"])
+        self.assertIn("acct_1:enforcer_became_live", res_c1["partial_reason_codes"])
+        self.assertEqual(db_c1.get_day_detail("2026-12-11")["summary"]["total_trades"], 1)  # Window 0 committed!
+        self.assertEqual(db_c1.get_day_detail("2026-12-03")["summary"]["total_trades"], 0)  # Unfinished Window 1 discarded!
+
+        # C1b: Enforcer opens DURING a 429 cooldown sleep -> aborts immediately without firing retry!
+        enf_live2 = [False]
+        c1b_calls = [0]
+
+        def _mock_c1b(_uri, params, _hdrs):
+            c1b_calls[0] += 1
+            if c1b_calls[0] == 1:
+                return 200, {"has_next": False, "data": [self._mk_wb_api_order("C1B_1", "2026-12-11", "09:35:00", "META", "BUY", "1", "500.00")]}
+            if c1b_calls[0] == 2:
+                return 429, {"message": "limit"}
+            raise AssertionError("Must NOT retry after Enforcer opened during cooldown sleep!")
+
+        def _sleep_c1b(s: float) -> None:
+            if s >= 10.0:
+                enf_live2[0] = True
+
+        ad_c1b = WebullSyncAdapter(
+            config_path=str(cfg_p), http_get_fn=_mock_c1b, enforcer_running_fn=lambda: enf_live2[0], sleep_fn=_sleep_c1b
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_c1b = ad_c1b.sync_recent(JournalDB(str(self.tmp_path / "c1b.db")), lookback_days=21)
+        self.assertEqual(c1b_calls[0], 2)
+        self.assertIn("acct_1:enforcer_became_live", res_c1b["partial_reason_codes"])
+
+        # --- H5: Wall-clock time_budget graceful pause at window boundary ---
+        db_h5 = JournalDB(str(self.tmp_path / "h5.db"))
+        ad_h5 = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=lambda *a: (200, {"has_next": False, "data": []}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        ad_h5.MAX_SYNC_WALL_SEC_IDLE = 3.0  # Triggers after Window 0 + Window 1!
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_h5 = ad_h5.sync_recent(db_h5, lookback_days=58)
+        self.assertTrue(res_h5["partial_history"])
+        self.assertIn("acct_1:time_budget", res_h5["partial_reason_codes"])
+        self.assertTrue(any("Saved progress through" in r for r in res_h5["partial_reasons"]))
+
+        # --- H6: Density-gated bisection (page_idx >= 3 bisects; page_idx < 3 stays un-bisected) + 80-entry coalescing ---
+        db_h6 = JournalDB(str(self.tmp_path / "h6.db"))
+        h6_win_pgs: dict[str, int] = {}
+
+        def _mock_h6(_uri, params, _hdrs):
+            ws = params.get("start_date")
+            if ws is None:
+                return 200, {"has_next": False, "data": []}
+            h6_win_pgs[ws] = h6_win_pgs.get(ws, 0) + 1
+            # On the first older window (6-day slice), return 3 non-empty pages (page_idx reaches 3) then fail with 500 -> BISECT!
+            if len(h6_win_pgs) == 1:
+                if h6_win_pgs[ws] <= 3:
+                    return 200, {
+                        "has_next": True,
+                        "last_client_order_id": f"H6_C_{h6_win_pgs[ws]}",
+                        "data": [self._mk_wb_api_order(f"H6_O_{h6_win_pgs[ws]}", ws, "09:35:00", "AAPL", "BUY", "1", "200.00")],
+                    }
+                return 500, {"message": "boom"}
+            # On the second older window, fail on page 0 (page_idx == 0 < 3) -> MUST NOT BISECT!
+            return 500, {"message": "boom2"}
+
+        ad_h6 = WebullSyncAdapter(
+            config_path=str(cfg_p), http_get_fn=_mock_h6, enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            res_h6 = ad_h6.sync_recent(db_h6, lookback_days=21)
+        self.assertTrue(res_h6["partial_history"])
+        conn_h6 = db_h6._connect()
+        try:
+            inc_h6 = json.loads(
+                conn_h6.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'").fetchone()["meta_value"]
+            )[canon_wb]
+        finally:
+            conn_h6.close()
+        # First older window (6d: 2026-11-30..2026-12-05) was bisected into 2 halves (3d + 3d)!
+        # Second older window (2026-11-24..2026-11-29) had page_idx == 0 < 3 so stayed as 1 un-bisected 6d entry!
+        spans_h6 = [(dt.date.fromisoformat(e[1]) - dt.date.fromisoformat(e[0])).days + 1 for e in inc_h6]
+        self.assertEqual(spans_h6[:2], [3, 3], f"Expected bisected 3d+3d halves, got {inc_h6}")
+        self.assertGreaterEqual(spans_h6[2], 4, f"Expected un-bisected older window, got {inc_h6}")
+
+        # 80-entry retention + contiguous range coalescing in webull_synced_windows_v1
+        db_coal = JournalDB(str(self.tmp_path / "coal.db"))
+        ts_c = int(fake_now.timestamp())
+        # Pre-seed 55 single-day entries + contiguous neighbor 2026-11-10..2026-11-12 so completing 2026-11-13..2026-11-15 coalesces to 6d!
+        seed_f = [[(dt.date(2026, 8, 1) + dt.timedelta(days=i * 2)).isoformat(), (dt.date(2026, 8, 1) + dt.timedelta(days=i * 2)).isoformat(), ts_c - 10] for i in range(50)]
+        seed_f.append(["2026-11-10", "2026-11-12", ts_c - 10])
+        conn_co = db_coal._connect()
+        try:
+            conn_co.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_synced_windows_v1', ?, '2026-12-12T16:00:00Z')",
+                (json.dumps({canon_wb: seed_f}),),
+            )
+            conn_co.commit()
+        finally:
+            conn_co.close()
+        db_coal.ingest_executions(
+            [
+                self._mk_wb_csv_exec(canon_wb, "2026-11-13", "09:35:00", "QQQ", "BUY", "1", "500.00"),
+                self._mk_wb_csv_exec(canon_wb, "2026-11-15", "09:35:00", "QQQ", "SELL", "1", "501.00"),
+            ],
+            source_label="webull_csv",
+        )
+        ad_coal = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=lambda *a: (200, {"has_next": False, "data": []}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+            ad_coal.sync_recent(db_coal, lookback_days=58, fee_backfill=True)
+        conn_co2 = db_coal._connect()
+        try:
+            f_after = json.loads(
+                conn_co2.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_synced_windows_v1'").fetchone()["meta_value"]
+            )[canon_wb]
+        finally:
+            conn_co2.close()
+        self.assertGreater(len(f_after), 45)  # Retained > 40 (up to 80)!
+        self.assertTrue(any(e[0] == "2026-11-10" and e[1] == "2026-11-15" for e in f_after), f"Expected coalesced 11-10..11-15, got {f_after[-5:]}")
+
+        # --- Live /api/job-status progress on POST /api/sync-brokers (fee_backfill=True) & cleared on finish ---
+        db_srv_p = str(self.tmp_path / "srv_prog.db")
+        db_srv = JournalDB(db_srv_p)
+        db_srv.ingest_executions(
+            [
+                self._mk_wb_csv_exec(canon_wb, "2026-11-20", "09:35:00", "NVDA", "BUY", "10", "130.00"),
+                self._mk_wb_csv_exec(canon_wb, "2026-11-20", "09:40:00", "NVDA", "SELL", "10", "132.00"),
+            ],
+            source_label="webull_csv",
+        )
+        gate_hit = threading.Event()
+        gate_release = threading.Event()
+        srv_calls = [0]
+
+        def _mock_srv_wb(_uri, params, _hdrs):
+            srv_calls[0] += 1
+            if srv_calls[0] == 1:
+                return 429, {"message": "limit"}
+            return 200, {
+                "has_next": False,
+                "data": [
+                    self._mk_wb_api_order("SRV_B", "2026-11-20", "09:35:00", "NVDA", "BUY", "10", "130.00", fee="0.02"),
+                    self._mk_wb_api_order("SRV_S", "2026-11-20", "09:40:00", "NVDA", "SELL", "10", "132.00", fee="0.02"),
+                ],
+            }
+
+        def _sleep_srv(s: float) -> None:
+            if s >= 10.0:
+                gate_hit.set()
+                gate_release.wait(timeout=5.0)
+
+        port = _find_consecutive_free_ports(1)
+        srv, ctx = create_journal_server(
+            db_path=db_srv_p,
+            port=port,
+            config_path=str(cfg_p),
+            enforcer_running_fn=lambda: False,
+        )
+        ctx.webull_adapter = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=_mock_srv_wb,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=_sleep_srv,
+        )
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            hdrs = {"X-Journal-Token": ctx.csrf_token, "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}
+            with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-12"), mock.patch("broker_sync.dt.datetime", _FakeDT):
+                req_launch = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/sync-brokers",
+                    data=json.dumps({"broker": "ALL", "lookback_days": 7, "fee_backfill": True}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_launch, timeout=5) as r_l:
+                    self.assertEqual(r_l.status, 202)
+                self.assertTrue(gate_hit.wait(timeout=5.0), "Job did not reach 429 cooldown sleep")
+                req_st_mid = urllib.request.Request(f"http://127.0.0.1:{port}/api/job-status", headers=hdrs, method="GET")
+                with urllib.request.urlopen(req_st_mid, timeout=5) as r_st:
+                    st_mid = json.loads(r_st.read().decode("utf-8"))["job"]
+                self.assertTrue(st_mid["running"])
+                self.assertIn("Webull rate-limit cooldown", str(st_mid.get("progress") or ""))
+                gate_release.set()
+                # Poll until finished and verify progress is cleared
+                final_job = st_mid
+                for _ in range(50):
+                    time.sleep(0.05)
+                    req_st_f = urllib.request.Request(f"http://127.0.0.1:{port}/api/job-status", headers=hdrs, method="GET")
+                    with urllib.request.urlopen(req_st_f, timeout=5) as r_f:
+                        final_job = json.loads(r_f.read().decode("utf-8"))["job"]
+                    if not final_job["running"]:
+                        break
+                self.assertFalse(final_job["running"])
+                self.assertIsNone(final_job["progress"])
+                self.assertTrue(final_job["ok"])
+                self.assertEqual(final_job["result"]["brokers"]["WEBULL"]["lookback_days"], 58)
+                self.assertEqual(final_job["result"]["brokers"]["WEBULL"]["upgraded_fills"], 2)
+        finally:
+            gate_release.set()
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=3.0)
+
+        # --- Support Bundle zero-redaction check on ALL new sync_stats keys & partial_reason_codes ---
+        raw_evt = {
+            "ts_utc": "2026-12-12T16:00:00Z",
+            "version": "2.6.2",
+            "level": "INFO",
+            "category": "broker_sync",
+            "event": "sync_outcome",
+            "pid": 42,
+            "detail": {
+                "broker": "webull",
+                "status": "partial_synced",
+                "ok": True,
+                "partial_reason_codes": ["acct_1:enforcer_became_live", "acct_1:time_budget"],
+                "sync_stats": {
+                    "fee_backfill": True,
+                    "retried_429_count": 3,
+                    "first_429_page_idx": 9,
+                    "cooldown_sleep_sec_total": 44.0,
+                    "fee_backfill_dates_targeted": 26,
+                    "fee_backfill_dates_remaining": 0,
+                    "explicit_floor_stops": 1,
+                    "w0_mode": "explicit_backfill",
+                },
+            },
+        }
+        clean_evt, red_cnt = _sanitize_support_bundle_event(raw_evt, {}, [])
+        self.assertEqual(red_cnt, 0, f"Unexpected redactions on new telemetry keys: {clean_evt}")
+        self.assertEqual(clean_evt["detail"]["partial_reason_codes"], ["acct_1:enforcer_became_live", "acct_1:time_budget"])
+        ss = clean_evt["detail"]["sync_stats"]
+        self.assertTrue(ss["fee_backfill"])
+        self.assertEqual(ss["retried_429_count"], 3)
+        self.assertEqual(ss["first_429_page_idx"], 9)
+        self.assertEqual(ss["cooldown_sleep_sec_total"], 44.0)
+        self.assertEqual(ss["fee_backfill_dates_targeted"], 26)
+        self.assertEqual(ss["fee_backfill_dates_remaining"], 0)
+        self.assertEqual(ss["explicit_floor_stops"], 1)
+        scrubbed_json, acct_hits = _scrub_support_acct_keys(json.dumps(clean_evt))
+        self.assertEqual(acct_hits, 0, f"New keys/codes collided with _scrub_support_acct_keys: {scrubbed_json}")
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):

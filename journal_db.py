@@ -31,7 +31,7 @@ import statistics
 import struct
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import unicodedata
 import zlib
 
@@ -9777,6 +9777,59 @@ class JournalDB:
     # Calendar View Query (Realized P&L from `lot_matches` by `close_date_et`)
     # --------------------------------------------------------------------------
 
+    def get_missing_webull_fee_dates(
+        self,
+        start_date_et: str,
+        end_date_et: str,
+        *,
+        include_placed_dates: bool = True,
+    ) -> Dict[str, Set[str]]:
+        """Returns `{canonical_account: set(YYYY-MM-DD)}` of ET dates in `[start_date_et .. end_date_et]`
+        that have Webull executions missing final regulatory fees (`fees_status != 'final'`,
+        `commission IS NULL`, `fees IS NULL`). When `include_placed_dates=True`, also includes the
+        ET date of any `|placed=<UTC_ISO>` suffix in `raw_ref` within `[start_date_et .. end_date_et]`
+        so GTC CSV orders placed days before fill are covered."""
+        s_lo = str(start_date_et or "").strip()
+        s_hi = str(end_date_et or "").strip()
+        if not s_lo or not s_hi or s_lo > s_hi:
+            return {}
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT account, trade_date_et, raw_ref
+                  FROM executions
+                 WHERE (
+                           LOWER(SUBSTR(COALESCE(source, ''), 1, 6)) = 'webull'
+                        OR UPPER(SUBSTR(COALESCE(account, ''), 1, 7)) = 'WEBULL_'
+                       )
+                   AND COALESCE(fees_status, '') != 'final'
+                   AND commission IS NULL
+                   AND fees IS NULL
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+        out: Dict[str, Set[str]] = collections.defaultdict(set)
+        for row in rows:
+            acct = str(row["account"] or "").strip().upper()
+            if not acct:
+                continue
+            td = str(row["trade_date_et"] or "").strip()
+            if td and s_lo <= td <= s_hi:
+                out[acct].add(td)
+                if include_placed_dates:
+                    placed_utc = _extract_placed_utc_from_raw_ref(row["raw_ref"])
+                    if placed_utc:
+                        try:
+                            _, _, placed_et_d = parse_iso_to_utc_and_et(placed_utc)
+                            if placed_et_d and s_lo <= placed_et_d <= s_hi:
+                                out[acct].add(placed_et_d)
+                        except Exception:
+                            pass
+        return {k: set(v) for k, v in out.items() if v}
+
     def get_calendar_month(
         self,
         year: int,
@@ -9786,6 +9839,8 @@ class JournalDB:
         date_to: Optional[str] = None,
         pnl_mode: str = "net",
         account: Optional[str] = None,
+        disabled_sync_accounts: Optional[Iterable[str]] = None,
+        webull_account_count: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Returns monthly calendar grid (Sun..Sat weeks + weekly totals) summing realized P&L
         from `lot_matches` by `close_date_et` so multi-day/overnight exits land on the exact day realized."""
@@ -9803,6 +9858,9 @@ class JournalDB:
         extra_where, extra_params = self._build_date_and_symbol_where(
             "close_date_et", symbol=symbol, year=None, date_from=date_from, date_to=date_to, account=account
         )
+        disabled_set: Set[str] = {
+            str(a).strip().upper() for a in (disabled_sync_accounts or ()) if str(a).strip()
+        }
 
         conn = self._connect()
         try:
@@ -9838,21 +9896,118 @@ class JournalDB:
             ).fetchall()
 
             today_et_s = now_et_date_str()
-            cutoff_58d_s = (dt.date.fromisoformat(today_et_s) - dt.timedelta(days=57)).isoformat()
-            missing_58d_row = conn.execute(
+            today_et_d = dt.date.fromisoformat(today_et_s)
+            cutoff_58d_s = (today_et_d - dt.timedelta(days=57)).isoformat()
+            yesterday_et_s = (today_et_d - dt.timedelta(days=1)).isoformat()
+            missing_58d_rows = conn.execute(
                 f"""
-                SELECT COUNT(DISTINCT close_date_et) AS c
-                  FROM lot_matches
-                 WHERE is_excluded = 0
-                   AND fees_status = 'unavailable'
-                   AND close_date_et >= ? AND close_date_et <= ?
-                   {extra_where}
+                SELECT DISTINCT lm.close_date_et AS close_d,
+                                lm.account AS acct,
+                                e.trade_date_et AS exec_d
+                  FROM (
+                        SELECT close_date_et, account, open_exec_id, close_exec_id
+                          FROM lot_matches
+                         WHERE is_excluded = 0
+                           AND fees_status = 'unavailable'
+                           AND close_date_et >= ? AND close_date_et <= ?
+                           {extra_where}
+                       ) AS lm
+                  JOIN executions e
+                    ON (e.exec_id = lm.open_exec_id OR e.exec_id = lm.close_exec_id)
+                 WHERE (
+                           LOWER(SUBSTR(COALESCE(e.source, ''), 1, 6)) = 'webull'
+                        OR UPPER(SUBSTR(COALESCE(e.account, ''), 1, 7)) = 'WEBULL_'
+                       )
+                   AND COALESCE(e.fees_status, '') != 'final'
+                   AND e.commission IS NULL
+                   AND e.fees IS NULL
+                   AND e.trade_date_et >= ? AND e.trade_date_et <= ?
                 """,
-                [cutoff_58d_s, today_et_s, *extra_params],
+                [cutoff_58d_s, today_et_s, *extra_params, cutoff_58d_s, yesterday_et_s],
+            ).fetchall()
+
+            wb_acct_rows = conn.execute(
+                """
+                SELECT DISTINCT UPPER(account) AS a
+                  FROM executions
+                 WHERE UPPER(SUBSTR(COALESCE(account, ''), 1, 7)) = 'WEBULL_'
+                """
+            ).fetchall()
+            all_wb_accts = {str(r["a"] or "").strip().upper() for r in wb_acct_rows if r["a"]}
+
+            att_row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
             ).fetchone()
-            missing_wb_fee_days_58d = int((missing_58d_row["c"] if missing_58d_row else 0) or 0)
+            att_raw = att_row["meta_value"] if att_row else ""
         finally:
             conn.close()
+
+        now_epoch = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        attempted_active: Dict[str, Set[str]] = {}
+        if att_raw:
+            try:
+                att_doc = json.loads(str(att_raw))
+                if isinstance(att_doc, dict):
+                    for a_k, d_map in att_doc.items():
+                        if not isinstance(a_k, str) or not isinstance(d_map, dict):
+                            continue
+                        a_u = a_k.strip().upper()
+                        active_ds: Set[str] = set()
+                        for d_k, ts_v in d_map.items():
+                            if (
+                                isinstance(d_k, str)
+                                and isinstance(ts_v, (int, float))
+                                and not isinstance(ts_v, bool)
+                                and 0 <= (now_epoch - int(ts_v)) <= 86400
+                            ):
+                                active_ds.add(d_k.strip())
+                        if active_ds:
+                            attempted_active[a_u] = active_ds
+            except Exception:
+                attempted_active = {}
+
+        unmappable_default = (
+            "WEBULL_DEFAULT" in all_wb_accts
+            and (
+                len(all_wb_accts) > 1
+                or (webull_account_count is not None and int(webull_account_count) > 1)
+            )
+        )
+        missing_close_dates: Set[str] = set()
+        actionable_close_dates: Set[str] = set()
+        blocked_by_attempted = False
+        blocked_by_disabled = False
+        for mr in missing_58d_rows:
+            close_d = str(mr["close_d"] or "").strip()
+            acct_u = str(mr["acct"] or "").strip().upper()
+            exec_d = str(mr["exec_d"] or "").strip()
+            if not close_d:
+                continue
+            missing_close_dates.add(close_d)
+            is_disabled = acct_u in disabled_set
+            is_unmappable = acct_u == "WEBULL_DEFAULT" and unmappable_default
+            is_attempted = exec_d in attempted_active.get(acct_u, set())
+            if not is_disabled and not is_unmappable and not is_attempted:
+                actionable_close_dates.add(close_d)
+            else:
+                if is_disabled or is_unmappable:
+                    blocked_by_disabled = True
+                if is_attempted:
+                    blocked_by_attempted = True
+
+        missing_wb_fee_days_58d = len(missing_close_dates)
+        actionable_wb_fee_days_58d = len(actionable_close_dates)
+        if missing_wb_fee_days_58d > 0 and actionable_wb_fee_days_58d == 0:
+            if blocked_by_attempted and not blocked_by_disabled:
+                webull_fee_backfill_blocked_reason = "attempted_24h"
+            elif blocked_by_disabled and not blocked_by_attempted:
+                webull_fee_backfill_blocked_reason = "account_disabled"
+            elif blocked_by_attempted:
+                webull_fee_backfill_blocked_reason = "attempted_24h"
+            else:
+                webull_fee_backfill_blocked_reason = "account_disabled"
+        else:
+            webull_fee_backfill_blocked_reason = ""
 
         day_map: Dict[str, Dict[str, Any]] = {}
         for r in day_rows:
@@ -9983,6 +10138,8 @@ class JournalDB:
             "provisional_fee_days": provisional_fee_days,
             "missing_webull_fee_days": missing_wb_fee_days_month,
             "missing_webull_fee_days_58d": missing_wb_fee_days_58d,
+            "actionable_webull_fee_days_58d": actionable_wb_fee_days_58d,
+            "webull_fee_backfill_blocked_reason": webull_fee_backfill_blocked_reason,
             "weeks": weeks,
             "available_years": avail_years,
         }
@@ -13356,6 +13513,26 @@ class JournalDB:
         finally:
             conn.close()
 
+    def get_data_epoch(self) -> str:
+        """Pure read-only lookup of the current `data_epoch` stored in `journal_meta`."""
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'data_epoch'"
+            ).fetchone()
+            return str(row["meta_value"] or "").strip() if row else ""
+        except sqlite3.OperationalError as exc:
+            low_e = str(exc).lower()
+            if "no such table" in low_e:
+                return ""
+            if "locked" in low_e or "busy" in low_e:
+                raise JournalDBBusyError("Database is currently busy reading data epoch.") from exc
+            raise
+        finally:
+            if conn is not None:
+                conn.close()
+
     def get_or_init_data_epoch(self) -> str:
         """Returns the current opaque `data_epoch` token stored in `journal_meta`, initializing one
         on first boot if absent. Rotated atomically on every `.pnlbak` restore so stale open browser
@@ -13434,6 +13611,114 @@ class JournalDB:
     def create_backup_file(self, dest_path: str, **kwargs: Any) -> Dict[str, Any]:
         """Convenience wrapper around `write_journal_backup_file(self, dest_path, **kwargs)`."""
         return write_journal_backup_file(self, dest_path, **kwargs)
+
+    def peek_support_tester_id(self) -> Optional[str]:
+        """Pure read-only lookup of the persisted anonymous `support_tester_id` in `journal_meta`.
+        Used by `GET /api/settings` so GET requests never perform SQLite writes."""
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'support_tester_id'"
+            ).fetchone()
+            if row is None:
+                return None
+            val = str(row["meta_value"] or "").strip().lower()
+            return val if _SUPPORT_TESTER_ID_RE.fullmatch(val) else None
+        except sqlite3.OperationalError as exc:
+            low_e = str(exc).lower()
+            if "no such table" in low_e:
+                return None
+            if "locked" in low_e or "busy" in low_e:
+                raise JournalDBBusyError("Database is currently busy reading support tester ID.") from exc
+            raise
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def get_or_init_support_tester_id(
+        self, candidate_fn: Optional[Callable[[], Optional[str]]] = None
+    ) -> str:
+        """Returns the persistent anonymous 6..8-hex `support_tester_id` from `journal_meta`,
+        initializing it once on first use (optionally adopting a valid Enforcer ID via
+        `candidate_fn` invoked strictly outside SQLite locks). Raises `JournalDBBusyError`
+        if the database is locked — NEVER falls back to an uncommitted ephemeral ID."""
+        existing = self.peek_support_tester_id()
+        if existing is not None:
+            return existing
+
+        cand_val = ""
+        if callable(candidate_fn):
+            try:
+                raw_cand = candidate_fn()
+                if isinstance(raw_cand, str):
+                    cand_val = raw_cand.strip().lower()
+            except Exception:
+                cand_val = ""
+
+        if _SUPPORT_TESTER_ID_RE.fullmatch(cand_val):
+            chosen, source = cand_val, "enforcer"
+        else:
+            chosen, source = os.urandom(3).hex(), "generated"
+
+        if not self._write_lock.acquire(timeout=2.0):
+            raise JournalDBBusyError(
+                "Database is currently busy initializing support tester ID. Please retry."
+            )
+        try:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._connect()
+                conn.execute("PRAGMA busy_timeout = 2000;")
+                conn.execute("BEGIN IMMEDIATE;")
+                row2 = conn.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'support_tester_id'"
+                ).fetchone()
+                if row2 is not None:
+                    winner = str(row2["meta_value"] or "").strip().lower()
+                    if _SUPPORT_TESTER_ID_RE.fullmatch(winner):
+                        conn.execute("COMMIT;")
+                        return winner
+                ts_now = now_utc_iso()
+                conn.execute(
+                    "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('support_tester_id', ?, ?)",
+                    (chosen, ts_now),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('support_tester_id_source', ?, ?)",
+                    (source, ts_now),
+                )
+                conn.execute("COMMIT;")
+                return chosen
+            except sqlite3.OperationalError as exc:
+                if conn is not None:
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                low_e = str(exc).lower()
+                if "locked" in low_e or "busy" in low_e:
+                    raise JournalDBBusyError(
+                        "Database is currently locked while initializing support tester ID. Please retry."
+                    ) from exc
+                raise
+            except Exception:
+                if conn is not None:
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if conn is not None:
+                    conn.close()
+        finally:
+            self._write_lock.release()
+
+
+_SUPPORT_TESTER_ID_RE = re.compile(r"^[a-f0-9]{6,8}$")
 
 
 DIAG_ALLOWED_SOURCES = frozenset(
@@ -14219,6 +14504,14 @@ def write_journal_backup_file(
                 snap_conn.execute("BEGIN IMMEDIATE;")
                 try:
                     _scrub_snapshot_db_paths(snap_conn)
+                    if not include_secrets:
+                        has_jmeta = snap_conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal_meta'"
+                        ).fetchone()
+                        if has_jmeta:
+                            snap_conn.execute(
+                                "DELETE FROM journal_meta WHERE meta_key IN ('support_tester_id', 'support_tester_id_source')"
+                            )
                     snap_conn.execute("COMMIT;")
                 except Exception:
                     try:
@@ -15245,6 +15538,23 @@ def apply_staged_db_restore(
                         pass
 
         # 3. Atomic online swap via SQLite `.backup(live_conn, pages=-1, progress=deadline_cb)`
+        # Preserve any already-established local machine `support_tester_id` across older backup restores.
+        local_tester_id = db.peek_support_tester_id()
+        local_tester_source: Optional[str] = None
+        if local_tester_id:
+            try:
+                _src_meta_conn = db._connect()
+                try:
+                    _src_row = _src_meta_conn.execute(
+                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'support_tester_id_source'"
+                    ).fetchone()
+                    if _src_row and str(_src_row["meta_value"] or "").strip():
+                        local_tester_source = str(_src_row["meta_value"]).strip()
+                finally:
+                    _src_meta_conn.close()
+            except Exception:
+                local_tester_source = None
+
         deadline_mono = time.monotonic() + max(0.5, float(busy_deadline_sec))
 
         def _deadline_cb(status: int, remaining: int, _total: int) -> None:
@@ -15270,6 +15580,31 @@ def apply_staged_db_restore(
             except sqlite3.OperationalError:
                 pass
             new_epoch = db.rotate_data_epoch(conn=live_conn)
+            if local_tester_id and _SUPPORT_TESTER_ID_RE.fullmatch(local_tester_id):
+                ts_now = now_utc_iso()
+                live_conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    live_conn.execute(
+                        "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('support_tester_id', ?, ?)",
+                        (local_tester_id, ts_now),
+                    )
+                    if local_tester_source:
+                        live_conn.execute(
+                            "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('support_tester_id_source', ?, ?)",
+                            (local_tester_source, ts_now),
+                        )
+                    else:
+                        live_conn.execute(
+                            "DELETE FROM journal_meta WHERE meta_key = 'support_tester_id_source'"
+                        )
+                    live_conn.execute("COMMIT;")
+                except Exception:
+                    try:
+                        if live_conn.in_transaction:
+                            live_conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
         finally:
             try:
                 staged_conn.close()

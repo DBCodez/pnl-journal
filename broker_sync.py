@@ -167,6 +167,86 @@ def resolve_enforcer_schwab_token_path(home_dir: Optional[str] = None) -> str:
     return _resolve_dual_enforcer_file("schwab_token.json", home_dir=home_dir)
 
 
+_ENFORCER_TESTER_ID_RE = re.compile(r"^[a-f0-9]{6,8}$")
+_ENFORCER_TESTER_TAG_RE = re.compile(
+    r"^(?:WEBULL|SCHWAB|MULTI|CSV|IBKR|TOS|ENFORCER)_([A-Fa-f0-9]{6,8})$",
+    re.IGNORECASE,
+)
+_ENFORCER_SUPPORT_ID_CANDIDATE_FILES: Tuple[str, ...] = (
+    "enforcer_config.json",
+    "support_state.json",
+    "enforcer_state.json",
+)
+_ENFORCER_SUPPORT_ID_MAX_BYTES = 262_144
+_ENFORCER_SUPPORT_ID_KEYS: Tuple[str, ...] = (
+    "anonymous_tester_id",
+    "support_tester_id",
+    "tester_id",
+)
+_ENFORCER_SUPPORT_TAG_KEYS: Tuple[str, ...] = (
+    "support_tester_tag",
+    "tester_tag",
+)
+
+
+def _extract_enforcer_tester_id_from_mapping(mapping: Dict[str, Any]) -> Optional[str]:
+    """Extracts ONLY non-secret anonymous tester ID/tag scalar strings from a dict.
+    NEVER inspects brokers/schwab/webull/accounts or credential/token fields."""
+    for key in _ENFORCER_SUPPORT_ID_KEYS:
+        raw = mapping.get(key)
+        if isinstance(raw, str):
+            val = raw.strip().lower()
+            if _ENFORCER_TESTER_ID_RE.fullmatch(val):
+                return val
+    for key in _ENFORCER_SUPPORT_TAG_KEYS:
+        raw = mapping.get(key)
+        if isinstance(raw, str):
+            m = _ENFORCER_TESTER_TAG_RE.fullmatch(raw.strip())
+            if m:
+                cand = m.group(1).lower()
+                if _ENFORCER_TESTER_ID_RE.fullmatch(cand):
+                    return cand
+    return None
+
+
+def probe_enforcer_support_tester_id(home_dir: Optional[str] = None) -> Optional[str]:
+    """Strictly read-only probe for PnL Enforcer's existing anonymous tester ID (6..8 lowercase hex).
+    Hard credential/token fence:
+    - Inspects ONLY `~/.pnl_enforcer/` (with reparse/symlink rejection) and ONLY the explicit
+      allowlisted filenames (`enforcer_config.json`, `support_state.json`, `enforcer_state.json`).
+    - NEVER opens `schwab_token.json`, `conf/token.txt`, or any `*token*`/`*secret*`/`*key*`/`*.db`/`*.log`/`*.jsonl`.
+    - Extracts ONLY scalar tester ID/tag keys (and optional non-secret `support` sub-dict),
+      never touching broker/account/credential fields; returns None on any missing/malformed/error case."""
+    try:
+        enf_dir = resolve_enforcer_data_dir(home_dir)
+        if not os.path.isdir(enf_dir):
+            return None
+        _check_no_reparse_or_symlink_dir(enf_dir)
+    except (PermissionError, OSError):
+        return None
+
+    for fname in _ENFORCER_SUPPORT_ID_CANDIDATE_FILES:
+        cand_path = os.path.join(enf_dir, fname)
+        if not _is_regular_non_symlink_file(cand_path):
+            continue
+        try:
+            st = os.lstat(cand_path)
+            if st.st_size <= 0 or st.st_size > _ENFORCER_SUPPORT_ID_MAX_BYTES:
+                continue
+            doc = _read_json_one_shot(cand_path, retries=2, delay_sec=0.02)
+        except Exception:
+            continue
+        found = _extract_enforcer_tester_id_from_mapping(doc)
+        if found:
+            return found
+        sub_support = doc.get("support")
+        if isinstance(sub_support, dict):
+            found = _extract_enforcer_tester_id_from_mapping(sub_support)
+            if found:
+                return found
+    return None
+
+
 USER_HOME = os.path.expanduser("~")
 DEFAULT_JOURNAL_CONFIG_PATH = resolve_journal_config_path(USER_HOME)
 DEFAULT_JOURNAL_SCHWAB_TOKEN_PATH = resolve_journal_schwab_token_path(USER_HOME)
@@ -6437,13 +6517,24 @@ def _format_transport_exc(exc: Exception, extra_secrets: Sequence[str] = ()) -> 
 
 class WebullSyncAdapter(BrokerSyncAdapter):
     broker_name = "WEBULL"
-    MAX_TOTAL_PAGES_IDLE = 60
+    MAX_TOTAL_PAGES_IDLE = 120
     MAX_TOTAL_PAGES_ENFORCER = 30
     WINDOW_DAYS = 7
     OLDER_WINDOW_DAYS = 6
     SINGLE_WINDOW_MAX_DAYS = 8
     W0_OMITTED_FLOOR_DAYS = 14
     FRONTIER_TTL_SEC = 14 * 86400
+    ROLLING_QUOTA_MAX_REQS = 9
+    ROLLING_QUOTA_WINDOW_SEC = 31.0
+    IDLE_PAGE_RAMP_SEC = (1.55, 1.55, 1.95, 2.40, 2.85)
+    POST_429_PACE_FLOOR_SEC = 3.45
+    MAX_PAGE_429_RETRIES_IDLE = 3
+    IDLE_429_BACKOFF_SCHEDULE_SEC = (12.0, 32.0, 62.0)
+    MAX_RETRY_AFTER_IDLE_SEC = 65.0
+    MAX_COOLDOWN_SLEEP_TOTAL_SEC = 150.0
+    MAX_SYNC_WALL_SEC_IDLE = 360.0
+    FEE_ATTEMPT_TTL_SEC = 86400
+    FRONTIER_MAX_ENTRIES = 80
 
     def __init__(
         self,
@@ -7080,6 +7171,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         config_display: str = "",
         divergence_info: Optional[Dict[str, str]] = None,
         auth_diag_out: Optional[Dict[str, Any]] = None,
+        abort_on_enforcer_live: bool = False,
+        before_request_fn: Optional[Callable[[], str]] = None,
+        on_dispatch_fn: Optional[Callable[[], None]] = None,
     ) -> Tuple[List[Dict[str, str]], Optional[Tuple[int, str]]]:
         """Discovers Webull account IDs read-only using pure-stdlib HMAC-SHA256."""
         tok_ctx = token_ctx if token_ctx is not None else self._init_token_context(app_key, extra_secrets)
@@ -7087,12 +7181,32 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         div_hint = str((divergence_info or {}).get("hint") or "")
         last_err_status: Optional[int] = None
         for uri, ver in (("/trading/accounts/list", "v3"), ("/app/subscriptions/list", "v2")):
-            if self._http_get_fn is None:
+            if before_request_fn is not None:
+                ab_why = before_request_fn()
+                if ab_why == "enforcer_became_live":
+                    raise _WebullEnforcerLiveAbort("PnL Enforcer became active during Webull account discovery.")
+                if ab_why:
+                    return [], (0, "Webull account discovery aborted.")
+            elif self._http_get_fn is None:
                 self._sleep_fn(pace_sec)
+            if on_dispatch_fn is not None:
+                on_dispatch_fn()
+            was_tok_retried = bool(tok_ctx.get("retried"))
             req_meta: Dict[str, Any] = {}
             st, payload = self._http_get_with_token_retry(
-                uri, {}, app_key, app_secret, ver, tok_ctx, pace_sec, extra_secrets, meta_out=req_meta
+                uri,
+                {},
+                app_key,
+                app_secret,
+                ver,
+                tok_ctx,
+                pace_sec,
+                extra_secrets,
+                meta_out=req_meta,
+                abort_on_enforcer_live=abort_on_enforcer_live,
             )
+            if on_dispatch_fn is not None and not was_tok_retried and tok_ctx.get("retried"):
+                on_dispatch_fn()
             if st == 429:
                 return [], (429, "Webull rate limit reached (HTTP 429); sync paused briefly.")
             if st in (401, 403):
@@ -7208,7 +7322,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         lookback_days: int = 7,
         disabled_accounts: Optional[Iterable[str]] = None,
         abort_check_fn: Optional[Callable[[], bool]] = None,
+        *,
+        fee_backfill: bool = False,
+        progress_fn: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
+        fee_backfill = bool(fee_backfill)
         disabled_set = set(normalize_disabled_sync_accounts(disabled_accounts))
         creds = self._load_readonly_credentials()
         if not creds["ready"]:
@@ -7226,14 +7344,15 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         app_key: str = creds["app_key"]
         app_secret: str = creds["app_secret"]
         selected_id: str = creds["selected_id"]
-        enforcer_open: bool = creds["enforcer_running"]
+        started_with_enforcer_open: bool = bool(creds["enforcer_running"])
+        enforcer_open: bool = started_with_enforcer_open
         cfg_disp: str = str(creds.get("config_display") or self._config_display_label())
         key_masked: str = mask_key_tail(app_key)
         divergence_info = (
             None if self.standalone_mode else _probe_enforcer_webull_config_divergence(self.config_path)
         )
         div_hint = str((divergence_info or {}).get("hint") or "")
-        pace_sec = 1.65 if enforcer_open else 1.55
+        pace_sec = 1.65 if started_with_enforcer_open else 1.55
         extra_secrets: List[str] = [app_key, app_secret]
         if selected_id:
             extra_secrets.append(selected_id)
@@ -7243,7 +7362,92 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             extra_secrets.append(a["raw_id"])
 
         token_ctx = self._init_token_context(app_key, extra_secrets)
-        ran_live_discovery = False
+        should_pace = (self._http_get_fn is None) or (self._sleep_fn is not time.sleep)
+        vclock_sec = 0.0
+        req_timestamps: "collections.deque[float]" = collections.deque(
+            maxlen=max(1, int(self.ROLLING_QUOTA_MAX_REQS))
+        )
+        dispatched_req_count = 0
+        post_429_pace_floor = 0.0
+        cooldown_sleep_sec_total = 0.0
+        retried_429_count = 0
+        first_429_page_idx: Optional[int] = None
+        explicit_floor_stops = 0
+
+        def _emit_progress(msg: str) -> None:
+            if progress_fn is not None:
+                try:
+                    progress_fn(msg)
+                except Exception:
+                    pass
+
+        def _check_abort() -> str:
+            if abort_check_fn is not None:
+                try:
+                    if abort_check_fn():
+                        return "aborted"
+                except Exception:
+                    pass
+            if not started_with_enforcer_open and self._is_enforcer_open():
+                return "enforcer_became_live"
+            return ""
+
+        def _sleep_interruptible(wait_sec: float) -> str:
+            nonlocal vclock_sec
+            abort_why = _check_abort()
+            if abort_why:
+                return abort_why
+            if wait_sec <= 0.0:
+                return ""
+            if not should_pace:
+                vclock_sec += float(wait_sec)
+                return ""
+            if self._sleep_fn is time.sleep:
+                remaining = float(wait_sec)
+                while remaining > 0.0:
+                    chunk = min(0.5, remaining)
+                    t0 = time.monotonic()
+                    time.sleep(chunk)
+                    elapsed = max(0.0, time.monotonic() - t0)
+                    vclock_sec += elapsed if elapsed > 0.0 else chunk
+                    remaining -= chunk
+                    abort_why = _check_abort()
+                    if abort_why:
+                        return abort_why
+                return ""
+            self._sleep_fn(float(wait_sec))
+            vclock_sec += float(wait_sec)
+            return _check_abort()
+
+        def _pace_before_request(win_progress_label: str = "") -> str:
+            abort_why = _check_abort()
+            if abort_why:
+                return abort_why
+            if len(req_timestamps) == 0:
+                return ""
+            if started_with_enforcer_open:
+                ramp_wait = float(pace_sec)
+            else:
+                ramp_seq = self.IDLE_PAGE_RAMP_SEC or (1.55,)
+                ramp_idx = min(max(0, dispatched_req_count - 1), len(ramp_seq) - 1)
+                ramp_wait = max(float(ramp_seq[ramp_idx]), float(post_429_pace_floor))
+            window_wait = 0.0
+            max_reqs = max(1, int(self.ROLLING_QUOTA_MAX_REQS))
+            win_sec = float(self.ROLLING_QUOTA_WINDOW_SEC)
+            if len(req_timestamps) >= max_reqs:
+                window_wait = max(0.0, (req_timestamps[0] + win_sec) - vclock_sec)
+                if window_wait > 0.0 and ((vclock_sec + window_wait) - req_timestamps[0]) < win_sec:
+                    window_wait += 1e-6
+            wait_sec = max(ramp_wait, window_wait)
+            if not started_with_enforcer_open and window_wait >= 4.0 and progress_fn is not None:
+                w_sfx = f" ({win_progress_label})" if win_progress_label else ""
+                _emit_progress(f"Pacing Webull API quota — waiting {int(round(wait_sec))}s{w_sfx}...")
+            return _sleep_interruptible(wait_sec)
+
+        def _record_dispatch() -> None:
+            nonlocal dispatched_req_count
+            req_timestamps.append(vclock_sec)
+            dispatched_req_count += 1
 
         if not configured_accounts:
             disc_auth_diag: Dict[str, Any] = {}
@@ -7257,7 +7461,21 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     config_display=cfg_disp,
                     divergence_info=divergence_info,
                     auth_diag_out=disc_auth_diag,
+                    abort_on_enforcer_live=(not started_with_enforcer_open),
+                    before_request_fn=_pace_before_request,
+                    on_dispatch_fn=_record_dispatch,
                 )
+            except _WebullEnforcerLiveAbort:
+                return {
+                    "ok": False,
+                    "broker": self.broker_name,
+                    "status": "enforcer_live",
+                    "enforcer_running": True,
+                    "message": "PnL Enforcer opened during Webull account discovery — sync paused safely.",
+                    "new_fills": 0,
+                    "skipped_fills": 0,
+                    "upgraded_fills": 0,
+                }
             except Exception as exc:
                 return {
                     "ok": False,
@@ -7274,7 +7492,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 disc_status = (
                     "rate_limited"
                     if code == 429
-                    else ("auth_failed" if code in (401, 403) else f"http_{code}")
+                    else ("auth_failed" if code in (401, 403) else ("aborted" if code == 0 else f"http_{code}"))
                 )
                 fail_res: Dict[str, Any] = {
                     "ok": False,
@@ -7297,7 +7515,6 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     }
                 return fail_res
             configured_accounts = discovered
-            ran_live_discovery = True
 
         discovered_public: List[Dict[str, str]] = []
         seen_wb_canons: set[str] = set()
@@ -7355,16 +7572,22 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 reverse=True,
             )
 
-        days_clamped = max(1, min(58, int(lookback_days or 7)))
+        days_clamped = 58 if fee_backfill else max(1, min(58, int(lookback_days or 7)))
         today_et_str = now_et_date_str()
         today_et_d = dt.date.fromisoformat(today_et_str)
+        yesterday_et_d = today_et_d - dt.timedelta(days=1)
+        yesterday_et_str = yesterday_et_d.isoformat()
         now_utc_dt = dt.datetime.now(dt.timezone.utc)
         now_utc_d = now_utc_dt.date()
         now_epoch = int(now_utc_dt.timestamp())
         end_query_d = max(today_et_d, now_utc_d)
-        start_et_d = today_et_d - dt.timedelta(days=days_clamped - 1)
-        start_et_str = start_et_d.isoformat()
         max_api_start_str = (today_et_d - dt.timedelta(days=57)).isoformat()
+        start_et_d = (
+            dt.date.fromisoformat(max_api_start_str)
+            if fee_backfill
+            else (today_et_d - dt.timedelta(days=days_clamped - 1))
+        )
+        start_et_str = start_et_d.isoformat()
         settled_cutoff_str = (today_et_d - dt.timedelta(days=2)).isoformat()
         w0_floor_et_str = (today_et_d - dt.timedelta(days=max(7, int(self.W0_OMITTED_FLOOR_DAYS)))).isoformat()
 
@@ -7374,27 +7597,29 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         #   - Older windows (`win_idx >= 1`) use 6-day logical slices so a +2d UTC-exclusive end_date pad
         #     never exceeds the proven 7-day `end_date - start_date` span while leaving zero seam gaps.
         windows: List[Tuple[str, str]] = []
-        span_utc_days = (end_query_d - start_et_d).days + 1
-        if span_utc_days <= int(self.SINGLE_WINDOW_MAX_DAYS):
-            w_start = (end_query_d - dt.timedelta(days=1)) if start_et_d == end_query_d else start_et_d
-            windows.append((w_start.strftime("%Y-%m-%d"), end_query_d.strftime("%Y-%m-%d")))
-        else:
-            w0_start = max(start_et_d, today_et_d - dt.timedelta(days=max(2, int(self.WINDOW_DAYS)) - 1))
-            windows.append((w0_start.strftime("%Y-%m-%d"), end_query_d.strftime("%Y-%m-%d")))
-            older_span = max(2, int(self.OLDER_WINDOW_DAYS))
-            w_end = w0_start - dt.timedelta(days=1)
-            while w_end >= start_et_d:
-                w_start = max(start_et_d, w_end - dt.timedelta(days=older_span - 1))
-                windows.append((w_start.strftime("%Y-%m-%d"), w_end.strftime("%Y-%m-%d")))
-                if w_start <= start_et_d:
-                    break
-                w_end = w_start - dt.timedelta(days=1)
+        if not fee_backfill:
+            span_utc_days = (end_query_d - start_et_d).days + 1
+            if span_utc_days <= int(self.SINGLE_WINDOW_MAX_DAYS):
+                w_start = (end_query_d - dt.timedelta(days=1)) if start_et_d == end_query_d else start_et_d
+                windows.append((w_start.strftime("%Y-%m-%d"), end_query_d.strftime("%Y-%m-%d")))
+            else:
+                w0_start = max(start_et_d, today_et_d - dt.timedelta(days=max(2, int(self.WINDOW_DAYS)) - 1))
+                windows.append((w0_start.strftime("%Y-%m-%d"), end_query_d.strftime("%Y-%m-%d")))
+                older_span = max(2, int(self.OLDER_WINDOW_DAYS))
+                w_end = w0_start - dt.timedelta(days=1)
+                while w_end >= start_et_d:
+                    w_start = max(start_et_d, w_end - dt.timedelta(days=older_span - 1))
+                    windows.append((w_start.strftime("%Y-%m-%d"), w_end.strftime("%Y-%m-%d")))
+                    if w_start <= start_et_d:
+                        break
+                    w_end = w_start - dt.timedelta(days=1)
 
-        # Load per-account settled-window resume frontier (`webull_synced_windows_v1`) and incomplete
-        # multi-window backfill ranges (`webull_incomplete_backfill_v1`) from `journal_meta` (14d TTL)
-        # so interrupted 58d backfills skip completed settled windows and prioritize failed older windows
-        # immediately after Window 0 on resume.
+        # Load per-account settled-window resume frontier (`webull_synced_windows_v1`), incomplete
+        # multi-window backfill ranges (`webull_incomplete_backfill_v1`), and 24h fee-attempt ledger
+        # (`webull_fee_attempted_dates_v1`) from `journal_meta`.
         frontier_ttl = max(60, int(self.FRONTIER_TTL_SEC))
+        frontier_max_entries = max(40, int(self.FRONTIER_MAX_ENTRIES))
+        fee_attempt_ttl = max(60, int(self.FEE_ATTEMPT_TTL_SEC))
 
         def _parse_window_meta_dict(raw_val: Any) -> Dict[str, List[List[Any]]]:
             parsed_out: Dict[str, List[List[Any]]] = {}
@@ -7430,8 +7655,71 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             except ValueError:
                                 pass
                 if kept:
-                    parsed_out[fa_k] = kept[-40:]
+                    parsed_out[fa_k] = kept[-frontier_max_entries:]
             return parsed_out
+
+        def _coalesce_window_entries(entries: List[List[Any]]) -> List[List[Any]]:
+            parsed_items: List[Tuple[dt.date, dt.date, int]] = []
+            for ent in entries:
+                try:
+                    d0 = dt.date.fromisoformat(str(ent[0]))
+                    d1 = dt.date.fromisoformat(str(ent[1]))
+                    ts_i = int(ent[2])
+                    if d0 <= d1 and (d1 - d0).days + 1 <= 7:
+                        parsed_items.append((d0, d1, ts_i))
+                except Exception:
+                    continue
+            if not parsed_items:
+                return []
+            parsed_items.sort(key=lambda t: (t[0], t[1]))
+            merged: List[List[Any]] = []
+            for d0, d1, ts_i in parsed_items:
+                if merged:
+                    p_s, p_e, p_ts = merged[-1]
+                    if d0 <= p_e + dt.timedelta(days=1):
+                        cand_end = max(p_e, d1)
+                        if (cand_end - p_s).days + 1 <= 7:
+                            merged[-1][1] = cand_end
+                            merged[-1][2] = max(p_ts, ts_i)
+                            continue
+                merged.append([d0, d1, ts_i])
+            merged.sort(key=lambda it: (it[2], it[0], it[1]))
+            return [
+                [it[0].isoformat(), it[1].isoformat(), int(it[2])]
+                for it in merged[-frontier_max_entries:]
+            ]
+
+        def _parse_fee_attempted_meta_dict(raw_val: Any) -> Dict[str, Dict[str, int]]:
+            parsed_att: Dict[str, Dict[str, int]] = {}
+            if not raw_val:
+                return parsed_att
+            try:
+                raw_obj = json.loads(str(raw_val))
+            except Exception:
+                return parsed_att
+            if not isinstance(raw_obj, dict):
+                return parsed_att
+            for a_k, d_map in raw_obj.items():
+                if not isinstance(a_k, str) or not isinstance(d_map, dict):
+                    continue
+                a_u = a_k.strip().upper()
+                kept_d: Dict[str, int] = {}
+                for d_k, ts_v in d_map.items():
+                    if (
+                        isinstance(d_k, str)
+                        and isinstance(ts_v, (int, float))
+                        and not isinstance(ts_v, bool)
+                    ):
+                        ts_i = int(ts_v)
+                        if 0 <= (now_epoch - ts_i) <= fee_attempt_ttl:
+                            try:
+                                dt.date.fromisoformat(d_k.strip())
+                                kept_d[d_k.strip()] = ts_i
+                            except ValueError:
+                                pass
+                if kept_d:
+                    parsed_att[a_u] = kept_d
+            return parsed_att
 
         def _is_window_covered_by_ranges(ws_s: str, we_s: str, ranges: Iterable[Tuple[str, str]]) -> bool:
             range_set = list(ranges)
@@ -7460,6 +7748,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
 
         frontier_cache: Dict[str, List[List[Any]]] = {}
         incomplete_cache: Dict[str, List[List[Any]]] = {}
+        attempted_fee_cache: Dict[str, Dict[str, int]] = {}
         try:
             f_conn = db._connect()
             try:
@@ -7473,17 +7762,122 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 ).fetchone()
                 if inc_row and inc_row["meta_value"]:
                     incomplete_cache = _parse_window_meta_dict(inc_row["meta_value"])
+                if fee_backfill:
+                    att_row = f_conn.execute(
+                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
+                    ).fetchone()
+                    if att_row and att_row["meta_value"]:
+                        attempted_fee_cache = _parse_fee_attempted_meta_dict(att_row["meta_value"])
             finally:
                 f_conn.close()
         except Exception:
             frontier_cache = {}
             incomplete_cache = {}
+            attempted_fee_cache = {}
+
+        # Targeted 58d fee backfill: query exact missing-fee dates per account, subtract active 24h
+        # attempted unfillable dates, and cluster oldest-first into <= 6d inclusive windows.
+        fee_target_dates_by_acct: Dict[str, List[str]] = {}
+        fee_clusters_by_acct: Dict[str, List[Tuple[str, str]]] = {}
+        fee_backfill_dates_targeted = 0
+        fee_backfill_dates_remaining = 0
+        if fee_backfill:
+            missing_by_acct = db.get_missing_webull_fee_dates(
+                max_api_start_str, yesterday_et_str, include_placed_dates=True
+            )
+            for a_ent in target_accounts:
+                c_key = str(a_ent["account"]).strip().upper()
+                att_active_set = set(attempted_fee_cache.get(c_key, {}).keys())
+                rem_ds = sorted(
+                    d for d in missing_by_acct.get(c_key, set())
+                    if max_api_start_str <= d <= yesterday_et_str and d not in att_active_set
+                )
+                fee_target_dates_by_acct[c_key] = rem_ds
+                fee_backfill_dates_targeted += len(rem_ds)
+                clusters: List[Tuple[str, str]] = []
+                c_start_d: Optional[dt.date] = None
+                c_end_d: Optional[dt.date] = None
+                for ds in rem_ds:
+                    d_obj = dt.date.fromisoformat(ds)
+                    if c_start_d is None:
+                        c_start_d = d_obj
+                        c_end_d = d_obj
+                    elif (d_obj - c_start_d).days <= 5:
+                        c_end_d = d_obj
+                    else:
+                        clusters.append((c_start_d.isoformat(), c_end_d.isoformat()))
+                        c_start_d = d_obj
+                        c_end_d = d_obj
+                if c_start_d is not None and c_end_d is not None:
+                    clusters.append((c_start_d.isoformat(), c_end_d.isoformat()))
+                fee_clusters_by_acct[c_key] = clusters
+            fee_backfill_dates_remaining = fee_backfill_dates_targeted
+
+            if fee_backfill_dates_targeted == 0:
+                zero_stats: Dict[str, Any] = {
+                    "accounts_attempted": 0,
+                    "accounts_succeeded": 0,
+                    "accounts_skipped": 0,
+                    "orders_fetched": 0,
+                    "pages_fetched": 0,
+                    "windows_count": 0,
+                    "skipped_incomplete_windows": 0,
+                    "skipped_incomplete_days": 0,
+                    "resumed_skipped_windows": 0,
+                    "prioritized_incomplete_windows": 0,
+                    "api_version": "unknown",
+                    "w0_mode": "explicit_backfill",
+                    "w0_floor_stopped": False,
+                    "w0_includes_today_et": False,
+                    "rate_limited": False,
+                    "partial_history": False,
+                    "pending_partials_count": 0,
+                    "token_state": str(token_ctx.get("state") or "missing")[:24],
+                    "token_sdk_status": str(token_ctx.get("sdk_status") or "").upper()[:24],
+                    "fee_backfill": True,
+                    "retried_429_count": 0,
+                    "first_429_page_idx": -1,
+                    "cooldown_sleep_sec_total": 0.0,
+                    "fee_backfill_dates_targeted": 0,
+                    "fee_backfill_dates_remaining": 0,
+                    "explicit_floor_stops": 0,
+                }
+                zero_res: Dict[str, Any] = {
+                    "ok": True,
+                    "broker": self.broker_name,
+                    "status": "synced",
+                    "enforcer_running": enforcer_open,
+                    "lookback_days": days_clamped,
+                    "discovered_accounts": discovered_public,
+                    "synced_accounts": [],
+                    "skipped_accounts": [],
+                    "partial_history": False,
+                    "partial_reasons": [],
+                    "partial_reason_codes": [],
+                    "sync_stats": zero_stats,
+                    "message": "Webull 58d fee backfill: no eligible missing-fee dates remain to fetch.",
+                    "new_fills": 0,
+                    "upgraded_fills": 0,
+                    "price_upgraded_fills": 0,
+                    "skipped_fills": 0,
+                    "quarantined_added": 0,
+                    "warnings": list(pre_warnings),
+                    "warnings_count": len(pre_warnings),
+                    "pending_partials": [],
+                    "pending_partials_count": 0,
+                }
+                if rekeyed_info:
+                    zero_res["rekeyed_account"] = rekeyed_info
+                return zero_res
+
         newly_completed_frontier: Dict[str, List[Tuple[str, str]]] = collections.defaultdict(list)
         incomplete_updates_by_acct: Dict[str, List[Tuple[str, str]]] = {}
+        clean_fee_days_by_acct: Dict[str, set[str]] = {}
+        acct_fee_partial_by_acct: Dict[str, bool] = {}
         resumed_skipped_windows = 0
         prioritized_incomplete_windows = 0
         any_w0_floor_stopped = False
-        w0_last_mode = "omitted_dates"
+        w0_last_mode = "explicit_backfill" if fee_backfill else "omitted_dates"
 
         all_execs: List[Dict[str, Any]] = []
         all_quarantined: List[Dict[str, Any]] = []
@@ -7491,7 +7885,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         warnings: List[str] = list(pre_warnings)
         partial_history = False
         rate_limited = False
+        enforcer_became_live_flag = False
         any_http_200 = False
+        accounts_attempted_cnt = 0
         succeeded_accounts = 0
         auth_failed_accounts = 0
         last_auth_code = 401
@@ -7499,11 +7895,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         last_auth_meta: Dict[str, Any] = {}
         abort_all_accounts = False
 
-        should_pace = (self._http_get_fn is None) or (self._sleep_fn is not time.sleep)
-        next_wait: float = pace_sec if ran_live_discovery else 0.0
         confirmed_api_ver: Optional[str] = None
-        retry_429_budget: int = 1
-        max_retry_after_sec: float = 8.0
+        retry_429_budget_enforcer: int = 1
         synced_account_keys: List[str] = []
         skipped_account_keys: List[str] = []
         rate_limited_skipped_labels: List[str] = []
@@ -7512,9 +7905,15 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         stale_400_404_candidates: List[Tuple[str, int, str]] = []
         total_pages_fetched = 0
         total_orders_fetched = 0
+        completed_windows_total = 0
         skipped_incomplete_windows = 0
         skipped_incomplete_days_wb = 0
-        max_acct_pages = int(self.MAX_TOTAL_PAGES_ENFORCER if enforcer_open else self.MAX_TOTAL_PAGES_IDLE)
+        max_total_pages = int(
+            self.MAX_TOTAL_PAGES_ENFORCER if started_with_enforcer_open else self.MAX_TOTAL_PAGES_IDLE
+        )
+        windows_planned_count = (
+            sum(len(v) for v in fee_clusters_by_acct.values()) if fee_backfill else len(windows)
+        )
 
         def _add_partial_code(acct_ord: str, reason_code: str) -> None:
             tag = f"{acct_ord}:{reason_code}" if acct_ord else reason_code
@@ -7523,11 +7922,21 @@ class WebullSyncAdapter(BrokerSyncAdapter):
 
         for acct_idx, acct_entry in enumerate(target_accounts):
             acct_ord = f"acct_{acct_idx + 1}"
+            raw_aid = acct_entry["raw_id"]
+            canon_acct = acct_entry["account"]
+            acct_label = acct_entry.get("label") or canon_acct
+
+            if fee_backfill and not fee_clusters_by_acct.get(canon_acct):
+                # Skip accounts with zero missing-fee target dates without marking them skipped
+                continue
+
             if abort_all_accounts or rate_limited:
                 rem_abort_labels: List[str] = []
                 for rem_off, rem_a in enumerate(target_accounts[acct_idx:]):
-                    rem_ord = f"acct_{acct_idx + rem_off + 1}"
                     rem_k = rem_a["account"]
+                    if fee_backfill and not fee_clusters_by_acct.get(rem_k):
+                        continue
+                    rem_ord = f"acct_{acct_idx + rem_off + 1}"
                     rem_lbl = rem_a.get("label") or rem_k
                     if rem_k not in skipped_account_keys:
                         skipped_account_keys.append(rem_k)
@@ -7544,9 +7953,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     more_ab = f" (+{len(rem_abort_labels) - 3} more)" if len(rem_abort_labels) > 3 else ""
                     partial_reasons.append(f"skipped {shown_ab}{more_ab}")
                 break
-            raw_aid = acct_entry["raw_id"]
-            canon_acct = acct_entry["account"]
-            acct_label = acct_entry.get("label") or canon_acct
+
+            accounts_attempted_cnt += 1
             raw_orders_by_key: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
             anon_idx = 0
             api_ver = confirmed_api_ver or "v2"
@@ -7554,60 +7962,72 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             acct_had_200 = False
             acct_completed_cleanly = True
             acct_non200_code: Optional[int] = None
-            acct_pages_used = 0
             acct_budget_exhausted = False
+            acct_time_budget_exhausted = False
             incomplete_win_ranges: List[Tuple[str, str]] = []
             acct_completed_settled: List[Tuple[str, str]] = []
+            acct_completed_fee_windows: List[Tuple[str, str]] = []
             acct_completed_frontier = {
                 (ent[0], ent[1]) for ent in frontier_cache.get(canon_acct, [])
             }
 
-            # For multi-window backfills (e.g. 58d), prioritize previously incomplete older windows
-            # immediately after Window 0 so interrupted backfills finish older gaps first on resume,
-            # deduplicating by date-range coverage so multi-day shifted windows never amplify 429s.
-            acct_windows: List[Tuple[str, str]] = list(windows)
-            if len(windows) > 1:
-                w0_pair = windows[0]
-                raw_prio_cands: List[Tuple[str, str]] = []
-                for inc_ent in incomplete_cache.get(canon_acct, []):
-                    i_ws, i_we = str(inc_ent[0]), str(inc_ent[1])
-                    if i_we > settled_cutoff_str or i_we < start_et_str or i_we >= w0_pair[0]:
-                        continue
-                    eff_ws = max(i_ws, start_et_str)
-                    if eff_ws > i_we:
-                        continue
-                    raw_prio_cands.append((eff_ws, i_we))
-                raw_prio_cands.sort(key=lambda p: (p[1], p[0]), reverse=True)
-                prio_older: List[Tuple[str, str]] = []
-                prio_cov: List[Tuple[str, str]] = list(acct_completed_frontier)
-                for eff_ws, i_we in raw_prio_cands:
-                    if _is_window_covered_by_ranges(eff_ws, i_we, prio_cov):
-                        continue
-                    prio_older.append((eff_ws, i_we))
-                    prio_cov.append((eff_ws, i_we))
-                if prio_older:
-                    prioritized_incomplete_windows += len(prio_older)
-                    tail_wins = [
-                        w_pair
-                        for w_pair in windows[1:]
-                        if not _is_window_covered_by_ranges(w_pair[0], w_pair[1], prio_older)
-                    ]
-                    acct_windows = [w0_pair] + prio_older + tail_wins
+            if fee_backfill:
+                acct_windows: List[Tuple[str, str]] = list(fee_clusters_by_acct.get(canon_acct, []))
+            else:
+                # For multi-window backfills (e.g. 58d), prioritize previously incomplete older windows
+                # immediately after Window 0 so interrupted backfills finish older gaps first on resume,
+                # deduplicating by date-range coverage so multi-day shifted windows never amplify 429s.
+                acct_windows = list(windows)
+                if len(windows) > 1:
+                    w0_pair = windows[0]
+                    raw_prio_cands: List[Tuple[str, str]] = []
+                    for inc_ent in incomplete_cache.get(canon_acct, []):
+                        i_ws, i_we = str(inc_ent[0]), str(inc_ent[1])
+                        if i_we > settled_cutoff_str or i_we < start_et_str or i_we >= w0_pair[0]:
+                            continue
+                        eff_ws = max(i_ws, start_et_str)
+                        if eff_ws > i_we:
+                            continue
+                        raw_prio_cands.append((eff_ws, i_we))
+                    raw_prio_cands.sort(key=lambda p: (p[1], p[0]), reverse=True)
+                    prio_older: List[Tuple[str, str]] = []
+                    prio_cov: List[Tuple[str, str]] = list(acct_completed_frontier)
+                    for eff_ws, i_we in raw_prio_cands:
+                        if _is_window_covered_by_ranges(eff_ws, i_we, prio_cov):
+                            continue
+                        prio_older.append((eff_ws, i_we))
+                        prio_cov.append((eff_ws, i_we))
+                    if prio_older:
+                        prioritized_incomplete_windows += len(prio_older)
+                        tail_wins = [
+                            w_pair
+                            for w_pair in windows[1:]
+                            if not _is_window_covered_by_ranges(w_pair[0], w_pair[1], prio_older)
+                        ]
+                        acct_windows = [w0_pair] + prio_older + tail_wins
 
             for win_idx, (win_start, win_end) in enumerate(acct_windows):
                 covered_now = acct_completed_frontier | set(acct_completed_settled)
                 if (
-                    win_idx >= 1
+                    not fee_backfill
+                    and win_idx >= 1
                     and win_end <= settled_cutoff_str
                     and _is_window_covered_by_ranges(win_start, win_end, covered_now)
                 ):
                     resumed_skipped_windows += 1
                     continue
 
-                if rate_limited or acct_failed_auth or abort_all_accounts or acct_budget_exhausted:
+                if (
+                    rate_limited
+                    or acct_failed_auth
+                    or abort_all_accounts
+                    or acct_budget_exhausted
+                    or acct_time_budget_exhausted
+                ):
                     for rem_ws, rem_we in acct_windows[win_idx:]:
                         if (
-                            rem_we <= settled_cutoff_str
+                            not fee_backfill
+                            and rem_we <= settled_cutoff_str
                             and _is_window_covered_by_ranges(rem_ws, rem_we, covered_now)
                         ):
                             resumed_skipped_windows += 1
@@ -7616,45 +8036,109 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         skipped_incomplete_windows += 1
                     break
 
+                if not started_with_enforcer_open and vclock_sec >= float(self.MAX_SYNC_WALL_SEC_IDLE):
+                    acct_time_budget_exhausted = True
+                    abort_all_accounts = True
+                    partial_history = True
+                    acct_completed_cleanly = False
+                    _add_partial_code(acct_ord, "time_budget")
+                    prog_msg = (
+                        f"Saved progress through {completed_windows_total} window(s) — click again to continue older history."
+                    )
+                    partial_reasons.append(prog_msg)
+                    warnings.append(
+                        f"Webull sync reached {int(self.MAX_SYNC_WALL_SEC_IDLE)}s time budget. {prog_msg}"
+                    )
+                    for rem_ws, rem_we in acct_windows[win_idx:]:
+                        if (
+                            not fee_backfill
+                            and rem_we <= settled_cutoff_str
+                            and _is_window_covered_by_ranges(rem_ws, rem_we, covered_now)
+                        ):
+                            resumed_skipped_windows += 1
+                            continue
+                        incomplete_win_ranges.append((rem_ws, rem_we))
+                        skipped_incomplete_windows += 1
+                    break
+
+                win_lbl = f"window {win_idx + 1}/{len(acct_windows)}"
+                if fee_backfill:
+                    _emit_progress(f"Backfilling Webull fees — {win_lbl} ({win_start}..{win_end})...")
+                elif len(acct_windows) > 1:
+                    _emit_progress(f"Syncing Webull history — {win_lbl} ({win_start}..{win_end})...")
+
                 win_orders: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
                 win_complete = False
                 cursor: Optional[str] = None
                 seen_cursors: set[str] = set()
                 page_idx = 0
+                page_429_retries = 0
                 w0_fallback_stage = 0
+                skip_next_pre_wait = False
 
                 while True:
-                    if abort_check_fn is not None:
-                        try:
-                            if abort_check_fn():
-                                partial_history = True
-                                acct_completed_cleanly = False
-                                abort_all_accounts = True
-                                partial_reasons.append(f"{acct_label} sync aborted")
-                                _add_partial_code(acct_ord, "aborted")
-                                break
-                        except Exception:
-                            pass
-
-                    if acct_pages_used >= max_acct_pages:
-                        acct_budget_exhausted = True
+                    abort_why = _check_abort()
+                    if abort_why:
                         partial_history = True
                         acct_completed_cleanly = False
-                        partial_reasons.append(f"{acct_label} hit {max_acct_pages}-page budget")
-                        _add_partial_code(acct_ord, "page_cap")
-                        warnings.append(
-                            f"Webull window {win_start}..{win_end} on {acct_label} hit {max_acct_pages}-page safety budget; "
-                            "withheld incomplete window(s) — export a Webull CSV for ultra-high-frequency backfill."
-                        )
+                        abort_all_accounts = True
+                        if abort_why == "enforcer_became_live":
+                            enforcer_became_live_flag = True
+                            partial_reasons.append("PnL Enforcer opened — paused Webull sync")
+                            warnings.append(
+                                "PnL Enforcer became active mid-sync; paused Webull sync and saved completed window(s)."
+                            )
+                        else:
+                            partial_reasons.append(f"{acct_label} sync aborted")
+                        _add_partial_code(acct_ord, abort_why)
                         break
 
-                    if should_pace and next_wait > 0.0:
-                        self._sleep_fn(next_wait)
-                    next_wait = pace_sec
+                    if total_pages_fetched >= max_total_pages:
+                        acct_budget_exhausted = True
+                        abort_all_accounts = True
+                        partial_history = True
+                        acct_completed_cleanly = False
+                        _add_partial_code(acct_ord, "page_cap")
+                        if completed_windows_total > 0:
+                            prog_cap = (
+                                f"Saved progress through {completed_windows_total} window(s) — click again to continue older history."
+                            )
+                            partial_reasons.append(f"{acct_label} hit {max_total_pages}-page budget ({prog_cap})")
+                            warnings.append(
+                                f"Webull window {win_start}..{win_end} on {acct_label} hit {max_total_pages}-page safety budget. {prog_cap}"
+                            )
+                        else:
+                            partial_reasons.append(f"{acct_label} hit {max_total_pages}-page budget")
+                            warnings.append(
+                                f"Webull window {win_start}..{win_end} on {acct_label} hit {max_total_pages}-page safety budget; "
+                                "withheld incomplete window(s) — export a Webull CSV for ultra-high-frequency backfill."
+                            )
+                        break
+
+                    if skip_next_pre_wait:
+                        skip_next_pre_wait = False
+                    else:
+                        pace_abort = _pace_before_request(
+                            win_lbl if (fee_backfill or len(acct_windows) > 1) else ""
+                        )
+                        if pace_abort:
+                            partial_history = True
+                            acct_completed_cleanly = False
+                            abort_all_accounts = True
+                            if pace_abort == "enforcer_became_live":
+                                enforcer_became_live_flag = True
+                                partial_reasons.append("PnL Enforcer opened — paused Webull sync")
+                                warnings.append(
+                                    "PnL Enforcer became active mid-sync; paused Webull sync and saved completed window(s)."
+                                )
+                            else:
+                                partial_reasons.append(f"{acct_label} sync aborted")
+                            _add_partial_code(acct_ord, pace_abort)
+                            break
 
                     req_w0_mode: Optional[str] = None
                     if api_ver == "v2":
-                        if win_idx == 0:
+                        if not fee_backfill and win_idx == 0:
                             if w0_fallback_stage == 0:
                                 q_params: Dict[str, Any] = {
                                     "account_id": raw_aid,
@@ -7693,7 +8177,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         if cursor:
                             q_params["last_client_order_id"] = cursor
                     else:
-                        if win_idx >= 1:
+                        if fee_backfill or win_idx >= 1:
                             v3_pad_end = f"{(dt.date.fromisoformat(win_end) + dt.timedelta(days=1)).isoformat()}T05:59:59Z"
                             v3_end_s = min(v3_pad_end, now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
                         else:
@@ -7708,6 +8192,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             q_params["pagination_key"] = cursor
 
                     req_meta: Dict[str, Any] = {}
+                    _record_dispatch()
+                    was_tok_retried = bool(token_ctx.get("retried"))
+                    t_call0 = time.monotonic() if (self._sleep_fn is time.sleep and should_pace) else None
                     try:
                         st_code, payload = self._http_get_with_token_retry(
                             "/trading/orders/historical-orders/list",
@@ -7719,8 +8206,24 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             pace_sec,
                             extra_secrets,
                             meta_out=req_meta,
+                            abort_on_enforcer_live=(not started_with_enforcer_open),
                         )
+                    except _WebullEnforcerLiveAbort:
+                        if t_call0 is not None:
+                            vclock_sec += max(0.0, time.monotonic() - t_call0)
+                        partial_history = True
+                        acct_completed_cleanly = False
+                        abort_all_accounts = True
+                        enforcer_became_live_flag = True
+                        partial_reasons.append("PnL Enforcer opened — paused Webull sync")
+                        warnings.append(
+                            "PnL Enforcer became active mid-sync; paused Webull sync and saved completed window(s)."
+                        )
+                        _add_partial_code(acct_ord, "enforcer_became_live")
+                        break
                     except Exception as exc:
+                        if t_call0 is not None:
+                            vclock_sec += max(0.0, time.monotonic() - t_call0)
                         warnings.append(
                             f"Webull orders network error on {acct_label} ({win_start}..{win_end}): {_format_transport_exc(exc, extra_secrets)}"
                         )
@@ -7729,14 +8232,19 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         partial_reasons.append(f"{acct_label} network error")
                         _add_partial_code(acct_ord, "network_error")
                         break
+                    if t_call0 is not None:
+                        vclock_sec += max(0.0, time.monotonic() - t_call0)
+                    if not was_tok_retried and token_ctx.get("retried"):
+                        _record_dispatch()
 
                     if st_code == 404 and api_ver == "v2" and page_idx == 0 and confirmed_api_ver is None:
-                        # Automatic one-time fallback to Webull OpenAPI v3 historical orders contract (paced via next_wait)
+                        # Automatic one-time fallback to Webull OpenAPI v3 historical orders contract
                         api_ver = "v3"
                         continue
 
                     if (
-                        api_ver == "v2"
+                        not fee_backfill
+                        and api_ver == "v2"
                         and win_idx == 0
                         and page_idx == 0
                         and st_code in (400, 417)
@@ -7747,30 +8255,98 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         continue
 
                     if st_code == 429:
+                        if first_429_page_idx is None:
+                            first_429_page_idx = total_pages_fetched
                         raw_ra = req_meta.get("retry_after_sec")
                         ra_val = (
                             float(raw_ra)
                             if (isinstance(raw_ra, (int, float)) and not isinstance(raw_ra, bool))
                             else None
                         )
-                        can_retry_429 = (
-                            retry_429_budget > 0
-                            and not (enforcer_open and acct_idx > 0)
-                            and not (ra_val is not None and ra_val > max_retry_after_sec)
-                        )
-                        if can_retry_429:
-                            retry_429_budget -= 1
-                            min_backoff = (2.0 * pace_sec) if enforcer_open else 2.5
-                            next_wait = max(ra_val if ra_val is not None else 0.0, min_backoff)
-                            continue
+                        if started_with_enforcer_open:
+                            max_ra_cap = 8.0
+                            can_retry_enforcer = (
+                                retry_429_budget_enforcer > 0
+                                and acct_idx == 0
+                                and not (ra_val is not None and ra_val > max_ra_cap)
+                            )
+                            if can_retry_enforcer:
+                                retry_429_budget_enforcer -= 1
+                                retried_429_count += 1
+                                min_backoff = 2.0 * float(pace_sec)
+                                backoff_wait = max(ra_val if ra_val is not None else 0.0, min_backoff)
+                                win_wait_429 = (
+                                    max(0.0, (req_timestamps[0] + float(self.ROLLING_QUOTA_WINDOW_SEC)) - vclock_sec)
+                                    if len(req_timestamps) >= max(1, int(self.ROLLING_QUOTA_MAX_REQS))
+                                    else 0.0
+                                )
+                                sleep_wait = max(backoff_wait, win_wait_429)
+                                v_before_cd = vclock_sec
+                                cd_abort = _sleep_interruptible(sleep_wait)
+                                cooldown_sleep_sec_total += max(0.0, vclock_sec - v_before_cd)
+                                if cd_abort:
+                                    partial_history = True
+                                    acct_completed_cleanly = False
+                                    abort_all_accounts = True
+                                    partial_reasons.append(f"{acct_label} sync aborted")
+                                    _add_partial_code(acct_ord, cd_abort)
+                                    break
+                                skip_next_pre_wait = True
+                                continue
+                        else:
+                            max_ra_cap = float(self.MAX_RETRY_AFTER_IDLE_SEC)
+                            max_retries_idle = max(0, int(self.MAX_PAGE_429_RETRIES_IDLE))
+                            if page_429_retries < max_retries_idle and (ra_val is None or ra_val <= max_ra_cap):
+                                sched = self.IDLE_429_BACKOFF_SCHEDULE_SEC or (12.0, 32.0, 62.0)
+                                sched_wait = float(sched[min(page_429_retries, len(sched) - 1)])
+                                if page_429_retries == 0 and ra_val is not None and 0.0 < ra_val <= max_ra_cap:
+                                    backoff_wait = max(ra_val, 2.5)
+                                else:
+                                    backoff_wait = max(ra_val if ra_val is not None else 0.0, sched_wait)
+                                win_wait_429 = (
+                                    max(0.0, (req_timestamps[0] + float(self.ROLLING_QUOTA_WINDOW_SEC)) - vclock_sec)
+                                    if len(req_timestamps) >= max(1, int(self.ROLLING_QUOTA_MAX_REQS))
+                                    else 0.0
+                                )
+                                sleep_wait = max(backoff_wait, win_wait_429)
+                                if (cooldown_sleep_sec_total + sleep_wait) <= float(self.MAX_COOLDOWN_SLEEP_TOTAL_SEC):
+                                    page_429_retries += 1
+                                    retried_429_count += 1
+                                    post_429_pace_floor = max(
+                                        post_429_pace_floor, float(self.POST_429_PACE_FLOOR_SEC)
+                                    )
+                                    _emit_progress(
+                                        f"Webull rate-limit cooldown — waiting {int(round(sleep_wait))}s "
+                                        f"(retry {page_429_retries}/{max_retries_idle})..."
+                                    )
+                                    v_before_cd = vclock_sec
+                                    cd_abort = _sleep_interruptible(sleep_wait)
+                                    cooldown_sleep_sec_total += max(0.0, vclock_sec - v_before_cd)
+                                    if cd_abort:
+                                        partial_history = True
+                                        acct_completed_cleanly = False
+                                        abort_all_accounts = True
+                                        if cd_abort == "enforcer_became_live":
+                                            enforcer_became_live_flag = True
+                                            partial_reasons.append("PnL Enforcer opened — paused Webull sync")
+                                            warnings.append(
+                                                "PnL Enforcer became active during Webull rate-limit cooldown; paused sync and saved completed window(s)."
+                                            )
+                                        else:
+                                            partial_reasons.append(f"{acct_label} sync aborted")
+                                        _add_partial_code(acct_ord, cd_abort)
+                                        break
+                                    skip_next_pre_wait = True
+                                    continue
+
                         rate_limited = True
                         partial_history = True
                         acct_completed_cleanly = False
                         _add_partial_code(acct_ord, "rate_limited_pagination")
-                        rl_sfx = " to protect live PnL Enforcer" if enforcer_open else ""
+                        rl_sfx = " to protect live PnL Enforcer" if started_with_enforcer_open else ""
                         ra_note = (
                             f" (Retry-After {int(round(ra_val))}s)"
-                            if (ra_val is not None and ra_val > max_retry_after_sec)
+                            if (ra_val is not None and ra_val > max_ra_cap)
                             else ""
                         )
                         warnings.append(
@@ -7824,13 +8400,13 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         acct_non200_code = st_code
                         break
 
+                    page_429_retries = 0
                     any_http_200 = True
                     acct_had_200 = True
-                    acct_pages_used += 1
                     total_pages_fetched += 1
                     if confirmed_api_ver is None:
                         confirmed_api_ver = api_ver
-                    if win_idx == 0 and req_w0_mode:
+                    if not fee_backfill and win_idx == 0 and req_w0_mode:
                         w0_last_mode = req_w0_mode
                     orders_page, next_cursor, has_more = _extract_webull_orders_page(
                         payload, api_version=api_ver, page_size=100
@@ -7845,12 +8421,14 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             anon_idx += 1
                             win_orders[f"_anon_{anon_idx}"] = ord_obj
 
+                    cur_page_idx = page_idx
                     page_idx += 1
                     if not has_more:
                         win_complete = True
                         break
                     if (
-                        win_idx == 0
+                        not fee_backfill
+                        and win_idx == 0
                         and api_ver == "v2"
                         and w0_fallback_stage == 0
                         and orders_page
@@ -7871,6 +8449,29 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                     break
                             if all_below_floor:
                                 any_w0_floor_stopped = True
+                                win_complete = True
+                                break
+                    if (
+                        api_ver == "v2"
+                        and (fee_backfill or win_idx >= 1 or w0_fallback_stage > 0)
+                        and cur_page_idx >= 1
+                        and orders_page
+                    ):
+                        # Explicit-window v2 overflow floor-stop: if Webull ignores start_date and
+                        # overflows past `win_start - 1d` on page 1+, stop cleanly and commit the window.
+                        exp_floor_str = (dt.date.fromisoformat(win_start) - dt.timedelta(days=1)).isoformat()
+                        unwrapped_exp = _unwrap_webull_orders([x for x in orders_page if isinstance(x, dict)])
+                        if unwrapped_exp:
+                            all_below_exp = True
+                            for uo in unwrapped_exp:
+                                p_ts = _first_parseable_webull_timestamp(uo, _WEBULL_PLACE_TIME_KEYS)
+                                f_ts = _first_parseable_webull_timestamp(uo, _WEBULL_FILL_TIME_KEYS)
+                                c_dates = [t[2] for t in (p_ts, f_ts) if t is not None]
+                                if not c_dates or max(c_dates) >= exp_floor_str:
+                                    all_below_exp = False
+                                    break
+                            if all_below_exp:
+                                explicit_floor_stops += 1
                                 win_complete = True
                                 break
                     if not next_cursor:
@@ -7895,14 +8496,32 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     cursor = next_cursor
 
                 if win_complete:
+                    completed_windows_total += 1
                     for wk, wv in win_orders.items():
                         raw_orders_by_key[wk] = wv
-                    if win_idx >= 1 and win_end <= settled_cutoff_str:
+                    if fee_backfill:
+                        acct_completed_fee_windows.append((win_start, win_end))
+                    if (fee_backfill or win_idx >= 1) and win_end <= settled_cutoff_str:
                         acct_completed_settled.append((win_start, win_end))
                 else:
                     # Never ingest half-paginated orders from an incomplete/capped/errored window
                     skipped_incomplete_windows += 1
-                    incomplete_win_ranges.append((win_start, win_end))
+                    if (
+                        not fee_backfill
+                        and len(windows) > 1
+                        and page_idx >= 3
+                        and win_end <= settled_cutoff_str
+                    ):
+                        ws_bi = dt.date.fromisoformat(win_start)
+                        we_bi = dt.date.fromisoformat(win_end)
+                        if ws_bi < we_bi:
+                            mid_bi = ws_bi + dt.timedelta(days=(we_bi - ws_bi).days // 2)
+                            incomplete_win_ranges.append(((mid_bi + dt.timedelta(days=1)).isoformat(), win_end))
+                            incomplete_win_ranges.append((win_start, mid_bi.isoformat()))
+                        else:
+                            incomplete_win_ranges.append((win_start, win_end))
+                    else:
+                        incomplete_win_ranges.append((win_start, win_end))
 
             if acct_failed_auth:
                 if canon_acct not in skipped_account_keys:
@@ -7969,18 +8588,50 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     p for p in parsed_partials if str(p.get("trade_date_et") or "") not in wb_incomplete_et_days
                 ]
 
+            if fee_backfill:
+                # H4 Seam Isolation: keep ONLY fills/quarantines/partials whose ET date falls strictly
+                # inside cleanly completed `[ws .. we]` fee-backfill clusters (minus any withheld days),
+                # preventing `ws - 1d` or `we + 1d..2d` pad-day bleed when neighboring dates were skipped.
+                completed_fee_et_days: set[str] = set()
+                for fw_s, fw_e in acct_completed_fee_windows:
+                    try:
+                        fd_cur = dt.date.fromisoformat(fw_s)
+                        fd_end = dt.date.fromisoformat(fw_e)
+                        while fd_cur <= fd_end:
+                            completed_fee_et_days.add(fd_cur.isoformat())
+                            fd_cur += dt.timedelta(days=1)
+                    except ValueError:
+                        pass
+                completed_fee_et_days -= wb_incomplete_et_days
+                parsed_execs = [
+                    e for e in parsed_execs if str(e.get("trade_date_et") or "") in completed_fee_et_days
+                ]
+                parsed_quar = [
+                    q for q in parsed_quar if str(q.get("trade_date_et") or "") in completed_fee_et_days
+                ]
+                parsed_partials = [
+                    p for p in parsed_partials if str(p.get("trade_date_et") or "") in completed_fee_et_days
+                ]
+                if not had_ord_err and completed_fee_et_days:
+                    clean_fee_days_by_acct[canon_acct] = set(completed_fee_et_days)
+                    acct_fee_partial_by_acct[canon_acct] = bool(incomplete_win_ranges)
+
             if had_ord_err:
                 partial_history = True
                 partial_reasons.append(f"{acct_label} skipped malformed order(s)")
                 _add_partial_code(acct_ord, "malformed_orders")
             else:
                 for sw_s, sw_e in acct_completed_settled:
-                    # Only advance frontier for settled windows whose entire UTC-inclusive ET footprint
-                    # `[sw_s - 1d .. sw_e]` survived `wb_incomplete_et_days` with zero boundary withholding!
+                    # Only advance frontier for settled logical windows `(sw_s, sw_e)` (never pad days)
+                    # whose ET footprint survived `wb_incomplete_et_days` with zero boundary withholding!
                     overlap_incomp = False
                     if wb_incomplete_et_days:
                         try:
-                            sd_cur = dt.date.fromisoformat(sw_s) - dt.timedelta(days=1)
+                            sd_cur = (
+                                dt.date.fromisoformat(sw_s)
+                                if fee_backfill
+                                else (dt.date.fromisoformat(sw_s) - dt.timedelta(days=1))
+                            )
                             sd_end = dt.date.fromisoformat(sw_e)
                             while sd_cur <= sd_end:
                                 if sd_cur.isoformat() in wb_incomplete_et_days:
@@ -7991,7 +8642,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             overlap_incomp = True
                     if not overlap_incomp:
                         newly_completed_frontier[canon_acct].append((sw_s, sw_e))
-            if len(windows) > 1:
+            if not fee_backfill and len(windows) > 1:
                 raw_older_incomp = sorted(
                     [(i_ws, i_we) for i_ws, i_we in incomplete_win_ranges if i_we <= settled_cutoff_str],
                     key=lambda p: (p[1], p[0]),
@@ -8011,18 +8662,18 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             warnings.extend([_redact_sensitive(w, extra_secrets) for w in parse_warns])
 
         wb_sync_stats: Dict[str, Any] = {
-            "accounts_attempted": len(target_accounts),
+            "accounts_attempted": accounts_attempted_cnt if fee_backfill else len(target_accounts),
             "accounts_succeeded": succeeded_accounts,
             "accounts_skipped": len(skipped_account_keys),
             "orders_fetched": total_orders_fetched,
             "pages_fetched": total_pages_fetched,
-            "windows_count": len(windows),
+            "windows_count": windows_planned_count,
             "skipped_incomplete_windows": skipped_incomplete_windows,
             "skipped_incomplete_days": skipped_incomplete_days_wb,
             "resumed_skipped_windows": resumed_skipped_windows,
             "prioritized_incomplete_windows": prioritized_incomplete_windows,
             "api_version": str(confirmed_api_ver or "unknown"),
-            "w0_mode": "v3_iso" if confirmed_api_ver == "v3" else w0_last_mode,
+            "w0_mode": "explicit_backfill" if fee_backfill else ("v3_iso" if confirmed_api_ver == "v3" else w0_last_mode),
             "w0_floor_stopped": bool(any_w0_floor_stopped),
             "w0_includes_today_et": bool(
                 any(str(e.get("trade_date_et") or "") == today_et_str for e in all_execs)
@@ -8032,6 +8683,13 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "pending_partials_count": len(all_pending_partials),
             "token_state": str(token_ctx.get("state") or "missing")[:24],
             "token_sdk_status": str(token_ctx.get("sdk_status") or "").upper()[:24],
+            "fee_backfill": bool(fee_backfill),
+            "retried_429_count": int(retried_429_count),
+            "first_429_page_idx": int(first_429_page_idx) if first_429_page_idx is not None else -1,
+            "cooldown_sleep_sec_total": round(float(cooldown_sleep_sec_total), 2),
+            "fee_backfill_dates_targeted": int(fee_backfill_dates_targeted),
+            "fee_backfill_dates_remaining": int(fee_backfill_dates_remaining),
+            "explicit_floor_stops": int(explicit_floor_stops),
         }
         with self._diag_meta_lock:
             merged_wb = dict(self._last_diag_meta)
@@ -8094,7 +8752,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             return auth_res
 
         if not any_http_200:
-            fail_status = "rate_limited" if rate_limited else "network_error"
+            fail_status = (
+                "enforcer_live"
+                if enforcer_became_live_flag
+                else ("rate_limited" if rate_limited else "network_error")
+            )
             sync_warns = warnings[len(pre_warnings):]
             first_warn = (
                 sync_warns[0]
@@ -8105,7 +8767,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "ok": False,
                 "broker": self.broker_name,
                 "status": fail_status,
-                "enforcer_running": enforcer_open,
+                "enforcer_running": enforcer_open or enforcer_became_live_flag,
                 "discovered_accounts": discovered_public,
                 "synced_accounts": [],
                 "skipped_accounts": skipped_account_keys,
@@ -8163,7 +8825,24 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             files_scanned=0,
             warnings=warnings,
         )
-        if newly_completed_frontier or incomplete_updates_by_acct:
+
+        # Re-query remaining missing-fee dates after ingest when in fee_backfill mode (H3)
+        remaining_missing_after_ingest: Dict[str, set[str]] = {}
+        remaining_missing_with_placed: Dict[str, set[str]] = {}
+        if fee_backfill:
+            remaining_missing_after_ingest = db.get_missing_webull_fee_dates(
+                max_api_start_str, yesterday_et_str, include_placed_dates=False
+            )
+            remaining_missing_with_placed = db.get_missing_webull_fee_dates(
+                max_api_start_str, yesterday_et_str, include_placed_dates=True
+            )
+            fee_backfill_dates_remaining = sum(
+                len(remaining_missing_after_ingest.get(a_k, set()))
+                for a_k in fee_target_dates_by_acct.keys()
+            )
+            wb_sync_stats["fee_backfill_dates_remaining"] = int(fee_backfill_dates_remaining)
+
+        if newly_completed_frontier or (not fee_backfill and incomplete_updates_by_acct) or (fee_backfill and clean_fee_days_by_acct):
             try:
                 with db._write_lock:
                     fw_conn = db._connect()
@@ -8181,10 +8860,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             }
                             for f_ws, f_we in win_pairs:
                                 existing_map[(f_ws, f_we)] = now_epoch
-                            fresh_frontier[fa_k] = [
-                                [k[0], k[1], ts_v]
-                                for k, ts_v in sorted(existing_map.items(), key=lambda kv: (kv[1], kv[0]))[-40:]
-                            ]
+                            raw_f_entries = [[k[0], k[1], ts_v] for k, ts_v in existing_map.items()]
+                            fresh_frontier[fa_k] = _coalesce_window_entries(raw_f_entries)
                         if newly_completed_frontier:
                             fw_conn.execute(
                                 """
@@ -8194,57 +8871,90 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 (json.dumps(fresh_frontier, separators=(",", ":")), ts_meta_iso),
                             )
 
-                        cur_inc_row = fw_conn.execute(
-                            "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'"
-                        ).fetchone()
-                        fresh_incomplete = _parse_window_meta_dict(cur_inc_row["meta_value"]) if cur_inc_row else {}
-                        for fa_k, inc_pairs in incomplete_updates_by_acct.items():
-                            done_ranges = {(ent[0], ent[1]) for ent in fresh_frontier.get(fa_k, [])}
-                            # Preserve saved incomplete ranges strictly older than this sync's lookback
-                            # ONLY while still inside Webull's 58-day max API horizon (`>= max_api_start_str`),
-                            # so a 30d sync keeps unfinished days 31..58 gaps while a clean 58d sync prunes rolled-off days.
-                            preserved_older = [
-                                ent
-                                for ent in fresh_incomplete.get(fa_k, [])
-                                if max_api_start_str <= str(ent[1]) < start_et_str
-                                and not _is_window_covered_by_ranges(str(ent[0]), str(ent[1]), done_ranges)
-                            ]
-                            combined_cands: List[List[Any]] = [
-                                [ws, we, now_epoch]
-                                for ws, we in inc_pairs
-                                if not _is_window_covered_by_ranges(ws, we, done_ranges)
-                            ] + preserved_older
-                            combined_cands.sort(key=lambda e: (str(e[1]), str(e[0])), reverse=True)
-                            dedup_kept: List[List[Any]] = []
-                            kept_pairs: List[Tuple[str, str]] = []
-                            for ent in combined_cands:
-                                ew_s, ew_e = str(ent[0]), str(ent[1])
-                                if not _is_window_covered_by_ranges(ew_s, ew_e, kept_pairs):
-                                    dedup_kept.append(ent)
-                                    kept_pairs.append((ew_s, ew_e))
-                            if dedup_kept:
-                                fresh_incomplete[fa_k] = dedup_kept[-40:]
-                            else:
-                                fresh_incomplete.pop(fa_k, None)
-                        for fa_k in list(fresh_incomplete.keys()):
-                            if fa_k in newly_completed_frontier and fa_k not in incomplete_updates_by_acct:
+                        if not fee_backfill and (incomplete_updates_by_acct or newly_completed_frontier):
+                            cur_inc_row = fw_conn.execute(
+                                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'"
+                            ).fetchone()
+                            fresh_incomplete = _parse_window_meta_dict(cur_inc_row["meta_value"]) if cur_inc_row else {}
+                            for fa_k, inc_pairs in incomplete_updates_by_acct.items():
                                 done_ranges = {(ent[0], ent[1]) for ent in fresh_frontier.get(fa_k, [])}
-                                pruned = [
+                                # Preserve saved incomplete ranges strictly older than this sync's lookback
+                                # ONLY while still inside Webull's 58-day max API horizon (`>= max_api_start_str`),
+                                # so a 30d sync keeps unfinished days 31..58 gaps while a clean 58d sync prunes rolled-off days.
+                                preserved_older = [
                                     ent
-                                    for ent in fresh_incomplete[fa_k]
-                                    if not _is_window_covered_by_ranges(ent[0], ent[1], done_ranges)
+                                    for ent in fresh_incomplete.get(fa_k, [])
+                                    if max_api_start_str <= str(ent[1]) < start_et_str
+                                    and not _is_window_covered_by_ranges(str(ent[0]), str(ent[1]), done_ranges)
                                 ]
-                                if pruned:
-                                    fresh_incomplete[fa_k] = pruned[-40:]
+                                combined_cands: List[List[Any]] = [
+                                    [ws, we, now_epoch]
+                                    for ws, we in inc_pairs
+                                    if not _is_window_covered_by_ranges(ws, we, done_ranges)
+                                ] + preserved_older
+                                combined_cands.sort(key=lambda e: (str(e[1]), str(e[0])), reverse=True)
+                                dedup_kept: List[List[Any]] = []
+                                kept_pairs: List[Tuple[str, str]] = []
+                                for ent in combined_cands:
+                                    ew_s, ew_e = str(ent[0]), str(ent[1])
+                                    if not _is_window_covered_by_ranges(ew_s, ew_e, kept_pairs):
+                                        dedup_kept.append(ent)
+                                        kept_pairs.append((ew_s, ew_e))
+                                if dedup_kept:
+                                    fresh_incomplete[fa_k] = dedup_kept[:frontier_max_entries]
                                 else:
                                     fresh_incomplete.pop(fa_k, None)
-                        fw_conn.execute(
-                            """
-                            INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
-                            VALUES ('webull_incomplete_backfill_v1', ?, ?)
-                            """,
-                            (json.dumps(fresh_incomplete, separators=(",", ":")), ts_meta_iso),
-                        )
+                            for fa_k in list(fresh_incomplete.keys()):
+                                if fa_k in newly_completed_frontier and fa_k not in incomplete_updates_by_acct:
+                                    done_ranges = {(ent[0], ent[1]) for ent in fresh_frontier.get(fa_k, [])}
+                                    pruned = [
+                                        ent
+                                        for ent in fresh_incomplete[fa_k]
+                                        if not _is_window_covered_by_ranges(ent[0], ent[1], done_ranges)
+                                    ]
+                                    if pruned:
+                                        fresh_incomplete[fa_k] = pruned[:frontier_max_entries]
+                                    else:
+                                        fresh_incomplete.pop(fa_k, None)
+                            fw_conn.execute(
+                                """
+                                INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                                VALUES ('webull_incomplete_backfill_v1', ?, ?)
+                                """,
+                                (json.dumps(fresh_incomplete, separators=(",", ":")), ts_meta_iso),
+                            )
+
+                        if fee_backfill and clean_fee_days_by_acct:
+                            cur_att_row = fw_conn.execute(
+                                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
+                            ).fetchone()
+                            fresh_attempted = (
+                                _parse_fee_attempted_meta_dict(cur_att_row["meta_value"]) if cur_att_row else {}
+                            )
+                            for fa_k, clean_days in clean_fee_days_by_acct.items():
+                                rem_for_acct = (
+                                    remaining_missing_after_ingest.get(fa_k, set())
+                                    if acct_fee_partial_by_acct.get(fa_k)
+                                    else remaining_missing_with_placed.get(fa_k, set())
+                                )
+                                acct_att = dict(fresh_attempted.get(fa_k, {}))
+                                for d_c in clean_days:
+                                    if d_c in rem_for_acct:
+                                        acct_att[d_c] = now_epoch
+                                    else:
+                                        acct_att.pop(d_c, None)
+                                if acct_att:
+                                    fresh_attempted[fa_k] = acct_att
+                                else:
+                                    fresh_attempted.pop(fa_k, None)
+                            fw_conn.execute(
+                                """
+                                INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                                VALUES ('webull_fee_attempted_dates_v1', ?, ?)
+                                """,
+                                (json.dumps(fresh_attempted, separators=(",", ":")), ts_meta_iso),
+                            )
+
                         fw_conn.execute("COMMIT;")
                     except Exception:
                         try:
@@ -8286,7 +8996,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "ok": not (rate_limited and summary["new_fills"] == 0 and not all_execs),
             "broker": self.broker_name,
             "status": status_code,
-            "enforcer_running": enforcer_open,
+            "enforcer_running": enforcer_open or enforcer_became_live_flag,
             "lookback_days": days_clamped,
             "discovered_accounts": discovered_public,
             "synced_accounts": synced_account_keys,

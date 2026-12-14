@@ -22,6 +22,7 @@ import http.server
 import io
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -42,6 +43,8 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import zipfile
+
+_ORIG_URLOPEN = urllib.request.urlopen
 
 # ==============================================================================
 # Frozen Public Release & Self-Heal Rollback Preamble (Stdlib-Only Before App Imports)
@@ -265,6 +268,7 @@ try:
         _assert_never_enforcer_path,
         _get_token_lock,
         _mask_account_label,
+        _parse_retry_after_sec,
         _read_json_one_shot,
         _redact_sensitive,
         _remove_file_guarded,
@@ -277,6 +281,7 @@ try:
         mask_key_tail,
         normalize_disabled_sync_accounts,
         parse_schwab_redirect_input,
+        probe_enforcer_support_tester_id,
         read_journal_config_strict,
         resolve_broker_mode,
         resolve_enforcer_config_path,
@@ -298,6 +303,8 @@ try:
         DEFAULT_DB_PATH,
         DIAG_ALLOWED_QUARANTINE_REASONS,
         DIAG_ALLOWED_SOURCES,
+        ENFORCER_DATA_DIR_NAME,
+        JOURNAL_DATA_DIR_NAME,
         JournalDB,
         JournalDBBusyError,
         MAX_AI_REVIEW_CHARS,
@@ -356,7 +363,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.6.2"
+APP_VERSION = "2.6.3"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -575,6 +582,7 @@ class SingleFlightJobManager:
             "ok": None,
             "result": None,
             "error": None,
+            "progress": None,
         }
 
     def _snapshot_locked(self) -> Dict[str, Any]:
@@ -583,6 +591,12 @@ class SingleFlightJobManager:
         snap["ai_generation_running"] = self._ai_gen_active
         snap["maintenance_kind"] = self._maintenance_kind
         return snap
+
+    def set_progress(self, msg: Optional[str]) -> None:
+        with self._lock:
+            if self._state["running"]:
+                clean = _redact_sensitive(str(msg or "")).strip()[:200]
+                self._state["progress"] = clean or None
 
     def get_state(self) -> Dict[str, Any]:
         with self._lock:
@@ -706,6 +720,7 @@ class SingleFlightJobManager:
                 "ok": None,
                 "result": None,
                 "error": None,
+                "progress": None,
             }
             snap = self._snapshot_locked()
 
@@ -721,6 +736,7 @@ class SingleFlightJobManager:
                             "ok": ok,
                             "result": res,
                             "error": None if ok else _redact_sensitive(str(res.get("message") or "Operation reported an issue")),
+                            "progress": None,
                         }
                     )
             except Exception as exc:
@@ -733,6 +749,7 @@ class SingleFlightJobManager:
                             "ok": False,
                             "result": None,
                             "error": _redact_sensitive(str(exc)),
+                            "progress": None,
                         }
                     )
                 if self._on_error_log is not None:
@@ -1181,6 +1198,92 @@ BUG_REPORT_SCHEMA_VERSION = 1
 SUPPORT_BUNDLE_SCHEMA_VERSION = 2
 MAX_SUPPORT_BUNDLE_BYTES = 48_000        # Fits comfortably inside GitHub 65,536-char Issue body with fences
 
+SUPPORT_PACKET_UPLOAD_URL = "https://pnl-journal-logs.dbcodez-logs.workers.dev/"
+SUPPORT_PACKET_APP = "pnl_journal"
+SUPPORT_PACKET_SCHEMA = "journal_support_packet_v1"
+MAX_SUPPORT_PACKET_BYTES = 500_000
+SUPPORT_PACKET_TIMEOUT_SEC = 12.0
+SUPPORT_PACKET_WALL_DEADLINE_SEC = 15.0
+SUPPORT_PACKET_PREVIEW_MAX_AGE_SEC = 300.0
+DEFAULT_SUPPORT_SEND_COOLDOWN_SEC = 30.0
+MAX_SUPPORT_USER_NOTE_UI_CHARS = 400
+MAX_SUPPORT_USER_NOTE_RAW_ACCEPT_CHARS = 2_000
+MAX_SUPPORT_USER_NOTE_SANITIZED_CHARS = 480
+_SUPPORT_TESTER_TAG_RE = re.compile(r"^(WEBULL|SCHWAB|MULTI|CSV)_[a-f0-9]{6,8}$")
+_SUPPORT_FILENAME_SAFE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_ALLOWED_SUPPORT_BUNDLE_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "bundle_type",
+        "app",
+        "app_version",
+        "generated_utc",
+        "summary",
+        "environment",
+        "broker_health",
+        "database_health",
+        "recent_diagnostic_events",
+        "bug_signatures",
+        "log_files",
+        "user_note",
+        "truncated",
+    }
+)
+_FORBIDDEN_SUPPORT_BUNDLE_KEYS = frozenset(
+    {
+        "symbol",
+        "symbols",
+        "underlying",
+        "ticker",
+        "tickers",
+        "price",
+        "entry_price",
+        "exit_price",
+        "avg_price",
+        "pnl",
+        "gross_pnl",
+        "net_pnl",
+        "dollar_pnl",
+        "commission",
+        "fees",
+        "qty",
+        "shares",
+        "notes",
+        "daily_note",
+        "trade_note",
+        "raw_ref",
+        "account_id",
+        "account_number",
+        "account_hash",
+        "app_key",
+        "app_secret",
+        "app_key_masked",
+        "api_key",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+        "authorization",
+        "cookie",
+        "password",
+        "passphrase",
+        "secret",
+        "token",
+        "username",
+        "hostname",
+        "home_dir",
+        "pid",
+    }
+)
+
+
+class SupportPacketTooLargeError(ValueError):
+    """Raised when the outgoing sanitized support packet exceeds `MAX_SUPPORT_PACKET_BYTES`."""
+
+
+class _SupportPacketBusyError(RuntimeError):
+    """Raised when support packet build/send is blocked by backup, update, or shutdown."""
+
 _DIAG_JSONL_HEADER_OBJ: Dict[str, Any] = {
     "_notice": "CONFIDENTIAL_LOCAL_ONLY_DO_NOT_TRANSMIT",
     "schema": 1,
@@ -1269,6 +1372,8 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/bug-report/preview",
         "/api/bug-report/send",
         "/api/bug-report/clear",
+        "/api/diagnostics/bundle",
+        "/api/support/send-bundle",
         "/api/shutdown",
         "other",
     }
@@ -2290,14 +2395,49 @@ def _read_tier2_coarse_db_buckets(db: JournalDB) -> Dict[str, Any]:
     }
 
 
+_NOTE_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u200b-\u200d\u2060\ufeff]")
+_NOTE_ENV_USERPROFILE_RE = re.compile(r"%USERPROFILE%", re.IGNORECASE)
+_NOTE_ENV_HOME_RE = re.compile(r"\$HOME(?![A-Za-z0-9_])")
 _NOTE_WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\\/\s\"'<>|]+(?:[\\/][^\s\"'<>|]*)?", re.IGNORECASE)
 _NOTE_POSIX_USER_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s\"'<>|]+(?:/[^\s\"'<>|]*)?")
-_NOTE_UNC_PATH_RE = re.compile(r"(?:\\\\|//)[A-Za-z0-9_.-]+[\\/][^\s\"'<>|]+")
+_NOTE_UNC_PATH_RE = re.compile(r"(?:\\\\|(?<![A-Za-z0-9:])//)[A-Za-z0-9_.-]+[\\/][^\s\"'<>|]+")
+_NOTE_ANY_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_NOTE_QUERY_URL_RE = _NOTE_ANY_URL_RE
 _NOTE_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_NOTE_QUERY_URL_RE = re.compile(r"https?://[^\s\"'<>]+\?[^\s\"'<>]+", re.IGNORECASE)
 _NOTE_DOLLAR_RE = re.compile(r"[+-]?\$[0-9][0-9,]*(?:\.[0-9]+)?")
-_NOTE_DECIMAL_PRICE_RE = re.compile(r"(?<![A-Za-z0-9.])[+-]?[0-9]{1,7}\.[0-9]{2,6}(?![0-9.])")
-_NOTE_LONG_DIGITS_RE = re.compile(r"\b[0-9]{7,}\b")
+_NOTE_DECIMAL_PRICE_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(?<![0-9]:)[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})\.[0-9]{2,6}(?![0-9])(?!\.[0-9])"
+)
+_NOTE_SSN_RE = re.compile(r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b")
+_NOTE_DASHED_ACCT_RE = re.compile(r"(?<![0-9])[0-9]{4,}(?:-[0-9]{4,})+(?![0-9])")
+_NOTE_COMMA_ID_RE = re.compile(r"(?<![0-9])(?:[0-9]{1,3}(?:,[0-9]{3}){2,}|[0-9]{3},[0-9]{3})(?![0-9])")
+_NOTE_LONG_DIGITS_RE = re.compile(r"(?<![0-9])[0-9]{6,}(?![0-9])")
+
+
+def _clamp_redacted_note(
+    text: Any, max_chars: int = MAX_SUPPORT_USER_NOTE_SANITIZED_CHARS
+) -> str:
+    """Clamps a post-redaction note cleanly to `max_chars` without half-cutting any
+    `[...REDACTED]` placeholder tag near the boundary."""
+    s = str(text or "").strip()
+    if max_chars <= 0 or len(s) <= max_chars:
+        return s
+    cut = s[:max_chars]
+    remainder = s[max_chars:]
+    last_open = cut.rfind("[")
+    last_close = cut.rfind("]")
+    if last_open > last_close and (len(cut) - last_open) <= 24:
+        if last_open > 0 and cut[last_open - 1] == "$" and s[last_open:].startswith("[AMOUNT_REDACTED]"):
+            cut = cut[: last_open - 1]
+        elif last_open >= 2 and cut[last_open - 2 : last_open] == "~/" and s[last_open:].startswith("[PATH_REDACTED]"):
+            cut = cut[: last_open - 2]
+        else:
+            cut = cut[:last_open]
+    elif cut.endswith("$") and remainder.startswith("[AMOUNT_REDACTED]"):
+        cut = cut[:-1]
+    elif cut.endswith("~/") and remainder.startswith("[PATH_REDACTED]"):
+        cut = cut[:-2]
+    return cut.rstrip()
 
 
 def _sanitize_user_bug_note(
@@ -2306,15 +2446,28 @@ def _sanitize_user_bug_note(
     known_username: Optional[str] = None,
     known_hostname: Optional[str] = None,
 ) -> Tuple[str, int]:
-    """NFKC-normalizes and scrubs an optional manual user bug note:
-    - Exact case-insensitive substring redaction for full `USER_HOME` (`\\` and `/` variants)
-    - `\\b` word-boundary redaction for standalone OS username (`>=3` chars, preserving words like 'median'/'financial')
-    - `\\b` word-boundary redaction for local hostname (`>=3` chars)
-    - Token/secret redaction (`_redact_sensitive`), OS paths, emails, query URLs, dollar/decimal amounts, and 7+ digit IDs."""
-    if not isinstance(raw_note, str) or not raw_note.strip():
+    """NFKC-normalizes and scrubs an optional manual user bug/support note:
+    - Rejects raw input exceeding `MAX_SUPPORT_USER_NOTE_RAW_ACCEPT_CHARS` (2000) with ValueError
+      (never pre-slicing raw text before regexes).
+    - Strips control/bidi AND zero-width format characters so `123\\u200b45678` / `sk-\\u200b...`
+      cannot bypass scrubbing.
+    - Scrubs exact `USER_HOME` (`\\`/`/`), `%USERPROFILE%`, `$HOME`, Windows/POSIX/UNC paths,
+      word-boundary OS username/hostname, `_redact_sensitive`, ALL HTTP(S) URLs, emails,
+      dollar amounts & shorthand, decimal fill/dollar prices (preserving versions/timestamps/dates),
+      and SSN / dashed account / comma-grouped / contiguous 6+ digit IDs."""
+    if not isinstance(raw_note, str):
         return "", 0
+    if len(raw_note) > MAX_SUPPORT_USER_NOTE_RAW_ACCEPT_CHARS:
+        raise ValueError(
+            f"Explanation note exceeds maximum length (max {MAX_SUPPORT_USER_NOTE_UI_CHARS} characters)."
+        )
+    if not raw_note.strip():
+        return "", 0
+
     s = unicodedata.normalize("NFKC", raw_note)
-    s = _strip_control_and_bidi(s, allow_newlines=True).strip()[:500]
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = _strip_control_and_bidi(s, allow_newlines=True)
+    s = _NOTE_ZERO_WIDTH_RE.sub("", s)
     redactions = 0
 
     def _sub_count(pattern: re.Pattern[str], repl: str, text: str) -> str:
@@ -2323,16 +2476,47 @@ def _sanitize_user_bug_note(
         redactions += n
         return new_txt
 
+    # 1. Exact USER_HOME (\ and /), %USERPROFILE%, $HOME -> "~"
     home_raw = os.path.abspath(known_home_dir or os.path.expanduser("~"))
-    for home_variant in {home_raw, home_raw.replace("\\", "/"), home_raw.replace("/", "\\")}:
-        hv = home_variant.strip()
-        if len(hv) >= 4:
-            s = _sub_count(re.compile(re.escape(hv), re.IGNORECASE), "~", s)
+    home_bases = [home_raw]
+    if known_home_dir is None:
+        for env_k in ("USERPROFILE", "HOME"):
+            ev = str(os.environ.get(env_k) or "").strip()
+            if len(ev) >= 4:
+                home_bases.append(ev)
+                home_bases.append(os.path.abspath(ev))
+    home_variants: List[str] = []
+    seen_hv: set[str] = set()
+    for hb in home_bases:
+        for v in (hb, hb.replace("\\", "/"), hb.replace("/", "\\")):
+            vs = v.strip()
+            if len(vs) >= 4 and vs.lower() not in seen_hv:
+                seen_hv.add(vs.lower())
+                home_variants.append(vs)
+    for hv in sorted(home_variants, key=len, reverse=True):
+        s = _sub_count(re.compile(re.escape(hv), re.IGNORECASE), "~", s)
+    s = _sub_count(_NOTE_ENV_USERPROFILE_RE, "~", s)
+    s = _sub_count(_NOTE_ENV_HOME_RE, "~", s)
 
+    # 2. Windows user paths, macOS/Linux user paths, UNC shares
     s = _sub_count(_NOTE_WIN_USER_PATH_RE, "~/[PATH_REDACTED]", s)
     s = _sub_count(_NOTE_POSIX_USER_PATH_RE, "~/[PATH_REDACTED]", s)
     s = _sub_count(_NOTE_UNC_PATH_RE, "[UNC_PATH_REDACTED]", s)
 
+    # 3. Secrets/tokens (`Bearer`/`Basic`, `sk-`, `AIza`, `ghp_`, `github_pat_`, JWT, k=v, URL userinfo, 32+ hex)
+    before_sec = s
+    s = _redact_sensitive(s)
+    if s != before_sec:
+        redactions += 1
+
+    # 4. All HTTP(S) URLs (query strings, #fragments, and path-token webhook/OAuth URLs)
+    s = _sub_count(_NOTE_ANY_URL_RE, "[URL_REDACTED]", s)
+
+    # 5. Email addresses (MUST run BEFORE username/hostname word-boundary substitution so
+    #    `alice@private-domain.com` never degrades to `[USER_REDACTED]@private-domain.com`)
+    s = _sub_count(_NOTE_EMAIL_RE, "[EMAIL_REDACTED]", s)
+
+    # 6. Word-boundary OS username & hostname
     uname = str(known_username if known_username is not None else os.path.basename(home_raw)).strip()
     if len(uname) >= 3:
         s = _sub_count(re.compile(rf"\b{re.escape(uname)}\b", re.IGNORECASE), "[USER_REDACTED]", s)
@@ -2341,15 +2525,17 @@ def _sanitize_user_bug_note(
     if len(hname) >= 3 and hname.lower() != "localhost":
         s = _sub_count(re.compile(rf"\b{re.escape(hname)}\b", re.IGNORECASE), "[HOST_REDACTED]", s)
 
-    before_sec = s
-    s = _redact_sensitive(s)
-    if s != before_sec:
-        redactions += 1
-
-    s = _sub_count(_NOTE_QUERY_URL_RE, "[URL_REDACTED]", s)
-    s = _sub_count(_NOTE_EMAIL_RE, "[EMAIL_REDACTED]", s)
+    # 7. Dollar amounts & shorthand (`$1,250.50`, `$1.2k`, `500 USD`, `500 dollars`)
+    s = _sub_count(_AI_PROSE_DOLLAR_SHORTHAND_RE, "$[AMOUNT_REDACTED]", s)
     s = _sub_count(_NOTE_DOLLAR_RE, "$[AMOUNT_REDACTED]", s)
+
+    # 8. Decimal fill/dollar prices (preserving versions, timestamps, dates)
     s = _sub_count(_NOTE_DECIMAL_PRICE_RE, "[NUM_REDACTED]", s)
+
+    # 9. Account/SSN/ID digit patterns (preserving 2026-12-11, 12/11/2026, 09:31:05.123, v2.6.2)
+    s = _sub_count(_NOTE_SSN_RE, "[ID_REDACTED]", s)
+    s = _sub_count(_NOTE_DASHED_ACCT_RE, "[ID_REDACTED]", s)
+    s = _sub_count(_NOTE_COMMA_ID_RE, "[ID_REDACTED]", s)
     s = _sub_count(_NOTE_LONG_DIGITS_RE, "[ID_REDACTED]", s)
     return s.strip(), redactions
 
@@ -4440,6 +4626,13 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
         "prioritized_incomplete_windows",
         "w0_floor_stopped",
         "w0_includes_today_et",
+        "fee_backfill",
+        "retried_429_count",
+        "first_429_page_idx",
+        "cooldown_sleep_sec_total",
+        "fee_backfill_dates_targeted",
+        "fee_backfill_dates_remaining",
+        "explicit_floor_stops",
         "healed_count",
         "tier0_placed_matches",
         "tier1_exec_time_matches",
@@ -5052,6 +5245,353 @@ def default_bug_report_https_post(relay_url: str, payload_bytes: bytes, timeout_
             pass
 
 
+def _assert_safe_support_packet_envelope(packet_obj: Dict[str, Any]) -> bytes:
+    """Fail-closed safety validator for the outgoing `journal_support_packet_v1` envelope.
+    Verifies exact outer schema/fields, allowed inner bundle top-level keys, zero forbidden
+    casefolded PII/financial/secret keys anywhere in `bundle`, zero unredacted broker account
+    keys in `bundle`, and strict <= 500 KB compact UTF-8 wire size."""
+    if not isinstance(packet_obj, dict):
+        raise ValueError("Support packet envelope must be a JSON object.")
+    expected_outer = {
+        "app",
+        "schema",
+        "version",
+        "tester_tag",
+        "mode",
+        "user_note_sanitized",
+        "bundle",
+    }
+    if set(packet_obj.keys()) != expected_outer:
+        raise ValueError("Support packet envelope has unexpected outer keys.")
+    if packet_obj["app"] != SUPPORT_PACKET_APP:
+        raise ValueError("Support packet envelope has invalid app identifier.")
+    if packet_obj["schema"] != SUPPORT_PACKET_SCHEMA:
+        raise ValueError("Support packet envelope has invalid schema identifier.")
+    if packet_obj["version"] != APP_VERSION:
+        raise ValueError("Support packet envelope version mismatch.")
+    if packet_obj["mode"] != "manual":
+        raise ValueError("Support packet envelope mode must be 'manual'.")
+    tester_tag = packet_obj["tester_tag"]
+    if not isinstance(tester_tag, str) or _SUPPORT_TESTER_TAG_RE.fullmatch(tester_tag) is None:
+        raise ValueError("Support packet envelope has invalid anonymous tester_tag.")
+
+    bundle = packet_obj["bundle"]
+    if not isinstance(bundle, dict):
+        raise ValueError("Support packet bundle must be a JSON object.")
+    user_note = packet_obj["user_note_sanitized"]
+    if not isinstance(user_note, str):
+        raise ValueError("Support packet user_note_sanitized must be a string.")
+    if user_note != bundle.get("user_note"):
+        raise ValueError("Support packet user_note_sanitized does not match bundle.user_note.")
+    if len(user_note) > MAX_SUPPORT_USER_NOTE_SANITIZED_CHARS:
+        raise ValueError("Support packet user_note_sanitized exceeds maximum sanitized length.")
+
+    extra_bundle_keys = set(bundle.keys()) - _ALLOWED_SUPPORT_BUNDLE_TOP_KEYS
+    if extra_bundle_keys:
+        raise ValueError(f"Support bundle contains unexpected top-level keys: {sorted(extra_bundle_keys)}")
+
+    def _walk_check_keys(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str) and k.casefold() in _FORBIDDEN_SUPPORT_BUNDLE_KEYS:
+                    raise ValueError(f"Support bundle failed safety check: forbidden key {k!r} detected.")
+                _walk_check_keys(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk_check_keys(item)
+
+    _walk_check_keys(bundle)
+
+    bundle_raw = json.dumps(bundle, ensure_ascii=False)
+    _, acct_hits = _scrub_support_acct_keys(bundle_raw)
+    if acct_hits > 0:
+        raise ValueError("Support bundle failed safety check: unredacted account key detected.")
+
+    wire_bytes = json.dumps(packet_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(wire_bytes) > MAX_SUPPORT_PACKET_BYTES:
+        raise SupportPacketTooLargeError(
+            f"Sanitized debug packet exceeds the {MAX_SUPPORT_PACKET_BYTES // 1000} KB upload limit "
+            "({:,} bytes). Use 'Download Support Bundle (.json)' to save and share it offline.".format(
+                len(wire_bytes)
+            )
+        )
+    return wire_bytes
+
+
+def _build_support_ssl_context() -> ssl.SSLContext:
+    """Pure stdlib TLS 1.2+ SSLContext matching `broker_sync.py`."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def _read_support_response_bounded(resp: Any, max_bytes: int, deadline_mono: float) -> bytes:
+    """Reads an HTTP response stream in bounded chunks under an absolute wall-clock deadline."""
+    buf = bytearray()
+    while len(buf) < max_bytes:
+        if time.monotonic() > deadline_mono:
+            raise TimeoutError("Timed out reading response from support upload relay.")
+        chunk = resp.read(min(8192, max_bytes - len(buf)))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def default_support_packet_https_post(
+    payload_bytes: bytes,
+    expected_tester_tag: str,
+    timeout_sec: float = SUPPORT_PACKET_TIMEOUT_SEC,
+) -> Dict[str, Any]:
+    """Manual-only hardened HTTPS POST uploader for `journal_support_packet_v1`.
+    - Strictly enforces `<= 500_000` bytes and stdlib TLS 1.2+ verification.
+    - Uses `ProxyHandler({})` + `_NoRedirectHandler()` in production so proxy env vars
+      and captive-portal `301/302/303` redirects are strictly refused; delegates directly to
+      `urllib.request.urlopen` when patched by unit tests.
+    - Never returns HTTP `403` to the local browser (avoids triggering CSRF auto-reload) and
+      never reflects raw HTML or arbitrary upstream `reference_id` strings."""
+    if not isinstance(payload_bytes, bytes):
+        raise ValueError("Expected raw UTF-8 JSON bytes for support packet upload.")
+    if len(payload_bytes) > MAX_SUPPORT_PACKET_BYTES:
+        raise SupportPacketTooLargeError(
+            "Sanitized debug packet exceeds the 500 KB upload limit. "
+            "Use 'Download Support Bundle (.json)' to save and share it offline."
+        )
+
+    ssl_ctx = _build_support_ssl_context()
+    req = urllib.request.Request(
+        SUPPORT_PACKET_UPLOAD_URL,
+        data=payload_bytes,
+        method="POST",
+        headers={
+            "User-Agent": f"PnL-Journal/{APP_VERSION}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+        },
+    )
+    eff_timeout = max(1.0, float(timeout_sec))
+    wall_deadline = time.monotonic() + SUPPORT_PACKET_WALL_DEADLINE_SEC
+
+    try:
+        if urllib.request.urlopen is _ORIG_URLOPEN:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ssl_ctx),
+                _NoRedirectHandler(),
+            )
+            resp_cm = opener.open(req, timeout=eff_timeout)
+        else:
+            resp_cm = urllib.request.urlopen(req, timeout=eff_timeout, context=ssl_ctx)
+        with resp_cm as resp:
+            status = int(getattr(resp, "status", None) or getattr(resp, "code", None) or resp.getcode() or 200)
+            raw_body = _read_support_response_bounded(resp, 65_536, wall_deadline)
+    except urllib.error.HTTPError as he:
+        up_code = int(getattr(he, "code", 0) or 0)
+        retry_after_sec: Optional[float] = None
+        err_detail = ""
+        try:
+            if up_code == 429 and getattr(he, "headers", None) is not None:
+                try:
+                    ra_val = he.headers.get("Retry-After")
+                    parsed_ra = _parse_retry_after_sec(ra_val)
+                    retry_after_sec = min(300.0, parsed_ra) if parsed_ra is not None else None
+                except Exception:
+                    retry_after_sec = None
+            if getattr(he, "fp", None) is not None:
+                try:
+                    raw_err = he.read(16_384)
+                    if raw_err:
+                        parsed_err = json.loads(raw_err.decode("utf-8", errors="replace"))
+                        if isinstance(parsed_err, dict) and isinstance(parsed_err.get("error"), str):
+                            clean_e = _redact_sensitive(
+                                _strip_control_and_bidi(parsed_err["error"], allow_newlines=False)
+                            )
+                            clean_e = "".join(ch for ch in clean_e if 32 <= ord(ch) <= 126).strip()[:160]
+                            err_detail = clean_e
+                except Exception:
+                    err_detail = ""
+        finally:
+            try:
+                he.close()
+            except Exception:
+                pass
+
+        if up_code == 413:
+            return {
+                "ok": False,
+                "http_code": 413,
+                "code": "payload_too_large",
+                "upstream_status": 413,
+                "error": (
+                    "Sanitized debug packet exceeded the 500 KB upload limit. "
+                    "Use 'Download Support Bundle (.json)' to save and share it offline."
+                ),
+            }
+        if up_code == 429:
+            return {
+                "ok": False,
+                "http_code": 429,
+                "code": "upstream_rate_limited",
+                "upstream_status": 429,
+                "retry_after_sec": retry_after_sec,
+                "error": (
+                    "The support upload relay is temporarily rate-limiting requests. "
+                    "Please wait a moment and try again, or use 'Download Support Bundle (.json)'."
+                ),
+            }
+        if 300 <= up_code < 400:
+            return {
+                "ok": False,
+                "http_code": 502,
+                "code": "upstream_rejected",
+                "upstream_status": up_code,
+                "error": (
+                    f"Support upload refused an unexpected redirect (HTTP {up_code}). "
+                    "Check your network or use 'Download Support Bundle (.json)' instead."
+                ),
+            }
+        suffix = f" ({err_detail})" if err_detail else ""
+        if 400 <= up_code < 500:
+            return {
+                "ok": False,
+                "http_code": 502,
+                "code": "upstream_rejected",
+                "upstream_status": up_code,
+                "error": (
+                    f"Support upload relay rejected the packet (HTTP {up_code}){suffix}. "
+                    "Use 'Download Support Bundle (.json)' to save and share it offline."
+                ),
+            }
+        return {
+            "ok": False,
+            "http_code": 502,
+            "code": "upstream_unavailable",
+            "upstream_status": up_code,
+            "error": (
+                f"Support upload relay is temporarily unavailable (HTTP {up_code}){suffix}. "
+                "Use 'Download Support Bundle (.json)' to save and share it offline."
+            ),
+        }
+    except ssl.SSLError:
+        return {
+            "ok": False,
+            "http_code": 502,
+            "code": "tls_error",
+            "connect_failed": True,
+            "error": (
+                "TLS/certificate verification failed while contacting the support upload relay. "
+                "Use 'Download Support Bundle (.json)' to save and share it offline."
+            ),
+        }
+    except (socket.timeout, TimeoutError):
+        return {
+            "ok": False,
+            "http_code": 502,
+            "code": "timeout",
+            "connect_failed": False,
+            "error": (
+                "Timed out while uploading the sanitized debug packet. "
+                "Use 'Download Support Bundle (.json)' to save and share it offline."
+            ),
+        }
+    except urllib.error.URLError as ue:
+        reason = getattr(ue, "reason", None)
+        if isinstance(reason, ssl.SSLError):
+            return {
+                "ok": False,
+                "http_code": 502,
+                "code": "tls_error",
+                "connect_failed": True,
+                "error": (
+                    "TLS/certificate verification failed while contacting the support upload relay. "
+                    "Use 'Download Support Bundle (.json)' to save and share it offline."
+                ),
+            }
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            return {
+                "ok": False,
+                "http_code": 502,
+                "code": "timeout",
+                "connect_failed": False,
+                "error": (
+                    "Timed out while uploading the sanitized debug packet. "
+                    "Use 'Download Support Bundle (.json)' to save and share it offline."
+                ),
+            }
+        return {
+            "ok": False,
+            "http_code": 502,
+            "code": "network_error",
+            "connect_failed": True,
+            "error": (
+                "Could not reach the support upload relay (check your internet connection). "
+                "Use 'Download Support Bundle (.json)' to save and share it offline."
+            ),
+        }
+    except http.client.HTTPException:
+        return {
+            "ok": False,
+            "http_code": 502,
+            "code": "upstream_unavailable",
+            "connect_failed": False,
+            "error": (
+                "Support upload relay closed or returned an incomplete HTTP response. "
+                "Use 'Download Support Bundle (.json)' to save and share it offline."
+            ),
+        }
+    except OSError:
+        return {
+            "ok": False,
+            "http_code": 502,
+            "code": "network_error",
+            "connect_failed": False,
+            "error": (
+                "Network error while contacting the support upload relay. "
+                "Use 'Download Support Bundle (.json)' to save and share it offline."
+            ),
+        }
+
+    if status != 200:
+        return {
+            "ok": False,
+            "http_code": 502,
+            "code": "upstream_rejected" if (300 <= status < 500) else "upstream_unavailable",
+            "upstream_status": status,
+            "error": (
+                f"Support upload relay returned unexpected HTTP {status}. "
+                "Use 'Download Support Bundle (.json)' to save and share it offline."
+            ),
+        }
+
+    try:
+        doc = json.loads(raw_body.decode("utf-8", errors="replace"))
+    except Exception:
+        doc = None
+    if not isinstance(doc, dict) or doc.get("ok") is not True:
+        return {
+            "ok": False,
+            "http_code": 502,
+            "code": "upstream_unavailable",
+            "upstream_status": status,
+            "error": (
+                "Support upload relay returned an unexpected response. "
+                "Use 'Download Support Bundle (.json)' to save and share it offline."
+            ),
+        }
+
+    raw_ref = str(doc.get("reference_id") or "").strip()
+    ref_id = raw_ref if raw_ref == expected_tester_tag else expected_tester_tag
+    raw_fn = str(doc.get("filename") or "").strip()
+    clean_fn = raw_fn if _SUPPORT_FILENAME_SAFE_RE.fullmatch(raw_fn) else ""
+    return {
+        "ok": True,
+        "http_code": 200,
+        "reference_id": ref_id,
+        "tester_tag": expected_tester_tag,
+        "filename": clean_fn,
+    }
+
+
 class SanitizedBugBuffer:
     """Tier 2 — Strictly Allowlisted Deduplicated Error Signature Buffer (`~/pnl_journal_bug_buffer.json`).
     HARD CODE FENCE: Never opens or reads Tier-1 diagnostics (`pnl_journal_diagnostics.jsonl`),
@@ -5259,6 +5799,7 @@ class SanitizedBugBuffer:
             clean_note, redactions = "", 0
         else:
             clean_note, redactions = _sanitize_user_bug_note(raw_user_note)
+            clean_note = _clamp_redacted_note(clean_note, MAX_SUPPORT_USER_NOTE_SANITIZED_CHARS)
 
         today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
         with self._lock:
@@ -5509,6 +6050,8 @@ class JournalAppContext:
         update_fetch_fn: Optional[Callable[[str, int, float], Tuple[int, bytes]]] = None,
         update_spawn_fn: Optional[Callable[[int, str, str, str], Any]] = None,
         bug_report_post_fn: Optional[Callable[[str, bytes], int]] = None,
+        support_packet_post_fn: Optional[Callable[[bytes, str], Dict[str, Any]]] = None,
+        support_send_cooldown_sec: float = DEFAULT_SUPPORT_SEND_COOLDOWN_SEC,
         ai_cloud_post_fn: Optional[Callable[[str, str, Dict[str, str], bytes, float], Tuple[int, bytes]]] = None,
         ai_cloud_get_fn: Optional[Callable[[str, str, Dict[str, str], float, int], Tuple[int, bytes]]] = None,
         ai_local_request_fn: Optional[
@@ -5565,6 +6108,12 @@ class JournalAppContext:
             forbidden_paths=lambda: self.forbidden_enforcer_paths,
         )
         self._bug_report_post_fn = bug_report_post_fn or default_bug_report_https_post
+        self._support_packet_post_fn = support_packet_post_fn or default_support_packet_https_post
+        self.support_send_cooldown_sec = max(0.0, float(support_send_cooldown_sec))
+        self._support_send_lock = threading.Lock()
+        self._next_support_send_allowed_mono: float = 0.0
+        self._support_packet_preview_lock = threading.Lock()
+        self._support_packet_preview_slot: Optional[Dict[str, Any]] = None
         self._ai_cloud_post_fn = ai_cloud_post_fn or default_ai_cloud_https_post
         self._ai_cloud_get_fn = ai_cloud_get_fn or default_ai_cloud_https_get
         self._ai_local_request_fn = ai_local_request_fn or default_ai_local_http_request
@@ -5775,6 +6324,8 @@ class JournalAppContext:
                 self._md_empty_memo.clear()
             with self._sync_diag_throttle_lock:
                 self._sync_diag_last_state.clear()
+            with self._support_packet_preview_lock:
+                self._support_packet_preview_slot = None
             self.reload_adapters()
 
     def resolve_effective_webull_accounts_info(self) -> Dict[str, Any]:
@@ -6981,6 +7532,16 @@ class JournalAppContext:
                 if (self.diagnostics.diagnostics_path or self.log_path)
                 else "",
                 "diagnostics": self.diagnostics.get_quick_stats(),
+                "support_tester_tag": self.peek_support_tester_tag(
+                    mode_info=mode_info,
+                    pref_bundle=pref_bundle,
+                ),
+                "support_packet_max_bytes": MAX_SUPPORT_PACKET_BYTES,
+                "support_packet_cooldown_sec": int(math.ceil(self.support_send_cooldown_sec)),
+                "support_packet_cooldown_remaining_sec": max(
+                    0,
+                    int(math.ceil(self._next_support_send_allowed_mono - time.monotonic())),
+                ),
                 **bug_summary,
             },
             "database": {
@@ -7247,6 +7808,109 @@ class JournalAppContext:
             "message": f"Opened local data folder ({disp}). Do not share database or config files from this folder.",
         }
 
+    def _sandbox_home_dir(self) -> str:
+        """Returns the effective home directory for this context so sandboxed unit tests
+        NEVER touch the real OS user's `~/.pnl_enforcer/`."""
+        if self._explicit_enforcer_config_path:
+            enf_parent = os.path.dirname(self._explicit_enforcer_config_path)
+            if os.path.basename(enf_parent).lower() == ENFORCER_DATA_DIR_NAME.lower():
+                return os.path.dirname(enf_parent)
+            return enf_parent
+        j_parent = os.path.dirname(self.journal_config_path)
+        if os.path.basename(j_parent).lower() == JOURNAL_DATA_DIR_NAME.lower():
+            return os.path.dirname(j_parent)
+        return j_parent or os.path.expanduser("~")
+
+    @staticmethod
+    def _derive_support_prefix(
+        mode_info: Dict[str, Any],
+        pref_bundle: Dict[str, Any],
+        sc_diag: Dict[str, Any],
+        wb_diag: Dict[str, Any],
+        db_accts: Sequence[str],
+        wb_info: Dict[str, Any],
+    ) -> str:
+        sc_meta = dict(mode_info.get("standalone_schwab") or {})
+        wb_meta = dict(mode_info.get("standalone_webull") or {})
+        disc_cache = pref_bundle.get("discovered_accounts_cache") or {}
+        use_enf = bool(mode_info.get("use_enforcer_credentials") and mode_info.get("enforcer_detected"))
+        has_schwab = (
+            any(str(a).upper().startswith("SCHWAB_") for a in db_accts)
+            or bool(disc_cache.get("SCHWAB"))
+            or (not use_enf and bool(sc_meta.get("has_app_key") or sc_meta.get("has_token_file")))
+            or (
+                use_enf
+                and bool(
+                    sc_diag.get("token_file_exists")
+                    or sc_diag.get("ready")
+                    or int(sc_diag.get("account_count") or 0) > 0
+                )
+            )
+        )
+        has_webull = (
+            any(str(a).upper().startswith("WEBULL_") for a in db_accts)
+            or bool(disc_cache.get("WEBULL"))
+            or (not use_enf and bool(wb_meta.get("has_app_key")))
+            or bool(wb_info.get("has_api_keys") or wb_info.get("accounts"))
+            or (
+                use_enf
+                and bool(
+                    wb_diag.get("ready")
+                    or int(wb_diag.get("account_count") or 0) > 0
+                )
+            )
+        )
+        if has_webull and has_schwab:
+            return "MULTI"
+        if has_webull:
+            return "WEBULL"
+        if has_schwab:
+            return "SCHWAB"
+        return "CSV"
+
+    def peek_support_tester_tag(
+        self,
+        *,
+        mode_info: Optional[Dict[str, Any]] = None,
+        pref_bundle: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """Pure read-only lookup of `<PREFIX>_<hex>` if `support_tester_id` is already
+        initialized in `journal_meta`; returns None without writing to SQLite otherwise."""
+        try:
+            tid = self.db.peek_support_tester_id()
+        except JournalDBBusyError:
+            return None
+        if not tid:
+            return None
+        with self._settings_lock:
+            sc_adapter = self.schwab_adapter
+            wb_adapter = self.webull_adapter
+        eff_mode = mode_info if mode_info is not None else self.get_broker_mode()
+        eff_pref = pref_bundle if pref_bundle is not None else self.read_user_preferences_and_relay()
+        sc_snap_fn = getattr(sc_adapter, "get_diagnostic_snapshot", None)
+        wb_snap_fn = getattr(wb_adapter, "get_diagnostic_snapshot", None)
+        sc_diag = sc_snap_fn() if callable(sc_snap_fn) else {"mode": "unknown", "status": "unknown", "ready": False}
+        wb_diag = wb_snap_fn() if callable(wb_snap_fn) else {"mode": "unknown", "status": "unknown", "ready": False}
+        db_accts = self.db.list_accounts()
+        wb_info = self.resolve_effective_webull_accounts_info()
+        prefix = self._derive_support_prefix(
+            mode_info=eff_mode,
+            pref_bundle=eff_pref,
+            sc_diag=sc_diag,
+            wb_diag=wb_diag,
+            db_accts=db_accts,
+            wb_info=wb_info,
+        )
+        return f"{prefix}_{tid}"
+
+    def get_or_init_support_tester_id(self) -> str:
+        """Returns the persisted anonymous 6..8-hex `support_tester_id`, probing sandboxed
+        `~/.pnl_enforcer/` only on first creation."""
+        home_dir = self._sandbox_home_dir()
+        return self.db.get_or_init_support_tester_id(
+            candidate_fn=lambda: probe_enforcer_support_tester_id(home_dir)
+        )
+
     def build_sanitized_support_bundle(self, raw_user_note: str = "") -> Dict[str, Any]:
         """Builds the manual, on-demand Redacted Support Bundle (`schema_version: 2`, capped at 48 KB).
         - NEVER transmits automatically and NEVER mutates Tier-2 `bug_buffer._preview_slot` or calls `flush()`.
@@ -7291,6 +7955,16 @@ class JournalAppContext:
         # 2. Single-transaction read-only SQLite health + tripwire identifiers
         db_health = self.db.get_diagnostic_db_health(recent_imports_limit=15)
         tw_ids = self.db.get_tripwire_identifiers()
+        db_accts = self.db.list_accounts()
+        wb_info = self.resolve_effective_webull_accounts_info()
+        support_prefix = self._derive_support_prefix(
+            mode_info=mode_info,
+            pref_bundle=pref_bundle,
+            sc_diag=sc_diag,
+            wb_diag=wb_diag,
+            db_accts=db_accts,
+            wb_info=wb_info,
+        )
         tripwire = _build_tripwire_patterns(
             db_symbols=tw_ids.get("symbols") or [],
             db_accounts=list(tw_ids.get("accounts") or []) + disabled_accts,
@@ -7537,6 +8211,15 @@ class JournalAppContext:
             return obj
 
         bundle_obj = _final_hard_sweep(bundle_obj)
+        clamped_note = _clamp_redacted_note(
+            bundle_obj.get("user_note") or "",
+            MAX_SUPPORT_USER_NOTE_SANITIZED_CHARS,
+        )
+        # Re-sweep clamped note so truncating an allowlisted enum token (e.g. `webull_sync` -> `webull_syn`)
+        # can never trip `_assert_safe_support_packet_envelope`'s account-key check.
+        clamped_note, n_post_acct = _scrub_support_acct_keys(clamped_note)
+        total_redactions += n_post_acct
+        bundle_obj["user_note"] = clamped_note
 
         # 9. Enforce 48 KB size cap cleanly by dropping oldest INFO first (NEVER byte-truncating JSON!)
         truncated = False
@@ -7581,7 +8264,350 @@ class JournalAppContext:
             if (self.diagnostics.diagnostics_path or self.log_path)
             else "",
             "issues_url": GITHUB_ISSUES_NEW_URL,
+            "support_prefix": support_prefix,
         }
+
+    def build_sanitized_support_packet(self, raw_user_note: str = "") -> Dict[str, Any]:
+        """Builds, validates, and freezes the exact `journal_support_packet_v1` envelope
+        for preview, `.json` download, and manual 1-click support upload.
+        - Rejects during backup/restore maintenance, OTA update, or shutdown BEFORE writing `journal_meta`.
+        - Never logs `tester_tag` to Tier-1 `pnl_journal_diagnostics.jsonl`."""
+        if self.jobs.is_closing() or self.jobs.is_updating() or self.jobs.is_maintenance_running():
+            raise _SupportPacketBusyError(
+                "Cannot build a sanitized debug packet during backup, update, or shutdown."
+            )
+        bundle_res = self.build_sanitized_support_bundle(raw_user_note=raw_user_note)
+        support_prefix = str(bundle_res.pop("support_prefix", "CSV") or "CSV")
+        tester_id = self.get_or_init_support_tester_id()
+        tester_tag = f"{support_prefix}_{tester_id}"
+
+        bundle_obj = bundle_res["bundle"]
+        clean_note = str(bundle_obj.get("user_note") or "")
+        packet_obj: Dict[str, Any] = {
+            "app": SUPPORT_PACKET_APP,
+            "schema": SUPPORT_PACKET_SCHEMA,
+            "version": APP_VERSION,
+            "tester_tag": tester_tag,
+            "mode": "manual",
+            "user_note_sanitized": clean_note,
+            "bundle": bundle_obj,
+        }
+        wire_bytes = _assert_safe_support_packet_envelope(packet_obj)
+        preview_hash = hashlib.sha256(wire_bytes).hexdigest()[:24]
+        packet_pretty_json = json.dumps(packet_obj, indent=2, ensure_ascii=False)
+        cur_data_epoch = self.db.get_data_epoch()
+
+        with self._support_packet_preview_lock:
+            self._support_packet_preview_slot = {
+                "preview_hash": preview_hash,
+                "raw_user_note": raw_user_note,
+                "data_epoch": cur_data_epoch,
+                "created_mono": time.monotonic(),
+                "wire_bytes": wire_bytes,
+                "packet_pretty_json": packet_pretty_json,
+                "tester_tag": tester_tag,
+                "redaction_count": int(bundle_res["redaction_count"]),
+            }
+
+        return {
+            **bundle_res,
+            "tester_tag": tester_tag,
+            "user_note_sanitized": clean_note,
+            "packet_pretty_json": packet_pretty_json,
+            "packet_wire_bytes": len(wire_bytes),
+            "packet_preview_hash": preview_hash,
+            "max_packet_bytes": MAX_SUPPORT_PACKET_BYTES,
+            "_wire_bytes": wire_bytes,
+        }
+
+    def send_sanitized_support_packet(
+        self,
+        raw_user_note: str = "",
+        preview_hash: str = "",
+    ) -> Tuple[int, Dict[str, Any]]:
+        """Manually uploads a `journal_support_packet_v1` debug packet to the Cloudflare relay.
+        - Allowed while a broker sync, CSV import, or AI review job is running/stuck.
+        - Blocked (`409`) during maintenance/update/shutdown or concurrent upload.
+        - Enforces per-context cooldown (`429`) and byte-for-byte frozen preview parity when
+          `preview_hash`, `raw_user_note`, `data_epoch`, and max age (300s) all match."""
+        if self.jobs.is_closing() or self.jobs.is_updating() or self.jobs.is_maintenance_running():
+            return (
+                409,
+                {
+                    "ok": False,
+                    "code": "server_busy",
+                    "error": "Cannot send debug packet during backup, update, or shutdown.",
+                },
+            )
+
+        if not self._support_send_lock.acquire(blocking=False):
+            return (
+                409,
+                {
+                    "ok": False,
+                    "code": "send_in_progress",
+                    "error": "A debug packet upload is already in progress.",
+                },
+            )
+
+        try:
+            now_mono = time.monotonic()
+            if now_mono < self._next_support_send_allowed_mono:
+                rem = max(1, int(math.ceil(self._next_support_send_allowed_mono - now_mono)))
+                return (
+                    429,
+                    {
+                        "ok": False,
+                        "code": "cooldown_active",
+                        "retry_after_sec": rem,
+                        "error": (
+                            f"Please wait {rem}s before sending another debug packet, "
+                            "or use 'Download Support Bundle (.json)'."
+                        ),
+                    },
+                )
+
+            want_hash = preview_hash.strip()
+            reused_slot: Optional[Dict[str, Any]] = None
+            if want_hash:
+                try:
+                    cur_epoch = self.db.get_data_epoch()
+                except JournalDBBusyError as busy_err:
+                    return (
+                        503,
+                        {
+                            "ok": False,
+                            "code": "db_busy",
+                            "error": str(busy_err),
+                        },
+                    )
+                with self._support_packet_preview_lock:
+                    slot = self._support_packet_preview_slot
+                    if (
+                        slot is not None
+                        and isinstance(slot.get("preview_hash"), str)
+                        and secrets.compare_digest(
+                            want_hash.encode("utf-8"),
+                            slot["preview_hash"].encode("utf-8"),
+                        )
+                        and raw_user_note == slot.get("raw_user_note")
+                        and cur_epoch == slot.get("data_epoch")
+                        and (time.monotonic() - float(slot.get("created_mono") or 0.0))
+                        <= SUPPORT_PACKET_PREVIEW_MAX_AGE_SEC
+                    ):
+                        reused_slot = dict(slot)
+
+            if reused_slot is not None:
+                wire_bytes: bytes = reused_slot["wire_bytes"]
+                packet_pretty_json: str = reused_slot["packet_pretty_json"]
+                final_preview_hash: str = reused_slot["preview_hash"]
+                tester_tag: str = reused_slot["tester_tag"]
+                redaction_count: int = int(reused_slot["redaction_count"])
+            else:
+                try:
+                    built = self.build_sanitized_support_packet(raw_user_note=raw_user_note)
+                except _SupportPacketBusyError as busy_e:
+                    return (409, {"ok": False, "code": "server_busy", "error": str(busy_e)})
+                except SupportPacketTooLargeError as big_e:
+                    return (413, {"ok": False, "code": "payload_too_large", "error": str(big_e)})
+                except JournalDBBusyError as db_e:
+                    return (503, {"ok": False, "code": "db_busy", "error": str(db_e)})
+                except ValueError as val_e:
+                    return (400, {"ok": False, "code": "invalid_request", "error": str(val_e)})
+                wire_bytes = built["_wire_bytes"]
+                packet_pretty_json = built["packet_pretty_json"]
+                final_preview_hash = built["packet_preview_hash"]
+                tester_tag = built["tester_tag"]
+                redaction_count = int(built["redaction_count"])
+
+            if len(wire_bytes) > MAX_SUPPORT_PACKET_BYTES:
+                return (
+                    413,
+                    {
+                        "ok": False,
+                        "code": "payload_too_large",
+                        "error": (
+                            "Sanitized debug packet exceeds the 500 KB upload limit. "
+                            "Use 'Download Support Bundle (.json)' to save and share it offline."
+                        ),
+                    },
+                )
+
+            # Stamp cooldown BEFORE network dispatch to prevent duplicate uploads on post-accept timeout
+            self._next_support_send_allowed_mono = time.monotonic() + self.support_send_cooldown_sec
+
+            try:
+                post_res = self._support_packet_post_fn(wire_bytes, tester_tag)
+            except SupportPacketTooLargeError as big_e:
+                return (413, {"ok": False, "code": "payload_too_large", "error": str(big_e)})
+            except ssl.SSLError:
+                now_m = time.monotonic()
+                self._next_support_send_allowed_mono = min(
+                    self._next_support_send_allowed_mono,
+                    now_m + min(5.0, self.support_send_cooldown_sec),
+                )
+                return (
+                    502,
+                    {
+                        "ok": False,
+                        "code": "tls_error",
+                        "error": (
+                            "TLS/certificate verification failed while contacting the support upload relay. "
+                            "Use 'Download Support Bundle (.json)' to save and share it offline."
+                        ),
+                    },
+                )
+            except (socket.timeout, TimeoutError):
+                return (
+                    502,
+                    {
+                        "ok": False,
+                        "code": "timeout",
+                        "error": (
+                            "Timed out while uploading the sanitized debug packet. "
+                            "Use 'Download Support Bundle (.json)' to save and share it offline."
+                        ),
+                    },
+                )
+            except http.client.HTTPException:
+                return (
+                    502,
+                    {
+                        "ok": False,
+                        "code": "upstream_unavailable",
+                        "error": (
+                            "Support upload relay closed or returned an incomplete HTTP response. "
+                            "Use 'Download Support Bundle (.json)' to save and share it offline."
+                        ),
+                    },
+                )
+            except urllib.error.URLError as ue:
+                reason = getattr(ue, "reason", None)
+                if isinstance(reason, (socket.timeout, TimeoutError)):
+                    return (
+                        502,
+                        {
+                            "ok": False,
+                            "code": "timeout",
+                            "error": (
+                                "Timed out while uploading the sanitized debug packet. "
+                                "Use 'Download Support Bundle (.json)' to save and share it offline."
+                            ),
+                        },
+                    )
+                now_m = time.monotonic()
+                self._next_support_send_allowed_mono = min(
+                    self._next_support_send_allowed_mono,
+                    now_m + min(5.0, self.support_send_cooldown_sec),
+                )
+                err_code = "tls_error" if isinstance(reason, ssl.SSLError) else "network_error"
+                err_msg = (
+                    "TLS/certificate verification failed while contacting the support upload relay. "
+                    if err_code == "tls_error"
+                    else "Could not reach the support upload relay (check your internet connection). "
+                )
+                return (
+                    502,
+                    {
+                        "ok": False,
+                        "code": err_code,
+                        "error": err_msg + "Use 'Download Support Bundle (.json)' to save and share it offline.",
+                    },
+                )
+            except OSError:
+                return (
+                    502,
+                    {
+                        "ok": False,
+                        "code": "network_error",
+                        "error": (
+                            "Network error while contacting the support upload relay. "
+                            "Use 'Download Support Bundle (.json)' to save and share it offline."
+                        ),
+                    },
+                )
+
+            if not isinstance(post_res, dict):
+                return (
+                    502,
+                    {
+                        "ok": False,
+                        "code": "upstream_unavailable",
+                        "error": (
+                            "Support upload relay returned an unexpected response. "
+                            "Use 'Download Support Bundle (.json)' to save and share it offline."
+                        ),
+                    },
+                )
+
+            if post_res.get("ok") is True:
+                # Consume frozen preview slot on successful upload so a later Send always captures fresh logs
+                with self._support_packet_preview_lock:
+                    self._support_packet_preview_slot = None
+                raw_ref = str(post_res.get("reference_id") or "").strip()
+                ref_id = raw_ref if raw_ref == tester_tag else tester_tag
+                raw_fn = str(post_res.get("filename") or "").strip()
+                clean_fn = raw_fn if _SUPPORT_FILENAME_SAFE_RE.fullmatch(raw_fn) else ""
+                cd_sec = max(0, int(math.ceil(max(0.0, self._next_support_send_allowed_mono - time.monotonic()))))
+                return (
+                    200,
+                    {
+                        "ok": True,
+                        "reference_id": ref_id,
+                        "tester_tag": tester_tag,
+                        "filename": clean_fn,
+                        "packet_pretty_json": packet_pretty_json,
+                        "packet_preview_hash": final_preview_hash,
+                        "packet_wire_bytes": len(wire_bytes),
+                        "redaction_count": redaction_count,
+                        "cooldown_sec": cd_sec,
+                    },
+                )
+
+            res_copy = dict(post_res)
+            raw_http = int(res_copy.pop("http_code", 502) or 502)
+            connect_failed = bool(res_copy.pop("connect_failed", False))
+            if raw_http == 403:
+                raw_http = 502
+
+            if raw_http == 429 or res_copy.get("code") == "upstream_rate_limited":
+                min_cd = max(float(self.support_send_cooldown_sec), 30.0)
+                ra_val = res_copy.get("retry_after_sec")
+                if isinstance(ra_val, (int, float)) and ra_val > 0:
+                    eff_wait = min(300.0, max(min_cd, float(ra_val)))
+                else:
+                    eff_wait = min(300.0, min_cd)
+                self._next_support_send_allowed_mono = time.monotonic() + eff_wait
+                retry_int = max(1, int(math.ceil(eff_wait)))
+                return (
+                    429,
+                    {
+                        "ok": False,
+                        "code": "upstream_rate_limited",
+                        "upstream_status": int(res_copy.get("upstream_status") or 429),
+                        "retry_after_sec": retry_int,
+                        "error": (
+                            f"The support upload relay is rate-limiting requests. "
+                            f"Please wait {retry_int}s and try again, or use 'Download Support Bundle (.json)'."
+                        ),
+                    },
+                )
+
+            if connect_failed:
+                now_m = time.monotonic()
+                self._next_support_send_allowed_mono = min(
+                    self._next_support_send_allowed_mono,
+                    now_m + min(5.0, self.support_send_cooldown_sec),
+                )
+
+            res_copy["ok"] = False
+            if "error" not in res_copy or not str(res_copy["error"]).strip():
+                res_copy["error"] = (
+                    "Support upload failed. Use 'Download Support Bundle (.json)' to save and share it offline."
+                )
+            return (raw_http, res_copy)
+        finally:
+            self._support_send_lock.release()
 
     # --------------------------------------------------------------------------
     # Intraday Execution Chart Bars — Local Cache, Eligibility & Circuit Breaker
@@ -8641,6 +9667,13 @@ def make_request_handler(ctx: JournalAppContext):
                     if mo < 1 or mo > 12 or yr < 2000 or yr > 2100:
                         self._send_json(400, {"ok": False, "error": "Invalid year or month"})
                         return
+                    ctx.ensure_adapters_current()
+                    wb_cal_st = ctx.webull_adapter.get_status()
+                    pref_cal = ctx.read_user_preferences_and_relay()
+                    cal_disabled_set = set(pref_cal["preferences"]["disabled_sync_accounts"])
+                    cal_wb_known = ctx.known_sync_account_keys_for_broker(
+                        "WEBULL", wb_cal_st, pref_cal["discovered_accounts_cache"]
+                    )
                     data = ctx.db.get_calendar_month(
                         year=yr,
                         month=mo,
@@ -8649,9 +9682,9 @@ def make_request_handler(ctx: JournalAppContext):
                         date_to=_q("to") or None,
                         pnl_mode=_q("pnl_mode", "net"),
                         account=_q("account") or None,
+                        disabled_sync_accounts=cal_disabled_set,
+                        webull_account_count=len(cal_wb_known) if cal_wb_known else None,
                     )
-                    ctx.ensure_adapters_current()
-                    wb_cal_st = ctx.webull_adapter.get_status()
                     self._send_json(
                         200,
                         {
@@ -9262,7 +10295,12 @@ def make_request_handler(ctx: JournalAppContext):
                         self._send_json(400, {"ok": False, "error": f"Invalid broker target: {broker_req}"})
                         return
                     is_auto = bool(body.get("auto", False))
-                    lookback = 7 if is_auto else max(1, min(58, int(body.get("lookback_days") or 7)))
+                    fee_backfill = (not is_auto) and bool(body.get("fee_backfill", False))
+                    if fee_backfill:
+                        broker_req = "WEBULL"
+                        lookback = 58
+                    else:
+                        lookback = 7 if is_auto else max(1, min(58, int(body.get("lookback_days") or 7)))
                     cur_job = ctx.jobs.get_state()
                     if (
                         ctx.jobs.is_closing()
@@ -9417,6 +10455,9 @@ def make_request_handler(ctx: JournalAppContext):
                                         WebullSyncAdapter.sync_recent,
                                     ):
                                         ad_kwargs["abort_check_fn"] = ctx.jobs.is_closing
+                                    if getattr(adapter.sync_recent, "__func__", None) is WebullSyncAdapter.sync_recent:
+                                        ad_kwargs["fee_backfill"] = fee_backfill
+                                        ad_kwargs["progress_fn"] = ctx.jobs.set_progress
                                     res = dict(adapter.sync_recent(ctx.db, **ad_kwargs))
                                     if isinstance(res.get("discovered_accounts"), list) and res["discovered_accounts"]:
                                         ctx.persist_discovered_broker_accounts(b_name, res["discovered_accounts"])
@@ -9870,13 +10911,17 @@ def make_request_handler(ctx: JournalAppContext):
                         return
                     mode_s = str(ctx.get_broker_mode().get("mode") or "csv_only")
                     pref_b = ctx.read_user_preferences_and_relay()
-                    built = ctx.bug_buffer.build_and_freeze_preview(
-                        db=ctx.db,
-                        broker_mode=mode_s,
-                        raw_user_note=raw_note,
-                        report_kind="manual",
-                        only_unsent=False,
-                    )
+                    try:
+                        built = ctx.bug_buffer.build_and_freeze_preview(
+                            db=ctx.db,
+                            broker_mode=mode_s,
+                            raw_user_note=raw_note,
+                            report_kind="manual",
+                            only_unsent=False,
+                        )
+                    except ValueError as val_e:
+                        self._send_json(400, {"ok": False, "error": str(val_e)})
+                        return
                     self._send_json(
                         200,
                         {
@@ -9935,8 +10980,61 @@ def make_request_handler(ctx: JournalAppContext):
                     if not isinstance(raw_note, str):
                         self._send_json(400, {"ok": False, "error": "Expected string 'user_note'."})
                         return
-                    bundle_res = ctx.build_sanitized_support_bundle(raw_user_note=raw_note)
-                    self._send_json(200, bundle_res)
+                    try:
+                        pkt_res = ctx.build_sanitized_support_packet(raw_user_note=raw_note)
+                    except _SupportPacketBusyError as busy_e:
+                        self._send_json(409, {"ok": False, "code": "server_busy", "error": str(busy_e)})
+                        return
+                    except SupportPacketTooLargeError as big_e:
+                        self._send_json(413, {"ok": False, "code": "payload_too_large", "error": str(big_e)})
+                        return
+                    except JournalDBBusyError as db_e:
+                        self._send_json(503, {"ok": False, "code": "db_busy", "error": str(db_e)})
+                        return
+                    except ValueError as val_e:
+                        self._send_json(400, {"ok": False, "error": str(val_e)})
+                        return
+                    pkt_res.pop("_wire_bytes", None)
+                    self._send_json(200, pkt_res)
+
+                elif path == "/api/support/send-bundle":
+                    unknown_s_keys = set(body.keys()) - {"user_note", "preview_hash"}
+                    if unknown_s_keys:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "code": "invalid_request",
+                                "error": "Only 'user_note' and 'preview_hash' are accepted by /api/support/send-bundle.",
+                            },
+                        )
+                        return
+                    raw_note = body.get("user_note", "")
+                    if not isinstance(raw_note, str):
+                        self._send_json(400, {"ok": False, "code": "invalid_request", "error": "Expected string 'user_note'."})
+                        return
+                    if len(raw_note) > MAX_SUPPORT_USER_NOTE_RAW_ACCEPT_CHARS:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "code": "invalid_request",
+                                "error": f"Explanation note exceeds maximum length (max {MAX_SUPPORT_USER_NOTE_UI_CHARS} characters).",
+                            },
+                        )
+                        return
+                    if "preview_hash" in body:
+                        raw_ph = body["preview_hash"]
+                        if not isinstance(raw_ph, str):
+                            self._send_json(400, {"ok": False, "code": "invalid_request", "error": "Expected string 'preview_hash'."})
+                            return
+                    else:
+                        raw_ph = ""
+                    st_send, res_send = ctx.send_sanitized_support_packet(
+                        raw_user_note=raw_note,
+                        preview_hash=raw_ph,
+                    )
+                    self._send_json(st_send, res_send)
 
                 elif path == "/api/diagnostics/open-logs-folder":
                     st_open, res_open = ctx.open_local_data_folder()
@@ -15379,21 +16477,66 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- Two-Tier Diagnostics, Logs & Safe Bug Reporting Card -->
-      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+      <!-- Manual-Only 1-Click Sanitized Debug Packet & Support Bundle Card -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:12px 14px;margin-bottom:10px;">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
           <div style="flex:1;min-width:220px;">
-            <div style="font-size:12.5px;font-weight:600;color:var(--text-primary);">Diagnostics, Logs &amp; Bug Reporting</div>
-            <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
-              Detailed logs stay local in <code id="genDataDirCode">~/.pnl_journal/</code>. Use <strong>Support Bundle</strong> to copy or download a redacted troubleshooting report (zero tickers, P&amp;L, notes, account numbers, or keys).
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div style="font-size:12.5px;font-weight:700;color:var(--text-primary);">Send Sanitized Debug Packet &amp; Support Bundle</div>
+              <span class="settings-badge num" id="supportTesterTagBadge" title="Anonymous support tag used only to match your packet — not a broker account number">Anonymous ID: assigned on first preview/send</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;line-height:1.45;">
+              Detailed logs stay local in <code id="genDataDirCode">~/.pnl_journal/</code>. Uploads are <strong>100% manual</strong> (never automatic) &mdash; your tag is anonymous (not an account number), and sending shares your request IP with the Cloudflare support relay.
             </div>
             <div class="num" id="genBugSigCountText" style="font-size:11px;color:var(--text-muted);margin-top:4px;">0 diagnostic events &middot; 0 signatures</div>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <button class="btn" id="openBugReportModalBtn" type="button" style="padding:5px 11px;font-size:12px;">Diagnostics &amp; Support Bundle</button>
-            <button class="btn btn-subtle" id="openLocalDataFolderBtn" type="button" style="padding:5px 10px;font-size:12px;" title="Opens your private local data folder (contains your database &amp; config — do not share raw files from this folder)">Open Data Folder (Private)</button>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-subtle" id="openLocalDataFolderBtn" type="button" style="padding:4px 9px;font-size:11.5px;" title="Opens your private local data folder (contains your database &amp; config — do not share raw files from this folder)">Open Data Folder (Private)</button>
+            <button class="btn btn-subtle" id="openBugReportModalBtn" type="button" style="padding:4px 9px;font-size:11.5px;color:var(--text-muted);" title="Inspect or clear the Tier-2 minimal error signature buffer">Tier-2 Buffer</button>
           </div>
         </div>
+
+        <div style="margin-bottom:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <label for="supportPacketNoteInput" class="ctrl-label" style="margin:0;text-transform:none;letter-spacing:0;font-size:11.5px;color:var(--text-secondary);">
+              What looked wrong or happened right before this? (Optional &mdash; do not paste account numbers, passwords, tickers, or dollar P&amp;L)
+            </label>
+            <span class="num" id="supportPacketNoteCount" style="font-size:11px;color:var(--text-muted);white-space:nowrap;">0 / 400</span>
+          </div>
+          <textarea id="supportPacketNoteInput" class="note-field" maxlength="400" rows="2" style="margin-bottom:0;resize:vertical;font-size:12px;" placeholder="Optional: e.g., Webull sync returned 401, missing option fills after CSV import..."></textarea>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <button class="btn" id="sendSupportPacketBtn" type="button" style="padding:6px 12px;font-size:12px;">Send Sanitized Debug Packet</button>
+          <button class="btn btn-subtle" id="downloadSupportPacketJsonBtn" type="button" style="padding:6px 11px;font-size:12px;">Download Support Bundle (.json)</button>
+        </div>
+
+        <div id="supportPacketSentBanner" style="display:none;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;background:var(--green-bg);border:1px solid var(--green-border);color:var(--green-fg);border-radius:7px;padding:7px 10px;margin-bottom:8px;font-size:12px;">
+          <span>Sent! Reference ID: <code class="num" id="supportPacketRefIdText" style="font-weight:700;"></code></span>
+          <button class="btn btn-subtle" id="copySupportRefIdBtn" type="button" style="padding:3px 9px;font-size:11px;">Copy ID</button>
+        </div>
+
+        <div id="supportPacketStatusMsg" style="display:none;font-size:11.5px;border-radius:7px;padding:7px 10px;margin-bottom:8px;line-height:1.45;"></div>
+
+        <details id="supportPacketPreviewDetails" style="background:#091019;border:1px solid rgba(31,47,69,0.85);border-radius:7px;padding:7px 10px;">
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-secondary);user-select:none;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span>Preview exact sanitized JSON</span>
+            <span style="display:flex;align-items:center;gap:10px;font-weight:500;">
+              <span class="num" id="supportPacketSizeBadge" style="font-size:11px;color:var(--text-muted);">0.0 KB / 500 KB max</span>
+              <span class="num" id="supportPacketRedactionBadge" style="font-size:11px;color:var(--accent-sky);">0 items auto-redacted</span>
+            </span>
+          </summary>
+          <div style="margin-top:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span style="font-size:11px;color:var(--text-muted);flex:1;min-width:200px;line-height:1.4;">
+                Structured diagnostic fields contain zero tickers, fill prices, dollar P&amp;L, notes, account numbers, or credentials; free-text note above is auto-scrubbed &mdash; inspect exact outgoing JSON below.
+              </span>
+              <button class="btn btn-subtle" id="copySupportPacketJsonBtn" type="button" style="padding:3px 9px;font-size:11px;">Copy JSON</button>
+            </div>
+            <pre class="json-preview-pre num" id="supportPacketPreviewPre" style="max-height:220px;margin-bottom:0;">{}</pre>
+          </div>
+        </details>
+
         <div id="genOpenFolderHint" style="display:none;font-size:11px;color:var(--amber-fg);margin-top:6px;"></div>
         <div id="genAutoDailyBugWrap" style="display:none;margin-top:9px;padding-top:9px;border-top:1px solid rgba(31,47,69,0.6);">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
@@ -17503,6 +18646,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (legEl) {
       const provDays = Number(data.provisional_fee_days || 0);
       const missing58d = Number(data.missing_webull_fee_days_58d || 0);
+      const actionable58d = Number(
+        data.actionable_webull_fee_days_58d !== undefined ? data.actionable_webull_fee_days_58d : missing58d
+      );
+      const blockedReason = String(data.webull_fee_backfill_blocked_reason || "");
       const missingMo = Number(data.missing_webull_fee_days || 0);
       const missingDisp = missing58d > 0 ? missing58d : missingMo;
       if (provDays > 0 || missingDisp > 0) {
@@ -17516,14 +18663,18 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         let btnHtml = "";
         if (missingDisp > 0) {
           const isEnf = Boolean(state.webullEnforcerRunning);
-          const canBackfill = Boolean(!isEnf && state.webullSyncReady && missing58d > 0);
-          let bfTitle = "Fetch settled regulatory fees for the past 58 days via Webull Sync";
+          const canBackfill = Boolean(!isEnf && state.webullSyncReady && missing58d > 0 && actionable58d > 0);
+          let bfTitle = "Fetch settled regulatory fees for missing days in the past 58 days via Webull Sync";
           if (isEnf) {
             bfTitle = "Disabled while PnL Enforcer is open — close Enforcer to run a 58d Webull fee backfill.";
           } else if (!state.webullSyncReady) {
             bfTitle = "Connect Webull Sync in Settings to backfill regulatory fees.";
           } else if (missing58d === 0) {
-            bfTitle = "Missing-fee days in this month are older than Webull's 58-day API window.";
+            bfTitle = "Missing-fee days in this month are older than Webull's 58-day API window (or pending T+1 settlement).";
+          } else if (actionable58d === 0 && blockedReason === "attempted_24h") {
+            bfTitle = "Already attempted within the past 24 hours — Webull API had no settled regulatory fees for the remaining day(s).";
+          } else if (actionable58d === 0 && blockedReason === "account_disabled") {
+            bfTitle = "Remaining missing-fee day(s) belong to a Webull account unchecked for sync (or unmapped multi-account CSV import).";
           }
           btnHtml = '<button type="button" class="btn btn-subtle cal-backfill-58d-btn" style="padding:3px 10px;font-size:11.5px;"'
             + (canBackfill ? '' : ' disabled')
@@ -17534,7 +18685,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const bfBtn = legEl.querySelector(".cal-backfill-58d-btn");
         if (bfBtn && !bfBtn.disabled) {
           bfBtn.addEventListener("click", function() {
-            triggerBrokerSync(false, { broker: "WEBULL", lookbackDays: 58 });
+            triggerBrokerSync(false, { broker: "WEBULL", lookbackDays: 58, feeBackfill: true });
           });
         }
       } else {
@@ -23087,9 +24238,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   /* ---------------- BACKGROUND JOB POLLING & BOOTSTRAP ---------------- */
-  async function waitForJob(initialJob) {
+  async function waitForJob(initialJob, opts) {
     let job = initialJob;
+    const silent = Boolean(opts && opts.silent);
+    let lastProgress = "";
     while (job && job.running && !state.serverStopped) {
+      if (!silent && typeof job.progress === "string" && job.progress && job.progress !== lastProgress) {
+        lastProgress = job.progress;
+        showStatus(lastProgress, "");
+      }
       await new Promise(function(r) { setTimeout(r, 320); });
       if (state.serverStopped) break;
       const st = await apiCall("/api/job-status", "GET");
@@ -24377,20 +25534,26 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const syncBtn = document.getElementById("syncBrokersBtn");
     if (syncBtn.disabled) return;
     const ov = overrideOpts || {};
-    const brokerVal = isAuto ? "ALL" : (ov.broker || document.getElementById("syncBrokerSel").value || "ALL");
-    const lookbackVal = isAuto ? 7 : Number(ov.lookbackDays || document.getElementById("syncLookbackSel").value || 7);
+    const isFeeBackfill = !isAuto && Boolean(ov.feeBackfill);
+    const brokerVal = isAuto ? "ALL" : (isFeeBackfill ? "WEBULL" : (ov.broker || document.getElementById("syncBrokerSel").value || "ALL"));
+    const lookbackVal = isAuto ? 7 : (isFeeBackfill ? 58 : Number(ov.lookbackDays || document.getElementById("syncLookbackSel").value || 7));
 
     syncBtn.disabled = true;
     syncBtn.textContent = "Syncing...";
     syncBtn.setAttribute("aria-busy", "true");
     if (!isAuto) {
-      showStatus("Running read-only " + brokerVal + " sync (" + lookbackVal + "d window)...", "");
+      if (isFeeBackfill) {
+        showStatus("Backfilling missing Webull regulatory fees (58d targeted)...", "");
+      } else {
+        showStatus("Running read-only " + brokerVal + " sync (" + lookbackVal + "d window)...", "");
+      }
     }
     try {
       const launched = await apiCall("/api/sync-brokers", "POST", {
         broker: brokerVal,
         lookback_days: lookbackVal,
-        auto: Boolean(isAuto)
+        auto: Boolean(isAuto),
+        fee_backfill: isFeeBackfill
       });
       if (launched.skipped) {
         const skippedList = Array.isArray(launched.skipped_brokers) ? launched.skipped_brokers : [];
@@ -24402,7 +25565,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         return;
       }
-      const finished = await waitForJob(launched.job);
+      const finished = await waitForJob(launched.job, { silent: Boolean(isAuto) });
       const res = finished ? finished.result : null;
       if (finished && finished.ok && res && res.ok) {
         const resSkipped = (res && Array.isArray(res.skipped_brokers)) ? res.skipped_brokers : [];
@@ -24953,6 +26116,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (viewLastBtn) {
       viewLastBtn.style.display = bugMeta.has_last_sent_report ? "inline-flex" : "none";
     }
+    syncSupportPacketFromSettings(bugMeta);
 
     bindSafeExternalAnchor(document.getElementById("genSupportLink"), snap.support_url, "buymeacoffee.com");
     bindSafeExternalAnchor(document.getElementById("updateSupportLink"), snap.support_url, "buymeacoffee.com");
@@ -26280,6 +27444,353 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   let bugPreviewDirty = false;
   let lastClientErrSentMs = 0;
 
+  /* ---------------- SETTINGS 1-CLICK SANITIZED DEBUG PACKET UX ---------------- */
+  let supportPacketPreviewSeq = 0;
+  let supportPacketPreviewTimer = null;
+  let supportPacketCooldownTimer = null;
+  let supportPacketCooldownUntilMs = 0;
+  let supportPacketCooldownReason = "sent";
+  let supportPacketSending = false;
+  const supportPacketState = {
+    testerTag: "",
+    previewHash: "",
+    packetPrettyJson: "",
+    wireBytes: 0,
+    maxBytes: 500000,
+    redactionCount: 0,
+    noteSnapshot: "",
+    loaded: false,
+    lastRefId: ""
+  };
+
+  async function copyPlainTextToClipboard(txt) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  }
+
+  function triggerSupportPacketJsonDownload(prettyJson, testerTag) {
+    const today = new Date().toISOString().slice(0, 10);
+    const safeTag = String(testerTag || "").replace(/[^A-Za-z0-9_-]/g, "");
+    const fname = safeTag
+      ? ("pnl-journal-support-" + safeTag + "-" + today + ".json")
+      : ("pnl-journal-support-" + today + ".json");
+    const blob = new Blob([String(prettyJson || "{}") + "\n"], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+    return fname;
+  }
+
+  function updateSupportTesterTagBadge(tag) {
+    const badge = document.getElementById("supportTesterTagBadge");
+    if (!badge) return;
+    const clean = (typeof tag === "string" && tag.trim()) ? tag.trim() : "";
+    if (clean) {
+      supportPacketState.testerTag = clean;
+      badge.textContent = "Anonymous ID: " + clean;
+      badge.className = "settings-badge ok num";
+    } else {
+      badge.textContent = "Anonymous ID: assigned on first preview/send";
+      badge.className = "settings-badge num";
+    }
+  }
+
+  function setSupportPacketStatusMsg(msg, tone) {
+    const el = document.getElementById("supportPacketStatusMsg");
+    if (!el) return;
+    if (!msg) {
+      el.style.display = "none";
+      el.textContent = "";
+      return;
+    }
+    el.style.display = "block";
+    el.textContent = String(msg);
+    if (tone === "ok") {
+      el.style.color = "var(--green-fg)";
+      el.style.background = "var(--green-bg)";
+      el.style.border = "1px solid var(--green-border)";
+    } else if (tone === "err") {
+      el.style.color = "var(--red-fg)";
+      el.style.background = "var(--red-bg)";
+      el.style.border = "1px solid var(--red-border)";
+    } else {
+      el.style.color = "var(--amber-fg)";
+      el.style.background = "var(--amber-bg)";
+      el.style.border = "1px solid rgba(251, 191, 36, 0.36)";
+    }
+  }
+
+  function syncSupportPacketSendBtnUi() {
+    const btn = document.getElementById("sendSupportPacketBtn");
+    if (!btn) return;
+    if (supportPacketSending) {
+      btn.disabled = true;
+      btn.textContent = "Sending Debug Packet...";
+      return;
+    }
+    const remMs = supportPacketCooldownUntilMs - Date.now();
+    if (remMs > 0) {
+      const remSec = Math.max(1, Math.ceil(remMs / 1000));
+      btn.disabled = true;
+      btn.textContent = (supportPacketCooldownReason === "sent" ? "Sent (wait " : "Wait ") + remSec + "s" + (supportPacketCooldownReason === "sent" ? ")" : "...");
+      return;
+    }
+    btn.disabled = false;
+    btn.textContent = "Send Sanitized Debug Packet";
+  }
+
+  function startSupportPacketCooldown(sec, reason) {
+    const waitSec = Math.max(0, Number(sec || 0));
+    if (reason) supportPacketCooldownReason = String(reason);
+    if (supportPacketCooldownTimer) {
+      clearInterval(supportPacketCooldownTimer);
+      supportPacketCooldownTimer = null;
+    }
+    if (waitSec <= 0) {
+      supportPacketCooldownUntilMs = 0;
+      syncSupportPacketSendBtnUi();
+      return;
+    }
+    supportPacketCooldownUntilMs = Date.now() + waitSec * 1000;
+    syncSupportPacketSendBtnUi();
+    supportPacketCooldownTimer = setInterval(function() {
+      if (Date.now() >= supportPacketCooldownUntilMs) {
+        clearInterval(supportPacketCooldownTimer);
+        supportPacketCooldownTimer = null;
+        supportPacketCooldownUntilMs = 0;
+      }
+      syncSupportPacketSendBtnUi();
+    }, 500);
+  }
+
+  function applySupportPacketSnapshotToUi(res, noteVal) {
+    if (!res) return;
+    if (res.tester_tag) updateSupportTesterTagBadge(res.tester_tag);
+    const pretty = res.packet_pretty_json || res.pretty_json || "{}";
+    const wireB = Number(res.packet_wire_bytes || pretty.length || 0);
+    const maxB = Number(res.max_packet_bytes || supportPacketState.maxBytes || 500000);
+    const redCnt = Number(res.redaction_count || 0);
+
+    supportPacketState.packetPrettyJson = pretty;
+    supportPacketState.wireBytes = wireB;
+    supportPacketState.maxBytes = maxB;
+    supportPacketState.redactionCount = redCnt;
+    supportPacketState.previewHash = String(res.packet_preview_hash || "");
+    if (typeof noteVal === "string") supportPacketState.noteSnapshot = noteVal;
+    supportPacketState.loaded = true;
+
+    const pre = document.getElementById("supportPacketPreviewPre");
+    if (pre) pre.textContent = pretty;
+    const szBadge = document.getElementById("supportPacketSizeBadge");
+    if (szBadge) {
+      const kbStr = (wireB / 1024).toFixed(1);
+      const maxKbStr = String(Math.round(maxB / 1000));
+      szBadge.textContent = kbStr + " KB / " + maxKbStr + " KB max";
+    }
+    const redBadge = document.getElementById("supportPacketRedactionBadge");
+    if (redBadge) {
+      redBadge.textContent = redCnt + (redCnt === 1 ? " item auto-redacted" : " items auto-redacted");
+    }
+  }
+
+  async function refreshSettingsSupportPacketPreview() {
+    const seq = ++supportPacketPreviewSeq;
+    const noteEl = document.getElementById("supportPacketNoteInput");
+    const noteVal = noteEl ? (noteEl.value || "") : "";
+    const pre = document.getElementById("supportPacketPreviewPre");
+    if (pre && !supportPacketState.loaded) pre.textContent = "Loading sanitized debug packet preview...";
+    try {
+      const res = await apiCall("/api/diagnostics/bundle", "POST", { user_note: noteVal });
+      if (seq !== supportPacketPreviewSeq) return res;
+      applySupportPacketSnapshotToUi(res, noteVal);
+      setSupportPacketStatusMsg("", "");
+      return res;
+    } catch (e) {
+      if (seq !== supportPacketPreviewSeq) return null;
+      if (pre && !supportPacketState.loaded) pre.textContent = "{}";
+      if (!e || !e.isOffline) {
+        setSupportPacketStatusMsg((e && e.message) || "Could not build sanitized debug packet preview.", "err");
+      }
+      throw e;
+    }
+  }
+
+  function syncSupportPacketFromSettings(bugMeta) {
+    const meta = bugMeta || {};
+    if (typeof meta.support_packet_max_bytes === "number" && meta.support_packet_max_bytes > 0) {
+      supportPacketState.maxBytes = meta.support_packet_max_bytes;
+    }
+    updateSupportTesterTagBadge(meta.support_tester_tag || supportPacketState.testerTag || "");
+    const remCd = Number(meta.support_packet_cooldown_remaining_sec || 0);
+    if (remCd > 0 && Date.now() + remCd * 1000 > supportPacketCooldownUntilMs) {
+      startSupportPacketCooldown(remCd, "rate_limited");
+    } else {
+      syncSupportPacketSendBtnUi();
+    }
+    const detailsEl = document.getElementById("supportPacketPreviewDetails");
+    if (detailsEl && detailsEl.open && !supportPacketSending) {
+      refreshSettingsSupportPacketPreview().catch(function() {});
+    }
+  }
+
+  document.getElementById("supportPacketNoteInput").addEventListener("input", function() {
+    const noteEl = document.getElementById("supportPacketNoteInput");
+    const cntEl = document.getElementById("supportPacketNoteCount");
+    const val = noteEl ? (noteEl.value || "") : "";
+    if (cntEl) cntEl.textContent = val.length + " / 400";
+    supportPacketState.previewHash = "";
+    clearTimeout(supportPacketPreviewTimer);
+    const detailsEl = document.getElementById("supportPacketPreviewDetails");
+    if (detailsEl && detailsEl.open) {
+      supportPacketPreviewTimer = setTimeout(function() {
+        refreshSettingsSupportPacketPreview().catch(function() {});
+      }, 280);
+    }
+  });
+
+  document.getElementById("supportPacketPreviewDetails").addEventListener("toggle", function() {
+    const detailsEl = document.getElementById("supportPacketPreviewDetails");
+    if (detailsEl && detailsEl.open) {
+      refreshSettingsSupportPacketPreview().catch(function() {});
+    }
+  });
+
+  document.getElementById("copySupportPacketJsonBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("copySupportPacketJsonBtn");
+    clearTimeout(supportPacketPreviewTimer);
+    try {
+      const noteEl = document.getElementById("supportPacketNoteInput");
+      const noteVal = noteEl ? (noteEl.value || "") : "";
+      const detailsEl = document.getElementById("supportPacketPreviewDetails");
+      let jsonTxt = supportPacketState.packetPrettyJson || "";
+      if (!(detailsEl && detailsEl.open) || !supportPacketState.loaded || supportPacketState.noteSnapshot !== noteVal || !jsonTxt) {
+        const freshRes = await refreshSettingsSupportPacketPreview();
+        jsonTxt = (freshRes && (freshRes.packet_pretty_json || freshRes.pretty_json)) || supportPacketState.packetPrettyJson || "";
+      }
+      if (!jsonTxt) {
+        setSupportPacketStatusMsg("Sanitized JSON packet was not ready — please try again.", "err");
+        return;
+      }
+      await copyPlainTextToClipboard(jsonTxt);
+      if (btn) {
+        btn.textContent = "Copied!";
+        setTimeout(function() { btn.textContent = "Copy JSON"; }, 1400);
+      }
+      setSupportPacketStatusMsg("Copied exact sanitized JSON packet to clipboard.", "ok");
+    } catch (e) {
+      if (!e || !e.isOffline) {
+        setSupportPacketStatusMsg("Select the preview box below and press Ctrl+C to copy.", "warn");
+      }
+    }
+  });
+
+  document.getElementById("copySupportRefIdBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("copySupportRefIdBtn");
+    const refEl = document.getElementById("supportPacketRefIdText");
+    const refTxt = (refEl && refEl.textContent) || supportPacketState.lastRefId || supportPacketState.testerTag || "";
+    if (!refTxt) return;
+    try {
+      await copyPlainTextToClipboard(refTxt);
+      if (btn) {
+        btn.textContent = "Copied!";
+        setTimeout(function() { btn.textContent = "Copy ID"; }, 1400);
+      }
+    } catch (_) {
+      setSupportPacketStatusMsg("Could not copy automatically — select the Reference ID above and press Ctrl+C.", "warn");
+    }
+  });
+
+  document.getElementById("downloadSupportPacketJsonBtn").addEventListener("click", async function() {
+    const btn = document.getElementById("downloadSupportPacketJsonBtn");
+    if (btn) btn.disabled = true;
+    clearTimeout(supportPacketPreviewTimer);
+    setSupportPacketStatusMsg("", "");
+    try {
+      const noteEl = document.getElementById("supportPacketNoteInput");
+      const noteVal = noteEl ? (noteEl.value || "") : "";
+      const detailsEl = document.getElementById("supportPacketPreviewDetails");
+      let jsonTxt = supportPacketState.packetPrettyJson || "";
+      let tagVal = supportPacketState.testerTag || "";
+      if (!(detailsEl && detailsEl.open) || !supportPacketState.loaded || supportPacketState.noteSnapshot !== noteVal || !jsonTxt) {
+        const freshRes = await refreshSettingsSupportPacketPreview();
+        jsonTxt = (freshRes && (freshRes.packet_pretty_json || freshRes.pretty_json)) || supportPacketState.packetPrettyJson || "";
+        tagVal = (freshRes && freshRes.tester_tag) || supportPacketState.testerTag || "";
+      }
+      if (!jsonTxt) {
+        setSupportPacketStatusMsg("Could not build Support Bundle (.json) — please try again.", "err");
+        return;
+      }
+      const fname = triggerSupportPacketJsonDownload(jsonTxt, tagVal);
+      setSupportPacketStatusMsg("Downloaded " + fname + " — safe to attach to Discord or GitHub.", "ok");
+    } catch (e) {
+      if (!e || !e.isOffline) {
+        setSupportPacketStatusMsg((e && e.message) || "Could not download Support Bundle (.json).", "err");
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("sendSupportPacketBtn").addEventListener("click", async function() {
+    if (supportPacketSending || Date.now() < supportPacketCooldownUntilMs) return;
+    clearTimeout(supportPacketPreviewTimer);
+    ++supportPacketPreviewSeq;
+    supportPacketSending = true;
+    syncSupportPacketSendBtnUi();
+    setSupportPacketStatusMsg("", "");
+    const sentBanner = document.getElementById("supportPacketSentBanner");
+    if (sentBanner) sentBanner.style.display = "none";
+
+    const noteEl = document.getElementById("supportPacketNoteInput");
+    const noteVal = noteEl ? (noteEl.value || "") : "";
+    const bodyObj = { user_note: noteVal };
+    if (supportPacketState.previewHash && supportPacketState.noteSnapshot === noteVal) {
+      bodyObj.preview_hash = supportPacketState.previewHash;
+    }
+
+    try {
+      const res = await apiCall("/api/support/send-bundle", "POST", bodyObj);
+      applySupportPacketSnapshotToUi(res, noteVal);
+      supportPacketState.previewHash = "";
+      const refId = String(res.reference_id || res.tester_tag || supportPacketState.testerTag || "");
+      supportPacketState.lastRefId = refId;
+      const refEl = document.getElementById("supportPacketRefIdText");
+      if (refEl) refEl.textContent = refId;
+      if (sentBanner) sentBanner.style.display = "flex";
+      const cdVal = (typeof res.cooldown_sec === "number") ? res.cooldown_sec : 30;
+      startSupportPacketCooldown(cdVal, "sent");
+      setSupportPacketStatusMsg("", "");
+    } catch (e) {
+      if (e && e.status === 429 && e.data && Number(e.data.retry_after_sec || 0) > 0) {
+        startSupportPacketCooldown(Number(e.data.retry_after_sec), "rate_limited");
+      }
+      if (!e || !e.isOffline) {
+        setSupportPacketStatusMsg(
+          (e && e.message) || "Could not send debug packet. Use 'Download Support Bundle (.json)' instead.",
+          "err"
+        );
+      }
+    } finally {
+      supportPacketSending = false;
+      syncSupportPacketSendBtnUi();
+    }
+  });
+
   window.addEventListener("error", function(ev) {
     try {
       const now = Date.now();
@@ -26370,6 +27881,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     bugPreviewDirty = false;
     state.activePreviewHash = "";
     state.activePreviewJson = res.pretty_json || "{}";
+    state.activeSupportPacketJson = res.packet_pretty_json || res.pretty_json || "{}";
+    state.activeSupportTesterTag = res.tester_tag || "";
+    if (res.tester_tag) updateSupportTesterTagBadge(res.tester_tag);
     document.getElementById("bugJsonPreviewPre").textContent = state.activePreviewJson;
     const szKb = (Number(res.size_bytes || state.activePreviewJson.length) / 1024).toFixed(1);
     const szBadge = document.getElementById("bugSizeBadge");
@@ -26449,6 +27963,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     applyBugModalTabChrome("support", false);
     state.activePreviewJson = "";
     state.activePreviewHash = "";
+    state.activeSupportPacketJson = "";
+    state.activeSupportTesterTag = "";
     document.getElementById("bugUserNoteInput").value = "";
     try {
       await refreshBugReportPreview();
@@ -26498,6 +28014,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     bugPreviewDirty = false;
     state.activePreviewJson = "";
     state.activePreviewHash = "";
+    state.activeSupportPacketJson = "";
+    state.activeSupportTesterTag = "";
     setBugModalMsg("", "");
     applyBugModalTabChrome("support", false);
     document.getElementById("bugJsonPreviewPre").textContent = "Loading Support Bundle...";
@@ -26512,6 +28030,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     bugPreviewDirty = false;
     state.activePreviewJson = "";
     state.activePreviewHash = "";
+    state.activeSupportPacketJson = "";
+    state.activeSupportTesterTag = "";
     setBugModalMsg("", "");
     applyBugModalTabChrome("minimal", false);
     document.getElementById("bugJsonPreviewPre").textContent = "Loading Minimal Public Report...";
@@ -26573,18 +28093,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (bugPreviewDirty) {
       await refreshBugReportPreview().catch(function() {});
     }
-    const txt = state.activePreviewJson || "{}";
+    const txt = state.activeSupportPacketJson || state.activePreviewJson || "{}";
     try {
-      const today = new Date().toISOString().slice(0, 10);
-      const blob = new Blob([txt + "\n"], { type: "application/json;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "pnl-journal-support-" + today + ".json";
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+      triggerSupportPacketJsonDownload(txt, state.activeSupportTesterTag || supportPacketState.testerTag || "");
       setBugModalMsg("Downloaded redacted Support Bundle (.json) — safe to attach to Discord or a GitHub Issue.", "ok");
     } catch (_) {
       setBugModalMsg("Could not trigger file download — use 'Copy Support Bundle' instead.", "warn");
@@ -29957,6 +31468,8 @@ def create_journal_server(
     update_fetch_fn: Optional[Callable[[str, int, float], Tuple[int, bytes]]] = None,
     update_spawn_fn: Optional[Callable[[int, str, str, str], Any]] = None,
     bug_report_post_fn: Optional[Callable[[str, bytes], int]] = None,
+    support_packet_post_fn: Optional[Callable[[bytes, str], Dict[str, Any]]] = None,
+    support_send_cooldown_sec: float = DEFAULT_SUPPORT_SEND_COOLDOWN_SEC,
     ai_cloud_post_fn: Optional[Callable[[str, str, Dict[str, str], bytes, float], Tuple[int, bytes]]] = None,
     ai_cloud_get_fn: Optional[Callable[[str, str, Dict[str, str], float, int], Tuple[int, bytes]]] = None,
     ai_local_request_fn: Optional[
@@ -30062,6 +31575,8 @@ def create_journal_server(
                 update_fetch_fn=update_fetch_fn,
                 update_spawn_fn=update_spawn_fn,
                 bug_report_post_fn=bug_report_post_fn,
+                support_packet_post_fn=support_packet_post_fn,
+                support_send_cooldown_sec=support_send_cooldown_sec,
                 ai_cloud_post_fn=ai_cloud_post_fn,
                 ai_cloud_get_fn=ai_cloud_get_fn,
                 ai_local_request_fn=ai_local_request_fn,
