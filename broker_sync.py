@@ -99,6 +99,7 @@ from journal_db import (
     normalize_chart_symbol,
     normalize_webull_side_fail_closed,
     now_et_date_str,
+    parse_active_webull_fee_attempted_dates,
     parse_iso_to_utc_et_and_us,
     parse_schwab_occ_option_symbol,
     parse_webull_csv_timestamp,
@@ -6541,6 +6542,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
     MAX_COOLDOWN_SLEEP_TOTAL_SEC = 150.0
     MAX_SYNC_WALL_SEC_IDLE = 360.0
     FEE_ATTEMPT_TTL_SEC = 86400
+    FEE_ATTEMPT_SETTLED_TTL_SEC = 60 * 86400
     FRONTIER_MAX_ENTRIES = 80
 
     def __init__(
@@ -7622,11 +7624,12 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     w_end = w_start - dt.timedelta(days=1)
 
         # Load per-account settled-window resume frontier (`webull_synced_windows_v1`), incomplete
-        # multi-window backfill ranges (`webull_incomplete_backfill_v1`), and 24h fee-attempt ledger
-        # (`webull_fee_attempted_dates_v1`) from `journal_meta`.
+        # multi-window backfill ranges (`webull_incomplete_backfill_v1`), and attempt-time TTL fee-attempt
+        # ledger (`webull_fee_attempted_dates_v1`: 24h recent / 60d settled on verified API accounts).
         frontier_ttl = max(60, int(self.FRONTIER_TTL_SEC))
         frontier_max_entries = max(40, int(self.FRONTIER_MAX_ENTRIES))
         fee_attempt_ttl = max(60, int(self.FEE_ATTEMPT_TTL_SEC))
+        fee_attempt_settled_ttl = max(fee_attempt_ttl, int(self.FEE_ATTEMPT_SETTLED_TTL_SEC))
 
         def _parse_window_meta_dict(raw_val: Any) -> Dict[str, List[List[Any]]]:
             parsed_out: Dict[str, List[List[Any]]] = {}
@@ -7696,37 +7699,17 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 for it in merged[-frontier_max_entries:]
             ]
 
-        def _parse_fee_attempted_meta_dict(raw_val: Any) -> Dict[str, Dict[str, int]]:
-            parsed_att: Dict[str, Dict[str, int]] = {}
-            if not raw_val:
-                return parsed_att
-            try:
-                raw_obj = json.loads(str(raw_val))
-            except Exception:
-                return parsed_att
-            if not isinstance(raw_obj, dict):
-                return parsed_att
-            for a_k, d_map in raw_obj.items():
-                if not isinstance(a_k, str) or not isinstance(d_map, dict):
-                    continue
-                a_u = a_k.strip().upper()
-                kept_d: Dict[str, int] = {}
-                for d_k, ts_v in d_map.items():
-                    if (
-                        isinstance(d_k, str)
-                        and isinstance(ts_v, (int, float))
-                        and not isinstance(ts_v, bool)
-                    ):
-                        ts_i = int(ts_v)
-                        if 0 <= (now_epoch - ts_i) <= fee_attempt_ttl:
-                            try:
-                                dt.date.fromisoformat(d_k.strip())
-                                kept_d[d_k.strip()] = ts_i
-                            except ValueError:
-                                pass
-                if kept_d:
-                    parsed_att[a_u] = kept_d
-            return parsed_att
+        def _parse_fee_attempted_meta_dict(
+            raw_val: Any,
+            verified_api_accounts: Optional[Iterable[str]] = None,
+        ) -> Dict[str, Dict[str, int]]:
+            return parse_active_webull_fee_attempted_dates(
+                raw_val,
+                now_epoch,
+                verified_api_accounts=verified_api_accounts,
+                recent_ttl_sec=fee_attempt_ttl,
+                settled_ttl_sec=fee_attempt_settled_ttl,
+            )
 
         def _is_window_covered_by_ranges(ws_s: str, we_s: str, ranges: Iterable[Tuple[str, str]]) -> bool:
             range_set = list(ranges)
@@ -7783,7 +7766,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
                         ).fetchone()
                         if att_row and att_row["meta_value"]:
-                            attempted_fee_cache = _parse_fee_attempted_meta_dict(att_row["meta_value"])
+                            verified_wb_api_accts = db._query_active_webull_api_accounts(f_conn)
+                            attempted_fee_cache = _parse_fee_attempted_meta_dict(
+                                att_row["meta_value"],
+                                verified_api_accounts=verified_wb_api_accts,
+                            )
             finally:
                 f_conn.close()
         except Exception:
@@ -8898,6 +8885,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "tier1a_exec_time_matches",
                 "tier1b_exec_time_matches",
                 "tier1c_subpenny_60s_matches",
+                "tier1d_amended_60s_matches",
                 "tier2_same_day_matches",
                 "subpenny_price_matches",
             ):
@@ -9001,11 +8989,17 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             )
 
                         if fee_backfill and clean_fee_days_by_acct:
+                            verified_wb_api_accts_post = db._query_active_webull_api_accounts(fw_conn)
                             cur_att_row = fw_conn.execute(
                                 "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
                             ).fetchone()
                             fresh_attempted = (
-                                _parse_fee_attempted_meta_dict(cur_att_row["meta_value"]) if cur_att_row else {}
+                                _parse_fee_attempted_meta_dict(
+                                    cur_att_row["meta_value"],
+                                    verified_api_accounts=verified_wb_api_accts_post,
+                                )
+                                if cur_att_row
+                                else {}
                             )
                             for fa_k, clean_days in clean_fee_days_by_acct.items():
                                 target_set = set(fee_target_dates_by_acct.get(fa_k, ()))
@@ -9025,13 +9019,18 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                     fresh_attempted[fa_k] = acct_att
                                 else:
                                     fresh_attempted.pop(fa_k, None)
-                            fw_conn.execute(
-                                """
-                                INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
-                                VALUES ('webull_fee_attempted_dates_v1', ?, ?)
-                                """,
-                                (json.dumps(fresh_attempted, separators=(",", ":")), ts_meta_iso),
-                            )
+                            if fresh_attempted:
+                                fw_conn.execute(
+                                    """
+                                    INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                                    VALUES ('webull_fee_attempted_dates_v1', ?, ?)
+                                    """,
+                                    (json.dumps(fresh_attempted, separators=(",", ":")), ts_meta_iso),
+                                )
+                            else:
+                                fw_conn.execute(
+                                    "DELETE FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
+                                )
                             if self._app_version:
                                 fw_conn.execute(
                                     """

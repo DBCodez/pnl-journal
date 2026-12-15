@@ -6318,7 +6318,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.6.7")
+        self.assertEqual(APP_VERSION, "2.6.8")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -23839,6 +23839,1086 @@ class TestWebullCrossSourceTwinSelfHealSettledFeesAndTelemetry(SandboxedJournalT
 
             heal_neg = db_neg.heal_webull_cross_source_duplicates()
             self.assertEqual(heal_neg["healed_duplicates"], 0, f"False merge occurred: {heal_neg}")
+
+
+class TestWebullTier1C1DSettledTTLAndGateHistograms(SandboxedJournalTestCase):
+    """Pillar 3 regression & adversarial matrix for Webull flag-aware Tier 1C, settled Stage 2B Tier 1D,
+    annotation/override re-anchoring, 60d attempt-time settled TTL, scoped invalidation, unknown-account
+    calendar gating, and zero-PII `no_api_breakdown` / `subpenny_60s_gates` histograms."""
+
+    @staticmethod
+    def _mk_exec(
+        account: str,
+        date_et: str,
+        time_et: str,
+        symbol: str,
+        side: str,
+        qty: str,
+        price: str,
+        *,
+        asset_type: str = "EQUITY",
+        underlying: Optional[str] = None,
+        mult: str = "1",
+        source: str = "webull_csv",
+        source_key: Optional[str] = None,
+        raw_ref: str = "",
+        comm: Any = None,
+        fees: Any = None,
+        fees_status: str = "provisional",
+    ) -> Dict[str, Any]:
+        et_full = f"{date_et} {time_et}"
+        utc_full = et_str_to_utc_iso(et_full)
+        return {
+            "account": account,
+            "exec_time_utc": utc_full,
+            "exec_time_et": et_full,
+            "trade_date_et": date_et,
+            "symbol": symbol,
+            "underlying": underlying or (symbol.split()[0] if " " in symbol else symbol),
+            "asset_type": asset_type,
+            "multiplier": Decimal(mult),
+            "side": side,
+            "pos_effect": None,
+            "qty": Decimal(qty),
+            "price": Decimal(price),
+            "commission": Decimal(str(comm)) if comm is not None else None,
+            "fees": Decimal(str(fees)) if fees is not None else None,
+            "fees_status": fees_status,
+            "source": source,
+            "source_key": source_key or f"{source}|{account}|{utc_full}|{symbol}|{side}|{qty}|{price}|{raw_ref}",
+            "raw_ref": raw_ref,
+        }
+
+    def test_webull_3fce73_amended_tier1d_startup_heal_options_and_flip_equities(self) -> None:
+        acct = "WEBULL_3FCE73BB"
+        fake_today = "2026-12-14"
+        td = "2026-11-18"
+        db_p = str(self.tmp_path / "wb_3fce73_t1d.db")
+
+        with mock.patch("journal_db.now_et_date_str", return_value=fake_today):
+            db0 = JournalDB(db_p)
+            spy_opt = "SPY 261118C600"
+            iwm_opt = "IWM 261118P230"
+
+            # Seed pre-v2.6.8 unhealed DB directly with mixed qty formatting ("500" vs "500.0", "1000" vs "1000.0")
+            # and amended orders where API `create_time` (a_pdt) was stamped AFTER CSV Filled Time (`c_dt - a_pdt < -2s`),
+            # blocking Tier 1C and requiring Stage 2B Tier 1D on first startup!
+            conn = db0._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                seed = [
+                    # 1) SPY 0DTE Long option ($1.0254 CSV vs $1.03 API) + paired SELL
+                    ("spy_csv_b", 1, spy_opt, "OPTION", "100", "BUY", "5", "1.0254", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 09:31:00"), f"{td} 09:31:00", td,
+                     f"wb_opt.csv:L1|placed={et_str_to_utc_iso(f'{td} 09:30:50')}", f"wb_csv1|{acct}|spy_b", False),
+                    ("spy_api_b", 2, spy_opt, "OPTION", "100", "BUY", "5.0", "1.03", "0", "0.35", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td} 09:31:20"), f"{td} 09:31:20", td,
+                     f"webull_api:...SPY|placed={et_str_to_utc_iso(f'{td} 09:31:15')}", f"wb_api1|{acct}|SPY_B", False),
+                    ("spy_pair_s", 3, spy_opt, "OPTION", "100", "SELL", "5", "1.25", "0", "0.38", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 09:40:00"), f"{td} 09:40:00", td,
+                     "wb_opt.csv:L2", f"wb_csv1|{acct}|spy_s", True),
+                    # 2) IWM 0DTE Short option ($1.109 CSV vs $1.11 API) + paired BUY
+                    ("iwm_csv_s", 4, iwm_opt, "OPTION", "100", "SELL", "5", "1.109", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 09:35:00"), f"{td} 09:35:00", td,
+                     f"wb_opt.csv:L3|placed={et_str_to_utc_iso(f'{td} 09:34:50')}", f"wb_csv1|{acct}|iwm_s", False),
+                    ("iwm_api_s", 5, iwm_opt, "OPTION", "100", "SELL", "5", "1.11", "0", "0.36", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td} 09:35:25"), f"{td} 09:35:25", td,
+                     f"webull_api:...IWM|placed={et_str_to_utc_iso(f'{td} 09:35:15')}", f"wb_api1|{acct}|IWM_S", False),
+                    ("iwm_pair_b", 6, iwm_opt, "OPTION", "100", "BUY", "5", "0.90", "0", "0.32", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:00:00"), f"{td} 10:00:00", td,
+                     "wb_opt.csv:L4", f"wb_csv1|{acct}|iwm_b", True),
+                    # 3) AMOD FLIP Short equity (BUY 750 paired, SELL 500 CSV+API twin, SELL 250 paired;
+                    #    500 vs 500.0; $0.706524 CSV vs $0.71 API -> duplicate SELL 500 flips Long 250 -> Short 250!)
+                    ("amod_pair_b", 7, "AMOD", "EQUITY", "1", "BUY", "750", "0.68", "0", "0", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:05:00"), f"{td} 10:05:00", td,
+                     "wb_eq.csv:L1", f"wb_csv1|{acct}|amod_b", True),
+                    ("amod_csv_s", 8, "AMOD", "EQUITY", "1", "SELL", "500", "0.706524", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:10:00"), f"{td} 10:10:00", td,
+                     f"wb_eq.csv:L2|placed={et_str_to_utc_iso(f'{td} 10:09:50')}", f"wb_csv1|{acct}|amod_s", False),
+                    ("amod_api_s", 9, "AMOD", "EQUITY", "1", "SELL", "500.0", "0.71", "0", "0.02", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td} 10:10:20"), f"{td} 10:10:20", td,
+                     f"webull_api:...AMOD|placed={et_str_to_utc_iso(f'{td} 10:10:12')}", f"wb_api1|{acct}|AMOD_S", False),
+                    ("amod_pair_s2", 10, "AMOD", "EQUITY", "1", "SELL", "250", "0.706524", "0", "0.01", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:12:00"), f"{td} 10:12:00", td,
+                     "wb_eq.csv:L2b", f"wb_csv1|{acct}|amod_s2", True),
+                    # 4) FRTT FLIP Short equity (BUY 750 paired, SELL 500 CSV+API twin, SELL 250 paired; $0.7244 CSV vs $0.72 API)
+                    ("frtt_pair_b", 11, "FRTT", "EQUITY", "1", "BUY", "750", "0.70", "0", "0", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:15:00"), f"{td} 10:15:00", td,
+                     "wb_eq.csv:L3", f"wb_csv1|{acct}|frtt_b", True),
+                    ("frtt_csv_s", 12, "FRTT", "EQUITY", "1", "SELL", "500", "0.7244", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:20:00"), f"{td} 10:20:00", td,
+                     f"wb_eq.csv:L4|placed={et_str_to_utc_iso(f'{td} 10:19:50')}", f"wb_csv1|{acct}|frtt_s", False),
+                    ("frtt_api_s", 13, "FRTT", "EQUITY", "1", "SELL", "500.00", "0.72", "0", "0.02", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td} 10:20:18"), f"{td} 10:20:18", td,
+                     f"webull_api:...FRTT|placed={et_str_to_utc_iso(f'{td} 10:20:10')}", f"wb_api1|{acct}|FRTT_S", False),
+                    ("frtt_pair_s2", 14, "FRTT", "EQUITY", "1", "SELL", "250", "0.7244", "0", "0.01", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:22:00"), f"{td} 10:22:00", td,
+                     "wb_eq.csv:L4b", f"wb_csv1|{acct}|frtt_s2", True),
+                    # 5) GP FLIP Short equity (BUY 750 paired, SELL 500 CSV+API twin, SELL 250 paired; $2.946728 CSV vs $2.95 API)
+                    ("gp_pair_b", 15, "GP", "EQUITY", "1", "BUY", "750", "2.80", "0", "0", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:25:00"), f"{td} 10:25:00", td,
+                     "wb_eq.csv:L5", f"wb_csv1|{acct}|gp_b", True),
+                    ("gp_csv_s", 16, "GP", "EQUITY", "1", "SELL", "500", "2.946728", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:30:00"), f"{td} 10:30:00", td,
+                     f"wb_eq.csv:L6|placed={et_str_to_utc_iso(f'{td} 10:29:50')}", f"wb_csv1|{acct}|gp_s", False),
+                    ("gp_api_s", 17, "GP", "EQUITY", "1", "SELL", "500.0", "2.95", "0", "0.03", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td} 10:30:28"), f"{td} 10:30:28", td,
+                     f"webull_api:...GP|placed={et_str_to_utc_iso(f'{td} 10:30:18')}", f"wb_api1|{acct}|GP_S", False),
+                    ("gp_pair_s2", 18, "GP", "EQUITY", "1", "SELL", "250", "2.946728", "0", "0.01", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 10:32:00"), f"{td} 10:32:00", td,
+                     "wb_eq.csv:L6b", f"wb_csv1|{acct}|gp_s2", True),
+                    # 6) QXL Long equity (1000 vs 1000.0; $6.28995 CSV vs $6.28 2-dp truncated API) + paired late SELL
+                    ("qxl_csv_b", 19, "QXL", "EQUITY", "1", "BUY", "1000", "6.28995", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 11:00:00"), f"{td} 11:00:00", td,
+                     f"wb_eq.csv:L7|placed={et_str_to_utc_iso(f'{td} 10:59:50')}", f"wb_csv1|{acct}|qxl_b", False),
+                    ("qxl_api_b", 20, "QXL", "EQUITY", "1", "BUY", "1000.0", "6.28", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td} 11:00:22"), f"{td} 11:00:22", td,
+                     f"webull_api:...QXL|placed={et_str_to_utc_iso(f'{td} 11:00:15')}", f"wb_api1|{acct}|QXL_B", False),
+                    ("qxl_pair_s", 21, "QXL", "EQUITY", "1", "SELL", "1000", "6.50", "0", "0.08", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 15:00:00"), f"{td} 15:00:00", td,
+                     "wb_eq.csv:L8", f"wb_csv1|{acct}|qxl_s", True),
+                ]
+                for eid, seq, sym, at, mult, side, qty, prc, cm, fe, fs, src, utc, et, det, rref, sk, is_paired in seed:
+                    und = sym.split()[0] if " " in sym else sym
+                    conn.execute(
+                        """
+                        INSERT INTO executions (
+                            exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                            source_seq, symbol, underlying, asset_type, multiplier,
+                            side, pos_effect, qty, price, commission, fees, fees_status, source, raw_ref
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (eid, acct, utc, et, det, seq, sym, und, at, mult, side, qty, prc, cm, fe, fs, src, rref),
+                    )
+                    conn.execute(
+                        "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                        (src, sk, eid, f"{td}T20:00:00Z"),
+                    )
+                    if is_paired:
+                        conn.execute(
+                            "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('webull_api', ?, ?, ?)",
+                            (f"wb_api1|{acct}|PAIR_{eid}", eid, f"{td}T20:00:00Z"),
+                        )
+                conn.execute("COMMIT;")
+            finally:
+                conn.close()
+
+            # Before startup heal, rebuild produces phantom expired options + phantom FLIP short equities!
+            db0.rebuild_trades()
+            pre_h = db0.get_diagnostic_db_health()
+            self.assertEqual(pre_h["open_past_expiry_options_count"], 2)
+            self.assertGreaterEqual(pre_h["open_flip_origin_count"], 3)
+
+            # Re-open DB -> first startup heals ALL 6 via Stage 2B Tier 1D with zero 58d sync required!
+            db_healed = JournalDB(db_p)
+            hm = db_healed.last_webull_dedup_heal
+            self.assertEqual(hm["healed_duplicates"], 6)
+            self.assertEqual(hm["tier1d_amended_60s_matches"], 6)
+            self.assertEqual(hm["tier2_same_day_matches"], 0)
+            self.assertEqual(hm["tier1_exec_time_matches"], 6)
+            self.assertTrue(hm["rebuilt"])
+
+            post_h = db_healed.get_diagnostic_db_health()
+            self.assertEqual(post_h["open_past_expiry_options_count"], 0)
+            self.assertEqual(post_h["open_flip_origin_count"], 0)
+            self.assertEqual(post_h["open_trades_count"], 0)
+            self.assertEqual(post_h["closed_trades_count"], 6)
+
+            day_d = db_healed.get_day_detail(td, account=acct)
+            by_sym = {t["symbol"]: t for t in day_d["trades"]}
+            self.assertEqual(set(by_sym.keys()), {spy_opt, iwm_opt, "AMOD", "FRTT", "GP", "QXL"})
+            self.assertAlmostEqual(by_sym[spy_opt]["avg_entry"], 1.0254, places=4)
+            self.assertAlmostEqual(by_sym[iwm_opt]["avg_entry"], 1.109, places=4)
+            self.assertEqual(by_sym[iwm_opt]["side"], "Short")
+            self.assertAlmostEqual(by_sym["AMOD"]["avg_exit"], 0.706524, places=6)
+            self.assertAlmostEqual(by_sym["FRTT"]["avg_exit"], 0.7244, places=4)
+            self.assertAlmostEqual(by_sym["GP"]["avg_exit"], 2.946728, places=6)
+            self.assertAlmostEqual(by_sym["QXL"]["avg_entry"], 6.28995, places=5)
+            for sym_k, tr in by_sym.items():
+                self.assertEqual(tr["status"], "CLOSED", f"Expected CLOSED for {sym_k}")
+                self.assertEqual(tr["fees_status"], "final", f"Expected final fees for {sym_k}")
+
+    def test_flag_aware_tier1c_online_offline_timestamp_repair_and_annotation_override_reanchor(self) -> None:
+        from journal_db import _match_webull_cross_source_tier
+
+        acct = "WEBULL_FLG1C111"
+        fake_today = "2026-12-14"
+        td = "2026-11-18"
+
+        # Pure classifier sanity: default allow_tier1c=False blocks flagged rows; allow_tier1c=True accepts them
+        self.assertIsNone(
+            _match_webull_cross_source_tier("1.0254", "1.03", True, False, e_diff=15.0, p_diff=10.0, ft_is_placed_fallback=True)
+        )
+        self.assertEqual(
+            _match_webull_cross_source_tier(
+                "1.0254", "1.03", True, False, e_diff=15.0, p_diff=10.0, ft_is_placed_fallback=True, allow_tier1c=True
+            ),
+            (3, 15.0),
+        )
+        self.assertEqual(
+            _match_webull_cross_source_tier(
+                "2.1045", "2.10", True, False, e_diff=20.0, p_diff=None, ft_is_update_fallback=True, allow_tier1c=True
+            ),
+            (3, 20.0),
+        )
+
+        with mock.patch("journal_db.now_et_date_str", return_value=fake_today):
+            db = JournalDB(str(self.tmp_path / "wb_flag_t1c.db"))
+
+            # 1) Single-flag |ft=placed CSV (e_diff=15s, modified a_pdt=c_dt+10s) -> online Tier 1C match, adopts API fill time, strips |ft=placed!
+            # 2) Single-flag |ft=update API (a_pdt=None, CSV fill 20s before update_time) -> online Tier 1C match, adopts CSV fill time, strips |ft=update!
+            # 3) Both-flag (|ft=placed CSV + |ft=update API, e_diff=18s, p_diff=12s) -> online Tier 1C match, NO overwrite, keeps existing flag!
+            db.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, td, "09:30:00", "PLACED1", "BUY", "10", "1.0254",
+                        source="webull_csv", raw_ref=f"wb.csv:L1|placed={et_str_to_utc_iso(f'{td} 09:30:00')}|ft=placed",
+                    ),
+                    self._mk_exec(
+                        acct, td, "09:35:20", "UPD1", "BUY", "10", "2.10",
+                        source="webull_api", source_key=f"wb_api1|{acct}|UPD1_B",
+                        raw_ref="webull_api:...UPD1|ft=update",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                    self._mk_exec(
+                        acct, td, "09:40:00", "BOTH1", "BUY", "10", "3.045",
+                        source="webull_csv", raw_ref=f"wb.csv:L3|placed={et_str_to_utc_iso(f'{td} 09:40:00')}|ft=placed",
+                    ),
+                ],
+                source_label="webull_csv",
+            )
+            # Note: UPD1 was webull_api above, now ingest its matching CSV + API matches for PLACED1 and BOTH1
+            ing_api = db.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, td, "09:30:15", "PLACED1", "BUY", "10", "1.03",
+                        source="webull_api", source_key=f"wb_api1|{acct}|PLACED1_B",
+                        raw_ref=f"webull_api:...PL1|placed={et_str_to_utc_iso(f'{td} 09:30:10')}",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                    self._mk_exec(
+                        acct, td, "09:40:18", "BOTH1", "BUY", "10", "3.05",
+                        source="webull_api", source_key=f"wb_api1|{acct}|BOTH1_B",
+                        raw_ref=f"webull_api:...BOTH1|placed={et_str_to_utc_iso(f'{td} 09:40:12')}|ft=update",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                ],
+                source_label="webull_api",
+            )
+            self.assertEqual(ing_api["new_fills"], 0)
+            self.assertEqual(ing_api["time_repaired_fills"], 1)  # PLACED1 repaired; BOTH1 NOT overwritten!
+
+            ing_csv_upd = db.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, td, "09:35:00", "UPD1", "BUY", "10", "2.1045",
+                        source="webull_csv", raw_ref=f"wb.csv:L2|placed={et_str_to_utc_iso(f'{td} 09:34:55')}",
+                    ),
+                ],
+                source_label="webull_csv",
+            )
+            self.assertEqual(ing_csv_upd["new_fills"], 0)
+            self.assertEqual(ing_csv_upd["time_repaired_fills"], 1)  # UPD1 adopted CSV 09:35:00 & stripped |ft=update!
+
+            conn = db._connect()
+            try:
+                rows_by_sym = {
+                    r["symbol"]: r
+                    for r in conn.execute(
+                        "SELECT symbol, exec_time_et, price, raw_ref, fees_status FROM executions"
+                    ).fetchall()
+                }
+                self.assertEqual(len(rows_by_sym), 3)
+                # PLACED1 adopted API authentic 09:30:15, stripped |ft=placed, kept CSV $1.0254
+                self.assertEqual(rows_by_sym["PLACED1"]["exec_time_et"], f"{td} 09:30:15")
+                self.assertEqual(rows_by_sym["PLACED1"]["price"], "1.0254")
+                self.assertNotIn("|ft=placed", rows_by_sym["PLACED1"]["raw_ref"])
+                # UPD1 adopted CSV authentic 09:35:00, stripped |ft=update, upgraded to CSV $2.1045
+                self.assertEqual(rows_by_sym["UPD1"]["exec_time_et"], f"{td} 09:35:00")
+                self.assertEqual(rows_by_sym["UPD1"]["price"], "2.1045")
+                self.assertNotIn("|ft=update", rows_by_sym["UPD1"]["raw_ref"])
+                # BOTH1 did NOT overwrite timestamp and preserved keep's own |ft=placed flag
+                self.assertEqual(rows_by_sym["BOTH1"]["exec_time_et"], f"{td} 09:40:00")
+                self.assertEqual(rows_by_sym["BOTH1"]["price"], "3.045")
+                self.assertIn("|ft=placed", rows_by_sym["BOTH1"]["raw_ref"])
+            finally:
+                conn.close()
+
+            # 4) Annotation & Override preservation across >15s (35s) opening-fill timestamp repair:
+            #    (a) Online Tier 1C repair on REANC_ON (|ft=placed 10:00:00 -> API authentic 10:00:35)
+            #    (b) Offline Stage 2B Tier 1D reverse-stamped |ft=placed repair on REANC_1D
+            #        (a_pdt 10:19:50 < c_dt 10:20:00 - 2s -> deferred to Stage 2B `_build_merge_item(..., 6, ...)`,
+            #         repairs 10:20:00 -> 10:20:35, strips |ft=placed, preserves note & manual fee override!)
+            db_re = JournalDB(str(self.tmp_path / "wb_reanchor.db"))
+            db_re.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, td, "10:00:00", "REANC_ON", "BUY", "100", "5.0045",
+                        source="webull_csv", raw_ref=f"wb.csv:L10|placed={et_str_to_utc_iso(f'{td} 10:00:00')}|ft=placed",
+                    ),
+                    self._mk_exec(
+                        acct, td, "10:05:00", "REANC_ON", "SELL", "100", "5.20",
+                        source="webull_csv", raw_ref="wb.csv:L11",
+                    ),
+                    self._mk_exec(
+                        acct, td, "10:20:00", "REANC_1D", "BUY", "100", "8.0045",
+                        source="webull_csv", raw_ref=f"wb.csv:L12|placed={et_str_to_utc_iso(f'{td} 10:20:00')}|ft=placed",
+                    ),
+                    self._mk_exec(
+                        acct, td, "10:25:00", "REANC_1D", "SELL", "100", "8.30",
+                        source="webull_csv", raw_ref="wb.csv:L13",
+                    ),
+                ],
+                source_label="webull_csv",
+            )
+            tr_pre = {t["symbol"]: t for t in db_re.get_day_detail(td, account=acct)["trades"]}
+            tid_on = tr_pre["REANC_ON"]["trade_id"]
+            tid_1d = tr_pre["REANC_1D"]["trade_id"]
+            db_re.save_trade_annotation(tid_on, notes="Online 35s note", tags=["breakout"])
+            db_re.save_trade_override(tid_on, custom_commissions="1.25", custom_fees="0.45")
+            db_re.save_trade_annotation(tid_1d, notes="Stage2B 35s reverse-stamped note", tags=["amended"])
+            db_re.save_trade_override(tid_1d, custom_commissions="2.10", custom_fees="0.55")
+
+            # Ingest matching API rows:
+            # - REANC_ON BUY: e_diff=35s, a_pdt=10:00:05 (>= c_dt-2s) -> online Tier 1C repair!
+            # - REANC_1D BUY: e_diff=35s, a_pdt=10:19:50 (< c_dt-2s) -> deferred to Stage 2B Tier 1D!
+            ing_re = db_re.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, td, "10:00:35", "REANC_ON", "BUY", "100", "5.00",
+                        source="webull_api", source_key=f"wb_api1|{acct}|RON_B",
+                        raw_ref=f"webull_api:...RON|placed={et_str_to_utc_iso(f'{td} 10:00:05')}",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                    self._mk_exec(
+                        acct, td, "10:20:35", "REANC_1D", "BUY", "100", "8.00",
+                        source="webull_api", source_key=f"wb_api1|{acct}|R1D_B",
+                        raw_ref=f"webull_api:...R1D|placed={et_str_to_utc_iso(f'{td} 10:19:50')}",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                ],
+                source_label="webull_api",
+            )
+            self.assertEqual(ing_re["time_repaired_fills"], 1)  # Online REANC_ON
+            self.assertEqual(ing_re["healed_duplicates"], 1)  # Stage 2B REANC_1D
+            self.assertEqual(ing_re["webull_post_heal"]["tier1d_amended_60s_matches"], 1)
+
+            tr_post = {t["symbol"]: t for t in db_re.get_day_detail(td, account=acct)["trades"]}
+            self.assertEqual(tr_post["REANC_ON"]["entry_time_et"], f"{td} 10:00:35")
+            self.assertEqual(tr_post["REANC_ON"]["notes"], "Online 35s note")
+            self.assertEqual(tr_post["REANC_ON"]["tags"], ["breakout"])
+            self.assertAlmostEqual(tr_post["REANC_ON"]["commissions"], 1.25, places=2)
+            self.assertAlmostEqual(tr_post["REANC_ON"]["fees"], 0.45, places=2)
+
+            self.assertEqual(tr_post["REANC_1D"]["entry_time_et"], f"{td} 10:20:35")
+            self.assertEqual(tr_post["REANC_1D"]["notes"], "Stage2B 35s reverse-stamped note")
+            self.assertEqual(tr_post["REANC_1D"]["tags"], ["amended"])
+            self.assertAlmostEqual(tr_post["REANC_1D"]["commissions"], 2.10, places=2)
+            self.assertAlmostEqual(tr_post["REANC_1D"]["fees"], 0.55, places=2)
+
+            # (c) Pass 1A |ft=update -> authentic filled_time 35s repair also preserves annotation & override!
+            sk_1a = f"wb_api1|{acct}|P1A_REANC"
+            db_re.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, td, "11:00:35", "REANC_1A", "BUY", "50", "12.00",
+                        source="webull_api", source_key=sk_1a, raw_ref="webull_api:...P1A|ft=update",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                    self._mk_exec(
+                        acct, td, "11:05:00", "REANC_1A", "SELL", "50", "12.40",
+                        source="webull_api", source_key=f"wb_api1|{acct}|P1A_S", raw_ref="webull_api:...P1AS",
+                        comm="0", fees="0.02", fees_status="final",
+                    ),
+                ],
+                source_label="webull_api",
+            )
+            tid_1a = next(
+                t["trade_id"] for t in db_re.get_day_detail(td, account=acct)["trades"] if t["symbol"] == "REANC_1A"
+            )
+            db_re.save_trade_annotation(tid_1a, notes="Pass1A 35s note", tags=["p1a"])
+            db_re.save_trade_override(tid_1a, custom_commissions="0.80", custom_fees="0.15")
+            ing_1a = db_re.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, td, "11:00:00", "REANC_1A", "BUY", "50", "12.00",
+                        source="webull_api", source_key=sk_1a, raw_ref="webull_api:...P1A",
+                        comm="0", fees="0", fees_status="final",
+                    )
+                ],
+                source_label="webull_api",
+            )
+            self.assertEqual(ing_1a["time_repaired_fills"], 1)
+            tr_1a_post = next(
+                t for t in db_re.get_day_detail(td, account=acct)["trades"] if t["symbol"] == "REANC_1A"
+            )
+            self.assertEqual(tr_1a_post["entry_time_et"], f"{td} 11:00:00")
+            self.assertEqual(tr_1a_post["notes"], "Pass1A 35s note")
+            self.assertEqual(tr_1a_post["tags"], ["p1a"])
+            self.assertAlmostEqual(tr_1a_post["commissions"], 0.80, places=2)
+            self.assertAlmostEqual(tr_1a_post["fees"], 0.15, places=2)
+
+            # (d) API-first offline heal (keep = A_api at 11:20:35, dup = earlier C_csv at 11:20:00)
+            #     MUST also re-anchor pre-heal annotation & manual fee override from dup's 11:20:00 -> 11:20:35!
+            db_af = JournalDB(str(self.tmp_path / "wb_reanchor_api_first.db"))
+            conn_af = db_af._connect()
+            try:
+                conn_af.execute("BEGIN IMMEDIATE;")
+                af_rows = [
+                    ("af_api_b", 1, "REANC_AF", "BUY", "100", "7.00", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td} 11:20:35"), f"{td} 11:20:35", td,
+                     f"webull_api:...AF|placed={et_str_to_utc_iso(f'{td} 11:19:50')}", f"wb_api1|{acct}|AF_B", False),
+                    ("af_csv_b", 2, "REANC_AF", "BUY", "100", "7.0045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 11:20:00"), f"{td} 11:20:00", td,
+                     f"wb.csv:L20|placed={et_str_to_utc_iso(f'{td} 11:20:00')}|ft=placed", f"wb_csv1|{acct}|af_b", False),
+                    ("af_pair_s", 3, "REANC_AF", "SELL", "100", "7.30", "0", "0.02", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td} 11:30:00"), f"{td} 11:30:00", td,
+                     "wb.csv:L21", f"wb_csv1|{acct}|af_s", True),
+                ]
+                for eid, seq, sym, side, qty, prc, cm, fe, fs, src, utc, et, det, rref, sk, is_paired in af_rows:
+                    conn_af.execute(
+                        """
+                        INSERT INTO executions (
+                            exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                            source_seq, symbol, underlying, asset_type, multiplier,
+                            side, pos_effect, qty, price, commission, fees, fees_status, source, raw_ref
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'EQUITY', '1', ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (eid, acct, utc, et, det, seq, sym, sym, side, qty, prc, cm, fe, fs, src, rref),
+                    )
+                    conn_af.execute(
+                        "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                        (src, sk, eid, f"{td}T20:00:00Z"),
+                    )
+                    if is_paired:
+                        conn_af.execute(
+                            "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('webull_api', ?, ?, ?)",
+                            (f"wb_api1|{acct}|PAIR_{eid}", eid, f"{td}T20:00:00Z"),
+                        )
+                conn_af.execute("COMMIT;")
+            finally:
+                conn_af.close()
+            db_af.rebuild_trades()
+            tr_af_pre = next(
+                t for t in db_af.get_day_detail(td, account=acct)["trades"] if t["symbol"] == "REANC_AF"
+            )
+            self.assertEqual(tr_af_pre["entry_time_et"], f"{td} 11:20:00")
+            db_af.save_trade_annotation(tr_af_pre["trade_id"], notes="API-first dup 35s note", tags=["apifirst"])
+            # Seed pre-existing manual fee override anchored at dup's 11:20:00 (e.g. saved before duplicate arrived)
+            conn_ov = db_af._connect()
+            try:
+                conn_ov.execute(
+                    """
+                    INSERT INTO trade_overrides (
+                        trade_id, account, symbol, underlying, side, entry_time_et, entry_qty,
+                        track_state, custom_commissions, custom_fees, updated_at_utc
+                    ) VALUES (?, ?, 'REANC_AF', 'REANC_AF', 'Long', ?, '100', 'default', '1.50', '0.35', ?)
+                    """,
+                    (tr_af_pre["trade_id"], acct, f"{td} 11:20:00", f"{td}T21:00:00Z"),
+                )
+                conn_ov.commit()
+            finally:
+                conn_ov.close()
+
+            res_af = db_af.heal_webull_cross_source_duplicates()
+            self.assertEqual(res_af["tier1d_amended_60s_matches"], 1)
+            tr_af_post = next(
+                t for t in db_af.get_day_detail(td, account=acct)["trades"] if t["symbol"] == "REANC_AF"
+            )
+            self.assertEqual(tr_af_post["entry_time_et"], f"{td} 11:20:35")
+            self.assertEqual(tr_af_post["notes"], "API-first dup 35s note")
+            self.assertEqual(tr_af_post["tags"], ["apifirst"])
+            self.assertAlmostEqual(tr_af_post["commissions"], 1.50, places=2)
+            self.assertAlmostEqual(tr_af_post["fees"], 0.35, places=2)
+
+    def test_adversarial_false_merge_guards_tier1c_tier1d_asset_cutoff_and_disjoint_stage4(self) -> None:
+        acct = "WEBULL_ADV99911"
+        fake_today = "2026-12-14"
+        td_unsettled = "2026-12-13"
+        td_settled = "2026-11-18"
+        td_prior = "2026-11-17"
+
+        with mock.patch("journal_db.now_et_date_str", return_value=fake_today):
+            # 1) Adversarial Tier 1C |ft=placed blocks (earlier resting limit, malformed inverted, cross-midnight)
+            db_t1c = JournalDB(str(self.tmp_path / "adv_t1c.db"))
+            db_t1c.ingest_executions(
+                [
+                    self._mk_exec(
+                        acct, td_unsettled, "10:00:00", "EARLIER", "BUY", "10", "4.1045",
+                        source="webull_csv", raw_ref=f"wb.csv:L1|placed={et_str_to_utc_iso(f'{td_unsettled} 10:00:00')}|ft=placed",
+                    ),
+                    self._mk_exec(
+                        acct, td_unsettled, "10:00:00", "INVERT", "BUY", "10", "4.1045",
+                        source="webull_csv", raw_ref=f"wb.csv:L2|placed={et_str_to_utc_iso(f'{td_unsettled} 10:00:00')}|ft=placed",
+                    ),
+                    self._mk_exec(
+                        acct, td_unsettled, "23:59:50", "XMID", "BUY", "10", "4.1045",
+                        source="webull_csv", raw_ref=f"wb.csv:L3|placed={et_str_to_utc_iso(f'{td_unsettled} 23:59:50')}|ft=placed",
+                    ),
+                ],
+                source_label="webull_csv",
+            )
+            ing_adv_t1c = db_t1c.ingest_executions(
+                [
+                    # Earlier resting limit API order (a_pdt = c_dt - 1800s) -> BLOCKED!
+                    self._mk_exec(
+                        acct, td_unsettled, "10:00:15", "EARLIER", "BUY", "10", "4.10",
+                        source="webull_api", source_key=f"wb_api1|{acct}|EARL",
+                        raw_ref=f"webull_api:...E|placed={et_str_to_utc_iso(f'{td_unsettled} 09:30:00')}",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                    # Malformed inverted API timestamps (a_pdt = a_dt + 30s) -> BLOCKED!
+                    self._mk_exec(
+                        acct, td_unsettled, "10:00:15", "INVERT", "BUY", "10", "4.10",
+                        source="webull_api", source_key=f"wb_api1|{acct}|INV",
+                        raw_ref=f"webull_api:...I|placed={et_str_to_utc_iso(f'{td_unsettled} 10:00:45')}",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                    # Cross-midnight API order (e_diff=20s, different ET trade_date) -> BLOCKED!
+                    self._mk_exec(
+                        acct, fake_today, "00:00:10", "XMID", "BUY", "10", "4.10",
+                        source="webull_api", source_key=f"wb_api1|{acct}|XM",
+                        raw_ref=f"webull_api:...X|placed={et_str_to_utc_iso(f'{fake_today} 00:00:05')}",
+                        comm="0", fees="0", fees_status="final",
+                    ),
+                ],
+                source_label="webull_api",
+            )
+            self.assertEqual(ing_adv_t1c["new_fills"], 3)
+            self.assertEqual(ing_adv_t1c["healed_duplicates"], 0)
+            self.assertEqual(db_t1c.heal_webull_cross_source_duplicates()["healed_duplicates"], 0)
+
+            # 2) Adversarial Stage 2B Tier 1D blocks:
+            #    (a) Missing-twin same-day scale-in BUY 500 + BUY 500 vs API BUY 500 (blocked by whole-day-cell 1:1)
+            #    (b) Multi-clip swing exit: Long 1000 prior day + SELL 500 CSV + SELL 500 API today (pre_net_td == 0 -> blocked)
+            #    (c) Separate Stock vs Option CSV export cutoff (Equity CSV at 15:00, Option CSV stops at 09:30,
+            #        Option API at 09:30:20 -> blocked by max_csv_exec_dt_by_acct_asset!)
+            db_t1d_neg = JournalDB(str(self.tmp_path / "adv_t1d_neg.db"))
+            opt_cut = "QQQ 261118C500"
+            conn_n = db_t1d_neg._connect()
+            try:
+                conn_n.execute("BEGIN IMMEDIATE;")
+                neg_rows = [
+                    # (a) Missing-twin scale-in (2 CSV BUY 500, 1 API BUY 500, paired SELL 1000)
+                    ("sc_c1", 1, "SCALE500", "EQUITY", "1", "BUY", "500", "3.0045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td_settled} 09:30:00"), f"{td_settled} 09:30:00", td_settled,
+                     f"wb.csv:L1|placed={et_str_to_utc_iso(f'{td_settled} 09:29:50')}", f"wb_csv1|{acct}|sc1", False),
+                    ("sc_c2", 2, "SCALE500", "EQUITY", "1", "BUY", "500", "3.0045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td_settled} 09:40:00"), f"{td_settled} 09:40:00", td_settled,
+                     f"wb.csv:L2|placed={et_str_to_utc_iso(f'{td_settled} 09:39:50')}", f"wb_csv1|{acct}|sc2", False),
+                    ("sc_a1", 3, "SCALE500", "EQUITY", "1", "BUY", "500", "3.00", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td_settled} 09:30:20"), f"{td_settled} 09:30:20", td_settled,
+                     f"webull_api:...SC|placed={et_str_to_utc_iso(f'{td_settled} 09:30:15')}", f"wb_api1|{acct}|sc_a", False),
+                    ("sc_s", 4, "SCALE500", "EQUITY", "1", "SELL", "1000", "3.20", "0", "0.02", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td_settled} 15:00:00"), f"{td_settled} 15:00:00", td_settled,
+                     "wb.csv:L3", f"wb_csv1|{acct}|sc_s", True),
+                    # (b) Multi-clip swing exit: Long 1000 on td_prior + SELL 500 CSV + SELL 500 API on td_settled
+                    ("sw_b", 5, "SWING1K", "EQUITY", "1", "BUY", "1000", "10.00", "0", "0", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td_prior} 10:00:00"), f"{td_prior} 10:00:00", td_prior,
+                     "wb.csv:L4", f"wb_csv1|{acct}|sw_b", True),
+                    ("sw_cs", 6, "SWING1K", "EQUITY", "1", "SELL", "500", "10.5045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td_settled} 09:30:00"), f"{td_settled} 09:30:00", td_settled,
+                     f"wb.csv:L5|placed={et_str_to_utc_iso(f'{td_settled} 09:29:50')}", f"wb_csv1|{acct}|sw_cs", False),
+                    ("sw_as", 7, "SWING1K", "EQUITY", "1", "SELL", "500", "10.50", "0", "0.02", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td_settled} 09:30:20"), f"{td_settled} 09:30:20", td_settled,
+                     f"webull_api:...SW|placed={et_str_to_utc_iso(f'{td_settled} 09:30:15')}", f"wb_api1|{acct}|sw_as", False),
+                    # (c) Option CSV cutoff stops at 09:30:00 while Equity CSV reaches 15:00:00 (above),
+                    #     and Option API twin is at 09:30:20 (> max OPTION CSV 09:30:00) -> BLOCKED by Gate 4!
+                    ("oc_cb", 8, opt_cut, "OPTION", "100", "BUY", "2", "1.5045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td_settled} 09:30:00"), f"{td_settled} 09:30:00", td_settled,
+                     f"wb_opt.csv:L1|placed={et_str_to_utc_iso(f'{td_settled} 09:29:50')}", f"wb_csv1|{acct}|oc_cb", False),
+                    ("oc_ab", 9, opt_cut, "OPTION", "100", "BUY", "2", "1.50", "0", "0.14", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td_settled} 09:30:20"), f"{td_settled} 09:30:20", td_settled,
+                     f"webull_api:...OC|placed={et_str_to_utc_iso(f'{td_settled} 09:30:15')}", f"wb_api1|{acct}|oc_ab", False),
+                    ("oc_as", 10, opt_cut, "OPTION", "100", "SELL", "2", "1.70", "0", "0.15", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td_settled} 09:40:00"), f"{td_settled} 09:40:00", td_settled,
+                     "webull_api:...OCS", f"wb_api1|{acct}|oc_as", False),
+                    # (d) Both-flag (|ft=placed CSV at 10:00:30 vs |ft=update API at 10:00:00 -> a_dt < c_dt - 2s)
+                    #     MUST be blocked in Stage 2B Tier 1D as well as Tier 1C!
+                    ("bf_cb", 11, "BOTHREV", "EQUITY", "1", "BUY", "100", "4.0045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td_settled} 10:00:30"), f"{td_settled} 10:00:30", td_settled,
+                     f"wb.csv:L9|placed={et_str_to_utc_iso(f'{td_settled} 10:00:30')}|ft=placed", f"wb_csv1|{acct}|bf_cb", False),
+                    ("bf_ab", 12, "BOTHREV", "EQUITY", "1", "BUY", "100", "4.00", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td_settled} 10:00:00"), f"{td_settled} 10:00:00", td_settled,
+                     "webull_api:...BF|ft=update", f"wb_api1|{acct}|bf_ab", False),
+                    ("bf_s", 13, "BOTHREV", "EQUITY", "1", "SELL", "100", "4.20", "0", "0.02", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td_settled} 10:15:00"), f"{td_settled} 10:15:00", td_settled,
+                     "wb.csv:L10", f"wb_csv1|{acct}|bf_s", True),
+                ]
+                for eid, seq, sym, at, mult, side, qty, prc, cm, fe, fs, src, utc, et, det, rref, sk, is_paired in neg_rows:
+                    und = sym.split()[0] if " " in sym else sym
+                    conn_n.execute(
+                        """
+                        INSERT INTO executions (
+                            exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                            source_seq, symbol, underlying, asset_type, multiplier,
+                            side, pos_effect, qty, price, commission, fees, fees_status, source, raw_ref
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (eid, acct, utc, et, det, seq, sym, und, at, mult, side, qty, prc, cm, fe, fs, src, rref),
+                    )
+                    conn_n.execute(
+                        "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                        (src, sk, eid, f"{td_settled}T20:00:00Z"),
+                    )
+                    if is_paired:
+                        conn_n.execute(
+                            "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('webull_api', ?, ?, ?)",
+                            (f"wb_api1|{acct}|PAIR_{eid}", eid, f"{td_settled}T20:00:00Z"),
+                        )
+                conn_n.execute("COMMIT;")
+            finally:
+                conn_n.close()
+
+            self.assertEqual(db_t1d_neg.heal_webull_cross_source_duplicates()["healed_duplicates"], 0)
+
+            # 3) Stage 2B -> Stage 4 disjoint-claim assertion:
+            #    Settled |ft=update twin at e_diff=25s blocked in Tier 1C (a_pdt after c_dt) so eligible for Stage 2B,
+            #    MUST be claimed ONCE in Stage 2B (tier1d_amended_60s_matches == 1, tier2_same_day_matches == 0)
+            #    and never double-claimed in Stage 4!
+            db_disj = JournalDB(str(self.tmp_path / "adv_disjoint.db"))
+            conn_d = db_disj._connect()
+            try:
+                conn_d.execute("BEGIN IMMEDIATE;")
+                disj_rows = [
+                    ("dj_cb", 1, "DISJ1", "EQUITY", "1", "BUY", "100", "9.0045", None, None, "provisional", "webull_csv",
+                     et_str_to_utc_iso(f"{td_settled} 09:30:00"), f"{td_settled} 09:30:00", td_settled,
+                     f"wb.csv:L1|placed={et_str_to_utc_iso(f'{td_settled} 09:29:50')}", f"wb_csv1|{acct}|dj_cb", False),
+                    ("dj_ab", 2, "DISJ1", "EQUITY", "1", "BUY", "100", "9.00", "0", "0", "final", "webull_api",
+                     et_str_to_utc_iso(f"{td_settled} 09:30:25"), f"{td_settled} 09:30:25", td_settled,
+                     f"webull_api:...DJ|placed={et_str_to_utc_iso(f'{td_settled} 09:30:10')}|ft=update", f"wb_api1|{acct}|dj_ab", False),
+                    ("dj_s", 3, "DISJ1", "EQUITY", "1", "SELL", "100", "9.30", "0", "0.02", "final", "webull_csv",
+                     et_str_to_utc_iso(f"{td_settled} 10:00:00"), f"{td_settled} 10:00:00", td_settled,
+                     "wb.csv:L2", f"wb_csv1|{acct}|dj_s", True),
+                ]
+                for eid, seq, sym, at, mult, side, qty, prc, cm, fe, fs, src, utc, et, det, rref, sk, is_paired in disj_rows:
+                    conn_d.execute(
+                        """
+                        INSERT INTO executions (
+                            exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                            source_seq, symbol, underlying, asset_type, multiplier,
+                            side, pos_effect, qty, price, commission, fees, fees_status, source, raw_ref
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (eid, acct, utc, et, det, seq, sym, sym, at, mult, side, qty, prc, cm, fe, fs, src, rref),
+                    )
+                    conn_d.execute(
+                        "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                        (src, sk, eid, f"{td_settled}T20:00:00Z"),
+                    )
+                    if is_paired:
+                        conn_d.execute(
+                            "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('webull_api', ?, ?, ?)",
+                            (f"wb_api1|{acct}|PAIR_{eid}", eid, f"{td_settled}T20:00:00Z"),
+                        )
+                conn_d.execute("COMMIT;")
+            finally:
+                conn_d.close()
+
+            res_disj = db_disj.heal_webull_cross_source_duplicates()
+            self.assertEqual(res_disj["healed_duplicates"], 1)
+            self.assertEqual(res_disj["tier1d_amended_60s_matches"], 1)
+            self.assertEqual(res_disj["tier2_same_day_matches"], 0)
+            self.assertEqual(db_disj.get_diagnostic_db_health()["closed_trades_count"], 1)
+
+    def test_pillar2_attempt_time_ttl_scoped_pruning_unknown_account_and_zero_pii_histograms(self) -> None:
+        from broker_sync import WebullSyncAdapter
+        from journal_db import parse_active_webull_fee_attempted_dates
+        from journal_server import (
+            APP_VERSION,
+            DASHBOARD_HTML_TEMPLATE,
+            JournalAppContext,
+            _assert_safe_support_packet_envelope,
+            _sanitize_support_bundle_event,
+            _scrub_support_acct_keys,
+        )
+
+        # 1) C1 Clock-Advance Test: attempt-time settled TTL (60d verified vs 24h recent/unverified, never resurrects!)
+        t0_utc = dt.datetime(2026, 12, 14, 16, 0, 0, tzinfo=dt.timezone.utc)  # 2026-12-14 11:00 ET
+        t0_ep = int(t0_utc.timestamp())
+        acct_ver = canonicalize_webull_account("WB_VERIFIED_TTL")
+        acct_unv = "WEBULL_UNVER000"
+        raw_att = json.dumps(
+            {
+                acct_ver: {
+                    "2026-12-13": t0_ep,  # yesterday at attempt -> NOT settled at attempt -> 24h TTL ONLY!
+                    "2026-12-11": t0_ep,  # today-3d at attempt -> settled at attempt -> 60d TTL on verified acct!
+                },
+                acct_unv: {
+                    "2026-12-11": t0_ep,  # settled at attempt, BUT 0 API rows (unverified) -> 24h TTL ONLY!
+                },
+            }
+        )
+        # At +12h: all 3 active
+        a12 = parse_active_webull_fee_attempted_dates(raw_att, t0_ep + 12 * 3600, verified_api_accounts={acct_ver})
+        self.assertEqual(set(a12.get(acct_ver, {}).keys()), {"2026-12-13", "2026-12-11"})
+        self.assertEqual(set(a12.get(acct_unv, {}).keys()), {"2026-12-11"})
+        # At +25h: yesterday expired, unverified expired, settled verified STILL locked!
+        a25 = parse_active_webull_fee_attempted_dates(raw_att, t0_ep + 25 * 3600, verified_api_accounts={acct_ver})
+        self.assertEqual(set(a25.get(acct_ver, {}).keys()), {"2026-12-11"})
+        self.assertNotIn(acct_unv, a25)
+        # At +49h: yesterday MUST STAY EXPIRED (never resurrects into 60d lock!) while 2026-12-11 stays locked!
+        a49 = parse_active_webull_fee_attempted_dates(raw_att, t0_ep + 49 * 3600, verified_api_accounts={acct_ver})
+        self.assertEqual(set(a49.get(acct_ver, {}).keys()), {"2026-12-11"})
+        self.assertNotIn(acct_unv, a49)
+        # At +61d: settled verified finally expires!
+        a61d = parse_active_webull_fee_attempted_dates(raw_att, t0_ep + 61 * 86400, verified_api_accounts={acct_ver})
+        self.assertEqual(a61d, {})
+        # Malformed JSON floats (NaN/Infinity) and non-YYYY-MM-DD compact ISO strings fail closed cleanly!
+        from journal_db import _canonical_wb_qty_str
+        malformed_att = '{"WEBULL_VER": {"2026-12-11": NaN, "2026-12-10": Infinity, "20261211": ' + str(t0_ep) + '}}'
+        self.assertEqual(parse_active_webull_fee_attempted_dates(malformed_att, t0_ep + 60), {})
+        self.assertEqual(_canonical_wb_qty_str("bad_qty"), "bad_qty")
+        self.assertEqual(_canonical_wb_qty_str("1000.0"), "1000")
+
+        # Verify calendar + WebullSyncAdapter obey C1 clock-advance identically!
+        db_ttl = JournalDB(str(self.tmp_path / "wb_ttl.db"))
+        cfg_p = self.tmp_path / "wb_ttl_cfg.json"
+        cfg_p.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "wb_app_key_ttl_123456",
+                            "app_secret": "wb_app_sec_ttl_789012",
+                            "selected_account_id": "WB_VERIFIED_TTL",
+                            "cached_accounts": [{"id": "WB_VERIFIED_TTL", "label": "Webull Cash (...1111)"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Seed verified API row on acct_ver (so acct_ver is verified), plus missing-fee CSV trades on 12-11 and 12-13
+        db_ttl.ingest_executions(
+            [
+                self._mk_exec(
+                    acct_ver, "2026-12-01", "09:35:00", "VER0", "BUY", "10", "50.00",
+                    source="webull_api", source_key=f"wb_api1|{acct_ver}|VER0",
+                    comm="0", fees="0", fees_status="final",
+                ),
+            ],
+            source_label="webull_api",
+        )
+        db_ttl.ingest_executions(
+            [
+                self._mk_exec(acct_ver, "2026-12-11", "09:35:00", "SET1", "BUY", "10", "50.00", source="webull_csv"),
+                self._mk_exec(acct_ver, "2026-12-11", "09:40:00", "SET1", "SELL", "10", "51.00", source="webull_csv"),
+                self._mk_exec(acct_ver, "2026-12-13", "09:35:00", "YEST1", "BUY", "10", "60.00", source="webull_csv"),
+                self._mk_exec(acct_ver, "2026-12-13", "09:40:00", "YEST1", "SELL", "10", "61.00", source="webull_csv"),
+            ],
+            source_label="webull_csv",
+        )
+        conn_t = db_ttl._connect()
+        try:
+            conn_t.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_fee_attempted_dates_v1', ?, ?)",
+                (raw_att, "2026-12-14T16:00:00Z"),
+            )
+            conn_t.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_fee_attempted_app_ver', ?, ?)",
+                (APP_VERSION, "2026-12-14T16:00:00Z"),
+            )
+            conn_t.commit()
+        finally:
+            conn_t.close()
+
+        t_plus_49h = t0_utc + dt.timedelta(hours=49)  # 2026-12-16 17:00 UTC
+
+        class _FakeDT49(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return t_plus_49h if tz is not None else t_plus_49h.replace(tzinfo=None)
+
+        with mock.patch("journal_db.now_et_date_str", return_value="2026-12-16"), mock.patch("journal_db.dt.datetime", _FakeDT49):
+            cal_49 = db_ttl.get_calendar_month(2026, 12)
+        self.assertEqual(cal_49["missing_webull_fee_days_58d"], 2)
+        self.assertEqual(cal_49["actionable_webull_fee_days_58d"], 1)  # 2026-12-13 expired; 2026-12-11 stays locked!
+
+        ad_49 = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=lambda *a: (200, {"has_next": False, "data": []}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+            app_version=APP_VERSION,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-16"), mock.patch("broker_sync.dt.datetime", _FakeDT49):
+            res_49 = ad_49.sync_recent(db_ttl, lookback_days=58, fee_backfill=True)
+        self.assertEqual(res_49["sync_stats"]["fee_backfill_dates_targeted"], 1)  # Only 2026-12-13 retried!
+
+        # 2) Scoped (account, date) pruning: unrelated October date stays locked when December dates import/upgrade/heal!
+        db_pr = JournalDB(str(self.tmp_path / "wb_scoped_prune.db"))
+        # Seed pre-existing CSV fill on 2026-12-11 (for fee upgrade) and 2026-12-12 (for cross-source heal)
+        db_pr.ingest_executions(
+            [
+                self._mk_exec(acct_ver, "2026-12-11", "09:35:00", "UPG1", "BUY", "10", "50.00", source="webull_csv"),
+                self._mk_exec(
+                    acct_ver, "2026-12-12", "09:35:00", "HL1", "BUY", "10", "4.1045",
+                    source="webull_csv", raw_ref=f"wb.csv:L9|placed={et_str_to_utc_iso('2026-12-12 09:34:50')}",
+                ),
+                self._mk_exec(acct_ver, "2026-12-12", "09:45:00", "HL1", "SELL", "10", "4.50", source="webull_csv"),
+            ],
+            source_label="webull_csv",
+        )
+        # Seed 4 locked dates in attempted ledger: 2026-10-20 (unrelated!), 2026-12-10, 2026-12-11, 2026-12-12
+        conn_pr = db_pr._connect()
+        try:
+            conn_pr.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_fee_attempted_dates_v1', ?, ?)",
+                (
+                    json.dumps(
+                        {
+                            acct_ver: {
+                                "2026-10-20": t0_ep,
+                                "2026-12-10": t0_ep,
+                                "2026-12-11": t0_ep,
+                                "2026-12-12": t0_ep,
+                            }
+                        }
+                    ),
+                    "2026-12-14T16:00:00Z",
+                ),
+            )
+            conn_pr.commit()
+        finally:
+            conn_pr.close()
+
+        def _read_att_dates() -> Set[str]:
+            c_r = db_pr._connect()
+            try:
+                rr = c_r.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
+                ).fetchone()
+                return set(json.loads(rr["meta_value"]).get(acct_ver, {}).keys()) if rr else set()
+            finally:
+                c_r.close()
+
+        # (a) New webull_csv import on 2026-12-10 prunes ONLY 2026-12-10!
+        db_pr.ingest_executions(
+            [self._mk_exec(acct_ver, "2026-12-10", "09:35:00", "CSVNEW", "BUY", "5", "20.00", source="webull_csv")],
+            source_label="webull_csv",
+        )
+        self.assertEqual(_read_att_dates(), {"2026-10-20", "2026-12-11", "2026-12-12"})
+
+        # (b) Fee-upgraded webull_api ingest on 2026-12-11 prunes ONLY 2026-12-11!
+        db_pr.ingest_executions(
+            [
+                self._mk_exec(
+                    acct_ver, "2026-12-11", "09:35:00", "UPG1", "BUY", "10", "50.00",
+                    source="webull_api", source_key=f"wb_api1|{acct_ver}|UPG1",
+                    comm="0", fees="0", fees_status="final",
+                )
+            ],
+            source_label="webull_api",
+        )
+        self.assertEqual(_read_att_dates(), {"2026-10-20", "2026-12-12"})
+
+        # (c) Cross-source heal on 2026-12-12 prunes ONLY 2026-12-12, leaving 2026-10-20 locked!
+        conn_hl = db_pr._connect()
+        try:
+            conn_hl.execute("BEGIN IMMEDIATE;")
+            conn_hl.execute(
+                """
+                INSERT INTO executions (
+                    exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                    source_seq, symbol, underlying, asset_type, multiplier,
+                    side, pos_effect, qty, price, commission, fees, fees_status, source, raw_ref
+                ) VALUES ('hl1_api', ?, ?, '2026-12-12 09:35:20', '2026-12-12', 99, 'HL1', 'HL1', 'EQUITY', '1',
+                          'BUY', NULL, '10', '4.10', '0', '0', 'final', 'webull_api', ?)
+                """,
+                (
+                    acct_ver,
+                    et_str_to_utc_iso("2026-12-12 09:35:20"),
+                    f"webull_api:...HL1|placed={et_str_to_utc_iso('2026-12-12 09:35:10')}",
+                ),
+            )
+            conn_hl.execute(
+                "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('webull_api', ?, 'hl1_api', '2026-12-14T15:00:00Z')",
+                (f"wb_api1|{acct_ver}|HL1_A",),
+            )
+            conn_hl.execute("COMMIT;")
+        finally:
+            conn_hl.close()
+        with mock.patch("journal_db.now_et_date_str", return_value="2026-12-14"):
+            res_hl = db_pr.heal_webull_cross_source_duplicates()
+        self.assertEqual(res_hl["healed_duplicates"], 1)
+        self.assertEqual(_read_att_dates(), {"2026-10-20"})  # Unrelated October date stayed locked!
+
+        # 3) Unknown CSV-only Webull account via known_sync_accounts + UI promote58d JS check
+        db_unk = JournalDB(str(self.tmp_path / "wb_unk.db"))
+        db_unk.ingest_executions(
+            [
+                self._mk_exec("WEBULL_CSVONLY9", "2026-12-05", "09:35:00", "UNK1", "BUY", "10", "15.00", source="webull_csv"),
+                self._mk_exec("WEBULL_CSVONLY9", "2026-12-05", "09:40:00", "UNK1", "SELL", "10", "16.00", source="webull_csv"),
+            ],
+            source_label="webull_csv",
+        )
+        with mock.patch("journal_db.now_et_date_str", return_value="2026-12-14"):
+            cal_unk = db_unk.get_calendar_month(2026, 12, known_sync_accounts=["WEBULL_KNOWN111"])
+        self.assertEqual(cal_unk["missing_webull_fee_days_58d"], 1)
+        self.assertEqual(cal_unk["actionable_webull_fee_days_58d"], 0)
+        self.assertEqual(cal_unk["webull_fee_backfill_blocked_reason"], "account_disabled")
+        self.assertIn("const promote58d = Boolean(actionable58d > 0 && state.webullSyncReady);", DASHBOARD_HTML_TEMPLATE)
+        self.assertIn("const missingDisp = promote58d ? actionable58d : missingMo;", DASHBOARD_HTML_TEMPLATE)
+
+        # 4) Zero-PII `wb_reconciliation_58d` (`no_api_breakdown` 5 buckets + `subpenny_60s_gates` 15 buckets
+        #    incl. `unparseable_ts_count`) + `tier1d_amended_60s_matches` Support Bundle & Packet tripwire!
+        db_diag = JournalDB(str(self.tmp_path / "wb_diag_hist.db"))
+        acct_inact = "WEBULL_INACT001"
+        conn_dg = db_diag._connect()
+        try:
+            conn_dg.execute("BEGIN IMMEDIATE;")
+            diag_rows = [
+                # Active API anchor on 2026-12-01 (makes acct_ver an active API account + provides other API order on 2026-12-01)
+                ("dg_api_anc", 1, acct_ver, "ANCH", "EQUITY", "1", "BUY", "10", "100.00", "0", "0", "final", "webull_api",
+                 et_str_to_utc_iso("2026-12-01 09:30:00"), "2026-12-01 09:30:00", "2026-12-01",
+                 "webull_api:...ANC", f"wb_api1|{acct_ver}|ANC"),
+                # no_api_breakdown[1]: inactive_api_account_count (acct_inact has 0 webull_api rows)
+                ("dg_inact", 2, acct_inact, "INACT", "EQUITY", "1", "BUY", "10", "20.00", None, None, "provisional", "webull_csv",
+                 et_str_to_utc_iso("2026-12-02 09:30:00"), "2026-12-02 09:30:00", "2026-12-02",
+                 "wb.csv:L1", f"wb_csv1|{acct_inact}|INACT"),
+                # no_api_breakdown[2]: placed_before_58d_count (active acct_ver, placed 2026-09-01 < cutoff 2026-10-18)
+                ("dg_gtc", 3, acct_ver, "GTCOLD", "EQUITY", "1", "BUY", "10", "30.00", None, None, "provisional", "webull_csv",
+                 et_str_to_utc_iso("2026-11-10 09:30:00"), "2026-11-10 09:30:00", "2026-11-10",
+                 f"wb.csv:L2|placed={et_str_to_utc_iso('2026-09-01 09:30:00')}", f"wb_csv1|{acct_ver}|GTC"),
+                # no_api_breakdown[3]: date_has_other_api_orders_count (active acct_ver on 2026-12-01 where dg_api_anc exists)
+                ("dg_oth", 4, acct_ver, "OTHER1", "EQUITY", "1", "BUY", "10", "40.00", None, None, "provisional", "webull_csv",
+                 et_str_to_utc_iso("2026-12-01 10:00:00"), "2026-12-01 10:00:00", "2026-12-01",
+                 f"wb.csv:L3|placed={et_str_to_utc_iso('2026-12-01 09:59:55')}", f"wb_csv1|{acct_ver}|OTH"),
+                # no_api_breakdown[4]: age_ge_50d_zero_api_on_date_count (2026-10-20, 55d before 2026-12-14)
+                ("dg_old50", 5, acct_ver, "OLD50", "EQUITY", "1", "BUY", "10", "50.00", None, None, "provisional", "webull_csv",
+                 et_str_to_utc_iso("2026-10-20 09:30:00"), "2026-10-20 09:30:00", "2026-10-20",
+                 f"wb.csv:L4|placed={et_str_to_utc_iso('2026-10-20 09:29:55')}", f"wb_csv1|{acct_ver}|OLD50"),
+                # no_api_breakdown[5]: age_lt_50d_zero_api_on_date_count (2026-11-25, 19d before 2026-12-14)
+                ("dg_new19", 6, acct_ver, "NEW19", "EQUITY", "1", "BUY", "10", "60.00", None, None, "provisional", "webull_csv",
+                 et_str_to_utc_iso("2026-11-25 09:30:00"), "2026-11-25 09:30:00", "2026-11-25",
+                 f"wb.csv:L5|placed={et_str_to_utc_iso('2026-11-25 09:29:55')}", f"wb_csv1|{acct_ver}|NEW19"),
+                # subpenny_60s_gates[1]: residual sub-60s option pair with |ft=placed, |ft=update, e_diff=15s, settled, past-expiry
+                ("dg_sp_c", 7, acct_ver, "SPY 261118C600", "OPTION", "100", "BUY", "5", "1.0254", None, None, "provisional", "webull_csv",
+                 et_str_to_utc_iso("2026-11-18 09:30:00"), "2026-11-18 09:30:00", "2026-11-18",
+                 f"wb.csv:L6|placed={et_str_to_utc_iso('2026-11-18 09:30:00')}|ft=placed", f"wb_csv1|{acct_ver}|SP_C"),
+                ("dg_sp_a", 8, acct_ver, "SPY 261118C600", "OPTION", "100", "BUY", "5.0", "1.03", "0", "0.35", "final", "webull_api",
+                 et_str_to_utc_iso("2026-11-18 09:30:15"), "2026-11-18 09:30:15", "2026-11-18",
+                 f"webull_api:...SP|placed={et_str_to_utc_iso('2026-11-18 09:30:10')}|ft=update", f"wb_api1|{acct_ver}|SP_A"),
+                # subpenny_60s_gates[2]: unparseable timestamp on CSV row (records unparseable_ts_count without spoofing e_diff_le_5s!)
+                ("dg_bad_c", 9, acct_ver, "BADTS", "EQUITY", "1", "BUY", "10", "2.0045", None, None, "provisional", "webull_csv",
+                 "NOT_A_TIMESTAMP", "2026-11-18 10:00:00", "2026-11-18",
+                 "wb.csv:L7", f"wb_csv1|{acct_ver}|BAD_C"),
+                ("dg_bad_a", 10, acct_ver, "BADTS", "EQUITY", "1", "BUY", "10", "2.00", "0", "0", "final", "webull_api",
+                 et_str_to_utc_iso("2026-11-18 10:00:10"), "2026-11-18 10:00:10", "2026-11-18",
+                 "webull_api:...BAD", f"wb_api1|{acct_ver}|BAD_A"),
+            ]
+            for eid, seq, ac, sym, at, mult, side, qty, prc, cm, fe, fs, src, utc, et, det, rref, sk in diag_rows:
+                und = sym.split()[0] if " " in sym else sym
+                conn_dg.execute(
+                    """
+                    INSERT INTO executions (
+                        exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                        source_seq, symbol, underlying, asset_type, multiplier,
+                        side, pos_effect, qty, price, commission, fees, fees_status, source, raw_ref
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (eid, ac, utc, et, det, seq, sym, und, at, mult, side, qty, prc, cm, fe, fs, src, rref),
+                )
+                conn_dg.execute(
+                    "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
+                    (src, sk, eid, "2026-12-14T15:00:00Z"),
+                )
+            conn_dg.execute("COMMIT;")
+        finally:
+            conn_dg.close()
+
+        with mock.patch("journal_db.now_et_date_str", return_value="2026-12-14"):
+            hdg = db_diag.get_diagnostic_db_health()
+        rec58 = hdg["wb_reconciliation_58d"]
+        rc = rec58["missing_fee_reason_counts"]
+        nab = rec58["no_api_breakdown"]
+        sg = rec58["subpenny_60s_gates"]
+
+        self.assertEqual(sum(rc.values()), rec58["missing_fee_exec_count"])
+        self.assertEqual(rc["no_api_order_on_date"], 5)
+        self.assertEqual(
+            nab,
+            {
+                "inactive_api_account_count": 1,
+                "placed_before_58d_count": 1,
+                "date_has_other_api_orders_count": 1,
+                "age_ge_50d_zero_api_on_date_count": 1,
+                "age_lt_50d_zero_api_on_date_count": 1,
+            },
+        )
+        self.assertEqual(sum(nab.values()), rc["no_api_order_on_date"])
+        self.assertEqual(rc["same_day_subpenny_5s_to_60s"], 2)
+        self.assertEqual(len(sg), 15)
+        self.assertEqual(sg["unparseable_ts_count"], 1)
+        self.assertEqual(sg["e_diff_le_5s_count"], 0)  # Unparseable ts did NOT spoof 0.0s!
+        self.assertEqual(sg["e_diff_5s_to_60s_count"], 1)
+        self.assertEqual(sg["csv_ft_placed_count"], 1)
+        self.assertEqual(sg["api_ft_update_count"], 1)
+        self.assertEqual(sg["api_missing_placed_count"], 1)  # dg_bad_a has no |placed=
+        self.assertEqual(sg["p_diff_gt_5s_count"], 1)  # 09:30:00 vs 09:30:10 = 10s > 5s
+        self.assertEqual(sg["causality_csv_lt_api_placed_count"], 1)
+        self.assertEqual(sg["deg_60s_one_to_one_count"], 1)
+        self.assertEqual(sg["settled_2d_count"], 2)
+        self.assertEqual(sg["past_expiry_option_count"], 1)
+
+        # Full Support Bundle + Packet tripwire + tier1d_amended_60s_matches zero-redaction check!
+        ctx = JournalAppContext(
+            db=db_diag,
+            config_path=str(cfg_p),
+            journal_config_path=str(self.tmp_path / "j_diag_cfg.json"),
+            journal_token_path=str(self.tmp_path / "j_diag_tok.json"),
+            diagnostics_path=str(self.tmp_path / "diag_hist.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "bug_hist.json"),
+            enforcer_running_fn=lambda: False,
+        )
+        ctx.diagnostics.record(
+            "INFO",
+            "server",
+            "webull_cross_source_dedup_healed",
+            {
+                "healed_count": 6,
+                "healed_duplicates": 6,
+                "tier0_placed_matches": 0,
+                "tier1_exec_time_matches": 6,
+                "tier1a_exec_time_matches": 0,
+                "tier1d_amended_60s_matches": 6,
+                "subpenny_price_matches": 6,
+            },
+        )
+        with mock.patch("journal_db.now_et_date_str", return_value="2026-12-14"):
+            b_res = ctx.build_sanitized_support_bundle(raw_user_note="")
+            p_res = ctx.build_sanitized_support_packet(raw_user_note="")
+        self.assertEqual(b_res["redaction_count"], 0, f"Unexpected bundle redactions: {b_res}")
+        self.assertEqual(p_res["redaction_count"], 0, f"Unexpected packet redactions: {p_res}")
+        _assert_safe_support_packet_envelope(json.loads(p_res["packet_pretty_json"]))
+        wb_diag_out = b_res["bundle"]["database_health"]["wb_reconciliation_58d"]
+        self.assertIn("no_api_breakdown", wb_diag_out)
+        self.assertIn("subpenny_60s_gates", wb_diag_out)
+
+        ev_t1d = {
+            "ts_utc": "2026-12-14T16:00:00Z",
+            "version": APP_VERSION,
+            "level": "INFO",
+            "category": "broker_sync",
+            "event": "sync_completed",
+            "pid": 11,
+            "detail": {
+                "broker": "webull",
+                "status": "synced",
+                "ok": True,
+                "healed_duplicates": 6,
+                "sync_stats": {
+                    "healed_duplicates": 6,
+                    "tier1d_amended_60s_matches": 6,
+                },
+            },
+        }
+        clean_ev, red_cnt = _sanitize_support_bundle_event(ev_t1d, {}, [])
+        self.assertEqual(red_cnt, 0, f"Unexpected event redactions: {clean_ev}")
+        self.assertEqual(clean_ev["detail"]["sync_stats"]["tier1d_amended_60s_matches"], 6)
+        _, acct_hits = _scrub_support_acct_keys(json.dumps(clean_ev))
+        self.assertEqual(acct_hits, 0)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):

@@ -365,7 +365,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.6.7"
+APP_VERSION = "2.6.8"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -5341,6 +5341,7 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
         "tier1a_exec_time_matches",
         "tier1b_exec_time_matches",
         "tier1c_subpenny_60s_matches",
+        "tier1d_amended_60s_matches",
         "tier2_same_day_matches",
         "subpenny_price_matches",
         "paired_webull_cross_source_count",
@@ -10734,6 +10735,7 @@ def make_request_handler(ctx: JournalAppContext):
                         account=_q("account") or None,
                         disabled_sync_accounts=cal_disabled_set,
                         webull_account_count=len(cal_wb_known) if cal_wb_known else None,
+                        known_sync_accounts=cal_wb_known,
                     )
                     self._send_json(
                         200,
@@ -20221,7 +20223,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       );
       const blockedReason = String(data.webull_fee_backfill_blocked_reason || "");
       const missingMo = Number(data.missing_webull_fee_days || 0);
-      const missingDisp = missing58d > 0 ? missing58d : missingMo;
+      const promote58d = Boolean(actionable58d > 0 && state.webullSyncReady);
+      const missingDisp = promote58d ? actionable58d : missingMo;
       if (provDays > 0 || missingDisp > 0) {
         const parts = [];
         if (provDays > 0) {
@@ -20242,9 +20245,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           } else if (missing58d === 0) {
             bfTitle = "Missing-fee days in this month are older than Webull's 58-day API window (or pending T+1 settlement).";
           } else if (actionable58d === 0 && blockedReason === "attempted_24h") {
-            bfTitle = "Already attempted within the past 24 hours — Webull API had no settled regulatory fees for the remaining day(s).";
+            bfTitle = "Already checked — Webull API had no settled regulatory fees for the remaining day(s) (recent days retry after 24h; settled historical days stay checked across syncs).";
           } else if (actionable58d === 0 && blockedReason === "account_disabled") {
-            bfTitle = "Remaining missing-fee day(s) belong to a Webull account unchecked for sync (or unmapped multi-account CSV import).";
+            bfTitle = "Remaining missing-fee day(s) belong to an unlinked or unchecked Webull account (or unmapped multi-account CSV import).";
           }
           btnHtml = '<button type="button" class="btn btn-subtle cal-backfill-58d-btn" style="padding:3px 10px;font-size:11.5px;"'
             + (canBackfill ? '' : ' disabled')
@@ -34032,6 +34035,7 @@ def create_journal_server(
                         "tier0b_placed_fallback_matches",
                         "tier1b_exec_time_matches",
                         "tier1c_subpenny_60s_matches",
+                        "tier1d_amended_60s_matches",
                         "tier2_same_day_matches",
                     ):
                         _opt_hv = int(wb_heal_meta.get(_opt_hk) or 0)
