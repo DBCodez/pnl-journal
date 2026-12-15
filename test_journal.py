@@ -237,6 +237,8 @@ from journal_server import (
     _recover_interrupted_update_if_needed,
     _resolve_console_python_executable,
     _resolve_startup_port_and_handoff,
+    _extract_changelog_unreleased_section,
+    _extract_changelog_version_section,
     _resolve_windowless_python_executable,
     _sanitize_ai_free_text,
     _sanitize_user_bug_note,
@@ -245,6 +247,7 @@ from journal_server import (
     _spawn_update_takeover_process,
     _stop_running_journal_instances,
     _strip_local_think_prefix,
+    _truncate_release_note_bullet,
     _validate_ai_api_key_for_save,
     _validate_allowlisted_github_url,
     _validate_local_loopback_url,
@@ -256,6 +259,8 @@ from journal_server import (
     default_bug_report_https_post,
     default_support_packet_https_post,
     main as journal_server_main,
+    parse_dual_layer_release_notes,
+    parse_local_changelog_latest,
     validate_bug_report_relay_url,
 )
 
@@ -26493,6 +26498,447 @@ class TestShortLookbackSyncAndAdaptiveWatermarkAutoSync(SandboxedJournalTestCase
             srv_m.shutdown()
             srv_m.server_close()
             t_m.join(timeout=2.0)
+
+
+class TestLocalUnreleasedChangelogAndWhatsNewModal(SandboxedJournalTestCase):
+    """Verifies local `## [Unreleased]` changelog parsing, truncation/overflow rules,
+    release-bundle isolation, `/api/changelog` offline contract, and modal tab JS."""
+
+    def test_parser_unreleased_headings_comments_fences_truncation_and_overflow(self) -> None:
+        # 1. Standard `## [Unreleased]`, CRLF, `## Unreleased - Beta`, and bullet immediately under heading
+        md_crlf = (
+            "# Changelog\r\n\r\n"
+            "<!--\r\n"
+            "## [Unreleased]\r\n"
+            "### Friendly Summary\r\n"
+            "- Commented-out heading must be ignored\r\n"
+            "-->\r\n\r\n"
+            "```markdown\r\n"
+            "## [Unreleased]\r\n"
+            "### Friendly Summary\r\n"
+            "- Fenced heading must be ignored\r\n"
+            "```\r\n\r\n"
+            "## [Unreleased] - Beta\r\n"
+            "### Friendly Summary\r\n"
+            "- **Fast `1d` Sync:** Pulls today's fills and mentions `<!--` safely without dropping lines.\r\n"
+            "### Detailed Summary\r\n"
+            "- Added `_extract_changelog_unreleased_section()` with CRLF and fence safety.\r\n\r\n"
+            "## [2.6.8] - 2026-12-15\r\n"
+            "### Friendly Summary\r\n"
+            "- Shipped release note item.\r\n"
+        )
+        unrel = _extract_changelog_unreleased_section(md_crlf)
+        self.assertIsNotNone(unrel)
+        assert unrel is not None
+        self.assertEqual(len(unrel["friendly_summary"]), 1)
+        self.assertIn("`<!--`", unrel["friendly_summary"][0])
+        self.assertNotIn("Commented-out", unrel["friendly_summary"][0])
+        self.assertNotIn("Fenced", unrel["friendly_summary"][0])
+        self.assertEqual(len(unrel["detailed_summary"]), 1)
+
+        # Direct bullet right after `## [Unreleased]\n` must NOT be consumed as heading suffix
+        md_direct = (
+            "## [Unreleased]\n"
+            "- loose bullet without section header\n\n"
+            "## [2.6.8] - 2026-12-15\n"
+            "### Friendly Summary\n"
+            "- Shipped item\n"
+        )
+        # Unstructured loose text under Unreleased must NOT trigger `has_unreleased`
+        self.assertIsNone(_extract_changelog_unreleased_section(md_direct))
+
+        # Heading regex must also not eat `### Friendly Summary` directly after `## [Unreleased]\n`
+        md_tight = (
+            "## [Unreleased]\n"
+            "### Friendly Summary\n"
+            "- Immediate first bullet\n\n"
+            "## [2.6.8] - 2026-12-15\n"
+            "### Friendly Summary\n"
+            "- Shipped item\n"
+        )
+        unrel_tight = _extract_changelog_unreleased_section(md_tight)
+        self.assertIsNotNone(unrel_tight)
+        assert unrel_tight is not None
+        self.assertEqual(unrel_tight["friendly_summary"], ["Immediate first bullet"])
+
+        # 2. Pinned non-matching / empty / placeholder / post-semver cases
+        for non_unrel_md in (
+            "## [Unreleased] (beta)\n### Friendly Summary\n- Parenthesized suffix ignored\n\n## [2.6.8] - 2026-12-15\n### Friendly Summary\n- Shipped\n",
+            "## [Unreleased]\n\n## [2.6.8] - 2026-12-15\n### Friendly Summary\n- Shipped\n",
+            "## [Unreleased]\n_Nothing yet._\n\n## [2.6.8] - 2026-12-15\n### Friendly Summary\n- Shipped\n",
+            "## [Unreleased]\n<!-- placeholder comment -->\n\n## [2.6.8] - 2026-12-15\n### Friendly Summary\n- Shipped\n",
+            "## [2.6.8] - 2026-12-15\n### Friendly Summary\n- Shipped\n\n## [Unreleased]\n### Friendly Summary\n- After semver ignored\n",
+        ):
+            self.assertIsNone(_extract_changelog_unreleased_section(non_unrel_md), non_unrel_md)
+
+        # 3. Unreleased-only file WITH standard preamble (zero semver headings) MUST NOT double-render
+        # bullets OR preamble prose into released fields, and MUST NOT leak into `build_verified_release_bundle()`!
+        only_dir = self.tmp_path / "only_unrel"
+        only_dir.mkdir()
+        repo_root = pathlib.Path(__file__).resolve().parent
+        for fn in UPDATABLE_FILES:
+            shutil.copy2(repo_root / fn, only_dir / fn)
+        (only_dir / "CHANGELOG.md").write_text(
+            "# Changelog\n\nAll notable changes to **PnL Journal** are documented in this file.\n\n"
+            "## [Unreleased]\n\n### Friendly Summary\n- Solo local feature\n",
+            encoding="utf-8",
+        )
+        only_doc = parse_local_changelog_latest(str(only_dir), include_unreleased=True)
+        self.assertTrue(only_doc["has_unreleased"])
+        self.assertEqual(only_doc["unreleased"]["friendly_summary"], ["Solo local feature"])
+        self.assertEqual(only_doc["friendly_summary"], [])
+        self.assertEqual(only_doc["detailed_summary"], [])
+        only_bundle = build_verified_release_bundle(
+            str(only_dir),
+            str(self.tmp_path / "only_unrel_dist"),
+            release_tag=f"v{APP_VERSION}",
+            expected_app_version=APP_VERSION,
+        )
+        only_notes_txt = pathlib.Path(only_bundle["notes_path"]).read_text(encoding="utf-8")
+        self.assertNotIn("Solo local feature", only_notes_txt)
+
+        # Fenced block inside a section body with `## ` must not terminate parsing early
+        fenced_body_md = (
+            "### Friendly Summary\n"
+            "- Before fence\n"
+            "```markdown\n"
+            "## Fake Heading Inside Fence\n"
+            "```\n"
+            "- After fence\n"
+        )
+        parsed_fenced = parse_dual_layer_release_notes(fenced_body_md)
+        self.assertEqual(parsed_fenced["friendly_summary"], ["Before fence", "After fence"])
+
+        # Inline triple-backtick span must NOT open an unclosed fence and hide subsequent headings
+        inline_triple_md = (
+            "## [Unreleased]\n\n"
+            "### Friendly Summary\n"
+            "```tok``` inline code line\n\n"
+            "## [2.6.8] - 2026-12-15\n\n"
+            "### Friendly Summary\n"
+            "- Real shipped item\n"
+        )
+        ver_after_triple = _extract_changelog_version_section(inline_triple_md)
+        self.assertEqual(ver_after_triple["version"], "2.6.8")
+        self.assertEqual(ver_after_triple["friendly_summary"], ["Real shipped item"])
+
+        # 4. Uniform 1600-char cap preserves 600-char bullets intact, balances cut-boundary backticks,
+        # and does NOT over-truncate on an early stray backtick
+        bullet_600 = "Long realistic summary " + ("word " * 110) + "`end_token`"
+        self.assertGreater(len(bullet_600), 400)
+        self.assertLess(len(bullet_600), 1600)
+        parsed_600 = parse_dual_layer_release_notes(f"### Friendly Summary\n- {bullet_600}\n")
+        self.assertEqual(parsed_600["friendly_summary"][0], bullet_600)
+
+        over_1600 = ("alpha beta " * 143) + "`unclosed_long_identifier_spanning_cut_boundary" + ("x" * 200) + "`"
+        trunc = _truncate_release_note_bullet(over_1600, max_chars=1600)
+        self.assertLessEqual(len(trunc), 1600)
+        self.assertTrue(trunc.endswith("..."))
+        self.assertEqual(trunc.count("`") % 2, 0, f"Unbalanced backticks after truncation: {trunc[-40:]!r}")
+
+        early_stray = "typo ` here " + ("gamma delta " * 160)
+        trunc_stray = _truncate_release_note_bullet(early_stray, max_chars=1600)
+        self.assertGreater(len(trunc_stray), 1400)
+        self.assertLessEqual(len(trunc_stray), 1600)
+
+        # 5. Friendly (>15) and Detailed (>40) caps append overflow indicator
+        many_md = (
+            "### Friendly Summary\n"
+            + "".join(f"- Friendly item {i}\n" for i in range(18))
+            + "\n### Detailed Summary\n"
+            + "".join(f"- Detailed item {i}\n" for i in range(43))
+        )
+        parsed_many = parse_dual_layer_release_notes(many_md)
+        self.assertEqual(len(parsed_many["friendly_summary"]), 16)
+        self.assertEqual(parsed_many["friendly_summary"][-1], "...and 3 more")
+        self.assertEqual(len(parsed_many["detailed_summary"]), 41)
+        self.assertEqual(parsed_many["detailed_summary"][-1], "...and 3 more")
+
+    def test_release_bundle_ignores_unreleased_and_api_changelog_returns_unreleased_offline(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parent
+        app_unrel = self.tmp_path / "app_with_unreleased"
+        app_shipped = self.tmp_path / "app_shipped"
+        dist_dir = self.tmp_path / "dist_out"
+        app_unrel.mkdir()
+        app_shipped.mkdir()
+
+        for fn in UPDATABLE_FILES:
+            shutil.copy2(repo_root / fn, app_unrel / fn)
+
+        unrel_cl = (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            "### Friendly Summary\n"
+            "- **Local Feature:** Coded and committed locally before tagging.\n\n"
+            "### Detailed Summary\n"
+            "- Added `parse_local_changelog_latest(..., include_unreleased=True)`.\n\n"
+            f"## [{APP_VERSION}] - 2026-12-15\n\n"
+            "### Friendly Summary\n"
+            "- **Shipped Feature:** Already released in current tag.\n\n"
+            "### Detailed Summary\n"
+            "- Shipped technical bullet.\n"
+        )
+        shipped_cl = (
+            "# Changelog\n\n"
+            f"## [{APP_VERSION}] - 2026-12-15\n\n"
+            "### Friendly Summary\n"
+            "- **Shipped Feature:** Already released in current tag.\n\n"
+            "### Detailed Summary\n"
+            "- Shipped technical bullet.\n"
+        )
+        (app_unrel / "CHANGELOG.md").write_text(unrel_cl, encoding="utf-8")
+        (app_shipped / "CHANGELOG.md").write_text(shipped_cl, encoding="utf-8")
+
+        # Release bundle MUST extract ONLY the target semver section (zero Unreleased leakage!)
+        bundle = build_verified_release_bundle(
+            str(app_unrel), str(dist_dir), release_tag=f"v{APP_VERSION}", expected_app_version=APP_VERSION
+        )
+        rel_notes_txt = pathlib.Path(bundle["notes_path"]).read_text(encoding="utf-8")
+        self.assertIn("Shipped Feature", rel_notes_txt)
+        self.assertNotIn("Local Feature", rel_notes_txt)
+
+        # HTTP `/api/changelog` on local build with Unreleased -> additive keys, 0 network calls
+        fetch_calls: list[str] = []
+
+        def _never_fetch(url: str, max_b: int, timeout_s: float):
+            fetch_calls.append(url)
+            raise AssertionError("Unexpected network call on /api/changelog")
+
+        j_cfg = self.tmp_path / "j_cfg.json"
+        for label, adir, exp_has_unrel in (
+            ("unreleased", app_unrel, True),
+            ("shipped", app_shipped, False),
+        ):
+            srv, ctx = create_journal_server(
+                db_path=self.db_path,
+                port=0,
+                max_port_tries=1,
+                journal_config_path=str(j_cfg),
+                app_dir=str(adir),
+                update_fetch_fn=_never_fetch,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                base = f"http://127.0.0.1:{ctx.bound_port}"
+                req = urllib.request.Request(
+                    f"{base}/api/changelog",
+                    headers={"X-Journal-Token": ctx.csrf_token},
+                )
+                with opener.open(req, timeout=3.0) as resp:
+                    doc = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(doc["ok"], label)
+                self.assertEqual(doc["version"], APP_VERSION, label)
+                self.assertEqual(doc["release_url"], f"https://github.com/DBCodez/pnl-journal/releases/tag/v{APP_VERSION}")
+                self.assertEqual(doc["friendly_summary"], ["Shipped Feature: Already released in current tag."])
+                self.assertEqual(doc["has_unreleased"], exp_has_unrel, label)
+                self.assertNotIn("section_markdown", doc)
+                if exp_has_unrel:
+                    self.assertIsInstance(doc["unreleased"], dict)
+                    self.assertEqual(
+                        doc["unreleased"]["friendly_summary"],
+                        ["Local Feature: Coded and committed locally before tagging."],
+                    )
+                    self.assertEqual(
+                        doc["unreleased"]["detailed_summary"],
+                        ["Added `parse_local_changelog_latest(..., include_unreleased=True)`."],
+                    )
+                    self.assertNotIn("_span", doc["unreleased"])
+                    self.assertNotIn("section_markdown", doc["unreleased"])
+                else:
+                    self.assertIsNone(doc["unreleased"])
+                self.assertEqual(fetch_calls, [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+
+    def test_whats_new_modal_js_tabs_inline_code_xss_safety_and_update_state_isolation(self) -> None:
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(self.tmp_path / "js_cfg.json"),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{ctx.bound_port}/", timeout=5.0) as resp:
+                html_text = resp.read().decode("utf-8")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+        # 1. Static HTML/JS structural & security contract checks (always run regardless of Node availability)
+        for req_id in (
+            "whatsNewScopeTabs",
+            "whatsNewTabUnreleased",
+            "whatsNewTabReleased",
+            "whatsNewUnreleasedBanner",
+        ):
+            self.assertIn(f'id="{req_id}"', html_text)
+        html_ids = set(re.findall(r'\bid="([^"]+)"', html_text))
+        m_script = re.search(r"<script[^>]*>([\s\S]+)</script>", html_text)
+        self.assertIsNotNone(m_script)
+        assert m_script is not None
+        js_code = m_script.group(1)
+        js_ids = set(re.findall(r'document\.getElementById\("([^"]+)"\)', js_code))
+        self.assertEqual(js_ids - html_ids, set())
+
+        for req_js in (
+            "function appendBulletTextWithInlineCode(",
+            "function renderWhatsNewModalScope(",
+            "whatsNewDoc: null,",
+            "if (isUpdate) {",
+            "state.whatsNewDoc = info || {};",
+            "if (state.updatingToVersion) return;",
+            'if (state.updatingToVersion || !state.whatsNewDoc) return;',
+        ):
+            self.assertIn(req_js, js_code)
+
+        m_fn = re.search(
+            r"(  function appendBulletTextWithInlineCode\([\s\S]+?  function closeUpdateModal\(\) \{[\s\S]+?  \})",
+            html_text,
+        )
+        self.assertIsNotNone(m_fn, "Could not extract What's New modal JS slice")
+        assert m_fn is not None
+
+        # 2. If Node.js is available, run syntax check + full behavioral assertions on extracted modal JS
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        harness_js = (
+            "const assert = require('assert');\n"
+            "const APP_VERSION = '2.6.8';\n"
+            "const state = { updatingToVersion: '', latestUpdateInfo: null, whatsNewDoc: null, whatsNewScope: 'released', hideSupportPrompt: false };\n"
+            "function makeEl(tag, id) {\n"
+            "  const el = {\n"
+            "    tagName: (tag || 'div').toUpperCase(),\n"
+            "    id: id || '',\n"
+            "    className: '',\n"
+            "    style: {},\n"
+            "    attrs: {},\n"
+            "    children: [],\n"
+            "    open: false,\n"
+            "    disabled: false,\n"
+            "    _text: '',\n"
+            "    get textContent() {\n"
+            "      if (this.children.length) return this.children.map(c => c.textContent).join('');\n"
+            "      return this._text;\n"
+            "    },\n"
+            "    set textContent(v) { this.children = []; this._text = String(v == null ? '' : v); },\n"
+            "    set innerHTML(v) { if (v !== '') throw new Error('Non-empty innerHTML forbidden'); this.children = []; this._text = ''; },\n"
+            "    appendChild(child) { this.children.push(child); return child; },\n"
+            "    setAttribute(k, v) { this.attrs[k] = String(v); },\n"
+            "    removeAttribute(k) { delete this.attrs[k]; },\n"
+            "    classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, contains(c) { return this._s.has(c); } }\n"
+            "  };\n"
+            "  return el;\n"
+            "}\n"
+            "const ids = [\n"
+            "  'updateModalBadge', 'updateModalTitle', 'whatsNewScopeTabs', 'whatsNewTabUnreleased', 'whatsNewTabReleased',\n"
+            "  'whatsNewUnreleasedBanner', 'updateFriendlyList', 'updateDetailedWrap', 'updateDetailedList',\n"
+            "  'updateFallbackNote', 'updateDisabledReasonBox', 'updateProgressBox', 'updateProgressText',\n"
+            "  'acceptUpdateBtn', 'skipUpdateVersionBtn', 'inspectReleaseGithubLink', 'updateSupportLink'\n"
+            "];\n"
+            "const els = {};\n"
+            "ids.forEach(id => { els[id] = makeEl('div', id); });\n"
+            "const updateModal = makeEl('div', 'updateModal');\n"
+            "const document = {\n"
+            "  getElementById: (id) => els[id] || null,\n"
+            "  createElement: (tag) => makeEl(tag, ''),\n"
+            "  createTextNode: (t) => ({ nodeType: 3, textContent: String(t) })\n"
+            "};\n"
+            "function bindSafeExternalAnchor(el, url, host) {\n"
+            "  if (!el || !url || url.indexOf('https://' + host + '/') !== 0) { if (el) el.removeAttribute('href'); return false; }\n"
+            "  el.setAttribute('href', url); return true;\n"
+            "}\n"
+            "function applySupportVisibility() {}\n"
+            "function disarmQuitServerBtn() {}\n"
+            "function syncAppInertState() {}\n"
+            + m_fn.group(1)
+            + "\n"
+            "// 1. Pending update info MUST survive opening What's New!\n"
+            "const pendingUpd = {\n"
+            "  update_available: true, latest_version: '2.6.9', can_auto_install: true,\n"
+            "  friendly_summary: ['New `2.6.9` update'], detailed_summary: ['Detail'],\n"
+            "  release_url: 'https://github.com/DBCodez/pnl-journal/releases/tag/v2.6.9'\n"
+            "};\n"
+            "openUpdateOrWhatsNewModal(pendingUpd, 'update');\n"
+            "assert.strictEqual(state.latestUpdateInfo, pendingUpd);\n"
+            "assert.strictEqual(els.whatsNewScopeTabs.style.display, 'none');\n"
+            "assert.strictEqual(els.acceptUpdateBtn.style.display, 'inline-flex');\n"
+            "\n"
+            "// 2. Open What's New with Unreleased -> defaults to Unreleased tab, hides GitHub link, keeps pendingUpd intact!\n"
+            "const clDoc = {\n"
+            "  version: '2.6.8', has_unreleased: true,\n"
+            "  friendly_summary: ['Shipped bullet'], detailed_summary: ['Shipped detail'],\n"
+            "  release_url: 'https://github.com/DBCodez/pnl-journal/releases/tag/v2.6.8',\n"
+            "  unreleased: {\n"
+            "    friendly_summary: ['Fast `1d` sync with `<img src=x onerror=alert(1)>` safety', 'Odd `backtick stays plain'],\n"
+            "    detailed_summary: ['Local detail 1']\n"
+            "  }\n"
+            "};\n"
+            "openUpdateOrWhatsNewModal(clDoc, 'whats_new');\n"
+            "assert.strictEqual(state.latestUpdateInfo, pendingUpd, 'What\\'s New must not clobber latestUpdateInfo');\n"
+            "assert.strictEqual(state.whatsNewScope, 'unreleased');\n"
+            "assert.strictEqual(els.whatsNewScopeTabs.style.display, 'inline-flex');\n"
+            "assert.strictEqual(els.whatsNewTabUnreleased.attrs['aria-selected'], 'true');\n"
+            "assert.strictEqual(els.whatsNewTabReleased.attrs['aria-selected'], 'false');\n"
+            "assert.strictEqual(els.updateModalBadge.textContent, 'Unreleased · Local');\n"
+            "assert.strictEqual(els.whatsNewTabReleased.textContent, 'v2.6.8 Release Notes');\n"
+            "assert.strictEqual(els.whatsNewUnreleasedBanner.style.display, 'block');\n"
+            "assert.ok(els.whatsNewUnreleasedBanner.textContent.includes('v2.6.8'));\n"
+            "assert.strictEqual(els.inspectReleaseGithubLink.style.display, 'none');\n"
+            "assert.strictEqual(els.inspectReleaseGithubLink.attrs.href, undefined);\n"
+            "assert.strictEqual(els.acceptUpdateBtn.style.display, 'none');\n"
+            "// Verify balanced backticks created safe CODE nodes and odd backtick fell back to plain text\n"
+            "const li0 = els.updateFriendlyList.children[0];\n"
+            "const codeNodes = li0.children.filter(c => c.tagName === 'CODE');\n"
+            "assert.strictEqual(codeNodes.length, 2);\n"
+            "assert.strictEqual(codeNodes[0].textContent, '1d');\n"
+            "assert.strictEqual(codeNodes[1].textContent, '<img src=x onerror=alert(1)>');\n"
+            "const li1 = els.updateFriendlyList.children[1];\n"
+            "assert.strictEqual(li1.children.length, 0);\n"
+            "assert.strictEqual(li1.textContent, 'Odd `backtick stays plain');\n"
+            "\n"
+            "// 3. Switch to Released tab -> shows v2.6.8 notes, hides banner, restores GitHub link, collapses details\n"
+            "els.updateDetailedWrap.open = true;\n"
+            "renderWhatsNewModalScope('released');\n"
+            "assert.strictEqual(state.whatsNewScope, 'released');\n"
+            "assert.strictEqual(els.whatsNewTabUnreleased.attrs['aria-selected'], 'false');\n"
+            "assert.strictEqual(els.whatsNewTabReleased.attrs['aria-selected'], 'true');\n"
+            "assert.strictEqual(els.updateModalBadge.textContent, 'Release Notes');\n"
+            "assert.strictEqual(els.updateModalTitle.textContent, \"What's New in PnL Journal v2.6.8\");\n"
+            "assert.strictEqual(els.whatsNewUnreleasedBanner.style.display, 'none');\n"
+            "assert.strictEqual(els.inspectReleaseGithubLink.style.display, 'inline-flex');\n"
+            "assert.strictEqual(els.inspectReleaseGithubLink.attrs.href, 'https://github.com/DBCodez/pnl-journal/releases/tag/v2.6.8');\n"
+            "assert.strictEqual(els.updateDetailedWrap.open, false);\n"
+            "\n"
+            "// 4. Detailed-only Unreleased uses non-GitHub fallback copy\n"
+            "openUpdateOrWhatsNewModal({ version: '2.6.8', has_unreleased: true, friendly_summary: [], detailed_summary: [], unreleased: { friendly_summary: [], detailed_summary: ['Tech only'] } }, 'whats_new');\n"
+            "assert.ok(els.updateFriendlyList.children[0].textContent.includes('Detailed Technical Summary'));\n"
+            "assert.ok(!els.updateFriendlyList.children[0].textContent.includes('GitHub'));\n"
+            "\n"
+            "// 5. Shipped build (has_unreleased=false) hides tabs and banner completely\n"
+            "openUpdateOrWhatsNewModal({ version: '2.6.8', has_unreleased: false, unreleased: null, friendly_summary: ['Shipped'], detailed_summary: [], release_url: 'https://github.com/DBCodez/pnl-journal/releases/tag/v2.6.8' }, 'whats_new');\n"
+            "assert.strictEqual(els.whatsNewScopeTabs.style.display, 'none');\n"
+            "assert.strictEqual(els.whatsNewUnreleasedBanner.style.display, 'none');\n"
+            "assert.strictEqual(els.updateModalTitle.textContent, \"What's New in PnL Journal v2.6.8\");\n"
+            "console.log('MODAL_JS_OK');\n"
+        )
+        res = subprocess.run(
+            [node_bin, "-e", harness_js],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        self.assertEqual(res.returncode, 0, f"Node harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("MODAL_JS_OK", res.stdout)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):

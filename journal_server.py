@@ -1917,31 +1917,81 @@ def _strip_control_and_bidi(text: Any, allow_newlines: bool = False) -> str:
     return _CONTROL_AND_BIDI_RE.sub("", s)
 
 
-def parse_dual_layer_release_notes(md_text: str) -> Dict[str, Any]:
+_CHANGELOG_SEMVER_HEADING_RE = re.compile(
+    r"^##[ \t]+\[?v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\]?(?:[ \t]*-[ \t]*([^\s\r\n]+))?[^\r\n]*$"
+)
+_CHANGELOG_UNRELEASED_HEADING_RE = re.compile(
+    r"^##[ \t]+\[?unreleased\]?[ \t]*(?:[-–—:][ \t]*[^\r\n]*)?[ \t]*\r?$",
+    re.IGNORECASE,
+)
+_CHANGELOG_ANY_H2_RE = re.compile(r"^##[ \t]+")
+_CHANGELOG_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}(?=[^`\r\n]*$)|~{3,})")
+
+
+def _truncate_release_note_bullet(item: str, max_chars: int = 1600) -> str:
+    """Truncates a release-note bullet cleanly on a word boundary while keeping
+    cut-boundary inline backticks balanced for safe JS `<code>` rendering."""
+    if len(item) <= max_chars:
+        return item
+    limit = max(1, max_chars - 3)
+    cut = item[:limit]
+    sp = cut.rfind(" ")
+    if sp > max(0, limit - 120):
+        cut = cut[:sp]
+    cut = cut.rstrip()
+    if cut.count("`") % 2 == 1:
+        bt = cut.rfind("`")
+        if bt > max(0, limit - 240):
+            cut = cut[:bt].rstrip()
+    if not cut:
+        cut = item[:limit].replace("`", "").strip()
+    return cut + "..."
+
+
+def parse_dual_layer_release_notes(md_text: str, max_item_chars: int = 1600) -> Dict[str, Any]:
     """Parses `### Friendly Summary` and `### Detailed Summary` markdown sections into
-    plain-text bullet arrays (max 15 bullets, 320 chars each, links flattened, bidi/control
-    characters stripped) so the browser renders strictly through `esc()` with zero XSS risk."""
+    plain-text bullet arrays (max 15 friendly / 40 detailed bullets with overflow note,
+    word-boundary truncated at `max_item_chars`, links flattened, bidi/control characters
+    stripped) so the browser renders strictly through safe DOM `textContent` with zero XSS risk."""
     clean_md = _strip_control_and_bidi(md_text or "", allow_newlines=True)
     friendly: List[str] = []
     detailed: List[str] = []
     fallback: List[str] = []
+    friendly_overflow = 0
+    detailed_overflow = 0
     current_bucket: Optional[str] = None
     in_html_comment = False
+    fence_char = ""
+    fence_len = 0
 
     for raw_line in clean_md.splitlines():
+        if fence_char:
+            close_pat = rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            if re.match(close_pat, raw_line):
+                fence_char = ""
+                fence_len = 0
+            continue
         s = raw_line.strip()
         if not s:
-            continue
-        if "<!--" in s:
-            if "-->" not in s:
-                in_html_comment = True
             continue
         if in_html_comment:
             if "-->" in s:
                 in_html_comment = False
             continue
+        if s.startswith("<!--"):
+            if "-->" not in s:
+                in_html_comment = True
+            continue
+        m_fence = _CHANGELOG_FENCE_RE.match(raw_line)
+        if m_fence:
+            tok = m_fence.group(1)
+            fence_char = tok[0]
+            fence_len = len(tok)
+            continue
 
         low = s.lower()
+        if low.startswith("# "):
+            continue
         if low.startswith("### "):
             heading = low[4:].strip()
             if "friendly summary" in heading:
@@ -1965,18 +2015,26 @@ def parse_dual_layer_release_notes(md_text: str) -> Dict[str, Any]:
         item = _strip_control_and_bidi(item, allow_newlines=False).strip()
         if not item:
             continue
-        if len(item) > 320:
-            item = item[:317].rstrip() + "..."
+        item = _truncate_release_note_bullet(item, max_chars=max_item_chars)
 
         if current_bucket == "friendly":
             if len(friendly) < 15:
                 friendly.append(item)
+            else:
+                friendly_overflow += 1
         elif current_bucket == "detailed":
-            if len(detailed) < 15:
+            if len(detailed) < 40:
                 detailed.append(item)
+            else:
+                detailed_overflow += 1
         else:
             if len(fallback) < 12:
                 fallback.append(item)
+
+    if friendly_overflow > 0:
+        friendly.append(f"...and {friendly_overflow} more")
+    if detailed_overflow > 0:
+        detailed.append(f"...and {detailed_overflow} more")
 
     has_structured = bool(friendly or detailed)
     if not friendly and fallback:
@@ -1988,17 +2046,150 @@ def parse_dual_layer_release_notes(md_text: str) -> Dict[str, Any]:
     }
 
 
-def _extract_changelog_version_section(changelog_md: str, target_version: Optional[str] = None) -> Dict[str, Any]:
+def _scan_changelog_h2_sections(changelog_md: str) -> List[Dict[str, Any]]:
+    """Scans top-level `## ` headings in `CHANGELOG.md` while tracking HTML comment
+    blocks and fenced code blocks so headings inside comments/fences are ignored."""
+    text = changelog_md or ""
+    sections: List[Dict[str, Any]] = []
+    in_html_comment = False
+    fence_char = ""
+    fence_len = 0
+    offset = 0
+
+    for raw_line in text.splitlines(keepends=True):
+        line_len = len(raw_line)
+        line_body = raw_line.rstrip("\r\n")
+        stripped = line_body.lstrip()
+
+        if fence_char:
+            close_pat = rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            if re.match(close_pat, line_body):
+                fence_char = ""
+                fence_len = 0
+            offset += line_len
+            continue
+
+        if in_html_comment:
+            if "-->" in line_body:
+                in_html_comment = False
+            offset += line_len
+            continue
+
+        if stripped.startswith("<!--"):
+            if "-->" not in line_body:
+                in_html_comment = True
+            offset += line_len
+            continue
+
+        m_fence = _CHANGELOG_FENCE_RE.match(line_body)
+        if m_fence:
+            tok = m_fence.group(1)
+            fence_char = tok[0]
+            fence_len = len(tok)
+            offset += line_len
+            continue
+
+        if _CHANGELOG_ANY_H2_RE.match(line_body):
+            m_ver = _CHANGELOG_SEMVER_HEADING_RE.match(line_body)
+            if m_ver:
+                sections.append(
+                    {
+                        "kind": "version",
+                        "version": m_ver.group(1).strip(),
+                        "date": (m_ver.group(2) or "").strip(),
+                        "start": offset,
+                        "body_start": offset + line_len,
+                        "body_end": len(text),
+                    }
+                )
+            elif _CHANGELOG_UNRELEASED_HEADING_RE.match(line_body):
+                sections.append(
+                    {
+                        "kind": "unreleased",
+                        "version": "",
+                        "date": "",
+                        "start": offset,
+                        "body_start": offset + line_len,
+                        "body_end": len(text),
+                    }
+                )
+            else:
+                sections.append(
+                    {
+                        "kind": "other",
+                        "version": "",
+                        "date": "",
+                        "start": offset,
+                        "body_start": offset + line_len,
+                        "body_end": len(text),
+                    }
+                )
+
+        offset += line_len
+
+    for i in range(len(sections) - 1):
+        sections[i]["body_end"] = sections[i + 1]["start"]
+    return sections
+
+
+def _extract_changelog_unreleased_section(
+    changelog_md: str,
+    sections: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Extracts a populated Dual-Layer `## [Unreleased]` section appearing before the
+    first semver `## [X.Y.Z]` heading. Returns `None` if absent, empty, or lacking
+    structured `### Friendly Summary` / `### Detailed Summary` items."""
+    text = changelog_md or ""
+    secs = sections if sections is not None else _scan_changelog_h2_sections(text)
+    unrel_sec: Optional[Dict[str, Any]] = None
+    for sec in secs:
+        if sec["kind"] == "version":
+            break
+        if sec["kind"] == "unreleased":
+            unrel_sec = sec
+            break
+    if unrel_sec is None:
+        return None
+    body = (text[unrel_sec["body_start"] : unrel_sec["body_end"]] or "").strip()
+    if not body:
+        return None
+    parsed = parse_dual_layer_release_notes(body)
+    if not parsed.get("has_structured_sections"):
+        return None
+    if not parsed.get("friendly_summary") and not parsed.get("detailed_summary"):
+        return None
+    return {
+        "friendly_summary": parsed["friendly_summary"],
+        "detailed_summary": parsed["detailed_summary"],
+        "has_structured_sections": True,
+    }
+
+
+def _extract_changelog_version_section(
+    changelog_md: str,
+    target_version: Optional[str] = None,
+    sections: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Extracts a `## [X.Y.Z] - YYYY-MM-DD` section from `CHANGELOG.md` (matching `target_version`
     if provided, else returning the topmost release entry)."""
-    header_re = re.compile(r"^##\s+\[?v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\]?(?:\s*-\s*(\S+))?", re.MULTILINE)
-    matches = list(header_re.finditer(changelog_md or ""))
-    if not matches:
-        parsed = parse_dual_layer_release_notes(changelog_md or "")
+    text = changelog_md or ""
+    secs = sections if sections is not None else _scan_changelog_h2_sections(text)
+    ver_secs = [s for s in secs if s["kind"] == "version"]
+    if not ver_secs:
+        if any(s["kind"] == "unreleased" for s in secs):
+            return {
+                "version": target_version or APP_VERSION,
+                "date": "",
+                "section_markdown": "",
+                "friendly_summary": [],
+                "detailed_summary": [],
+                "has_structured_sections": False,
+            }
+        parsed = parse_dual_layer_release_notes(text)
         return {
             "version": target_version or APP_VERSION,
             "date": "",
-            "section_markdown": (changelog_md or "").strip(),
+            "section_markdown": text.strip(),
             **parsed,
         }
 
@@ -2006,29 +2197,31 @@ def _extract_changelog_version_section(changelog_md: str, target_version: Option
     if target_version:
         norm_t = target_version.lstrip("vV").strip()
         base_t = norm_t.split("-", 1)[0]
-        for idx, m in enumerate(matches):
-            cand = m.group(1).strip()
+        for idx, sec in enumerate(ver_secs):
+            cand = sec["version"]
             if cand == norm_t or cand == base_t:
                 chosen_idx = idx
                 break
 
-    m_sel = matches[chosen_idx]
-    sec_start = m_sel.end()
-    sec_end = matches[chosen_idx + 1].start() if (chosen_idx + 1) < len(matches) else len(changelog_md)
-    section_body = (changelog_md[sec_start:sec_end] or "").strip()
+    sec_sel = ver_secs[chosen_idx]
+    section_body = (text[sec_sel["body_start"] : sec_sel["body_end"]] or "").strip()
     parsed = parse_dual_layer_release_notes(section_body)
     return {
-        "version": m_sel.group(1).strip(),
-        "date": (m_sel.group(2) or "").strip(),
+        "version": sec_sel["version"],
+        "date": sec_sel["date"],
         "section_markdown": section_body,
         **parsed,
     }
 
 
-def parse_local_changelog_latest(app_dir: str, target_version: Optional[str] = None) -> Dict[str, Any]:
+def parse_local_changelog_latest(
+    app_dir: str,
+    target_version: Optional[str] = None,
+    include_unreleased: bool = False,
+) -> Dict[str, Any]:
     cl_path = os.path.join(app_dir, "CHANGELOG.md")
     if not os.path.isfile(cl_path):
-        return {
+        out: Dict[str, Any] = {
             "version": target_version or APP_VERSION,
             "date": "",
             "section_markdown": "",
@@ -2036,12 +2229,32 @@ def parse_local_changelog_latest(app_dir: str, target_version: Optional[str] = N
             "detailed_summary": [],
             "has_structured_sections": False,
         }
+        if include_unreleased:
+            out["has_unreleased"] = False
+            out["unreleased"] = None
+        return out
     try:
         with open(cl_path, "r", encoding="utf-8", errors="replace") as rf:
             raw = rf.read(262_144)
     except OSError:
         raw = ""
-    return _extract_changelog_version_section(raw, target_version=target_version)
+    secs = _scan_changelog_h2_sections(raw)
+    ver_doc = _extract_changelog_version_section(raw, target_version=target_version, sections=secs)
+    if not include_unreleased:
+        return ver_doc
+
+    unrel_raw = _extract_changelog_unreleased_section(raw, sections=secs)
+    if unrel_raw is not None:
+        ver_doc["has_unreleased"] = True
+        ver_doc["unreleased"] = {
+            "friendly_summary": unrel_raw["friendly_summary"],
+            "detailed_summary": unrel_raw["detailed_summary"],
+            "has_structured_sections": True,
+        }
+    else:
+        ver_doc["has_unreleased"] = False
+        ver_doc["unreleased"] = None
+    return ver_doc
 
 
 def build_verified_release_bundle(
@@ -10712,7 +10925,7 @@ def make_request_handler(ctx: JournalAppContext):
                         },
                     )
                 elif path == "/api/changelog":
-                    cl_doc = parse_local_changelog_latest(ctx.app_dir)
+                    cl_doc = parse_local_changelog_latest(ctx.app_dir, include_unreleased=True)
                     pref_b = ctx.read_user_preferences_and_relay()
                     self._send_json(
                         200,
@@ -10723,6 +10936,8 @@ def make_request_handler(ctx: JournalAppContext):
                             "friendly_summary": cl_doc["friendly_summary"],
                             "detailed_summary": cl_doc["detailed_summary"],
                             "has_structured_sections": cl_doc["has_structured_sections"],
+                            "has_unreleased": bool(cl_doc.get("has_unreleased")),
+                            "unreleased": cl_doc.get("unreleased"),
                             "release_url": f"{GITHUB_REPO_HTML_URL}/releases/tag/v{cl_doc['version']}",
                             "repo_url": GITHUB_REPO_HTML_URL,
                             "support_url": SUPPORT_BUYMEACOFFEE_URL,
@@ -16691,6 +16906,49 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     line-height: 1.55;
   }
   .changelog-list li { margin-bottom: 5px; }
+  .changelog-list code {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 4px;
+    padding: 0 4px;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+  .whats-new-tabs {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    margin: 8px 0 6px;
+    padding: 3px;
+    background: #0a111a;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    width: fit-content;
+  }
+  .whats-new-tab {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .whats-new-tab:hover { color: var(--text-primary); }
+  .whats-new-tab.active {
+    background: rgba(56, 189, 248, 0.16);
+    color: var(--accent-sky);
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+  .whats-new-tab.active.unreleased-active {
+    background: var(--amber-bg);
+    color: var(--amber-fg);
+    border-color: rgba(251, 191, 36, 0.36);
+  }
   .json-preview-pre {
     background: #080e17;
     border: 1px solid var(--border-subtle);
@@ -18228,6 +18486,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button class="clear-btn" id="closeUpdateModalTopBtn" type="button" title="Close">&times;</button>
     </div>
 
+    <div class="whats-new-tabs" id="whatsNewScopeTabs" role="tablist" aria-label="Changelog scope">
+      <button class="whats-new-tab" id="whatsNewTabUnreleased" type="button" role="tab" aria-selected="false">Unreleased (Local)</button>
+      <button class="whats-new-tab" id="whatsNewTabReleased" type="button" role="tab" aria-selected="false">Release Notes</button>
+    </div>
+
+    <div id="whatsNewUnreleasedBanner" style="display:none;font-size:11.5px;color:var(--amber-fg);background:var(--amber-bg);border:1px solid rgba(251,191,36,0.32);border-radius:7px;padding:6px 10px;margin:6px 0 8px;"></div>
+
     <div style="margin-top:10px;">
       <div class="ctrl-label" style="color:var(--accent-sky);margin-bottom:4px;">Friendly Summary</div>
       <ul class="changelog-list" id="updateFriendlyList"></ul>
@@ -18529,6 +18794,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     quitArmTimer: null,
     updatingToVersion: "",
     latestUpdateInfo: null,
+    whatsNewDoc: null,
+    whatsNewScope: "released",
     activePreviewHash: "",
     activePreviewJson: "",
     hideSupportPrompt: false,
@@ -29178,6 +29445,32 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   document.getElementById("hideSupportForeverGenBtn").addEventListener("click", hideSupportPromptsForever);
   document.getElementById("hideSupportForeverModalBtn").addEventListener("click", hideSupportPromptsForever);
 
+  function appendBulletTextWithInlineCode(parentEl, rawText) {
+    const s = String(rawText || "");
+    const parts = s.split("`");
+    let hasCodeSpan = false;
+    if (parts.length >= 3 && (parts.length % 2) === 1) {
+      for (let j = 1; j < parts.length; j += 2) {
+        if (parts[j]) { hasCodeSpan = true; break; }
+      }
+    }
+    if (!hasCodeSpan) {
+      parentEl.textContent = s;
+      return;
+    }
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      if (!seg) continue;
+      if ((i % 2) === 1) {
+        const codeEl = document.createElement("code");
+        codeEl.textContent = seg;
+        parentEl.appendChild(codeEl);
+      } else {
+        parentEl.appendChild(document.createTextNode(seg));
+      }
+    }
+  }
+
   function renderBulletArrayIntoList(ulEl, bullets, emptyFallbackText) {
     if (!ulEl) return;
     ulEl.innerHTML = "";
@@ -29192,7 +29485,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     items.forEach(function(b) {
       const li = document.createElement("li");
-      li.textContent = String(b || "");
+      appendBulletTextWithInlineCode(li, b);
       ulEl.appendChild(li);
     });
   }
@@ -29223,12 +29516,111 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
-  function openUpdateOrWhatsNewModal(info, mode) {
-    const isUpdate = (mode === "update" && Boolean(info && info.update_available));
-    state.latestUpdateInfo = info || null;
+  function renderWhatsNewModalScope(scope) {
+    const doc = state.whatsNewDoc;
+    if (!doc) return;
+    const hasUnrel = Boolean(doc.has_unreleased && doc.unreleased);
+    const activeScope = (scope === "unreleased" && hasUnrel) ? "unreleased" : "released";
+    state.whatsNewScope = activeScope;
 
     const badge = document.getElementById("updateModalBadge");
     const title = document.getElementById("updateModalTitle");
+    const tabUnrel = document.getElementById("whatsNewTabUnreleased");
+    const tabRel = document.getElementById("whatsNewTabReleased");
+    const unrelBanner = document.getElementById("whatsNewUnreleasedBanner");
+    const detWrap = document.getElementById("updateDetailedWrap");
+    const fbNote = document.getElementById("updateFallbackNote");
+    const inspectLink = document.getElementById("inspectReleaseGithubLink");
+
+    const verLabel = doc.version || APP_VERSION;
+    if (tabUnrel) {
+      const isAct = (activeScope === "unreleased");
+      tabUnrel.className = isAct ? "whats-new-tab active unreleased-active" : "whats-new-tab";
+      tabUnrel.setAttribute("aria-selected", isAct ? "true" : "false");
+    }
+    if (tabRel) {
+      const isAct = (activeScope === "released");
+      tabRel.className = isAct ? "whats-new-tab active" : "whats-new-tab";
+      tabRel.setAttribute("aria-selected", isAct ? "true" : "false");
+    }
+
+    let friendly = [];
+    let detailed = [];
+    let emptyFriendlyFallback = "";
+    if (activeScope === "unreleased") {
+      if (badge) {
+        badge.className = "settings-badge warn";
+        badge.textContent = "Unreleased · Local";
+      }
+      if (title) {
+        title.textContent = "Unreleased Local Changes";
+      }
+      if (unrelBanner) {
+        unrelBanner.style.display = "block";
+        unrelBanner.textContent =
+          "Changes in this local build since v" + verLabel + " — not yet in a tagged release.";
+      }
+      friendly = (doc.unreleased && doc.unreleased.friendly_summary) || [];
+      detailed = (doc.unreleased && doc.unreleased.detailed_summary) || [];
+      emptyFriendlyFallback = detailed.length
+        ? "See Detailed Technical Summary below for local changes."
+        : "No unreleased notes found in CHANGELOG.md.";
+      if (inspectLink) {
+        inspectLink.style.display = "none";
+        inspectLink.removeAttribute("href");
+      }
+      if (fbNote) {
+        fbNote.style.display = "none";
+      }
+    } else {
+      if (badge) {
+        badge.className = "settings-badge";
+        badge.textContent = "Release Notes";
+      }
+      if (title) {
+        title.textContent = "What's New in PnL Journal v" + verLabel;
+      }
+      if (unrelBanner) {
+        unrelBanner.style.display = "none";
+        unrelBanner.textContent = "";
+      }
+      friendly = doc.friendly_summary || [];
+      detailed = doc.detailed_summary || [];
+      emptyFriendlyFallback = "See the GitHub Release page below for complete release details.";
+      if (inspectLink) {
+        const okUrl = bindSafeExternalAnchor(inspectLink, doc.release_url || doc.repo_url || "", "github.com");
+        inspectLink.style.display = okUrl ? "inline-flex" : "none";
+      }
+      if (fbNote) {
+        fbNote.style.display = (!friendly.length && !detailed.length) ? "block" : "none";
+      }
+    }
+
+    renderBulletArrayIntoList(
+      document.getElementById("updateFriendlyList"),
+      friendly,
+      emptyFriendlyFallback
+    );
+    if (detWrap) {
+      detWrap.open = false;
+      detWrap.style.display = detailed.length ? "block" : "none";
+    }
+    renderBulletArrayIntoList(document.getElementById("updateDetailedList"), detailed, "");
+  }
+
+  function openUpdateOrWhatsNewModal(info, mode) {
+    const isUpdate = (mode === "update" && Boolean(info && info.update_available));
+    if (isUpdate) {
+      state.latestUpdateInfo = info;
+    } else {
+      state.whatsNewDoc = info || {};
+    }
+
+    const badge = document.getElementById("updateModalBadge");
+    const title = document.getElementById("updateModalTitle");
+    const scopeTabs = document.getElementById("whatsNewScopeTabs");
+    const tabRel = document.getElementById("whatsNewTabReleased");
+    const unrelBanner = document.getElementById("whatsNewUnreleasedBanner");
     const detWrap = document.getElementById("updateDetailedWrap");
     const fbNote = document.getElementById("updateFallbackNote");
     const disBox = document.getElementById("updateDisabledReasonBox");
@@ -29237,30 +29629,47 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const inspectLink = document.getElementById("inspectReleaseGithubLink");
 
     const verLabel = (info && (info.latest_version || info.version)) || APP_VERSION;
-    if (badge) {
-      badge.className = isUpdate ? "settings-badge ok" : "settings-badge";
-      badge.textContent = isUpdate ? "Update Available" : "Release Notes";
-    }
-    if (title) {
-      title.textContent = isUpdate
-        ? ("PnL Journal v" + verLabel + " Is Ready")
-        : ("What's New in PnL Journal v" + verLabel);
-    }
-
-    const friendly = (info && info.friendly_summary) || [];
-    const detailed = (info && info.detailed_summary) || [];
-    renderBulletArrayIntoList(
-      document.getElementById("updateFriendlyList"),
-      friendly,
-      "See the GitHub Release page below for complete release details."
-    );
-    if (detWrap) {
-      detWrap.open = false;
-      detWrap.style.display = detailed.length ? "block" : "none";
-    }
-    renderBulletArrayIntoList(document.getElementById("updateDetailedList"), detailed, "");
-    if (fbNote) {
-      fbNote.style.display = (!friendly.length && !detailed.length) ? "block" : "none";
+    if (isUpdate) {
+      if (scopeTabs) scopeTabs.style.display = "none";
+      if (unrelBanner) {
+        unrelBanner.style.display = "none";
+        unrelBanner.textContent = "";
+      }
+      if (badge) {
+        badge.className = "settings-badge ok";
+        badge.textContent = "Update Available";
+      }
+      if (title) {
+        title.textContent = "PnL Journal v" + verLabel + " Is Ready";
+      }
+      const friendly = (info && info.friendly_summary) || [];
+      const detailed = (info && info.detailed_summary) || [];
+      renderBulletArrayIntoList(
+        document.getElementById("updateFriendlyList"),
+        friendly,
+        "See the GitHub Release page below for complete release details."
+      );
+      if (detWrap) {
+        detWrap.open = false;
+        detWrap.style.display = detailed.length ? "block" : "none";
+      }
+      renderBulletArrayIntoList(document.getElementById("updateDetailedList"), detailed, "");
+      if (fbNote) {
+        fbNote.style.display = (!friendly.length && !detailed.length) ? "block" : "none";
+      }
+      if (inspectLink) {
+        const okUrl = bindSafeExternalAnchor(inspectLink, (info && (info.release_url || info.repo_url)) || "", "github.com");
+        inspectLink.style.display = okUrl ? "inline-flex" : "none";
+      }
+    } else {
+      const hasUnrel = Boolean(info && info.has_unreleased && info.unreleased);
+      if (tabRel) {
+        tabRel.textContent = "v" + verLabel + " Release Notes";
+      }
+      if (scopeTabs) {
+        scopeTabs.style.display = hasUnrel ? "inline-flex" : "none";
+      }
+      renderWhatsNewModalScope(hasUnrel ? "unreleased" : "released");
     }
 
     if (disBox) {
@@ -29277,10 +29686,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (skipBtn) {
       skipBtn.style.display = isUpdate ? "inline-flex" : "none";
       skipBtn.disabled = false;
-    }
-    if (inspectLink) {
-      const okUrl = bindSafeExternalAnchor(inspectLink, (info && (info.release_url || info.repo_url)) || "", "github.com");
-      inspectLink.style.display = okUrl ? "inline-flex" : "none";
     }
     if (info && info.support_url) {
       bindSafeExternalAnchor(document.getElementById("updateSupportLink"), info.support_url, "buymeacoffee.com");
@@ -29308,6 +29713,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (ev.target === updateModal) closeUpdateModal();
   });
 
+  const whatsNewTabUnrelBtn = document.getElementById("whatsNewTabUnreleased");
+  if (whatsNewTabUnrelBtn) {
+    whatsNewTabUnrelBtn.addEventListener("click", function() {
+      if (state.updatingToVersion || !state.whatsNewDoc) return;
+      renderWhatsNewModalScope("unreleased");
+    });
+  }
+  const whatsNewTabRelBtn = document.getElementById("whatsNewTabReleased");
+  if (whatsNewTabRelBtn) {
+    whatsNewTabRelBtn.addEventListener("click", function() {
+      if (state.updatingToVersion || !state.whatsNewDoc) return;
+      renderWhatsNewModalScope("released");
+    });
+  }
+
   document.getElementById("updateAvailPill").addEventListener("click", function() {
     if (state.latestUpdateInfo) {
       openUpdateOrWhatsNewModal(state.latestUpdateInfo, "update");
@@ -29315,10 +29735,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   document.getElementById("openWhatsNewBtn").addEventListener("click", async function() {
+    if (state.updatingToVersion) return;
     const btn = document.getElementById("openWhatsNewBtn");
     btn.disabled = true;
     try {
       const doc = await apiCall("/api/changelog", "GET");
+      if (state.updatingToVersion) return;
       openUpdateOrWhatsNewModal(doc, "whats_new");
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
