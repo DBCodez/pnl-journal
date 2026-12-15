@@ -1738,6 +1738,30 @@ def now_et_date_str() -> str:
     return utc_naive_to_et(naive_utc).strftime("%Y-%m-%d")
 
 
+def _subtract_weekdays(d: dt.date, n_weekdays: int = 2) -> dt.date:
+    """Steps backward `n_weekdays` Mon–Fri business days (skipping Saturday/Sunday)."""
+    cur = d
+    rem = max(0, int(n_weekdays))
+    while rem > 0:
+        cur -= dt.timedelta(days=1)
+        if cur.weekday() < 5:
+            rem -= 1
+    return cur
+
+
+_ISO_DATE_STRICT_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+
+def _parse_iso_date_safe(raw: Any) -> Optional[dt.date]:
+    s = str(raw or "").strip()
+    if len(s) != 10 or _ISO_DATE_STRICT_RE.fullmatch(s) is None:
+        return None
+    try:
+        return dt.date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
 def et_date_utc_bounds(trade_date_et: str) -> Tuple[int, int, int]:
     """Returns DST-exact `(start_utc_sec, end_utc_excl_sec, et_20_05_utc_sec)` for `YYYY-MM-DD` (US Eastern).
     Uses half-open `[start_utc, next_et_midnight_utc)` rather than `start + 86400` so 23h/25h DST days are exact."""
@@ -5664,6 +5688,60 @@ class JournalDB:
         return True
 
     @staticmethod
+    def _prune_sync_watermark_tried_dates_in_tx(
+        conn: sqlite3.Connection,
+        acct_dates_to_prune: Iterable[Tuple[str, str]],
+        ts_now_iso: str,
+    ) -> bool:
+        """Prunes ONLY the specified `(acct_u, trade_date_et)` pairs from `settled_tried_dates`
+        inside `broker_sync_watermarks_v1` during an active `BEGIN IMMEDIATE` transaction."""
+        prune_by_acct: Dict[str, Set[str]] = collections.defaultdict(set)
+        for a_raw, d_raw in acct_dates_to_prune:
+            a_u = str(a_raw or "").strip().upper()
+            d_s = str(d_raw or "").strip()
+            if a_u and d_s:
+                prune_by_acct[a_u].add(d_s)
+        if not prune_by_acct:
+            return False
+        wm_row = conn.execute(
+            "SELECT meta_value FROM journal_meta WHERE meta_key = 'broker_sync_watermarks_v1'"
+        ).fetchone()
+        if not wm_row or not wm_row["meta_value"]:
+            return False
+        try:
+            wm_doc = json.loads(str(wm_row["meta_value"]))
+        except Exception:
+            return False
+        if not isinstance(wm_doc, dict):
+            return False
+        changed = False
+        for k_raw in list(wm_doc.keys()):
+            k_u = str(k_raw).strip().upper()
+            ds_prune = prune_by_acct.get(k_u)
+            if not ds_prune:
+                continue
+            entry = wm_doc.get(k_raw)
+            if not isinstance(entry, dict):
+                continue
+            tried = entry.get("settled_tried_dates")
+            if not isinstance(tried, list) or not tried:
+                continue
+            kept = [d_v for d_v in tried if str(d_v).strip() not in ds_prune]
+            if len(kept) != len(tried):
+                entry["settled_tried_dates"] = kept
+                changed = True
+        if not changed:
+            return False
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+            VALUES ('broker_sync_watermarks_v1', ?, ?)
+            """,
+            (json.dumps(wm_doc, separators=(",", ":")), ts_now_iso),
+        )
+        return True
+
+    @staticmethod
     def _reanchor_annotations_and_overrides_on_time_repair(
         conn: sqlite3.Connection,
         repairs: Sequence[Tuple[str, str, str, str]],
@@ -6840,6 +6918,33 @@ class JournalDB:
                                 "UPDATE exec_aliases SET source_key = ? WHERE source = ? AND source_key = ?",
                                 (sk_new, src_a, sk_old),
                             )
+                wm_row = conn.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'broker_sync_watermarks_v1'"
+                ).fetchone()
+                if wm_row and wm_row["meta_value"]:
+                    try:
+                        wm_doc = json.loads(str(wm_row["meta_value"]))
+                    except Exception:
+                        wm_doc = None
+                    if isinstance(wm_doc, dict):
+                        wm_changed = False
+                        for wm_k in list(wm_doc.keys()):
+                            if str(wm_k).strip().upper() in (old_a, new_a):
+                                wm_doc.pop(wm_k, None)
+                                wm_changed = True
+                        if wm_changed:
+                            if wm_doc:
+                                conn.execute(
+                                    """
+                                    INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                                    VALUES ('broker_sync_watermarks_v1', ?, ?)
+                                    """,
+                                    (json.dumps(wm_doc, separators=(",", ":")), now_utc_iso()),
+                                )
+                            else:
+                                conn.execute(
+                                    "DELETE FROM journal_meta WHERE meta_key = 'broker_sync_watermarks_v1'"
+                                )
                 conn.execute("COMMIT;")
             except Exception:
                 try:
@@ -6989,6 +7094,7 @@ class JournalDB:
                 time_repaired_fills = 0
                 time_reanchors: List[Tuple[str, str, str, str]] = []
                 wb_fee_attempt_prune_pairs: Set[Tuple[str, str]] = set()
+                watermark_tried_prune_pairs: Set[Tuple[str, str]] = set()
                 saw_any_webull = _is_webull_source(source_label)
                 wb_csv_new_settled_dates_by_acct: Dict[str, set[str]] = collections.defaultdict(set)
                 try:
@@ -7867,6 +7973,17 @@ class JournalDB:
                     if src in ("webull_csv", "webull_api"):
                         wb_fee_attempt_prune_pairs.add((str(ex["account"]), str(ex["trade_date_et"])))
                     if (
+                        src != "manual_expiry"
+                        and src not in ("schwab_tx", "schwab_orders", "webull_api")
+                        and (
+                            f_status == "provisional"
+                            or ((comm_s is None or fees_s is None) and f_status != "final")
+                        )
+                    ):
+                        watermark_tried_prune_pairs.add(
+                            (str(ex["account"]).strip().upper(), str(ex["trade_date_et"]).strip())
+                        )
+                    if (
                         src == "webull_csv"
                         and f_status != "final"
                         and settled_cutoff_2d_ing
@@ -7881,6 +7998,9 @@ class JournalDB:
 
                 if wb_fee_attempt_prune_pairs:
                     self._prune_webull_fee_attempted_dates_in_tx(conn, wb_fee_attempt_prune_pairs, ts_now)
+
+                if watermark_tried_prune_pairs:
+                    self._prune_sync_watermark_tried_dates_in_tx(conn, watermark_tried_prune_pairs, ts_now)
 
                 if wb_csv_new_settled_dates_by_acct:
                     win_row = conn.execute(
@@ -15574,6 +15694,9 @@ class JournalDB:
                         "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('data_epoch', ?, ?)",
                         (new_epoch, now_utc_iso()),
                     )
+                    c.execute(
+                        "DELETE FROM journal_meta WHERE meta_key = 'broker_sync_watermarks_v1'"
+                    )
                     if manage_tx:
                         c.execute("COMMIT;")
                 except Exception:
@@ -15588,6 +15711,362 @@ class JournalDB:
             finally:
                 if own_conn:
                     c.close()
+
+    def resolve_adaptive_auto_sync_plan(
+        self,
+        accounts: Sequence[str],
+        *,
+        today_et_str: str,
+        app_version: str = "",
+    ) -> Dict[str, Any]:
+        """Computes the minimal safe startup Auto-Sync lookback (`1..7` ET days) and per-account
+        working-order floor (`open_floor_et`) from SQLite `broker_sync_watermarks_v1` plus a single
+        `idx_exec_date`-backed 7-day provisional/NULL-fee query."""
+        today_d = dt.date.fromisoformat(str(today_et_str).strip())
+        floor_7d = today_d - dt.timedelta(days=6)
+        floor_14d = today_d - dt.timedelta(days=14)
+        floor_7d_str = floor_7d.isoformat()
+        floor_14d_str = floor_14d.isoformat()
+        today_str = today_d.isoformat()
+        app_ver_norm = str(app_version or "").strip()
+
+        norm_accounts: List[str] = []
+        seen_norm: Set[str] = set()
+        for a_raw in accounts:
+            a_u = str(a_raw or "").strip().upper()
+            if a_u and a_u not in seen_norm:
+                seen_norm.add(a_u)
+                norm_accounts.append(a_u)
+
+        if not norm_accounts:
+            return {
+                "lookback_days": 7,
+                "per_account_days": {},
+                "per_account_open_floor_et": {},
+            }
+
+        conn = self._connect()
+        try:
+            conn.execute("PRAGMA query_only = ON;")
+            conn.execute("BEGIN;")
+            ep_row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'data_epoch'"
+            ).fetchone()
+            cur_epoch = str(ep_row["meta_value"] or "").strip() if ep_row else ""
+
+            wm_by_acct: Dict[str, Dict[str, Any]] = {}
+            wm_row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'broker_sync_watermarks_v1'"
+            ).fetchone()
+            if wm_row and wm_row["meta_value"]:
+                try:
+                    raw_wm = json.loads(str(wm_row["meta_value"]))
+                except Exception:
+                    raw_wm = None
+                if isinstance(raw_wm, dict):
+                    for k_raw, v_raw in raw_wm.items():
+                        k_u = str(k_raw or "").strip().upper()
+                        if k_u and isinstance(v_raw, dict):
+                            wm_by_acct[k_u] = v_raw
+
+            prov_rows = conn.execute(
+                """
+                SELECT account, trade_date_et
+                  FROM executions
+                 WHERE trade_date_et >= ?
+                   AND trade_date_et <= ?
+                   AND source != 'manual_expiry'
+                   AND (
+                         fees_status = 'provisional'
+                      OR (
+                           (commission IS NULL OR fees IS NULL)
+                       AND COALESCE(fees_status, '') != 'final'
+                         )
+                       )
+                """,
+                (floor_7d_str, today_str),
+            ).fetchall()
+
+            prov_dates_by_acct: Dict[str, Set[str]] = collections.defaultdict(set)
+            for pr in prov_rows:
+                a_u = str(pr["account"] or "").strip().upper()
+                if a_u not in seen_norm:
+                    continue
+                d_p = _parse_iso_date_safe(pr["trade_date_et"])
+                if d_p is not None and floor_7d <= d_p <= today_d:
+                    prov_dates_by_acct[a_u].add(d_p.isoformat())
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            conn.close()
+
+        per_account_days: Dict[str, int] = {}
+        per_account_open_floor_et: Dict[str, str] = {}
+        for acct in norm_accounts:
+            wm = wm_by_acct.get(acct)
+            same_epoch = bool(wm and cur_epoch and str(wm.get("data_epoch") or "").strip() == cur_epoch)
+
+            open_floor_val = ""
+            if same_epoch and wm is not None:
+                of_d = _parse_iso_date_safe(wm.get("open_floor_et"))
+                if of_d is not None and floor_14d <= of_d <= today_d:
+                    open_floor_val = of_d.isoformat()
+            per_account_open_floor_et[acct] = open_floor_val
+
+            clean_d = _parse_iso_date_safe(wm.get("clean_through_et")) if (same_epoch and wm is not None) else None
+            if (
+                wm is None
+                or not same_epoch
+                or bool(wm.get("dirty"))
+                or (app_ver_norm and str(wm.get("app_ver") or "").strip() != app_ver_norm)
+                or clean_d is None
+                or not (floor_7d <= clean_d <= today_d)
+            ):
+                per_account_days[acct] = 7
+                continue
+
+            raw_tried = wm.get("settled_tried_dates")
+            tried_set = (
+                {str(x).strip() for x in raw_tried if str(x or "").strip()}
+                if isinstance(raw_tried, list)
+                else set()
+            )
+            untried_prov = prov_dates_by_acct.get(acct, set()) - tried_set
+            candidates: List[dt.date] = [clean_d]
+            if untried_prov:
+                candidates.append(dt.date.fromisoformat(min(untried_prov)))
+            pend_d = _parse_iso_date_safe(wm.get("pending_from_et"))
+            if pend_d is not None and floor_7d <= pend_d <= today_d:
+                candidates.append(pend_d)
+            reach_d = max(floor_7d, min(today_d, min(candidates)))
+            per_account_days[acct] = max(1, min(7, (today_d - reach_d).days + 1))
+
+        return {
+            "lookback_days": max(per_account_days.values()) if per_account_days else 7,
+            "per_account_days": per_account_days,
+            "per_account_open_floor_et": per_account_open_floor_et,
+        }
+
+    def record_broker_sync_watermarks(
+        self,
+        *,
+        attempted_accounts: Sequence[str],
+        clean_accounts: Sequence[str],
+        start_et_str: str,
+        sync_started_et: str,
+        sync_started_utc: str,
+        days_clamped: int,
+        app_version: str = "",
+        pending_from_by_acct: Optional[Dict[str, str]] = None,
+        obs_open_floor_by_acct: Optional[Dict[str, str]] = None,
+        scanned_open_floor_by_acct: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Atomically updates `broker_sync_watermarks_v1` in `journal_meta` for strictly the
+        broker accounts attempted in a non-backfill sync."""
+        norm_attempted: List[str] = []
+        seen_att: Set[str] = set()
+        for a_raw in attempted_accounts:
+            a_u = str(a_raw or "").strip().upper()
+            if a_u and a_u not in seen_att:
+                seen_att.add(a_u)
+                norm_attempted.append(a_u)
+        if not norm_attempted:
+            return
+
+        clean_set = {str(a).strip().upper() for a in clean_accounts if str(a or "").strip()}
+        pend_map = {
+            str(k).strip().upper(): str(v or "").strip()
+            for k, v in (pending_from_by_acct or {}).items()
+            if str(k or "").strip()
+        }
+        obs_open_map = {
+            str(k).strip().upper(): str(v or "").strip()
+            for k, v in (obs_open_floor_by_acct or {}).items()
+            if str(k or "").strip()
+        }
+        scanned_open_map = {
+            str(k).strip().upper(): str(v or "").strip()
+            for k, v in (scanned_open_floor_by_acct or {}).items()
+            if str(k or "").strip()
+        }
+
+        sync_d = dt.date.fromisoformat(str(sync_started_et).strip())
+        start_d = dt.date.fromisoformat(str(start_et_str).strip())
+        sync_et = sync_d.isoformat()
+        start_et = start_d.isoformat()
+        floor_7d_d = sync_d - dt.timedelta(days=6)
+        floor_7d_str = floor_7d_d.isoformat()
+        floor_14d_str = (sync_d - dt.timedelta(days=14)).isoformat()
+        settled_cutoff_d = _subtract_weekdays(sync_d, 2)
+        days_c = max(1, int(days_clamped))
+        app_ver_norm = str(app_version or "").strip()
+        ts_utc = str(sync_started_utc or "").strip() or now_utc_iso()
+
+        with self._write_lock:
+            cur_epoch = self.get_or_init_data_epoch()
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                wm_row = conn.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'broker_sync_watermarks_v1'"
+                ).fetchone()
+                raw_doc: Dict[str, Any] = {}
+                if wm_row and wm_row["meta_value"]:
+                    try:
+                        parsed = json.loads(str(wm_row["meta_value"]))
+                        if isinstance(parsed, dict):
+                            raw_doc = parsed
+                    except Exception:
+                        raw_doc = {}
+
+                # Prune stale entries from mismatched `data_epoch` when touched
+                wm_doc: Dict[str, Dict[str, Any]] = {}
+                for k_raw, v_raw in raw_doc.items():
+                    k_u = str(k_raw or "").strip().upper()
+                    if (
+                        k_u
+                        and isinstance(v_raw, dict)
+                        and str(v_raw.get("data_epoch") or "").strip() == cur_epoch
+                    ):
+                        wm_doc[k_u] = dict(v_raw)
+
+                for acct in norm_attempted:
+                    prev = wm_doc.get(acct) or {}
+
+                    prev_pend_d = _parse_iso_date_safe(prev.get("pending_from_et"))
+                    prev_pend = (
+                        prev_pend_d.isoformat()
+                        if (prev_pend_d is not None and floor_7d_str <= prev_pend_d.isoformat() <= sync_et)
+                        else ""
+                    )
+                    obs_pend_d = _parse_iso_date_safe(pend_map.get(acct, ""))
+                    obs_pend = (
+                        obs_pend_d.isoformat()
+                        if (obs_pend_d is not None and floor_7d_str <= obs_pend_d.isoformat() <= sync_et)
+                        else ""
+                    )
+                    if acct in clean_set:
+                        prev_pend_carried = prev_pend if (prev_pend and prev_pend < start_et) else ""
+                    else:
+                        prev_pend_carried = prev_pend
+                    pend_cands = [x for x in (prev_pend_carried, obs_pend) if x]
+                    next_pending = min(pend_cands) if pend_cands else ""
+
+                    prev_open_d = _parse_iso_date_safe(prev.get("open_floor_et"))
+                    prev_open = (
+                        prev_open_d.isoformat()
+                        if (prev_open_d is not None and floor_14d_str <= prev_open_d.isoformat() <= sync_et)
+                        else ""
+                    )
+                    obs_open_d = _parse_iso_date_safe(obs_open_map.get(acct, ""))
+                    obs_open = (
+                        max(floor_14d_str, min(sync_et, obs_open_d.isoformat()))
+                        if obs_open_d is not None
+                        else ""
+                    )
+                    scanned_floor_d = _parse_iso_date_safe(scanned_open_map.get(acct, ""))
+                    scanned_floor = scanned_floor_d.isoformat() if scanned_floor_d is not None else ""
+                    if scanned_floor and not prev_pend_carried:
+                        prev_open_carried = prev_open if (prev_open and prev_open < scanned_floor) else ""
+                        open_cands = [x for x in (prev_open_carried, obs_open) if x]
+                    else:
+                        open_cands = [x for x in (prev_open, obs_open) if x]
+                    next_open_floor = min(open_cands) if open_cands else ""
+
+                    prev_tried: Set[str] = set()
+                    raw_prev_tried = prev.get("settled_tried_dates")
+                    if isinstance(raw_prev_tried, list):
+                        for d_item in raw_prev_tried:
+                            d_p = _parse_iso_date_safe(d_item)
+                            if d_p is not None:
+                                d_iso = d_p.isoformat()
+                                if floor_7d_str <= d_iso <= sync_et:
+                                    prev_tried.add(d_iso)
+
+                    if acct not in clean_set:
+                        wm_doc[acct] = {
+                            "clean_through_et": str(prev.get("clean_through_et") or ""),
+                            "clean_through_ts_utc": str(prev.get("clean_through_ts_utc") or ""),
+                            "data_epoch": cur_epoch,
+                            "app_ver": str(prev.get("app_ver") or ""),
+                            "dirty": True,
+                            "settled_tried_dates": sorted(prev_tried),
+                            "pending_from_et": next_pending,
+                            "open_floor_et": next_open_floor,
+                        }
+                        continue
+
+                    prev_clean_d = _parse_iso_date_safe(prev.get("clean_through_et"))
+                    prev_clean_str = prev_clean_d.isoformat() if prev_clean_d is not None else ""
+                    prev_valid = bool(
+                        prev
+                        and not bool(prev.get("dirty"))
+                        and (not app_ver_norm or str(prev.get("app_ver") or "").strip() == app_ver_norm)
+                        and prev_clean_d is not None
+                    )
+
+                    tried_dates: Set[str] = set(prev_tried)
+                    cov_start = max(floor_7d_d, start_d)
+                    if cov_start <= settled_cutoff_d:
+                        cur_td = cov_start
+                        while cur_td <= settled_cutoff_d:
+                            tried_dates.add(cur_td.isoformat())
+                            cur_td += dt.timedelta(days=1)
+
+                    if days_c >= 7 or start_et <= floor_7d_str:
+                        wm_doc[acct] = {
+                            "clean_through_et": sync_et,
+                            "clean_through_ts_utc": ts_utc,
+                            "data_epoch": cur_epoch,
+                            "app_ver": app_ver_norm,
+                            "dirty": False,
+                            "settled_tried_dates": sorted(tried_dates),
+                            "pending_from_et": next_pending,
+                            "open_floor_et": next_open_floor,
+                        }
+                    elif prev_valid and start_et <= prev_clean_str <= sync_et:
+                        wm_doc[acct] = {
+                            "clean_through_et": max(prev_clean_str, sync_et),
+                            "clean_through_ts_utc": ts_utc,
+                            "data_epoch": cur_epoch,
+                            "app_ver": app_ver_norm,
+                            "dirty": False,
+                            "settled_tried_dates": sorted(tried_dates),
+                            "pending_from_et": next_pending,
+                            "open_floor_et": next_open_floor,
+                        }
+                    else:
+                        wm_doc[acct] = {
+                            "clean_through_et": str(prev.get("clean_through_et") or ""),
+                            "clean_through_ts_utc": str(prev.get("clean_through_ts_utc") or ""),
+                            "data_epoch": cur_epoch,
+                            "app_ver": str(prev.get("app_ver") or ""),
+                            "dirty": bool(prev.get("dirty", False)),
+                            "settled_tried_dates": sorted(tried_dates),
+                            "pending_from_et": next_pending,
+                            "open_floor_et": next_open_floor,
+                        }
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                    VALUES ('broker_sync_watermarks_v1', ?, ?)
+                    """,
+                    (json.dumps(wm_doc, separators=(",", ":")), ts_utc),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
 
     def create_backup_file(self, dest_path: str, **kwargs: Any) -> Dict[str, Any]:
         """Convenience wrapper around `write_journal_backup_file(self, dest_path, **kwargs)`."""
@@ -15735,7 +16214,7 @@ DIAG_ALLOWED_QUARANTINE_REASONS = frozenset(
     }
 )
 
-_SYNC_TARGET_REF_RE = re.compile(r"^(schwab|webull)_sync_(\d{1,4})d$")
+_SYNC_TARGET_REF_RE = re.compile(r"^(schwab|webull)_sync_([1-9]|[1-4][0-9]|5[0-8])d$")
 
 
 def classify_import_source_strict(raw_source: Any) -> str:

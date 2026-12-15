@@ -860,46 +860,47 @@ class TestSchwabReadOnlySyncAndCrossSourceMerge(SandboxedJournalTestCase):
             http_get_fn=_mock_http_stage1,
             enforcer_running_fn=lambda: True,
         )
-        r1 = adapter1.sync_recent(self.db, lookback_days=3)
-        self.assertTrue(r1["ok"])
-        self.assertEqual(r1["new_fills"], 2)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-11-21"):
+            r1 = adapter1.sync_recent(self.db, lookback_days=3)
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["new_fills"], 2)
 
-        d1 = self.db.get_day_detail("2026-11-20")
-        self.assertEqual(len(d1["trades"]), 1)
-        tid_orig = d1["trades"][0]["trade_id"]
-        self.assertEqual(d1["trades"][0]["fees_status"], "provisional")
-        self.assertAlmostEqual(d1["summary"]["net_pnl"], 250.00, places=2)
+            d1 = self.db.get_day_detail("2026-11-20")
+            self.assertEqual(len(d1["trades"]), 1)
+            tid_orig = d1["trades"][0]["trade_id"]
+            self.assertEqual(d1["trades"][0]["fees_status"], "provisional")
+            self.assertAlmostEqual(d1["summary"]["net_pnl"], 250.00, places=2)
 
-        # User writes a trade note immediately after intraday sync!
-        self.db.save_trade_annotation(tid_orig, notes="Held runner to R2 target", tags=["Bracket"])
+            # User writes a trade note immediately after intraday sync!
+            self.db.save_trade_annotation(tid_orig, notes="Held runner to R2 target", tags=["Bracket"])
 
-        # Phase B: Schwab /transactions settles with $0.18 regulatory fee
-        tx_stage1.extend(
-            [
-                {
-                    "activityId": 77001,
-                    "orderId": 501,
-                    "type": "TRADE",
-                    "time": "2026-11-20T14:35:10+0000",
-                    "transferItems": [
-                        {"instrument": {"assetType": "EQUITY", "symbol": "AMD"}, "amount": 100, "price": 140.00, "positionEffect": "OPENING"}
-                    ],
-                },
-                {
-                    "activityId": 77002,
-                    "orderId": 502,
-                    "type": "TRADE",
-                    "time": "2026-11-20T14:42:20+0000",
-                    "transferItems": [
-                        {"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -0.18},
-                        {"instrument": {"assetType": "EQUITY", "symbol": "AMD"}, "amount": -100, "price": 142.50, "positionEffect": "CLOSING"},
-                    ],
-                },
-            ]
-        )
-        r2 = adapter1.sync_recent(self.db, lookback_days=3)
-        self.assertEqual(r2["new_fills"], 0)
-        self.assertEqual(r2["upgraded_fills"], 2)
+            # Phase B: Schwab /transactions settles with $0.18 regulatory fee
+            tx_stage1.extend(
+                [
+                    {
+                        "activityId": 77001,
+                        "orderId": 501,
+                        "type": "TRADE",
+                        "time": "2026-11-20T14:35:10+0000",
+                        "transferItems": [
+                            {"instrument": {"assetType": "EQUITY", "symbol": "AMD"}, "amount": 100, "price": 140.00, "positionEffect": "OPENING"}
+                        ],
+                    },
+                    {
+                        "activityId": 77002,
+                        "orderId": 502,
+                        "type": "TRADE",
+                        "time": "2026-11-20T14:42:20+0000",
+                        "transferItems": [
+                            {"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -0.18},
+                            {"instrument": {"assetType": "EQUITY", "symbol": "AMD"}, "amount": -100, "price": 142.50, "positionEffect": "CLOSING"},
+                        ],
+                    },
+                ]
+            )
+            r2 = adapter1.sync_recent(self.db, lookback_days=3)
+            self.assertEqual(r2["new_fills"], 0)
+            self.assertEqual(r2["upgraded_fills"], 2)
 
         # Phase C: Next week user ALSO scans TOS CSV folder containing 11/20 AMD fills (±1s skew!)
         tos_dir = self.tmp_path / "tos_overlap"
@@ -24919,6 +24920,1579 @@ class TestWebullTier1C1DSettledTTLAndGateHistograms(SandboxedJournalTestCase):
         self.assertEqual(clean_ev["detail"]["sync_stats"]["tier1d_amended_60s_matches"], 6)
         _, acct_hits = _scrub_support_acct_keys(json.dumps(clean_ev))
         self.assertEqual(acct_hits, 0)
+
+
+class TestShortLookbackSyncAndAdaptiveWatermarkAutoSync(SandboxedJournalTestCase):
+    """Comprehensive verification for 1d/2d manual broker syncs, Schwab 7d /orders GTC cushion,
+    Webull working-order & multi-leg activity floors, SQLite per-account adaptive watermarks,
+    lifecycle invalidations, strict HTTP payload validation, UI/JS integrity, and zero-leak telemetry."""
+
+    def _write_schwab_files(self, tag: str = "sc") -> tuple[pathlib.Path, pathlib.Path]:
+        tok_p = self.tmp_path / f"{tag}_token.json"
+        cfg_p = self.tmp_path / f"{tag}_config.json"
+        tok_p.write_text(
+            json.dumps(
+                {
+                    "creation_timestamp": int(time.time()),
+                    "token": {"access_token": "ACCESS_TEST_TOK", "expires_at": int(time.time()) + 1800},
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg_p.write_text(
+            json.dumps({"schwab_account_hash": "H1", "schwab_account_label": "Margin ...101"}),
+            encoding="utf-8",
+        )
+        return tok_p, cfg_p
+
+    def _write_wb_cfg(self, raw_ids: list[str], tag: str = "wb") -> pathlib.Path:
+        cfg_p = self.tmp_path / f"{tag}_config.json"
+        cfg_p.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "us.testkey12345678",
+                            "app_secret": "testsecret12345678",
+                            "selected_account_id": raw_ids[0],
+                            "cached_accounts": [
+                                {"id": rid, "label": f"Webull Acct {idx + 1}"}
+                                for idx, rid in enumerate(raw_ids)
+                            ],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return cfg_p
+
+    def _exec_dates(self, db: JournalDB) -> list[str]:
+        conn = db._connect()
+        try:
+            rows = conn.execute("SELECT DISTINCT trade_date_et FROM executions ORDER BY trade_date_et").fetchall()
+            return [str(r["trade_date_et"]) for r in rows]
+        finally:
+            conn.close()
+
+    def _read_watermarks(self, db: JournalDB) -> dict[str, Any]:
+        conn = db._connect()
+        try:
+            row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'broker_sync_watermarks_v1'"
+            ).fetchone()
+            return json.loads(str(row["meta_value"])) if (row and row["meta_value"]) else {}
+        finally:
+            conn.close()
+
+    def _wb_order(
+        self,
+        oid: str,
+        *,
+        status: str = "FILLED",
+        side: str = "BUY",
+        symbol: str = "AAPL",
+        qty: str = "10",
+        price: str = "100.00",
+        place_iso: str = "2026-12-15T14:30:00Z",
+        fill_iso: str | None = "2026-12-15T14:30:05Z",
+        update_iso: str | None = None,
+        comm: str | None = "0.00",
+        fee: str | None = "0.05",
+    ) -> dict[str, Any]:
+        o: dict[str, Any] = {
+            "order_id": oid,
+            "client_order_id": oid,
+            "status": status,
+            "side": side,
+            "symbol": symbol,
+            "instrument_type": "EQUITY",
+            "filled_qty": qty if status == "FILLED" else ("5" if status == "PARTIAL_FILLED" else "0"),
+            "filled_price": price,
+            "place_time_at": place_iso,
+        }
+        if fill_iso:
+            o["filled_time_at"] = fill_iso
+        if update_iso:
+            o["update_time"] = update_iso
+        if comm is not None:
+            o["commission"] = comm
+        if fee is not None:
+            o["fees"] = [{"actual_value": fee}]
+        return o
+
+    def test_date_boundaries_1d_2d_7d_schwab_and_webull(self) -> None:
+        tok_p, cfg_p = self._write_schwab_files("bounds_sc")
+        seen_tx_starts: list[str] = []
+        seen_ord_starts: list[str] = []
+
+        def _sc_http(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888101", "hashValue": "HASH_SC_101"}]
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "/transactions" in parsed.path:
+                seen_tx_starts.append(qs["startDate"][0])
+                # Return fills on D, D-1, and D-2; Schwab /transactions mock filters by startDate
+                all_tx = [
+                    ("2026-12-15T15:00:00.000Z", 101, "NVDA", 10, 120.00, "OPENING"),
+                    ("2026-12-14T15:00:00.000Z", 102, "MSFT", 10, 410.00, "OPENING"),
+                    ("2026-12-13T15:00:00.000Z", 103, "META", 10, 500.00, "OPENING"),
+                ]
+                out = []
+                for ts_s, aid, sym, amt, prc, pe in all_tx:
+                    if ts_s >= qs["startDate"][0]:
+                        out.append(
+                            {
+                                "activityId": aid,
+                                "orderId": aid + 1000,
+                                "type": "TRADE",
+                                "time": ts_s.replace(".000Z", "+0000"),
+                                "transferItems": [
+                                    {"instrument": {"assetType": "EQUITY", "symbol": sym}, "amount": amt, "price": prc, "positionEffect": pe}
+                                ],
+                            }
+                        )
+                return 200, out
+            if "/orders" in parsed.path:
+                seen_ord_starts.append(qs["fromEnteredTime"][0])
+                return 200, []
+            return 404, None
+
+        sc = SchwabSyncAdapter(token_path=str(tok_p), config_path=str(cfg_p), http_get_fn=_sc_http, enforcer_running_fn=lambda: False)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_1d = sc.sync_recent(self.db, lookback_days=1)
+            self.assertTrue(r_1d["ok"])
+            self.assertEqual(r_1d["lookback_days"], 1)
+            self.assertEqual(r_1d["new_fills"], 1)
+            self.assertEqual(seen_tx_starts[-1], "2026-12-15T05:00:00.000Z")
+            self.assertEqual(seen_ord_starts[-1], "2026-12-09T05:00:00.000Z")  # 7d GTC cushion!
+
+            r_2d = sc.sync_recent(self.db, lookback_days=2)
+            self.assertTrue(r_2d["ok"])
+            self.assertEqual(r_2d["lookback_days"], 2)
+            self.assertEqual(r_2d["new_fills"], 1)  # adds D-1 MSFT only
+            self.assertEqual(seen_tx_starts[-1], "2026-12-14T05:00:00.000Z")
+
+            r_7d = sc.sync_recent(self.db, lookback_days=7)
+            self.assertTrue(r_7d["ok"])
+            self.assertEqual(r_7d["lookback_days"], 7)
+            self.assertEqual(r_7d["new_fills"], 1)  # adds D-2 META
+            self.assertEqual(seen_tx_starts[-1], "2026-12-09T05:00:00.000Z")
+
+        # Webull 1d explicit-date fallback: gateway rejects omitted dates (400), forces explicit start_date/end_date,
+        # NEVER sends equal start_date==end_date, and drops yesterday_et fills so 1d strictly ingests [today..today].
+        wb_cfg = self._write_wb_cfg(["WB_RAW_BOUNDS_1"], "bounds_wb")
+        wb_queries: list[dict[str, Any]] = []
+
+        def _wb_http(_ep: str, params: dict[str, Any], _hdrs: dict[str, str]):
+            wb_queries.append(dict(params))
+            if "start_date" not in params:
+                return 400, {"error_code": "INVALID_PARAM"}
+            self.assertNotEqual(params["start_date"], params["end_date"])
+            return 200, {
+                "data": [
+                    self._wb_order("W_TODAY", symbol="AAPL", place_iso="2026-12-15T15:00:00Z", fill_iso="2026-12-15T15:01:00Z"),
+                    self._wb_order("W_YEST", symbol="TSLA", place_iso="2026-12-14T15:00:00Z", fill_iso="2026-12-14T15:01:00Z"),
+                ]
+            }
+
+        wb_db = JournalDB(str(self.tmp_path / "wb_bounds.db"))
+        wb = WebullSyncAdapter(config_path=str(wb_cfg), http_get_fn=_wb_http, enforcer_running_fn=lambda: False)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            w1 = wb.sync_recent(wb_db, lookback_days=1)
+            self.assertTrue(w1["ok"], f"Webull 1d failed: {w1}")
+            self.assertEqual(w1["lookback_days"], 1)
+            self.assertEqual(w1["new_fills"], 1)  # Only W_TODAY ingested; W_YEST dropped!
+            self.assertEqual(self._exec_dates(wb_db), ["2026-12-15"])
+
+            w2 = wb.sync_recent(wb_db, lookback_days=2)
+            self.assertTrue(w2["ok"], f"Webull 2d failed: {w2}")
+            self.assertEqual(w2["lookback_days"], 2)
+            self.assertEqual(w2["new_fills"], 1)  # Now W_YEST ingested!
+            self.assertEqual(self._exec_dates(wb_db), ["2026-12-14", "2026-12-15"])
+
+    def test_webull_short_lookback_multileg_activity_and_working_order_floor(self) -> None:
+        # 1. Direct unit tests of `_max_webull_order_activity_et_date` (F2: legs[], items[], update_time > filled_time)
+        uo_leg = {
+            "order_id": "ML1",
+            "place_time_at": "2026-12-10T15:00:00Z",
+            "legs": [
+                {"filled_time_at": "2026-12-12T15:00:00Z"},
+                {"filled_time_at": "2026-12-15T15:00:00Z"},
+            ],
+        }
+        self.assertEqual(broker_sync._max_webull_order_activity_et_date(uo_leg), "2026-12-15")
+        uo_items = {
+            "order_id": "MI1",
+            "place_time_at": "2026-12-10T15:00:00Z",
+            "items": [{"update_time": "2026-12-14T16:00:00Z"}],
+        }
+        self.assertEqual(broker_sync._max_webull_order_activity_et_date(uo_items), "2026-12-14")
+        uo_upd_newer = {
+            "order_id": "MU1",
+            "place_time_at": "2026-12-10T15:00:00Z",
+            "filled_time_at": "2026-12-11T15:00:00Z",
+            "update_time": "2026-12-15T17:00:00Z",
+        }
+        self.assertEqual(broker_sync._max_webull_order_activity_et_date(uo_upd_newer), "2026-12-15")
+
+        # 2. 1d/2d pagination floor stops cleanly without mutating `webull_synced_windows_v1` / `webull_incomplete_backfill_v1`,
+        #    AND keeps paging when a page contains a multi-leg / update_time item with recent activity (F2).
+        raw_a1, raw_a2 = "WB_FLOOR_A1", "WB_FLOOR_A2"
+        canon_a1 = canonicalize_webull_account(raw_a1)
+        canon_a2 = canonicalize_webull_account(raw_a2)
+        wb_cfg = self._write_wb_cfg([raw_a1, raw_a2], "wb_floor")
+        wb_db = JournalDB(str(self.tmp_path / "wb_floor.db"))
+
+        sentinel_win = json.dumps({canon_a1: [["2026-11-01", "2026-11-06", 1765000000]]}, separators=(",", ":"))
+        sentinel_inc = json.dumps({canon_a1: [["2026-11-07", "2026-11-12", 1765000000]]}, separators=(",", ":"))
+        conn = wb_db._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_synced_windows_v1', ?, '2026-12-15T00:00:00Z')",
+                (sentinel_win,),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_incomplete_backfill_v1', ?, '2026-12-15T00:00:00Z')",
+                (sentinel_inc,),
+            )
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+
+        pages_called: dict[str, int] = {raw_a1: 0, raw_a2: 0}
+        phase = {"name": "seed_open_gtc"}
+
+        def _wb_floor_http(_ep: str, params: dict[str, Any], _hdrs: dict[str, str]):
+            aid = params["account_id"]
+            cur = params.get("last_client_order_id")
+            pages_called[aid] = pages_called.get(aid, 0) + 1
+            if phase["name"] == "seed_open_gtc":
+                # Account 1 has an open GTC placed on D-3 (2026-12-12); Account 2 has only terminal fills on D (2026-12-15)
+                if aid == raw_a1:
+                    return 200, {
+                        "data": [
+                            self._wb_order("A1_TODAY", symbol="SPY", place_iso="2026-12-15T15:00:00Z", fill_iso="2026-12-15T15:00:05Z"),
+                            self._wb_order("A1_GTC_OPEN", status="WORKING", symbol="QQQ", place_iso="2026-12-12T15:00:00Z", fill_iso=None),
+                        ]
+                    }
+                return 200, {
+                    "data": [
+                        self._wb_order("A2_TODAY", symbol="IWM", place_iso="2026-12-15T15:00:00Z", fill_iso="2026-12-15T15:00:05Z"),
+                    ]
+                }
+            if phase["name"] == "gtc_fills_behind_100_d1_orders":
+                # Today is 2026-12-15; 1d sync runs:
+                # - Account 1 has open_floor_et=2026-12-12 -> MUST page past a full 100-order page of D-1 orders to catch
+                #   the D-3 GTC order that filled today (and also passes a page with update_time=today), then floor-stops
+                #   on Page 3 (all D-4 orders) and CLEARS open_floor_et immediately!
+                # - Account 2 has open_floor_et="" -> MUST stop on Page 1 (all D-1 orders < today) without paging to Page 2!
+                if aid == raw_a1:
+                    if cur is None:
+                        pg1 = [
+                            self._wb_order(
+                                f"A1_D1_{i}",
+                                symbol="AMD",
+                                place_iso="2026-12-14T15:00:00Z",
+                                fill_iso="2026-12-14T15:00:05Z",
+                            )
+                            for i in range(100)
+                        ]
+                        return 200, {"data": pg1}
+                    if cur == "A1_D1_99":
+                        # Page 2 has the D-3 GTC order now FILLED today + an update_time-today order + filler from D-2
+                        pg2 = [
+                            self._wb_order(
+                                "A1_GTC_OPEN",
+                                status="FILLED",
+                                symbol="QQQ",
+                                qty="25",
+                                price="510.00",
+                                place_iso="2026-12-12T15:00:00Z",
+                                fill_iso="2026-12-15T16:10:00Z",
+                            ),
+                            {
+                                "order_id": "A1_UPD_F2",
+                                "client_order_id": "A1_UPD_F2",
+                                "status": "CANCELLED",
+                                "side": "BUY",
+                                "symbol": "MSFT",
+                                "instrument_type": "EQUITY",
+                                "filled_qty": "0",
+                                "filled_price": "0",
+                                "place_time_at": "2026-12-10T15:00:00Z",
+                                "update_time": "2026-12-15T16:00:00Z",
+                            },
+                        ] + [
+                            self._wb_order(
+                                f"A1_D2_{i}",
+                                symbol="AMD",
+                                place_iso="2026-12-13T15:00:00Z",
+                                fill_iso="2026-12-13T15:00:05Z",
+                            )
+                            for i in range(98)
+                        ]
+                        return 200, {"data": pg2}
+                    # Page 3: all D-4 orders (< 2026-12-12) -> Safeguard #1 floor stop!
+                    pg3 = [
+                        self._wb_order(
+                            f"A1_D4_{i}",
+                            symbol="AMD",
+                            place_iso="2026-12-11T15:00:00Z",
+                            fill_iso="2026-12-11T15:00:05Z",
+                        )
+                        for i in range(100)
+                    ]
+                    return 200, {"data": pg3}
+                else:
+                    # Clean sibling Account 2: Page 1 is 100 D-1 orders (< today 2026-12-15) -> stops on Page 1!
+                    if cur is None:
+                        pg1 = [
+                            self._wb_order(
+                                f"A2_D1_{i}",
+                                symbol="IWM",
+                                place_iso="2026-12-14T15:00:00Z",
+                                fill_iso="2026-12-14T15:00:05Z",
+                            )
+                            for i in range(100)
+                        ]
+                        return 200, {"data": pg1}
+                    raise AssertionError("Clean sibling Account 2 should NOT deep-page past Page 1 on 1d sync!")
+            if phase["name"] == "seed_pending_partial_d2":
+                # On D-2 (2026-12-13), Account 1 has a PARTIAL_FILLED order
+                if aid == raw_a1:
+                    return 200, {
+                        "data": [
+                            self._wb_order(
+                                "A1_PARTIAL_D2",
+                                status="PARTIAL_FILLED",
+                                symbol="TSLA",
+                                price="250.00",
+                                place_iso="2026-12-13T14:30:00Z",
+                                fill_iso="2026-12-13T15:00:00Z",
+                            )
+                        ]
+                    }
+                return 200, {"data": []}
+            if phase["name"] == "partial_becomes_terminal_on_d":
+                # On D (2026-12-15), A1_PARTIAL_D2 was cancelled on D with filled_time still on D-2 (2026-12-13)
+                if aid == raw_a1:
+                    return 200, {
+                        "data": [
+                            {
+                                "order_id": "A1_PARTIAL_D2",
+                                "client_order_id": "A1_PARTIAL_D2",
+                                "status": "CANCELLED",
+                                "side": "BUY",
+                                "symbol": "TSLA",
+                                "instrument_type": "EQUITY",
+                                "filled_qty": "5",
+                                "filled_price": "250.00",
+                                "place_time_at": "2026-12-13T14:30:00Z",
+                                "filled_time_at": "2026-12-13T15:00:00Z",
+                                "update_time": "2026-12-15T14:30:00Z",
+                                "commission": "0.00",
+                                "fees": [{"actual_value": "0.02"}],
+                            }
+                        ]
+                    }
+                return 200, {"data": []}
+            return 200, {"data": []}
+
+        wb = WebullSyncAdapter(config_path=str(wb_cfg), http_get_fn=_wb_floor_http, enforcer_running_fn=lambda: False, app_version=APP_VERSION)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_seed = wb.sync_recent(wb_db, lookback_days=7)
+            self.assertTrue(r_seed["ok"])
+            wm_seed = self._read_watermarks(wb_db)
+            self.assertEqual(wm_seed[canon_a1]["open_floor_et"], "2026-12-12")
+            self.assertEqual(wm_seed[canon_a2]["open_floor_et"], "")
+
+            # Now run 1d sync: Account 1 pages through D-1 & D-2/GTC -> floor stops on Page 3 (D-4),
+            # catches the D-3 GTC fill on D (QQQ 25 @ 510), and clears open_floor_et immediately!
+            # Clean sibling Account 2 stops on Page 1 (zero deep paging)!
+            phase["name"] = "gtc_fills_behind_100_d1_orders"
+            pages_called[raw_a1] = 0
+            pages_called[raw_a2] = 0
+            r_gtc = wb.sync_recent(wb_db, lookback_days=1)
+            self.assertTrue(r_gtc["ok"])
+            self.assertTrue(r_gtc["sync_stats"]["w0_floor_stopped"])
+            self.assertEqual(pages_called[raw_a1], 3)
+            self.assertEqual(pages_called[raw_a2], 1)
+            self.assertEqual(r_gtc["new_fills"], 1)  # QQQ GTC fill ingested!
+            wm_after = self._read_watermarks(wb_db)
+            self.assertEqual(wm_after[canon_a1]["open_floor_et"], "")  # Cleared immediately — zero 14d sticky floor!
+
+        # Verify webull_synced_windows_v1 and webull_incomplete_backfill_v1 remained 100% untouched!
+        conn2 = wb_db._connect()
+        try:
+            got_win = conn2.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_synced_windows_v1'"
+            ).fetchone()["meta_value"]
+            got_inc = conn2.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_incomplete_backfill_v1'"
+            ).fetchone()["meta_value"]
+        finally:
+            conn2.close()
+        self.assertEqual(got_win, sentinel_win)
+        self.assertEqual(got_inc, sentinel_inc)
+
+        # 3. F3: D-2 pending_partials order turning terminal on D pulls Auto-Sync back 3d, ingests D-2 fill, clears pending_from_et
+        wb_db2 = JournalDB(str(self.tmp_path / "wb_f3.db"))
+        phase["name"] = "seed_pending_partial_d2"
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-13"):
+            r_p1 = wb.sync_recent(wb_db2, lookback_days=7)
+            self.assertTrue(r_p1["ok"])
+            self.assertEqual(r_p1["pending_partials_count"], 1)
+            wm_p1 = self._read_watermarks(wb_db2)
+            self.assertEqual(wm_p1[canon_a1]["pending_from_et"], "2026-12-13")
+
+        # Simulate a clean 1d sync on D-1 (2026-12-14) while partial is still open on D-2 -> pending_from_et preserved!
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-14"):
+            r_p_mid = wb.sync_recent(wb_db2, lookback_days=2)
+            self.assertTrue(r_p_mid["ok"])
+            self.assertEqual(self._read_watermarks(wb_db2)[canon_a1]["pending_from_et"], "2026-12-13")
+
+        # On D (2026-12-15), adaptive_auto resolves 3d (back to 2026-12-13), ingests the now-terminal D-2 fill, and clears pending_from_et!
+        phase["name"] = "partial_becomes_terminal_on_d"
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_p2 = wb.sync_recent(wb_db2, adaptive_auto=True)
+            self.assertTrue(r_p2["ok"])
+            self.assertEqual(r_p2["lookback_days"], 3)
+            self.assertEqual(r_p2["new_fills"], 1)
+            self.assertEqual(self._exec_dates(wb_db2), ["2026-12-13"])
+            self.assertEqual(self._read_watermarks(wb_db2)[canon_a1]["pending_from_et"], "")
+
+    def test_schwab_short_lookback_gtc_7d_orders_cushion_and_fee_upgrades(self) -> None:
+        tok_p, cfg_p = self._write_schwab_files("gtc_sc")
+        seen_urls: list[str] = []
+        stage = {"tx_settled": False, "mon_settled": False}
+
+        def _sc_http(url: str, _tok: str):
+            seen_urls.append(url)
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888202", "hashValue": "HASH_SC_202"}]
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "/transactions" in parsed.path:
+                out = []
+                if stage["tx_settled"] and qs["startDate"][0] <= "2026-12-14T05:00:00.000Z":
+                    out.append(
+                        {
+                            "activityId": 8801,
+                            "orderId": 9901,
+                            "type": "TRADE",
+                            "time": "2026-12-14T15:00:00+0000",
+                            "transferItems": [
+                                {"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -0.22},
+                                {"instrument": {"assetType": "EQUITY", "symbol": "NVDA"}, "amount": 100, "price": 130.00, "positionEffect": "OPENING"},
+                            ],
+                        }
+                    )
+                if stage["mon_settled"] and qs["startDate"][0] <= "2026-12-11T05:00:00.000Z":
+                    out.append(
+                        {
+                            "activityId": 8802,
+                            "orderId": 9902,
+                            "type": "TRADE",
+                            "time": "2026-12-11T15:00:00+0000",
+                            "transferItems": [
+                                {"feeType": "TAF_FEE", "instrument": {"assetType": "CURRENCY"}, "cost": -0.35},
+                                {"instrument": {"assetType": "EQUITY", "symbol": "AAPL"}, "amount": 50, "price": 220.00, "positionEffect": "OPENING"},
+                            ],
+                        }
+                    )
+                return 200, out
+            if "/orders" in parsed.path:
+                # 1. GTC order entered 5 days ago (2026-12-10) that filled TODAY (2026-12-15) -> MUST ingest!
+                # 2. Old order entered & filled 5 days ago (2026-12-10) -> MUST drop silently with out_of_window_rows==0!
+                return 200, [
+                    {
+                        "orderId": 7001,
+                        "status": "FILLED",
+                        "enteredTime": "2026-12-10T14:30:00+0000",
+                        "orderLegCollection": [
+                            {"instruction": "BUY", "instrument": {"assetType": "EQUITY", "symbol": "AMD"}}
+                        ],
+                        "orderActivityCollection": [
+                            {
+                                "activityType": "EXECUTION",
+                                "executionType": "FILL",
+                                "executionLegs": [
+                                    {"legId": 1, "quantity": 50, "price": 145.00, "time": "2026-12-15T15:10:00+0000"}
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "orderId": 7002,
+                        "status": "FILLED",
+                        "enteredTime": "2026-12-10T14:30:00+0000",
+                        "orderLegCollection": [
+                            {"instruction": "BUY", "instrument": {"assetType": "EQUITY", "symbol": "OLD5D"}}
+                        ],
+                        "orderActivityCollection": [
+                            {
+                                "activityType": "EXECUTION",
+                                "executionType": "FILL",
+                                "executionLegs": [
+                                    {"legId": 1, "quantity": 10, "price": 50.00, "time": "2026-12-10T14:35:00+0000"}
+                                ],
+                            }
+                        ],
+                    },
+                ]
+            return 404, None
+
+        sc = SchwabSyncAdapter(token_path=str(tok_p), config_path=str(cfg_p), http_get_fn=_sc_http, enforcer_running_fn=lambda: False)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r1 = sc.sync_recent(self.db, lookback_days=1)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["new_fills"], 1)
+        self.assertEqual(r1["sync_stats"]["out_of_window_rows"], 0)
+        self.assertEqual(r1["warnings"], [])
+        self.assertEqual(self._exec_dates(self.db), ["2026-12-15"])
+        tx_u = [u for u in seen_urls if "/transactions?" in u][-1]
+        ord_u = [u for u in seen_urls if "/orders?" in u][-1]
+        self.assertIn("startDate=2026-12-15T05%3A00%3A00.000Z", tx_u)
+        self.assertIn("fromEnteredTime=2026-12-09T05%3A00%3A00.000Z", ord_u)
+
+        # Seed provisional fills on Mon 2026-12-14 and Fri 2026-12-11, then verify 2d (Tue) and 4d (Mon) fee upgrades!
+        self.db.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_202",
+                    "exec_time_utc": "2026-12-14T15:00:00Z",
+                    "exec_time_et": "2026-12-14 10:00:00",
+                    "trade_date_et": "2026-12-14",
+                    "symbol": "NVDA",
+                    "underlying": "NVDA",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("100"),
+                    "price": Decimal("130.00"),
+                    "commission": None,
+                    "fees": None,
+                    "fees_status": "provisional",
+                    "source": "schwab_orders",
+                    "source_key": "sc_ord1|SCHWAB_202|9901|1",
+                },
+                {
+                    "account": "SCHWAB_202",
+                    "exec_time_utc": "2026-12-11T15:00:00Z",
+                    "exec_time_et": "2026-12-11 10:00:00",
+                    "trade_date_et": "2026-12-11",
+                    "symbol": "AAPL",
+                    "underlying": "AAPL",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("50"),
+                    "price": Decimal("220.00"),
+                    "commission": None,
+                    "fees": None,
+                    "fees_status": "provisional",
+                    "source": "schwab_orders",
+                    "source_key": "sc_ord1|SCHWAB_202|9902|1",
+                },
+            ],
+            source_label="schwab_orders",
+        )
+        stage["tx_settled"] = True
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_tue = sc.sync_recent(self.db, lookback_days=2)
+        self.assertTrue(r_tue["ok"])
+        self.assertEqual(r_tue["upgraded_fills"], 1)
+
+        stage["mon_settled"] = True
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-14"):
+            r_mon = sc.sync_recent(self.db, lookback_days=4)
+        self.assertTrue(r_mon["ok"])
+        self.assertEqual(r_mon["upgraded_fills"], 1)
+
+    def test_adaptive_auto_sync_scenarios_invalidations_mixed_csv_and_partial_isolation(self) -> None:
+        # 1. Verify `_subtract_weekdays` across all 7 weekdays
+        # 2026-12-14 is Monday; 15=Tue, 16=Wed, 17=Thu, 18=Fri, 19=Sat, 20=Sun
+        self.assertEqual(journal_db._subtract_weekdays(dt.date(2026, 12, 14), 2), dt.date(2026, 12, 10))  # Mon -> Thu
+        self.assertEqual(journal_db._subtract_weekdays(dt.date(2026, 12, 15), 2), dt.date(2026, 12, 11))  # Tue -> Fri
+        self.assertEqual(journal_db._subtract_weekdays(dt.date(2026, 12, 16), 2), dt.date(2026, 12, 14))  # Wed -> Mon
+        self.assertEqual(journal_db._subtract_weekdays(dt.date(2026, 12, 17), 2), dt.date(2026, 12, 15))  # Thu -> Tue
+        self.assertEqual(journal_db._subtract_weekdays(dt.date(2026, 12, 18), 2), dt.date(2026, 12, 16))  # Fri -> Wed
+        self.assertEqual(journal_db._subtract_weekdays(dt.date(2026, 12, 19), 2), dt.date(2026, 12, 17))  # Sat -> Thu
+        self.assertEqual(journal_db._subtract_weekdays(dt.date(2026, 12, 20), 2), dt.date(2026, 12, 17))  # Sun -> Thu
+
+        acct = "SCHWAB_303"
+        # Scenario 4a: Fresh/unsynced account -> 7d
+        self.assertEqual(
+            self.db.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-15", app_version="2.6.8")["lookback_days"],
+            7,
+        )
+
+        # Clean 7d sync on Tue 2026-12-15 with today's provisional trade -> Scenario 1 (same-day 2nd boot) -> 1d
+        self.db.ingest_executions(
+            [
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-12-15T15:00:00Z",
+                    "exec_time_et": "2026-12-15 10:00:00",
+                    "trade_date_et": "2026-12-15",
+                    "symbol": "SPY",
+                    "underlying": "SPY",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("10"),
+                    "price": Decimal("600.00"),
+                    "commission": None,
+                    "fees": None,
+                    "fees_status": "provisional",
+                    "source": "schwab_orders",
+                    "source_key": "sc_ord1|SCHWAB_303|1|1",
+                }
+            ],
+            source_label="schwab_orders",
+        )
+        self.db.record_broker_sync_watermarks(
+            attempted_accounts=[acct],
+            clean_accounts=[acct],
+            start_et_str="2026-12-09",
+            sync_started_et="2026-12-15",
+            sync_started_utc="2026-12-15T16:00:00Z",
+            days_clamped=7,
+            app_version="2.6.8",
+        )
+        self.assertEqual(
+            self.db.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-15", app_version="2.6.8")["lookback_days"],
+            1,
+        )
+
+        # Scenario 2: Wed 2026-12-16 1st boot (even with late-afternoon Tue fills not in DB yet) -> 2d
+        self.assertEqual(
+            self.db.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-16", app_version="2.6.8")["lookback_days"],
+            2,
+        )
+
+        # Scenario 3: Monday 1st boot + 3-day holiday weekend preservation
+        db_mon = JournalDB(str(self.tmp_path / "mon_holiday.db"))
+        db_mon.ingest_executions(
+            [
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-12-11T15:00:00Z",
+                    "exec_time_et": "2026-12-11 10:00:00",
+                    "trade_date_et": "2026-12-11",
+                    "symbol": "QQQ",
+                    "underlying": "QQQ",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("10"),
+                    "price": Decimal("500.00"),
+                    "commission": None,
+                    "fees": None,
+                    "fees_status": "provisional",
+                    "source": "schwab_orders",
+                    "source_key": "sc_ord1|SCHWAB_303|55|1",
+                }
+            ],
+            source_label="schwab_orders",
+        )
+        db_mon.record_broker_sync_watermarks(
+            attempted_accounts=[acct],
+            clean_accounts=[acct],
+            start_et_str="2026-12-05",
+            sync_started_et="2026-12-11",
+            sync_started_utc="2026-12-11T21:00:00Z",
+            days_clamped=7,
+            app_version="2.6.8",
+        )
+        # Monday 2026-12-14 1st boot -> 4d (reaches Friday 2026-12-11)
+        self.assertEqual(
+            db_mon.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-14", app_version="2.6.8")["lookback_days"],
+            4,
+        )
+        # Suppose Monday 2026-12-14 is a holiday: 4d sync runs cleanly on Monday, Friday fees STILL provisional!
+        db_mon.record_broker_sync_watermarks(
+            attempted_accounts=[acct],
+            clean_accounts=[acct],
+            start_et_str="2026-12-11",
+            sync_started_et="2026-12-14",
+            sync_started_utc="2026-12-14T15:00:00Z",
+            days_clamped=4,
+            app_version="2.6.8",
+        )
+        # Because _subtract_weekdays(Mon 12/14, 2) == Thu 12/10, Friday 12/11 is NOT retired on Monday!
+        self.assertNotIn("2026-12-11", self._read_watermarks(db_mon)[acct]["settled_tried_dates"])
+        # So Tuesday 2026-12-15 1st boot STILL reaches back 5d to Friday 2026-12-11!
+        self.assertEqual(
+            db_mon.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-15", app_version="2.6.8")["lookback_days"],
+            5,
+        )
+        # After Tuesday 5d sync runs cleanly (even if Friday row remained stuck provisional -> F5 retirement!),
+        # _subtract_weekdays(Tue 12/15, 2) == Fri 12/11 retires Friday so Tuesday 2nd boot drops to 1d!
+        db_mon.record_broker_sync_watermarks(
+            attempted_accounts=[acct],
+            clean_accounts=[acct],
+            start_et_str="2026-12-11",
+            sync_started_et="2026-12-15",
+            sync_started_utc="2026-12-15T15:00:00Z",
+            days_clamped=5,
+            app_version="2.6.8",
+        )
+        self.assertIn("2026-12-11", self._read_watermarks(db_mon)[acct]["settled_tried_dates"])
+        self.assertEqual(
+            db_mon.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-15", app_version="2.6.8")["lookback_days"],
+            1,
+        )
+
+        # Per-row CSV pruning: importing a new NULL-fee CSV row on 2026-12-11 prunes 2026-12-11 from settled_tried_dates
+        # and triggers one fee-upgrade pass (5d), without affecting unrelated tried dates!
+        db_mon.ingest_executions(
+            [
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-12-11T16:00:00Z",
+                    "exec_time_et": "2026-12-11 11:00:00",
+                    "trade_date_et": "2026-12-11",
+                    "symbol": "IWM",
+                    "underlying": "IWM",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("20"),
+                    "price": Decimal("210.00"),
+                    "commission": None,
+                    "fees": None,
+                    "fees_status": "provisional",
+                    "source": "tos_csv",
+                    "source_key": "tos1|SCHWAB_303|csv_null_fee_1",
+                }
+            ],
+            source_label="tos_csv",
+        )
+        self.assertNotIn("2026-12-11", self._read_watermarks(db_mon)[acct]["settled_tried_dates"])
+        self.assertEqual(
+            db_mon.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-15", app_version="2.6.8")["lookback_days"],
+            5,
+        )
+
+        # Also verify Monday 2nd boot drops straight to 1d when Friday settled on Monday 1st boot
+        db_mon_ok = JournalDB(str(self.tmp_path / "mon_settled.db"))
+        db_mon_ok.ingest_executions(
+            [
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-12-11T15:00:00Z",
+                    "exec_time_et": "2026-12-11 10:00:00",
+                    "trade_date_et": "2026-12-11",
+                    "symbol": "QQQ",
+                    "underlying": "QQQ",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("10"),
+                    "price": Decimal("500.00"),
+                    "commission": Decimal("0.00"),
+                    "fees": Decimal("0.10"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "sc_tx1|SCHWAB_303|55|1",
+                }
+            ],
+            source_label="schwab_api",
+        )
+        db_mon_ok.record_broker_sync_watermarks(
+            attempted_accounts=[acct],
+            clean_accounts=[acct],
+            start_et_str="2026-12-05",
+            sync_started_et="2026-12-11",
+            sync_started_utc="2026-12-11T21:00:00Z",
+            days_clamped=7,
+            app_version="2.6.8",
+        )
+        db_mon_ok.record_broker_sync_watermarks(
+            attempted_accounts=[acct],
+            clean_accounts=[acct],
+            start_et_str="2026-12-11",
+            sync_started_et="2026-12-14",
+            sync_started_utc="2026-12-14T16:00:00Z",
+            days_clamped=4,
+            app_version="2.6.8",
+        )
+        self.assertEqual(
+            db_mon_ok.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-14", app_version="2.6.8")["lookback_days"],
+            1,
+        )
+
+        # Scenario 4b: Multi-day absence (clean 2026-12-14, now 2026-12-25) -> 7d, AND disjoint manual 1d does NOT advance clean_through_et!
+        self.assertEqual(
+            db_mon_ok.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-25", app_version="2.6.8")["lookback_days"],
+            7,
+        )
+        db_mon_ok.record_broker_sync_watermarks(
+            attempted_accounts=[acct],
+            clean_accounts=[acct],
+            start_et_str="2026-12-25",
+            sync_started_et="2026-12-25",
+            sync_started_utc="2026-12-25T16:00:00Z",
+            days_clamped=1,
+            app_version="2.6.8",
+        )
+        self.assertEqual(self._read_watermarks(db_mon_ok)[acct]["clean_through_et"], "2026-12-14")
+        self.assertEqual(
+            db_mon_ok.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-25", app_version="2.6.8")["lookback_days"],
+            7,
+        )
+
+        # Scenario 4c (F6): APP_VERSION bump -> 7d, AND disjoint manual 1d post-upgrade MUST NOT stamp new app_ver!
+        self.assertEqual(
+            self.db.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-15", app_version="2.6.9")["lookback_days"],
+            7,
+        )
+        self.db.record_broker_sync_watermarks(
+            attempted_accounts=[acct],
+            clean_accounts=[acct],
+            start_et_str="2026-12-15",
+            sync_started_et="2026-12-15",
+            sync_started_utc="2026-12-15T17:00:00Z",
+            days_clamped=1,
+            app_version="2.6.9",
+        )
+        self.assertEqual(self._read_watermarks(self.db)[acct]["app_ver"], "2.6.8")
+        self.assertEqual(
+            self.db.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-15", app_version="2.6.9")["lookback_days"],
+            7,
+        )
+
+        # Scenario 4d: `.pnlbak` restore (`rotate_data_epoch`) deletes `broker_sync_watermarks_v1` -> 7d
+        self.db.rotate_data_epoch()
+        self.assertEqual(self._read_watermarks(self.db), {})
+        self.assertEqual(
+            self.db.resolve_adaptive_auto_sync_plan([acct], today_et_str="2026-12-15", app_version="2.6.8")["lookback_days"],
+            7,
+        )
+
+        # Scenario 4e: `rekey_account` removes both old & new account keys from watermarks
+        db_rk = JournalDB(str(self.tmp_path / "rekey_wm.db"))
+        db_rk.ingest_executions(
+            [
+                {
+                    "account": "WEBULL_DEFAULT",
+                    "exec_time_utc": "2026-12-15T15:00:00Z",
+                    "exec_time_et": "2026-12-15 10:00:00",
+                    "trade_date_et": "2026-12-15",
+                    "symbol": "AAPL",
+                    "underlying": "AAPL",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("10"),
+                    "price": Decimal("200.00"),
+                    "commission": Decimal("0.00"),
+                    "fees": Decimal("0.05"),
+                    "fees_status": "final",
+                    "source": "webull_csv",
+                    "source_key": "wb_csv1|WEBULL_DEFAULT|1",
+                }
+            ],
+            source_label="webull_csv",
+        )
+        db_rk.record_broker_sync_watermarks(
+            attempted_accounts=["WEBULL_DEFAULT", "WEBULL_AABBCCDD", "SCHWAB_KEEP"],
+            clean_accounts=["WEBULL_DEFAULT", "WEBULL_AABBCCDD", "SCHWAB_KEEP"],
+            start_et_str="2026-12-09",
+            sync_started_et="2026-12-15",
+            sync_started_utc="2026-12-15T16:00:00Z",
+            days_clamped=7,
+            app_version="2.6.8",
+        )
+        db_rk.rekey_account("WEBULL_DEFAULT", "WEBULL_AABBCCDD")
+        wm_rk = self._read_watermarks(db_rk)
+        self.assertNotIn("WEBULL_DEFAULT", wm_rk)
+        self.assertNotIn("WEBULL_AABBCCDD", wm_rk)
+        self.assertIn("SCHWAB_KEEP", wm_rk)
+
+        # Scenario 4f: Schwab 3-account partial 429 isolation:
+        # Acct1 succeeds cleanly -> advances; Acct2 hits 429 -> dirty=True; Acct3 skipped pre-query -> stays neutral!
+        tok_3, cfg_3 = self._write_schwab_files("sc3")
+        db_sc3 = JournalDB(str(self.tmp_path / "sc3.db"))
+        db_sc3.record_broker_sync_watermarks(
+            attempted_accounts=["SCHWAB_111", "SCHWAB_222", "SCHWAB_333"],
+            clean_accounts=["SCHWAB_111", "SCHWAB_222", "SCHWAB_333"],
+            start_et_str="2026-12-08",
+            sync_started_et="2026-12-14",
+            sync_started_utc="2026-12-14T16:00:00Z",
+            days_clamped=7,
+            app_version="2.6.8",
+        )
+
+        def _sc3_http(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [
+                    {"accountNumber": "99990111", "hashValue": "H_111"},
+                    {"accountNumber": "99990222", "hashValue": "H_222"},
+                    {"accountNumber": "99990333", "hashValue": "H_333"},
+                ]
+            if "/accounts/H_111/" in url:
+                return 200, []
+            if "/accounts/H_222/" in url:
+                return 429, {"message": "Too Many Requests"}
+            raise AssertionError(f"H_333 should be skipped pre-query after H_222 429, got {url}")
+
+        sc3 = SchwabSyncAdapter(token_path=str(tok_3), config_path=str(cfg_3), http_get_fn=_sc3_http, enforcer_running_fn=lambda: False, app_version="2.6.8")
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_sc3 = sc3.sync_recent(db_sc3, lookback_days=2)
+        self.assertTrue(r_sc3["ok"])
+        self.assertEqual(r_sc3["status"], "partial_rate_limited")
+        wm_sc3 = self._read_watermarks(db_sc3)
+        self.assertEqual(wm_sc3["SCHWAB_111"]["clean_through_et"], "2026-12-15")
+        self.assertFalse(wm_sc3["SCHWAB_111"]["dirty"])
+        self.assertTrue(wm_sc3["SCHWAB_222"]["dirty"])
+        self.assertEqual(wm_sc3["SCHWAB_333"]["clean_through_et"], "2026-12-14")
+        self.assertFalse(wm_sc3["SCHWAB_333"]["dirty"])
+
+        # Scenario 4g: Webull live-Enforcer yield neutrality (both mid-sync live abort AND started-open 429)
+        wb_enf_cfg = self._write_wb_cfg(["WB_ENF_YIELD_1"], "wb_enf_y")
+        canon_enf = canonicalize_webull_account("WB_ENF_YIELD_1")
+        db_wby = JournalDB(str(self.tmp_path / "wb_enf_yield.db"))
+        db_wby.record_broker_sync_watermarks(
+            attempted_accounts=[canon_enf],
+            clean_accounts=[canon_enf],
+            start_et_str="2026-12-08",
+            sync_started_et="2026-12-14",
+            sync_started_utc="2026-12-14T16:00:00Z",
+            days_clamped=7,
+            app_version="2.6.8",
+        )
+        enf_calls = {"n": 0}
+
+        def _enf_becomes_live() -> bool:
+            enf_calls["n"] += 1
+            return enf_calls["n"] >= 2  # False at start, True right before request!
+
+        wb_y1 = WebullSyncAdapter(
+            config_path=str(wb_enf_cfg),
+            http_get_fn=lambda _ep, _p, _h: (200, {"data": []}),
+            enforcer_running_fn=_enf_becomes_live,
+            app_version="2.6.8",
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_y1 = wb_y1.sync_recent(db_wby, lookback_days=2)
+        self.assertFalse(r_y1["ok"])
+        self.assertEqual(r_y1["status"], "enforcer_live")
+        wm_y1 = self._read_watermarks(db_wby)
+        self.assertEqual(wm_y1[canon_enf]["clean_through_et"], "2026-12-14")
+        self.assertFalse(wm_y1[canon_enf]["dirty"])
+
+        # Also started_with_enforcer_open=True hitting 429 after page 0 200 -> omitted from attempted -> watermark untouched!
+        pg_hit = {"n": 0}
+
+        def _wb_429_open(_ep, _p, _h):
+            pg_hit["n"] += 1
+            if pg_hit["n"] == 1:
+                return 200, {"data": [self._wb_order(f"O_{i}") for i in range(100)]}
+            return 429, {"message": "rate limit"}
+
+        wb_y2 = WebullSyncAdapter(
+            config_path=str(wb_enf_cfg),
+            http_get_fn=_wb_429_open,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda _s: None,
+            app_version="2.6.8",
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_y2 = wb_y2.sync_recent(db_wby, lookback_days=2)
+        self.assertEqual(r_y2["status"], "partial_rate_limited")
+        wm_y2 = self._read_watermarks(db_wby)
+        self.assertEqual(wm_y2[canon_enf]["clean_through_et"], "2026-12-14")
+        self.assertFalse(wm_y2[canon_enf]["dirty"])
+
+        # Scenario 4h: Mixed CSV+API DB — historical CSV-only sibling SCHWAB_999 in SQLite must NOT force
+        # post-discovery telemetry `lookback_days` to 7 when active API account SCHWAB_101 is clean today!
+        tok_mx, cfg_mx = self._write_schwab_files("sc_mix")
+        db_mx = JournalDB(str(self.tmp_path / "sc_mix.db"))
+        db_mx.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_999",
+                    "exec_time_utc": "2026-12-10T15:00:00Z",
+                    "exec_time_et": "2026-12-10 10:00:00",
+                    "trade_date_et": "2026-12-10",
+                    "symbol": "IBM",
+                    "underlying": "IBM",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("10"),
+                    "price": Decimal("200.00"),
+                    "commission": Decimal("0.00"),
+                    "fees": Decimal("0.01"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "tos1|SCHWAB_999|hist_1",
+                }
+            ],
+            source_label="tos_csv",
+        )
+        db_mx.record_broker_sync_watermarks(
+            attempted_accounts=["SCHWAB_101"],
+            clean_accounts=["SCHWAB_101"],
+            start_et_str="2026-12-09",
+            sync_started_et="2026-12-15",
+            sync_started_utc="2026-12-15T15:00:00Z",
+            days_clamped=7,
+            app_version=APP_VERSION,
+        )
+
+        def _sc_mix_http(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888101", "hashValue": "H_MX_101"}]
+            return 200, []
+
+        sc_mx = SchwabSyncAdapter(
+            token_path=str(tok_mx),
+            config_path=str(cfg_mx),
+            http_get_fn=_sc_mix_http,
+            enforcer_running_fn=lambda: False,
+            app_version=APP_VERSION,
+        )
+        srv, ctx = create_journal_server(
+            port=0,
+            db_path=str(self.tmp_path / "sc_mix.db"),
+            token_path=str(tok_mx),
+            config_path=str(cfg_mx),
+            schwab_adapter=sc_mx,
+            enforcer_running_fn=lambda: False,
+            journal_config_path=str(self.tmp_path / "j_mix_cfg.json"),
+            journal_token_path=str(self.tmp_path / "j_mix_tok.json"),
+            diagnostics_path=str(self.tmp_path / "j_mix_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "j_mix_bug.json"),
+        )
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            hdrs = {
+                "Content-Type": "application/json",
+                "Origin": base,
+                "X-Journal-Token": ctx.csrf_token,
+            }
+            with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"), mock.patch(
+                "journal_server.now_et_date_str", return_value="2026-12-15"
+            ):
+                req = urllib.request.Request(
+                    f"{base}/api/sync-brokers",
+                    data=json.dumps({"broker": "SCHWAB", "auto": True}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with opener.open(req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 202)
+                for _ in range(80):
+                    req_j = urllib.request.Request(
+                        f"{base}/api/job-status",
+                        headers={"X-Journal-Token": ctx.csrf_token},
+                    )
+                    with opener.open(req_j, timeout=5.0) as jr:
+                        jst = json.loads(jr.read().decode("utf-8"))["job"]
+                    if not jst["running"]:
+                        break
+                    time.sleep(0.05)
+            self.assertTrue(jst["ok"])
+            self.assertEqual(jst["result"]["brokers"]["SCHWAB"]["lookback_days"], 1)
+            evts = [
+                e for e in ctx.diagnostics.read_recent_events()[0]
+                if e.get("event") == "sync_completed" and e.get("detail", {}).get("broker") == "schwab"
+            ]
+            self.assertTrue(evts)
+            self.assertEqual(evts[-1]["detail"]["lookback_days"], 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=2.0)
+
+    def test_http_validation_ui_dom_js_throttle_and_support_bundle_zero_leak(self) -> None:
+        tok_p, cfg_p = self._write_schwab_files("http_sc")
+        wb_cfg = self._write_wb_cfg(["WB_HTTP_1"], "http_wb")
+
+        def _sc_http(url: str, _tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "88888404", "hashValue": "H_404"}]
+            return 200, []
+
+        def _wb_http(_ep: str, _params: dict[str, Any], _hdrs: dict[str, str]):
+            return 200, {"data": [self._wb_order("W_H1", place_iso="2026-12-15T15:00:00Z", fill_iso="2026-12-15T15:00:05Z")]}
+
+        sc_ad = SchwabSyncAdapter(token_path=str(tok_p), config_path=str(cfg_p), http_get_fn=_sc_http, enforcer_running_fn=lambda: False, app_version=APP_VERSION)
+        wb_ad = WebullSyncAdapter(config_path=str(wb_cfg), http_get_fn=_wb_http, enforcer_running_fn=lambda: False, app_version=APP_VERSION)
+
+        srv, ctx = create_journal_server(
+            port=0,
+            db_path=self.db_path,
+            token_path=str(tok_p),
+            config_path=str(cfg_p),
+            schwab_adapter=sc_ad,
+            webull_adapter=wb_ad,
+            enforcer_running_fn=lambda: False,
+            journal_config_path=str(self.tmp_path / "j_http_cfg.json"),
+            journal_token_path=str(self.tmp_path / "j_http_tok.json"),
+            diagnostics_path=str(self.tmp_path / "j_http_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "j_http_bug.json"),
+        )
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            hdrs = {
+                "Content-Type": "application/json",
+                "Origin": base,
+                "X-Journal-Token": ctx.csrf_token,
+            }
+
+            def _post(route: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                req = urllib.request.Request(
+                    f"{base}{route}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                try:
+                    with opener.open(req, timeout=5.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as he:
+                    return he.code, json.loads(he.read().decode("utf-8"))
+
+            def _wait_job() -> dict[str, Any]:
+                for _ in range(100):
+                    req_j = urllib.request.Request(
+                        f"{base}/api/job-status",
+                        headers={"X-Journal-Token": ctx.csrf_token},
+                    )
+                    with opener.open(req_j, timeout=5.0) as jr:
+                        jst = json.loads(jr.read().decode("utf-8"))["job"]
+                    if not jst["running"]:
+                        return jst
+                    time.sleep(0.03)
+                raise AssertionError("Job timed out")
+
+            # 1. Strict HTTP 400 validation on boolean / float / whitespace / non-numeric / container `lookback_days`
+            for bad_val in (True, False, 1.5, 7.0, "", " 7 ", "abc", [1], {"days": 2}):
+                st_b, body_b = _post("/api/sync-brokers", {"broker": "SCHWAB", "auto": False, "lookback_days": bad_val})
+                self.assertEqual(st_b, 400, f"Expected 400 for /api/sync-brokers lookback_days={bad_val!r}, got {st_b}: {body_b}")
+                self.assertFalse(body_b.get("ok"))
+                st_s, body_s = _post("/api/sync-schwab", {"lookback_days": bad_val})
+                self.assertEqual(st_s, 400, f"Expected 400 for /api/sync-schwab lookback_days={bad_val!r}, got {st_s}: {body_s}")
+
+            # 2. `auto=True` MUST ignore invalid `lookback_days` (never 400) and run adaptive sync
+            with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"), mock.patch(
+                "journal_server.now_et_date_str", return_value="2026-12-15"
+            ):
+                st_auto, _ = _post("/api/sync-brokers", {"broker": "ALL", "auto": True, "lookback_days": True})
+                self.assertEqual(st_auto, 202)
+                j_auto = _wait_job()
+                self.assertTrue(j_auto["ok"])
+                self.assertEqual(j_auto["result"]["brokers"]["SCHWAB"]["lookback_days"], 7)
+                self.assertEqual(j_auto["result"]["brokers"]["WEBULL"]["lookback_days"], 7)
+
+                # Manual 1d & "2"d accepted
+                ctx.clear_sync_cooldown()
+                st_m1, _ = _post("/api/sync-brokers", {"broker": "SCHWAB", "auto": False, "lookback_days": 1})
+                self.assertEqual(st_m1, 202)
+                j_m1 = _wait_job()
+                self.assertEqual(j_m1["result"]["brokers"]["SCHWAB"]["lookback_days"], 1)
+
+                ctx.clear_sync_cooldown()
+                st_m2, _ = _post("/api/sync-schwab", {"lookback_days": "2"})
+                self.assertEqual(st_m2, 202)
+                j_m2 = _wait_job()
+                self.assertEqual(j_m2["result"]["lookback_days"], 2)
+
+            # 3. Topbar DOM, tooltips, JS payload omission on isAuto, and `node --check`
+            with opener.open(f"{base}/", timeout=5.0) as r_html:
+                html_doc = r_html.read().decode("utf-8")
+            m_sel = re.search(r'<select id="syncLookbackSel"[^>]*>([\s\S]*?)</select>', html_doc)
+            self.assertIsNotNone(m_sel)
+            assert m_sel is not None
+            self.assertIn('autocomplete="off"', m_sel.group(0))
+            opts = re.findall(r'<option value="(\d+)"([^>]*)>([^<]+)</option>', m_sel.group(1))
+            self.assertEqual([(v, lbl) for v, _a, lbl in opts], [("1", "1d"), ("2", "2d"), ("7", "7d"), ("30", "30d"), ("58", "58d")])
+            selected_vals = [v for v, attrs, _lbl in opts if "selected" in attrs]
+            self.assertEqual(selected_vals, ["7"])
+            self.assertIn("runs an adaptive 1d–7d broker sync automatically", html_doc)
+            self.assertIn("function updateSyncLookbackTooltip()", html_doc)
+            self.assertIn('"1": "1d: Today only (ET)"', html_doc)
+            self.assertIn("if (!isAuto) {\n        syncPayload.lookback_days = lookbackVal;", html_doc)
+
+            m_js = re.search(r"<script>([\s\S]*?)</script>", html_doc)
+            self.assertIsNotNone(m_js)
+            node_bin = shutil.which("node")
+            if node_bin and m_js:
+                js_tmp = self.tmp_path / "adaptive_sync_ui.js"
+                js_tmp.write_text(m_js.group(1), encoding="utf-8")
+                chk = subprocess.run([node_bin, "--check", str(js_tmp)], capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(chk.returncode, 0, msg=f"Embedded JS syntax error:\n{chk.stderr}")
+
+            # 4. `record_sync_outcome_throttled` 4d -> suppressed 4d -> 1d emits fresh event with prior_suppressed_count
+            ctx.record_sync_outcome_throttled(
+                broker="SCHWAB", status="synced", ok=True, is_auto=True,
+                detail={"broker": "schwab", "status": "synced", "ok": True, "auto": True, "lookback_days": 4, "new_fills": 0},
+            )
+            ctx.record_sync_outcome_throttled(
+                broker="SCHWAB", status="synced", ok=True, is_auto=True,
+                detail={"broker": "schwab", "status": "synced", "ok": True, "auto": True, "lookback_days": 4, "new_fills": 0},
+            )
+            ctx.record_sync_outcome_throttled(
+                broker="SCHWAB", status="synced", ok=True, is_auto=True,
+                detail={"broker": "schwab", "status": "synced", "ok": True, "auto": True, "lookback_days": 1, "new_fills": 0},
+            )
+            sc_evts = [
+                e for e in ctx.diagnostics.read_recent_events()[0]
+                if e.get("event") == "sync_completed" and e.get("detail", {}).get("broker") == "schwab"
+            ]
+            last_e = sc_evts[-1]["detail"]
+            self.assertEqual(last_e["lookback_days"], 1)
+            self.assertEqual(last_e.get("prior_suppressed_count"), 1)
+            self.assertNotIn("repeat_count", last_e)
+
+            # 5. Tightened `_SYNC_TARGET_REF_RE` across 1d..58d (rejecting 0d, 59d, 1234d)
+            for d_n in range(1, 59):
+                for b_pfx in ("schwab", "webull"):
+                    tok = f"{b_pfx}_sync_{d_n}d"
+                    self.assertEqual(journal_db.classify_import_target_kind(tok), tok)
+                    scrubbed, hits = journal_server._scrub_support_acct_keys(tok)
+                    self.assertEqual((scrubbed, hits), (tok, 0))
+            for bad_tok in ("schwab_sync_0d", "webull_sync_59d", "schwab_sync_1234d", "webull_sync_9999d"):
+                self.assertEqual(journal_db.classify_import_target_kind(bad_tok), "other")
+                scrubbed_bad, hits_bad = journal_server._scrub_support_acct_keys(bad_tok)
+                self.assertEqual(hits_bad, 1, f"Expected account-tail scrubber hit on {bad_tok!r}, got {scrubbed_bad!r}")
+
+            # 6. Real Schwab + Webull `sync_stats` subset lock, Support Bundle/Packet zero-redaction & zero watermark leak!
+            with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+                sc_real = sc_ad.sync_recent(ctx.db, lookback_days=1)
+                wb_real = wb_ad.sync_recent(ctx.db, lookback_days=1)
+            allowed_stat_keys = journal_server._SUPPORT_SCALAR_INT_BOOL_KEYS | journal_server._SUPPORT_CODE_KEYS
+            self.assertTrue(
+                set(sc_real["sync_stats"].keys()).issubset(allowed_stat_keys),
+                f"Unallowlisted Schwab sync_stats keys: {set(sc_real['sync_stats'].keys()) - allowed_stat_keys}",
+            )
+            self.assertTrue(
+                set(wb_real["sync_stats"].keys()).issubset(allowed_stat_keys),
+                f"Unallowlisted Webull sync_stats keys: {set(wb_real['sync_stats'].keys()) - allowed_stat_keys}",
+            )
+            self.assertTrue(self._read_watermarks(ctx.db))  # Watermarks exist in SQLite!
+
+            with mock.patch("journal_db.now_et_date_str", return_value="2026-12-15"):
+                bundle_res = ctx.build_sanitized_support_bundle(raw_user_note="")
+                packet_res = ctx.build_sanitized_support_packet(raw_user_note="")
+            self.assertEqual(bundle_res["redaction_count"], 0, f"Unexpected bundle redactions: {bundle_res}")
+            self.assertEqual(packet_res["redaction_count"], 0, f"Unexpected packet redactions: {packet_res}")
+            pkt_obj = json.loads(packet_res["packet_pretty_json"])
+            _assert_safe_support_packet_envelope(pkt_obj)
+            bundle_txt = json.dumps(bundle_res["bundle"])
+            self.assertNotIn("broker_sync_watermarks_v1", bundle_txt)
+            self.assertNotIn("broker_sync_watermarks_v1", packet_res["packet_pretty_json"])
+            self.assertNotIn("SCHWAB_404", bundle_txt)
+            self.assertNotIn("SCHWAB_404", packet_res["packet_pretty_json"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=2.0)
+
+    def test_cold_audit_regressions_gtc_partial_floor_30d_fallback_clock_jump_and_mock_adapter(self) -> None:
+        # 1. Pass-1 MEDIUM #1: D-5 GTC order partially filled D-2, cancelled on D -> manual 1d sync on D
+        #    MUST retain open_floor_et=D-5 while pending_from_et=D-2 is carried, so next Auto-Sync (3d)
+        #    pages past 100 D-3 orders to catch the D-2 fill and then clears BOTH fields.
+        raw_id = "WB_M1_ACCT"
+        canon_id = canonicalize_webull_account(raw_id)
+        wb_cfg = self._write_wb_cfg([raw_id], "wb_m1")
+        db_m1 = JournalDB(str(self.tmp_path / "wb_m1.db"))
+        stage = {"name": "partial_open"}
+
+        def _wb_m1_http(_ep: str, params: dict[str, Any], _hdrs: dict[str, str]):
+            cur = params.get("last_client_order_id")
+            if stage["name"] == "partial_open":
+                return 200, {
+                    "data": [
+                        self._wb_order(
+                            "GTC_PART_D5",
+                            status="PARTIAL_FILLED",
+                            symbol="NVDA",
+                            price="140.00",
+                            place_iso="2026-12-10T15:00:00Z",
+                            fill_iso="2026-12-13T15:00:00Z",
+                        )
+                    ]
+                }
+            # Cancelled on D (2026-12-15) with filled_time on D-2 (2026-12-13) and place_time on D-5 (2026-12-10),
+            # hidden behind 100 orders from D-3 (2026-12-12) so floor MUST stay at D-5 (2026-12-10)!
+            if cur is None:
+                return 200, {
+                    "data": [
+                        self._wb_order(
+                            f"FILLER_D3_{i}",
+                            symbol="SPY",
+                            place_iso="2026-12-12T15:00:00Z",
+                            fill_iso="2026-12-12T15:00:05Z",
+                        )
+                        for i in range(100)
+                    ]
+                }
+            if cur == "FILLER_D3_99":
+                return 200, {
+                    "data": [
+                        {
+                            "order_id": "GTC_PART_D5",
+                            "client_order_id": "GTC_PART_D5",
+                            "status": "CANCELLED",
+                            "side": "BUY",
+                            "symbol": "NVDA",
+                            "instrument_type": "EQUITY",
+                            "filled_qty": "5",
+                            "filled_price": "140.00",
+                            "place_time_at": "2026-12-10T15:00:00Z",
+                            "filled_time_at": "2026-12-13T15:00:00Z",
+                            "commission": "0.00",
+                            "fees": [{"actual_value": "0.02"}],
+                        }
+                    ]
+                }
+            return 200, {"data": []}
+
+        wb_m1 = WebullSyncAdapter(config_path=str(wb_cfg), http_get_fn=_wb_m1_http, enforcer_running_fn=lambda: False, app_version=APP_VERSION)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-13"):
+            self.assertTrue(wb_m1.sync_recent(db_m1, lookback_days=7)["ok"])
+        wm0 = self._read_watermarks(db_m1)[canon_id]
+        self.assertEqual(wm0["open_floor_et"], "2026-12-10")
+        self.assertEqual(wm0["pending_from_et"], "2026-12-13")
+
+        stage["name"] = "cancelled_behind_d3"
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_man1 = wb_m1.sync_recent(db_m1, lookback_days=1)
+            self.assertTrue(r_man1["ok"])
+            self.assertEqual(r_man1["new_fills"], 0)  # D-2 fill outside 1d window
+            wm_mid = self._read_watermarks(db_m1)[canon_id]
+            self.assertEqual(wm_mid["pending_from_et"], "2026-12-13")
+            self.assertEqual(wm_mid["open_floor_et"], "2026-12-10")  # Preserved while pending_from_et carried!
+
+            r_auto3 = wb_m1.sync_recent(db_m1, adaptive_auto=True)
+            self.assertTrue(r_auto3["ok"])
+            self.assertEqual(r_auto3["lookback_days"], 3)
+            self.assertEqual(r_auto3["new_fills"], 1)  # Caught GTC_PART_D5 behind 100 D-3 orders!
+            wm_done = self._read_watermarks(db_m1)[canon_id]
+            self.assertEqual(wm_done["pending_from_et"], "")
+            self.assertEqual(wm_done["open_floor_et"], "")  # Both cleared cleanly now!
+
+        # 2. Pass-1 MEDIUM #2: 30d Webull sync under v2 explicit-date fallback (w0_fallback_stage > 0) with Window 1
+        #    skipped via frontier MUST NOT wipe open_floor_et in Window 1 (2026-12-05).
+        raw_m2 = "WB_M2_ACCT"
+        canon_m2 = canonicalize_webull_account(raw_m2)
+        wb_cfg2 = self._write_wb_cfg([raw_m2], "wb_m2")
+        db_m2 = JournalDB(str(self.tmp_path / "wb_m2.db"))
+        db_m2.record_broker_sync_watermarks(
+            attempted_accounts=[canon_m2],
+            clean_accounts=[canon_m2],
+            start_et_str="2026-12-09",
+            sync_started_et="2026-12-15",
+            sync_started_utc="2026-12-15T15:00:00Z",
+            days_clamped=7,
+            app_version=APP_VERSION,
+            obs_open_floor_by_acct={canon_m2: "2026-12-05"},
+        )
+        # Mark older windows (2026-11-16..2026-12-08) covered in webull_synced_windows_v1 so only Window 0 runs
+        now_ep = int(time.time())
+        conn_m2 = db_m2._connect()
+        try:
+            conn_m2.execute("BEGIN IMMEDIATE;")
+            conn_m2.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_synced_windows_v1', ?, '2026-12-15T15:00:00Z')",
+                (json.dumps({canon_m2: [["2026-11-15", "2026-12-08", now_ep]]}),),
+            )
+            conn_m2.execute("COMMIT;")
+        finally:
+            conn_m2.close()
+
+        def _wb_m2_http(_ep: str, params: dict[str, Any], _hdrs: dict[str, str]):
+            if "start_date" not in params:
+                return 400, {"error_code": "INVALID_PARAM"}
+            return 200, {"data": []}
+
+        wb_m2 = WebullSyncAdapter(config_path=str(wb_cfg2), http_get_fn=_wb_m2_http, enforcer_running_fn=lambda: False, app_version=APP_VERSION)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_30 = wb_m2.sync_recent(db_m2, lookback_days=30)
+            self.assertTrue(r_30["ok"])
+            self.assertEqual(self._read_watermarks(db_m2)[canon_m2]["open_floor_et"], "2026-12-05")
+
+        # 3. Pass-1 LOW #3: WORKING GTC order placed D-20 clamps open_floor_et to floor_14d_str (D-14)
+        db_l3 = JournalDB(str(self.tmp_path / "wb_l3.db"))
+        wb_l3 = WebullSyncAdapter(
+            config_path=str(wb_cfg2),
+            http_get_fn=lambda _ep, _p, _h: (
+                200,
+                {
+                    "data": [
+                        self._wb_order(
+                            "OLD_GTC_20D",
+                            status="WORKING",
+                            symbol="MSFT",
+                            place_iso="2026-11-25T15:00:00Z",
+                            fill_iso=None,
+                        )
+                    ]
+                },
+            ),
+            enforcer_running_fn=lambda: False,
+            app_version=APP_VERSION,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            self.assertTrue(wb_l3.sync_recent(db_l3, lookback_days=7)["ok"])
+        self.assertEqual(self._read_watermarks(db_l3)[canon_m2]["open_floor_et"], "2026-12-01")  # 2026-12-15 - 14d
+
+        # 4. Webull `fee_backfill=True` leaves pre-existing `broker_sync_watermarks_v1` completely untouched
+        wm_before_bf = self._read_watermarks(db_l3)
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_bf = wb_l3.sync_recent(db_l3, fee_backfill=True)
+            self.assertTrue(r_bf["ok"])
+        self.assertEqual(self._read_watermarks(db_l3), wm_before_bf)
+
+        # 5. Backward clock jump (`today_et_str < clean_through_et`) -> 7d fallback & non-advancement on short sync
+        self.assertEqual(
+            db_l3.resolve_adaptive_auto_sync_plan([canon_m2], today_et_str="2026-12-14", app_version=APP_VERSION)["lookback_days"],
+            7,
+        )
+        db_l3.record_broker_sync_watermarks(
+            attempted_accounts=[canon_m2],
+            clean_accounts=[canon_m2],
+            start_et_str="2026-12-14",
+            sync_started_et="2026-12-14",
+            sync_started_utc="2026-12-14T15:00:00Z",
+            days_clamped=1,
+            app_version=APP_VERSION,
+        )
+        self.assertEqual(self._read_watermarks(db_l3)[canon_m2]["clean_through_et"], "2026-12-15")
+
+        # 6. Schwab `accounts_succeeded == 0` marks queried account `dirty=True`
+        tok_f, cfg_f = self._write_schwab_files("sc_fail0")
+        db_sf = JournalDB(str(self.tmp_path / "sc_fail0.db"))
+        db_sf.record_broker_sync_watermarks(
+            attempted_accounts=["SCHWAB_505"],
+            clean_accounts=["SCHWAB_505"],
+            start_et_str="2026-12-08",
+            sync_started_et="2026-12-14",
+            sync_started_utc="2026-12-14T16:00:00Z",
+            days_clamped=7,
+            app_version=APP_VERSION,
+        )
+        sc_fail = SchwabSyncAdapter(
+            token_path=str(tok_f),
+            config_path=str(cfg_f),
+            http_get_fn=lambda url, _t: (
+                (200, [{"accountNumber": "88888505", "hashValue": "H_505"}])
+                if "/accounts/accountNumbers" in url
+                else (500, {"error": "server_error"})
+            ),
+            enforcer_running_fn=lambda: False,
+            app_version=APP_VERSION,
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-15"):
+            r_sf = sc_fail.sync_recent(db_sf, lookback_days=2)
+        self.assertFalse(r_sf["ok"])
+        self.assertTrue(self._read_watermarks(db_sf)["SCHWAB_505"]["dirty"])
+
+        # 7. Custom/mock adapter WITHOUT `adaptive_auto` kwarg: `_callable_accepts_kwarg` returns False
+        #    and `/api/sync-brokers` dispatches `pre_lb` via `lookback_days` without raising `TypeError`!
+        captured_lb: list[int] = []
+
+        class _FixedSigSchwabAdapter:
+            broker_name = "SCHWAB"
+
+            def get_status(self):
+                return {"ready": True, "status": "ready", "enforcer_running": False, "accounts": [{"account": "SCHWAB_707"}]}
+
+            def sync_recent(self, db, lookback_days=7, disabled_accounts=None):
+                captured_lb.append(int(lookback_days))
+                return {
+                    "ok": True,
+                    "broker": "SCHWAB",
+                    "status": "synced",
+                    "lookback_days": int(lookback_days),
+                    "new_fills": 0,
+                    "skipped_fills": 0,
+                    "upgraded_fills": 0,
+                    "message": "ok",
+                }
+
+        mock_ad = _FixedSigSchwabAdapter()
+        self.assertFalse(journal_server._callable_accepts_kwarg(mock_ad.sync_recent, "adaptive_auto"))
+        self.assertTrue(journal_server._callable_accepts_kwarg(SchwabSyncAdapter.sync_recent, "adaptive_auto"))
+        self.assertTrue(journal_server._callable_accepts_kwarg(WebullSyncAdapter.sync_recent, "adaptive_auto"))
+
+        db_mk = JournalDB(str(self.tmp_path / "mock_ad.db"))
+        db_mk.record_broker_sync_watermarks(
+            attempted_accounts=["SCHWAB_707"],
+            clean_accounts=["SCHWAB_707"],
+            start_et_str="2026-12-09",
+            sync_started_et="2026-12-15",
+            sync_started_utc="2026-12-15T15:00:00Z",
+            days_clamped=7,
+            app_version=APP_VERSION,
+        )
+        srv_m, ctx_m = create_journal_server(
+            port=0,
+            db_path=str(self.tmp_path / "mock_ad.db"),
+            schwab_adapter=mock_ad,
+            enforcer_running_fn=lambda: False,
+            journal_config_path=str(self.tmp_path / "j_mk_cfg.json"),
+            journal_token_path=str(self.tmp_path / "j_mk_tok.json"),
+            diagnostics_path=str(self.tmp_path / "j_mk_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "j_mk_bug.json"),
+        )
+        ctx_m.persist_discovered_broker_accounts("SCHWAB", [{"account": "SCHWAB_707", "label": "Schwab ...707"}])
+        t_m = threading.Thread(target=srv_m.serve_forever, daemon=True)
+        t_m.start()
+        try:
+            base_m = f"http://127.0.0.1:{srv_m.server_address[1]}"
+            opener_m = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with mock.patch("journal_server.now_et_date_str", return_value="2026-12-15"):
+                req_m = urllib.request.Request(
+                    f"{base_m}/api/sync-brokers",
+                    data=json.dumps({"broker": "SCHWAB", "auto": True}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": base_m,
+                        "X-Journal-Token": ctx_m.csrf_token,
+                    },
+                    method="POST",
+                )
+                with opener_m.open(req_m, timeout=5.0) as resp_m:
+                    self.assertEqual(resp_m.status, 202)
+                for _ in range(80):
+                    req_jm = urllib.request.Request(
+                        f"{base_m}/api/job-status",
+                        headers={"X-Journal-Token": ctx_m.csrf_token},
+                    )
+                    with opener_m.open(req_jm, timeout=5.0) as jrm:
+                        jstm = json.loads(jrm.read().decode("utf-8"))["job"]
+                    if not jstm["running"]:
+                        break
+                    time.sleep(0.03)
+            self.assertTrue(jstm["ok"])
+            self.assertEqual(captured_lb, [1])
+        finally:
+            srv_m.shutdown()
+            srv_m.server_close()
+            t_m.join(timeout=2.0)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):

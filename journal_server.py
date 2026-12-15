@@ -21,6 +21,7 @@ import hashlib
 import html
 import http.client
 import http.server
+import inspect
 import io
 import ipaddress
 import json
@@ -496,6 +497,43 @@ def _format_display_path_privacy_safe(target_path: str) -> str:
     """Formats a local file path for the Settings > General UI using `~/` or `./`
     so screenshots and screen-shares never leak the host OS username."""
     return format_home_relative_display_path(target_path)
+
+
+_STRICT_INT_STR_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _callable_accepts_kwarg(fn: Any, kw_name: str) -> bool:
+    """Returns True if `fn` accepts keyword argument `kw_name` explicitly or via `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if kw_name in params:
+        p = params[kw_name]
+        return p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _parse_sync_lookback_days(raw_val: Any, default: int = 7) -> int:
+    """Strictly parses `lookback_days` (`None`, `int`, or exact integer `str`; rejecting `bool`,
+    `float`, whitespace, non-numeric strings, and containers) and clamps to `1..58`."""
+    if raw_val is None:
+        return max(1, min(58, int(default)))
+    if isinstance(raw_val, bool):
+        raise ValueError("Invalid lookback_days (expected integer).")
+    if isinstance(raw_val, int):
+        val = raw_val
+    elif isinstance(raw_val, str):
+        if _STRICT_INT_STR_RE.fullmatch(raw_val) is None:
+            raise ValueError("Invalid lookback_days (expected integer).")
+        val = int(raw_val)
+    else:
+        raise ValueError("Invalid lookback_days (expected integer).")
+    return max(1, min(58, val))
 
 
 def _parse_version_tuple(ver_str: Any) -> Tuple[int, ...]:
@@ -7304,6 +7342,7 @@ class JournalAppContext:
                     ),
                     oauth_post_fn=self._schwab_oauth_post_fn,
                     forbidden_write_paths=lambda: self.forbidden_enforcer_paths,
+                    app_version=APP_VERSION,
                 )
             if self._custom_webull_adapter is not None:
                 self.webull_adapter = self._custom_webull_adapter
@@ -8625,6 +8664,7 @@ class JournalAppContext:
             or bool(detail.get("partial_history"))
         )
         emit_detail = dict(detail)
+        lb_val = emit_detail.get("lookback_days")
         with self._sync_diag_throttle_lock:
             prev = self._sync_diag_last_state.get(b_key)
             if (
@@ -8633,18 +8673,24 @@ class JournalAppContext:
                 and prev is not None
                 and prev.get("status") == st_key
                 and prev.get("ok") == ok
+                and prev.get("lookback_days") == lb_val
                 and int(prev.get("suppressed") or 0) < 19
             ):
                 prev["suppressed"] = int(prev.get("suppressed") or 0) + 1
                 return
             if prev is not None and int(prev.get("suppressed") or 0) > 0:
-                if prev.get("status") == st_key and prev.get("ok") == ok:
+                if (
+                    prev.get("status") == st_key
+                    and prev.get("ok") == ok
+                    and prev.get("lookback_days") == lb_val
+                ):
                     emit_detail["repeat_count"] = int(prev["suppressed"]) + 1
                 else:
                     emit_detail["prior_suppressed_count"] = int(prev["suppressed"])
             self._sync_diag_last_state[b_key] = {
                 "status": st_key,
                 "ok": ok,
+                "lookback_days": lb_val,
                 "suppressed": 0,
             }
         self.diagnostics.record(lvl, "broker_sync", evt_name, emit_detail)
@@ -11452,7 +11498,11 @@ def make_request_handler(ctx: JournalAppContext):
                     self._send_json(202, {"ok": True, "job": snap})
 
                 elif path == "/api/sync-schwab":
-                    lookback = max(1, min(58, int(body.get("lookback_days") or 7)))
+                    try:
+                        lookback = _parse_sync_lookback_days(body.get("lookback_days"), default=7)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
                     cur_job = ctx.jobs.get_state()
                     if (
                         ctx.jobs.is_closing()
@@ -11518,7 +11568,7 @@ def make_request_handler(ctx: JournalAppContext):
                                 "status": sc_st_tag,
                                 "ok": bool(res_sc.get("ok")),
                                 "auto": False,
-                                "lookback_days": lookback,
+                                "lookback_days": int(res_sc.get("lookback_days") or lookback),
                                 "partial_history": bool(res_sc.get("partial_history")),
                                 "enforcer_running": bool(res_sc.get("enforcer_running")),
                                 "new_fills": int(res_sc.get("new_fills") or 0),
@@ -11565,8 +11615,14 @@ def make_request_handler(ctx: JournalAppContext):
                     if fee_backfill:
                         broker_req = "WEBULL"
                         lookback = 58
+                    elif is_auto:
+                        lookback = 7
                     else:
-                        lookback = 7 if is_auto else max(1, min(58, int(body.get("lookback_days") or 7)))
+                        try:
+                            lookback = _parse_sync_lookback_days(body.get("lookback_days"), default=7)
+                        except ValueError as exc:
+                            self._send_json(400, {"ok": False, "error": str(exc)})
+                            return
                     cur_job = ctx.jobs.get_state()
                     if (
                         ctx.jobs.is_closing()
@@ -11699,6 +11755,22 @@ def make_request_handler(ctx: JournalAppContext):
                                 adapter = ctx.schwab_adapter if b_name == "SCHWAB" else ctx.webull_adapter
                                 st_pre = adapter.get_status()
                                 known_b_keys = ctx.known_sync_account_keys_for_broker(b_name, st_pre, cur_disc_cache)
+                                if is_auto:
+                                    pre_lb = max(
+                                        1,
+                                        min(
+                                            7,
+                                            int(
+                                                ctx.db.resolve_adaptive_auto_sync_plan(
+                                                    sorted(known_b_keys - cur_disabled_set),
+                                                    today_et_str=now_et_date_str(),
+                                                    app_version=APP_VERSION,
+                                                )["lookback_days"]
+                                            ),
+                                        ),
+                                    )
+                                else:
+                                    pre_lb = lookback
                                 if known_b_keys and known_b_keys.issubset(cur_disabled_set):
                                     # Token-safety short-circuit (`Claude Q3`): skip OAuth/API calls entirely when every known account is unchecked
                                     res = {
@@ -11713,9 +11785,11 @@ def make_request_handler(ctx: JournalAppContext):
                                     }
                                 else:
                                     ad_kwargs: Dict[str, Any] = {
-                                        "lookback_days": lookback,
+                                        "lookback_days": pre_lb,
                                         "disabled_accounts": cur_disabled_set,
                                     }
+                                    if _callable_accepts_kwarg(adapter.sync_recent, "adaptive_auto"):
+                                        ad_kwargs["adaptive_auto"] = bool(is_auto)
                                     if getattr(adapter.sync_recent, "__func__", None) in (
                                         SchwabSyncAdapter.sync_recent,
                                         WebullSyncAdapter.sync_recent,
@@ -11738,12 +11812,13 @@ def make_request_handler(ctx: JournalAppContext):
                                 total_skip += int(res.get("skipped_fills") or 0)
 
                                 res_st_tag = str(res.get("status") or ("synced" if res.get("ok") else "sync_failed"))
+                                eff_lb = int(res.get("lookback_days") or pre_lb)
                                 sync_diag_det: Dict[str, Any] = {
                                     "broker": b_name.lower(),
                                     "status": res_st_tag,
                                     "ok": bool(res.get("ok")),
                                     "auto": bool(is_auto),
-                                    "lookback_days": int(res.get("lookback_days") or lookback),
+                                    "lookback_days": eff_lb,
                                     "partial_history": bool(res.get("partial_history")),
                                     "enforcer_running": bool(res.get("enforcer_running")),
                                     "new_fills": int(res.get("new_fills") or 0),
@@ -16928,15 +17003,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <option value="SCHWAB">Schwab</option>
             <option value="WEBULL">Webull</option>
           </select>
-          <select id="syncLookbackSel" aria-label="Sync lookback days" class="num">
-            <option value="7">7d</option>
+          <select id="syncLookbackSel" aria-label="Sync lookback days" class="num" autocomplete="off">
+            <option value="1">1d</option>
+            <option value="2">2d</option>
+            <option value="7" selected>7d</option>
             <option value="30">30d</option>
             <option value="58">58d</option>
           </select>
           <button class="btn" id="syncBrokersBtn" type="button" style="padding:3px 10px;">Sync Now</button>
         </div>
 
-        <label class="ctrl-group" id="autoSyncLabelWrap" style="display:none;cursor:pointer;padding:5px 8px;" title="Auto-Sync on Open: runs a 7-day broker sync automatically when opening PnL Journal (pauses Webull auto-sync while PnL Enforcer is open; click Sync Now anytime for an on-demand sync)">
+        <label class="ctrl-group" id="autoSyncLabelWrap" style="display:none;cursor:pointer;padding:5px 8px;" title="Auto-Sync on Open: runs an adaptive 1d–7d broker sync automatically when opening PnL Journal based on your last clean sync and unsettled T+1 fees (pauses Webull auto-sync while PnL Enforcer is open; click Sync Now anytime for an on-demand sync)">
           <input type="checkbox" id="autoSyncOnOpenChk" style="margin:0;cursor:pointer;">
           <span class="ctrl-label">Auto-Sync</span>
         </label>
@@ -27536,13 +27613,27 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     invalid_credentials_format: 1
   };
 
+  const SYNC_LOOKBACK_TOOLTIPS = {
+    "1": "1d: Today only (ET)",
+    "2": "2d: Yesterday + Today (ET)",
+    "7": "7d: Trailing 7 days (ET)",
+    "30": "30d: Trailing 30 days (ET)",
+    "58": "58d: Max 58-day broker history (ET)"
+  };
+
+  function updateSyncLookbackTooltip() {
+    const sel = document.getElementById("syncLookbackSel");
+    if (!sel) return;
+    sel.title = SYNC_LOOKBACK_TOOLTIPS[String(sel.value || "7")] || "Sync lookback window (ET)";
+  }
+
   async function triggerBrokerSync(isAuto, overrideOpts) {
     const syncBtn = document.getElementById("syncBrokersBtn");
     if (syncBtn.disabled) return;
     const ov = overrideOpts || {};
     const isFeeBackfill = !isAuto && Boolean(ov.feeBackfill);
     const brokerVal = isAuto ? "ALL" : (isFeeBackfill ? "WEBULL" : (ov.broker || document.getElementById("syncBrokerSel").value || "ALL"));
-    const lookbackVal = isAuto ? 7 : (isFeeBackfill ? 58 : Number(ov.lookbackDays || document.getElementById("syncLookbackSel").value || 7));
+    const lookbackVal = isFeeBackfill ? 58 : Number(ov.lookbackDays || document.getElementById("syncLookbackSel").value || 7);
 
     syncBtn.disabled = true;
     syncBtn.textContent = "Syncing...";
@@ -27555,12 +27646,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
     try {
-      const launched = await apiCall("/api/sync-brokers", "POST", {
+      const syncPayload = {
         broker: brokerVal,
-        lookback_days: lookbackVal,
         auto: Boolean(isAuto),
         fee_backfill: isFeeBackfill
-      });
+      };
+      if (!isAuto) {
+        syncPayload.lookback_days = lookbackVal;
+      }
+      const launched = await apiCall("/api/sync-brokers", "POST", syncPayload);
       if (launched.skipped) {
         const skippedList = Array.isArray(launched.skipped_brokers) ? launched.skipped_brokers : [];
         const enfSkip = skippedList.find(function(sb) { return sb && sb.reason === "enforcer_live"; });
@@ -27626,6 +27720,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   document.getElementById("syncBrokersBtn").addEventListener("click", function() {
     triggerBrokerSync(false);
   });
+  const syncLookbackSelEl = document.getElementById("syncLookbackSel");
+  if (syncLookbackSelEl) {
+    syncLookbackSelEl.addEventListener("change", updateSyncLookbackTooltip);
+  }
 
   /* ---------------- TABBED SETTINGS MODAL (SCHWAB / WEBULL / GENERAL) ---------------- */
   function setSettingsModalMsg(msg, tone) {
@@ -32794,6 +32892,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.navSid = initialHist ? initialHist.sid : mintNavSessionId();
     try {
       applyWeekModeButtons();
+      updateSyncLookbackTooltip();
       initAiCloudStaticDatalists();
       const boot = await reloadBootstrapMeta(true);
       syncFilterBarHighlights();

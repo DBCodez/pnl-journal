@@ -9,6 +9,26 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [Unreleased]
+
+### Friendly Summary
+- **New `1d` and `2d` Fast Manual Sync Options:** The topbar lookback dropdown now offers `1d` (Today only, ET) and `2d` (Yesterday + Today, ET) alongside `7d` (default), `30d`, and `58d`, with clear tooltips and browser reload protection (`autocomplete="off"`) so you can pull fresh intraday or overnight fills in seconds.
+- **Adaptive Watermark-Aware Startup `Auto-Sync` (`1d–7d`):** Opening PnL Journal now automatically chooses the smallest safe sync window (`1d` on same-day re-opens, `2d` on normal Tue–Fri mornings, `4d` on Mondays until Friday's T+1 fees settle, and `7d` automatically after multi-day absences, upgrades, backup restores, or partial syncs) instead of pulling 7 full days every boot.
+- **Zero Missed GTC Fills or Partial-Fill Finalizations on Short Syncs:** Short `1d`/`2d` syncs keep a 7-day `/orders` GTC entry cushion on Schwab and track per-account Webull working/partial orders cleanly across multi-leg orders and 100-order pages — automatically clearing the floor once working orders complete so fast syncs stay fast.
+
+### Detailed Summary
+- **SQLite Per-Account Sync Watermark Engine & Lifecycle Hooks (`journal_db.py`):**
+  - Added `_subtract_weekdays(d, n_weekdays=2)` (Mon–Fri business-day cutoff protecting normal weekends, 3-day holiday weekends, and Webull T+2 finalization), strict `_parse_iso_date_safe()`, `JournalDB.resolve_adaptive_auto_sync_plan()` (single `PRAGMA query_only = ON` snapshot + single `idx_exec_date`-backed 7-day provisional/NULL-fee query computing `1..7` ET lookback and per-account `open_floor_et`), and atomic `JournalDB.record_broker_sync_watermarks()` persisting `broker_sync_watermarks_v1` in `journal_meta` (handling full-horizon, contiguous short, disjoint/unhealed short, and dirty-account branches while carrying `open_floor_et` while `pending_from_et` remains uningested).
+  - Wired automatic invalidation into `JournalDB.rotate_data_epoch()` (deletes `broker_sync_watermarks_v1` on every `.pnlbak` restore), `JournalDB.rekey_account()` (removes both old and new canonical keys inside the transaction), and `JournalDB.ingest_executions()` (`_prune_sync_watermark_tried_dates_in_tx()` pruning per-row non-API provisional/NULL-fee CSV dates so newly imported CSVs receive one fee-upgrade pass while un-upgradeable stuck rows retire after `settled_tried_dates`).
+  - Tightened `_SYNC_TARGET_REF_RE` to `^(schwab|webull)_sync_([1-9]|[1-4][0-9]|5[0-8])d$` across `classify_import_target_kind()` and `_scrub_support_acct_keys()`.
+- **Short-Lookback Broker Sync & GTC/Working-Order Protection (`broker_sync.py`):**
+  - Updated `SchwabSyncAdapter` (`app_version` init param, keyword-only `adaptive_auto=False` on `sync_recent()`): unconditionally queries a 7-day `/orders` GTC cushion (`ord_days = 7`) while silently dropping out-of-window cushion orders/quarantines before `drop_ord_days`, `actually_withheld_days`, and `_dedup_orders_against_transactions`, records per-account watermarks cleanly across partial `429`/failure outcomes without penalizing clean siblings or unqueried trailing accounts, and includes `lookback_days` on `reauth_abort`.
+  - Updated `WebullSyncAdapter` (keyword-only `adaptive_auto=False` on `sync_recent()`): added `_max_webull_order_activity_et_date()` inspecting `uo` and nested `legs[]`/`items[]` across placement, true-fill, and update timestamps in Safeguard #1 and explicit-window overflow floor stops, per-account `acct_w0_floor_et_str` with immediate post-scan `open_floor_et` clearing (and `max(win_start, start_et_str)` accuracy on `>7d` explicit-date fallback), `D-20 -> floor_14d_str` open-order clamping, `pending_from_et` partial tracking, live-Enforcer yield neutrality (omitting yielded accounts from watermark updates), and `fee_backfill` isolation.
+- **Topbar Sync Controls, Strict API Validation, Throttle Telemetry & Tests (`journal_server.py`, `test_journal.py`):**
+  - Added `1d` / `2d` options (`7d` default, `autocomplete="off"`), `updateSyncLookbackTooltip()`, adaptive `#autoSyncLabelWrap` tooltip, and `isAuto` `lookback_days` payload omission in `triggerBrokerSync()`.
+  - Added stdlib `inspect`-backed `_callable_accepts_kwarg()` dispatch, strict `_parse_sync_lookback_days()` HTTP `400` validation on manual `/api/sync-schwab` and `/api/sync-brokers` requests (bypassed on `auto=True` / `fee_backfill=True`), `app_version=APP_VERSION` on `SchwabSyncAdapter` in `reload_adapters()`, post-discovery `eff_lb` telemetry, and `lookback_days`-aware quiet throttling (`repeat_count` vs `prior_suppressed_count`) in `record_sync_outcome_throttled()`.
+  - Pinned `test_bracket_orders_to_transactions_to_tos_csv_inplace_merge_preserves_notes` deterministically (`2026-11-21`) and added `TestShortLookbackSyncAndAdaptiveWatermarkAutoSync` covering date boundaries, Webull multi-leg/GTC/partial floors, Schwab 7d `/orders` GTC cushion, adaptive scenarios/invalidations/partial isolation, HTTP/UI/JS/throttle contracts, Pass-1 Cold Audit regressions, and zero-leak Support Bundle verification.
+
 ## [2.6.8] - 2026-12-15
 
 ### Friendly Summary
