@@ -311,6 +311,7 @@ try:
         JournalDB,
         JournalDBBusyError,
         MAX_AI_REVIEW_CHARS,
+        MAX_DAILY_TILE_LABEL_LEN,
         MAX_PNLBAK_HEADER_BYTES,
         MAX_PNLBAK_WIRE_BYTES,
         PNLBAK_CHUNK_BYTES,
@@ -340,6 +341,7 @@ try:
         migration_lock_scope,
         normalize_bars_for_post_trade_split,
         normalize_chart_symbol,
+        normalize_daily_tile_label,
         now_et_date_str,
         parse_ohlcv_1m_csv_bytes,
         prepare_legacy_migration,
@@ -1748,6 +1750,8 @@ _FORBIDDEN_SUPPORT_BUNDLE_KEYS = frozenset(
         "notes",
         "daily_note",
         "trade_note",
+        "tile_label",
+        "tile_headline",
         "raw_ref",
         "account_id",
         "account_number",
@@ -3919,11 +3923,14 @@ def build_sanitized_ai_prompt(
     if not exclude_notes and digest["session_notes"]:
         cleaned_day_notes: List[str] = []
         for sn in digest["session_notes"]:
+            lbl_txt = _clean_prose(str(sn.get("tile_label") or ""), MAX_DAILY_TILE_LABEL_LEN)
             n_txt = _clean_prose(str(sn.get("notes") or ""), 450)
             m_txt = _clean_prose(str(sn.get("mood_discipline") or ""), 80)
             tg_list = [_clean_prose(str(t), 40) for t in (sn.get("tags") or [])]
             tg_list = [x for x in tg_list if x]
             parts_n: List[str] = []
+            if lbl_txt:
+                parts_n.append(f"Label: {lbl_txt}")
             if m_txt:
                 parts_n.append(f"Mood/Discipline: {m_txt}")
             if tg_list:
@@ -11329,6 +11336,13 @@ def make_request_handler(ctx: JournalAppContext):
                             d_tags_list = [str(t).strip() for t in d_tags_raw if str(t).strip()]
                         else:
                             d_tags_list = []
+                        has_tile_label = "tile_label" in raw_daily and raw_daily["tile_label"] is not None
+                        norm_tile_label: Optional[str] = None
+                        if has_tile_label:
+                            if not isinstance(raw_daily["tile_label"], str):
+                                self._send_json(400, {"ok": False, "error": "tile_label must be a string"})
+                                return
+                            norm_tile_label = normalize_daily_tile_label(raw_daily["tile_label"])
                         parsed_daily_date = d_s
                         parsed_daily = {
                             "trade_date_et": d_s,
@@ -11336,6 +11350,8 @@ def make_request_handler(ctx: JournalAppContext):
                             "tags": d_tags_list,
                             "mood_discipline": str(raw_daily.get("mood_discipline") or ""),
                         }
+                        if has_tile_label:
+                            parsed_daily["tile_label"] = norm_tile_label
 
                     raw_trades = body.get("trade_notes")
                     parsed_trades: List[Tuple[Dict[str, Any], Optional[int]]] = []
@@ -12209,6 +12225,12 @@ def make_request_handler(ctx: JournalAppContext):
                     else:
                         tags_list = []
                     mood_s = str(body.get("mood_discipline") or "")
+                    tile_label_arg: Optional[str] = None
+                    if "tile_label" in body and body["tile_label"] is not None:
+                        if not isinstance(body["tile_label"], str):
+                            self._send_json(400, {"ok": False, "error": "tile_label must be a string"})
+                            return
+                        tile_label_arg = normalize_daily_tile_label(body["tile_label"])
                     d_rev = body.get("rev")
                     if d_rev is not None and (type(d_rev) is not int or d_rev < 0):
                         self._send_json(400, {"ok": False, "error": "Invalid rev"})
@@ -12217,7 +12239,13 @@ def make_request_handler(ctx: JournalAppContext):
                         if d_rev is not None and d_rev < ctx.note_rev_tracker.get(f"day:{date_s}", -1):
                             self._send_json(200, {"ok": True, "ignored": "stale_rev"})
                             return
-                        saved = ctx.db.save_daily_note(date_s, notes_s, tags_list, mood_s)
+                        saved = ctx.db.save_daily_note(
+                            date_s,
+                            notes_s,
+                            tags_list,
+                            mood_s,
+                            tile_label=tile_label_arg,
+                        )
                         if d_rev is not None:
                             ctx._set_note_rev_locked(f"day:{date_s}", d_rev)
                     self._send_json(200, {"ok": True, "daily_note": saved})
@@ -15305,7 +15333,15 @@ def make_request_handler(ctx: JournalAppContext):
             conn = ctx.db._connect()
             try:
                 yr_rows = conn.execute(
-                    "SELECT DISTINCT substr(close_date_et, 1, 4) AS y FROM lot_matches WHERE is_excluded = 0 ORDER BY y ASC"
+                    """
+                    SELECT DISTINCT substr(close_date_et, 1, 4) AS y
+                      FROM lot_matches
+                     WHERE is_excluded = 0
+                    UNION
+                    SELECT DISTINCT substr(trade_date_et, 1, 4) AS y
+                      FROM daily_notes
+                     ORDER BY y ASC
+                    """
                 ).fetchall()
                 total_cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM lot_matches WHERE is_excluded = 0").fetchone()
                 any_trade_row = conn.execute("SELECT COUNT(*) AS cnt FROM trades WHERE exclude_reason != 'deleted'").fetchone()
@@ -15321,7 +15357,14 @@ def make_request_handler(ctx: JournalAppContext):
             today_et = now_et_date_str()
             cur_yr = int(today_et[:4])
             avail_years = sorted(
-                set([str(y) for y in range(2021, cur_yr + 1)] + [r["y"] for r in yr_rows if r["y"]])
+                set(
+                    [str(y) for y in range(2021, cur_yr + 1)]
+                    + [
+                        str(r["y"])
+                        for r in yr_rows
+                        if r["y"] and str(r["y"]).isdigit() and 2000 <= int(str(r["y"])) <= 2100
+                    ]
+                )
             )
             sc_st = ctx.schwab_adapter.get_status()
             wb_st = ctx.webull_adapter.get_status()
@@ -15813,6 +15856,20 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: linear-gradient(180deg, var(--red-bg), rgba(17, 26, 39, 0.92));
     border-color: var(--red-border);
   }
+  .cal-tile.personal-empty {
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.13), rgba(17, 26, 39, 0.95));
+    border-color: rgba(251, 191, 36, 0.34);
+  }
+  .cal-tile.personal-empty.clickable:hover {
+    border-color: rgba(251, 191, 36, 0.62);
+  }
+  .cal-tile.nyse-holiday {
+    background: linear-gradient(180deg, rgba(99, 102, 241, 0.115), rgba(15, 23, 38, 0.96));
+    border-color: rgba(129, 140, 248, 0.28);
+  }
+  .cal-tile.nyse-holiday.clickable:hover {
+    border-color: rgba(165, 180, 252, 0.52);
+  }
   .cal-tile-top {
     display: flex;
     align-items: center;
@@ -15830,6 +15887,66 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     padding: 1px 6px;
     border-radius: 5px;
     font-weight: 600;
+  }
+  .cal-note-badge.amber {
+    color: var(--amber-fg);
+    background: rgba(251, 191, 36, 0.15);
+  }
+  .cal-empty-banner {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 3px;
+    padding: 3px 2px;
+    min-height: 52px;
+  }
+  .cal-empty-headline {
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.32;
+    color: #fde68a;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    max-width: 100%;
+  }
+  .cal-empty-sub {
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(251, 191, 36, 0.72);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+  .cal-holiday-eyebrow {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.65px;
+    text-transform: uppercase;
+    color: #a5b4fc;
+    background: rgba(99, 102, 241, 0.14);
+    border: 1px solid rgba(129, 140, 248, 0.22);
+    border-radius: 4px;
+    padding: 1px 6px;
+  }
+  .cal-holiday-name {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.28;
+    color: #cbd5e1;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    max-width: 100%;
   }
   .cal-pnl {
     font-size: 16.5px;
@@ -15995,6 +16112,64 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .day-notes-card #dayNotesInput {
     flex: 1 1 auto;
     min-height: 96px;
+  }
+  .day-tile-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 4px;
+  }
+  .day-holiday-pill {
+    display: none;
+    align-items: center;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    color: #a5b4fc;
+    background: rgba(99, 102, 241, 0.14);
+    border: 1px solid rgba(129, 140, 248, 0.28);
+    border-radius: 5px;
+    padding: 2px 7px;
+  }
+  .day-tile-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .day-tile-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 5px;
+  }
+  .tile-preset-chip {
+    background: rgba(30, 41, 59, 0.72);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s, color 0.12s;
+  }
+  .tile-preset-chip:hover {
+    border-color: rgba(251, 191, 36, 0.5);
+    color: var(--text-primary);
+  }
+  .tile-preset-chip.active {
+    background: rgba(245, 158, 11, 0.18);
+    border-color: rgba(251, 191, 36, 0.58);
+    color: #fde68a;
+  }
+  .day-tile-caption {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 10px;
   }
   @media (max-width: 1050px) {
     .drill-split { grid-template-columns: 1fr; }
@@ -17453,6 +17628,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span>Daily Journal &amp; Session Notes</span>
           <span id="dayNoteSaveStatus" style="font-size:11.5px;color:var(--text-muted);text-transform:none;"></span>
         </div>
+        <div class="day-tile-label-row">
+          <label class="ctrl-label" for="dayTileLabelInput" style="margin-bottom:0;">Calendar Tile Label</label>
+          <span id="dayHolidayBadge" class="day-holiday-pill" style="display:none;"></span>
+        </div>
+        <div class="day-tile-input-row">
+          <input type="text" id="dayTileLabelInput" class="note-field" style="margin-bottom:0;flex:1 1 auto;" maxlength="80" placeholder="Optional 0-trade tile banner (e.g., Vacation Newport, TOS Outage)...">
+          <button type="button" class="btn btn-subtle" id="dayTileLabelClearBtn" style="padding:7px 11px;font-size:12px;white-space:nowrap;">Clear</button>
+        </div>
+        <div id="dayTilePresetBar" class="day-tile-presets">
+          <button type="button" class="tile-preset-chip" data-preset="Vacation">Vacation</button>
+          <button type="button" class="tile-preset-chip" data-preset="Platform Outage">Platform Outage</button>
+          <button type="button" class="tile-preset-chip" data-preset="No Setups">No Setups</button>
+          <button type="button" class="tile-preset-chip" data-preset="Personal">Personal</button>
+        </div>
+        <div class="day-tile-caption">Shown on 0-trade calendar tiles (when blank, the first line of Session Notes is used).</div>
         <label class="ctrl-label" style="display:block;margin-bottom:4px;">Session Notes</label>
         <textarea id="dayNotesInput" class="note-field" rows="4" placeholder="Execution review, setups traded, what went well or needs tightening..."></textarea>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
@@ -18760,7 +18950,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     defaultWebullAccount: "WEBULL_DEFAULT",
     loadedNoteDate: null,
     dayNoteDirty: false,
-    dailyNoteBase: { date: null, notes: "", tags: "", mood_discipline: "" },
+    dailyNoteBase: { date: null, tile_label: "", notes: "", tags: "", mood_discipline: "" },
+    calendarDaysByDate: new Map(),
+    lastAppliedDailyRevByDate: new Map(),
     dailyNoteRev: 0,
     dirtyTradeNotes: new Map(),
     tradeNoteBaseById: new Map(),
@@ -19139,21 +19331,70 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     return arr;
   }
 
+  function normalizeTileLabel(raw) {
+    if (raw === null || raw === undefined) return "";
+    let s = String(raw);
+    // Strip lone UTF-16 surrogates while preserving valid surrogate pairs (emoji)
+    s = s.replace(/([\uD800-\uDBFF][\uDC00-\uDFFF])|[\uD800-\uDFFF]/g, function(m, pair) {
+      return pair || "";
+    });
+    // Convert ASCII/NBSP whitespace to a single ASCII space
+    s = s.replace(/[\t\n\x0b\x0c\r \u00a0]+/g, " ");
+    // Strip C0/C1 controls, BOM, and Unicode BiDi overrides/isolates (preserving U+200D ZWJ & U+FE0F)
+    s = s.replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f\ufeff\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+    s = s.replace(/ {2,}/g, " ").replace(/^ +| +$/g, "");
+    const cps = Array.from(s);
+    if (cps.length > 80) s = cps.slice(0, 80).join("");
+    return s.replace(/ +$/g, "");
+  }
+
+  function syncDayTileLabelUi() {
+    const lblEl = document.getElementById("dayTileLabelInput");
+    const clrBtn = document.getElementById("dayTileLabelClearBtn");
+    const barEl = document.getElementById("dayTilePresetBar");
+    const rawVal = lblEl ? lblEl.value : "";
+    const normVal = normalizeTileLabel(rawVal);
+    if (clrBtn) {
+      clrBtn.disabled = (rawVal === "");
+    }
+    if (barEl) {
+      const chips = barEl.querySelectorAll(".tile-preset-chip");
+      for (let i = 0; i < chips.length; i++) {
+        const preset = String(chips[i].getAttribute("data-preset") || "");
+        chips[i].classList.toggle("active", Boolean(preset && normVal === preset));
+      }
+    }
+  }
+
+  function markDayNoteDirty(scheduleAutosave) {
+    if (!state.loadedNoteDate) return;
+    state.noteEditSeq += 1;
+    state.dailyNoteRev = nextNoteRev();
+    state.dayNoteDirty = true;
+    invalidateAiPromptPreviews("both");
+    const statusEl = document.getElementById("dayNoteSaveStatus");
+    if (statusEl) statusEl.textContent = "Unsaved...";
+    if (scheduleAutosave) scheduleSilentNoteAutosave();
+  }
+
   function collectCurrentDirtyNotesSnapshot() {
     let daily = null;
     if (state.loadedNoteDate && state.dayNoteDirty) {
+      const tileLabelEl = document.getElementById("dayTileLabelInput");
       const notesEl = document.getElementById("dayNotesInput");
       const tagsEl = document.getElementById("dayTagsInput");
       const moodEl = document.getElementById("dayMoodInput");
       const base = (state.dailyNoteBase && state.dailyNoteBase.date === state.loadedNoteDate)
         ? state.dailyNoteBase
-        : { notes: "", tags: "", mood_discipline: "" };
+        : { tile_label: "", notes: "", tags: "", mood_discipline: "" };
       if (!state.dailyNoteRev) state.dailyNoteRev = nextNoteRev();
       daily = {
         date: state.loadedNoteDate,
+        tile_label: normalizeTileLabel(tileLabelEl ? tileLabelEl.value : ""),
         notes: notesEl ? notesEl.value : "",
         tags: tagsEl ? tagsEl.value : "",
         mood_discipline: moodEl ? moodEl.value : "",
+        baseTileLabel: normalizeTileLabel(base.tile_label || ""),
         baseNotes: String(base.notes || ""),
         baseTags: normalizeTagsCsv(base.tags || ""),
         baseMood: String(base.mood_discipline || ""),
@@ -19279,16 +19520,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const hadLs = writeUnsavedNotesStashToLocalStorage();
     if (!state.loadedNoteDate || !state.dayNoteDirty) return Boolean(hadAi || hadLs);
     try {
+      const tileLabelEl = document.getElementById("dayTileLabelInput");
       const base = (state.dailyNoteBase && state.dailyNoteBase.date === state.loadedNoteDate)
         ? state.dailyNoteBase
-        : { notes: "", tags: "", mood_discipline: "" };
+        : { tile_label: "", notes: "", tags: "", mood_discipline: "" };
       const draft = {
         db_id: SERVER_DB_ID,
         data_epoch: state.dataEpoch || "",
         date: state.loadedNoteDate,
+        tile_label: normalizeTileLabel(tileLabelEl ? tileLabelEl.value : ""),
         notes: document.getElementById("dayNotesInput").value,
         tags: document.getElementById("dayTagsInput").value,
         mood_discipline: document.getElementById("dayMoodInput").value,
+        baseTileLabel: normalizeTileLabel(base.tile_label || ""),
         baseNotes: String(base.notes || ""),
         baseTags: normalizeTagsCsv(base.tags || ""),
         baseMood: String(base.mood_discipline || ""),
@@ -20459,6 +20703,145 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("calGrid").classList.toggle("workweek", isWw);
   }
 
+  function buildCalendarTileElement(d) {
+    const tile = document.createElement("div");
+    const hasTrades = Boolean(d.in_month && Number(d.trade_count || 0) > 0);
+    const tileHeadline = String(d.tile_headline || "");
+    const nyseHoliday = d.nyse_holiday ? String(d.nyse_holiday) : "";
+    const nyseHolidayFull = d.nyse_holiday_full ? String(d.nyse_holiday_full) : nyseHoliday;
+    const isPersonalEmpty = Boolean(d.in_month && !hasTrades && tileHeadline);
+    const isNyseHoliday = Boolean(d.in_month && !hasTrades && !tileHeadline && nyseHoliday);
+
+    const cls = ["cal-tile"];
+    if (!d.in_month) {
+      cls.push("out-month");
+    } else {
+      cls.push("clickable");
+      if (hasTrades) {
+        if (d.pnl > 0) cls.push("win");
+        else if (d.pnl < 0) cls.push("loss");
+      } else if (isPersonalEmpty) {
+        cls.push("personal-empty");
+      } else if (isNyseHoliday) {
+        cls.push("nyse-holiday");
+      }
+    }
+    tile.className = cls.join(" ");
+    tile.setAttribute("data-date", String(d.date || ""));
+
+    const top = document.createElement("div");
+    top.className = "cal-tile-top";
+    const dayNum = document.createElement("span");
+    dayNum.className = "cal-day-num";
+    dayNum.textContent = String(d.day !== undefined && d.day !== null ? d.day : "");
+    top.appendChild(dayNum);
+
+    if (d.in_month && d.has_note) {
+      const badge = document.createElement("span");
+      badge.className = isPersonalEmpty ? "cal-note-badge amber" : "cal-note-badge";
+      badge.textContent = "\u270e";
+      if (d.has_body_note) {
+        badge.title = "Has session note";
+      } else if (d.tile_label) {
+        badge.title = "Calendar tile label: " + String(d.tile_label);
+      } else {
+        badge.title = "Has session note";
+      }
+      top.appendChild(badge);
+    }
+    tile.appendChild(top);
+
+    if (hasTrades) {
+      const pnlDiv = document.createElement("div");
+      pnlDiv.className = "cal-pnl num " + pnlClass(d.pnl);
+      pnlDiv.textContent = fmtMoney(d.pnl, true);
+      tile.appendChild(pnlDiv);
+
+      const metaDiv = document.createElement("div");
+      metaDiv.className = "cal-meta";
+      const metaSpan = document.createElement("span");
+      metaSpan.textContent = String(d.trade_count) + (d.trade_count === 1 ? " trade" : " trades");
+      if (d.has_provisional_fees) {
+        metaSpan.appendChild(document.createTextNode(" "));
+        const provSpan = document.createElement("span");
+        provSpan.style.color = "var(--amber-fg)";
+        provSpan.title = "Provisional unsettled fees";
+        provSpan.textContent = "*";
+        metaSpan.appendChild(provSpan);
+      }
+      metaDiv.appendChild(metaSpan);
+      tile.appendChild(metaDiv);
+    } else if (isPersonalEmpty) {
+      const banner = document.createElement("div");
+      banner.className = "cal-empty-banner";
+      const hl = document.createElement("div");
+      hl.className = "cal-empty-headline";
+      hl.textContent = tileHeadline;
+      banner.appendChild(hl);
+      if (nyseHoliday) {
+        const sub = document.createElement("div");
+        sub.className = "cal-empty-sub";
+        sub.textContent = "NYSE Closed \u00b7 " + nyseHoliday;
+        banner.appendChild(sub);
+        tile.title = tileHeadline + "\nNYSE Market Closed: " + nyseHolidayFull;
+      } else {
+        tile.title = tileHeadline;
+      }
+      tile.appendChild(banner);
+    } else if (isNyseHoliday) {
+      const banner = document.createElement("div");
+      banner.className = "cal-empty-banner";
+      const eye = document.createElement("div");
+      eye.className = "cal-holiday-eyebrow";
+      eye.textContent = "MARKET CLOSED";
+      banner.appendChild(eye);
+      const hName = document.createElement("div");
+      hName.className = "cal-holiday-name";
+      hName.textContent = nyseHoliday;
+      banner.appendChild(hName);
+      tile.title = "NYSE Market Closed \u2014 " + nyseHolidayFull;
+      tile.appendChild(banner);
+    } else {
+      const pnlDiv = document.createElement("div");
+      pnlDiv.className = "cal-pnl num flat";
+      pnlDiv.textContent = d.in_month ? "\u2014" : "";
+      tile.appendChild(pnlDiv);
+
+      const metaDiv = document.createElement("div");
+      metaDiv.className = "cal-meta";
+      metaDiv.appendChild(document.createElement("span"));
+      tile.appendChild(metaDiv);
+    }
+
+    return tile;
+  }
+
+  function syncCalendarTileForDate(dateStr, patch) {
+    if (!dateStr || !patch) return;
+    const prevDay = state.calendarDaysByDate.get(dateStr);
+    if (!prevDay || !prevDay.in_month) return;
+    const nextDay = Object.assign({}, prevDay);
+    if (typeof patch.has_note === "boolean") nextDay.has_note = patch.has_note;
+    if (typeof patch.has_body_note === "boolean") nextDay.has_body_note = patch.has_body_note;
+    if (typeof patch.tile_label === "string") nextDay.tile_label = patch.tile_label;
+    if (typeof patch.tile_headline === "string") nextDay.tile_headline = patch.tile_headline;
+    if (patch.nyse_holiday !== undefined) nextDay.nyse_holiday = patch.nyse_holiday || null;
+    if (patch.nyse_holiday_full !== undefined) nextDay.nyse_holiday_full = patch.nyse_holiday_full || null;
+    state.calendarDaysByDate.set(dateStr, nextDay);
+    const grid = document.getElementById("calGrid");
+    if (!grid) return;
+    const tiles = grid.querySelectorAll(".cal-tile");
+    for (let i = 0; i < tiles.length; i++) {
+      if (tiles[i].getAttribute("data-date") === dateStr) {
+        const newTile = buildCalendarTileElement(nextDay);
+        if (tiles[i].parentNode) {
+          tiles[i].parentNode.replaceChild(newTile, tiles[i]);
+        }
+        break;
+      }
+    }
+  }
+
   async function loadCalendar(actionSeq) {
     const seq = (actionSeq !== undefined && actionSeq !== null) ? actionSeq : state.navActionSeq;
     const q = buildFilterQuery({ year: state.calYear, month: state.calMonth });
@@ -20488,7 +20871,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const dows = isWorkweek
       ? ["Mon", "Tue", "Wed", "Thu", "Fri", "Total"]
       : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Total"];
-    let html = dows.map(function(d) { return '<div class="cal-dow">' + esc(d) + '</div>'; }).join("");
+    state.calendarDaysByDate.clear();
+    const frag = document.createDocumentFragment();
+    dows.forEach(function(dowLbl) {
+      const dowEl = document.createElement("div");
+      dowEl.className = "cal-dow";
+      dowEl.textContent = dowLbl;
+      frag.appendChild(dowEl);
+    });
 
     data.weeks.forEach(function(wk) {
       if (isWorkweek && !wk.has_in_month_weekdays && Number(wk.weekend_trade_count || 0) === 0) {
@@ -20498,59 +20888,48 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (isWorkweek && d.is_weekend) {
           return; // Omit Sun/Sat DOM tiles so 6-column CSS grid aligns cleanly
         }
-        const hasTrades = d.in_month && d.trade_count > 0;
-        const cls = ["cal-tile"];
-        if (!d.in_month) cls.push("out-month");
-        else cls.push("clickable");
-        if (hasTrades) {
-          if (d.pnl > 0) cls.push("win");
-          else if (d.pnl < 0) cls.push("loss");
+        if (d.in_month && d.date) {
+          state.calendarDaysByDate.set(String(d.date), Object.assign({}, d));
         }
-        const noteHtml = d.has_note ? '<span class="cal-note-badge" title="Has session note">&#9998;</span>' : '';
-        const pnlHtml = hasTrades
-          ? '<div class="cal-pnl num ' + pnlClass(d.pnl) + '">' + esc(fmtMoney(d.pnl, true)) + '</div>'
-          : '<div class="cal-pnl num flat">' + (d.in_month ? "—" : "") + '</div>';
-        const provMark = d.has_provisional_fees ? ' <span style="color:var(--amber-fg);" title="Provisional unsettled fees">*</span>' : '';
-        const metaHtml = hasTrades
-          ? '<div class="cal-meta"><span>' + esc(d.trade_count) + (d.trade_count === 1 ? ' trade' : ' trades') + provMark + '</span></div>'
-          : '<div class="cal-meta"><span></span></div>';
-
-        html += '<div class="' + cls.join(" ") + '" data-date="' + esc(d.date) + '">'
-              +   '<div class="cal-tile-top"><span class="cal-day-num">' + esc(d.day) + '</span>' + noteHtml + '</div>'
-              +   pnlHtml + metaHtml
-              + '</div>';
+        frag.appendChild(buildCalendarTileElement(d));
       });
 
-      const wkCls = pnlClass(wk.total_pnl);
-      const wkndTag = (isWorkweek && Number(wk.weekend_trade_count || 0) > 0)
-        ? '<span style="color:var(--amber-fg);font-size:10px;text-transform:none;" title="Includes ' + esc(wk.weekend_trade_count) + ' weekend trade(s) (' + esc(fmtMoney(wk.weekend_pnl, true)) + ')">+wknd</span>'
-        : '';
-      html += '<div class="cal-week-total">'
-            +   '<div class="cal-week-lbl"><span>' + esc(wk.label) + '</span>' + wkndTag + '</div>'
-            +   '<div class="cal-pnl num ' + wkCls + '" style="font-size:15px;">'
-            +     (wk.trade_count > 0 ? esc(fmtMoney(wk.total_pnl, true)) : "—")
-            +   '</div>'
-            +   '<div class="cal-meta"><span>' + (wk.trade_count > 0 ? esc(wk.trade_count) + ' trades' : '0 trades') + '</span></div>'
-            + '</div>';
+      const wkDiv = document.createElement("div");
+      wkDiv.className = "cal-week-total";
+      const wkLbl = document.createElement("div");
+      wkLbl.className = "cal-week-lbl";
+      const wkLblSpan = document.createElement("span");
+      wkLblSpan.textContent = String(wk.label || "");
+      wkLbl.appendChild(wkLblSpan);
+      if (isWorkweek && Number(wk.weekend_trade_count || 0) > 0) {
+        const wkndSpan = document.createElement("span");
+        wkndSpan.style.color = "var(--amber-fg)";
+        wkndSpan.style.fontSize = "10px";
+        wkndSpan.style.textTransform = "none";
+        wkndSpan.title = "Includes " + String(wk.weekend_trade_count) + " weekend trade(s) (" + fmtMoney(wk.weekend_pnl, true) + ")";
+        wkndSpan.textContent = "+wknd";
+        wkLbl.appendChild(wkndSpan);
+      }
+      wkDiv.appendChild(wkLbl);
+
+      const wkPnl = document.createElement("div");
+      wkPnl.className = "cal-pnl num " + pnlClass(wk.total_pnl);
+      wkPnl.style.fontSize = "15px";
+      wkPnl.textContent = wk.trade_count > 0 ? fmtMoney(wk.total_pnl, true) : "\u2014";
+      wkDiv.appendChild(wkPnl);
+
+      const wkMeta = document.createElement("div");
+      wkMeta.className = "cal-meta";
+      const wkMetaSpan = document.createElement("span");
+      wkMetaSpan.textContent = wk.trade_count > 0 ? (String(wk.trade_count) + " trades") : "0 trades";
+      wkMeta.appendChild(wkMetaSpan);
+      wkDiv.appendChild(wkMeta);
+      frag.appendChild(wkDiv);
     });
 
     const grid = document.getElementById("calGrid");
-    grid.innerHTML = html;
-    grid.querySelectorAll(".cal-tile.clickable").forEach(function(tile) {
-      tile.addEventListener("click", function() {
-        const dtStr = tile.getAttribute("data-date");
-        if (dtStr) {
-          runUiAction(async function(seq) {
-            const depY = sanitizeScrollY(window.scrollY);
-            const loaded = await openDayView(dtStr, seq);
-            if (loaded && seq === state.navActionSeq) {
-              commitNavHistory("push", { view: "day", date: state.selectedDate, departingScrollY: depY });
-              applyPostNavScroll(0);
-            }
-          });
-        }
-      });
-    });
+    while (grid.firstChild) grid.removeChild(grid.firstChild);
+    grid.appendChild(frag);
 
     if (typeof data.enforcer_running === "boolean") {
       state.webullEnforcerRunning = data.enforcer_running;
@@ -24313,14 +24692,31 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     const dn = data.daily_note || {};
+    const holBadge = document.getElementById("dayHolidayBadge");
+    if (holBadge) {
+      if (data.nyse_holiday_full || data.nyse_holiday) {
+        holBadge.textContent = "MARKET CLOSED \u00b7 " + String(data.nyse_holiday || data.nyse_holiday_full);
+        holBadge.title = "NYSE Market Closed \u2014 " + String(data.nyse_holiday_full || data.nyse_holiday);
+        holBadge.style.display = "inline-flex";
+      } else {
+        holBadge.textContent = "";
+        holBadge.title = "";
+        holBadge.style.display = "none";
+      }
+    }
+    const tileLabelIn = document.getElementById("dayTileLabelInput");
     const notesIn = document.getElementById("dayNotesInput");
     const tagsIn = document.getElementById("dayTagsInput");
     const moodIn = document.getElementById("dayMoodInput");
     const preserveLiveNote = (state.loadedNoteDate === data.date && state.dayNoteDirty);
     if (!preserveLiveNote) {
+      const nextTileLabel = normalizeTileLabel(dn.tile_label || "");
       const nextNotes = dn.notes || "";
       const nextTags = (dn.tags || []).join(", ");
       const nextMood = dn.mood_discipline || "";
+      if (tileLabelIn && (state.loadedNoteDate !== data.date || tileLabelIn.value !== nextTileLabel)) {
+        tileLabelIn.value = nextTileLabel;
+      }
       if (state.loadedNoteDate !== data.date || notesIn.value !== nextNotes) notesIn.value = nextNotes;
       if (state.loadedNoteDate !== data.date || tagsIn.value !== nextTags) tagsIn.value = nextTags;
       if (state.loadedNoteDate !== data.date || moodIn.value !== nextMood) moodIn.value = nextMood;
@@ -24328,6 +24724,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       state.loadedNoteDate = data.date;
       state.dailyNoteBase = {
         date: data.date,
+        tile_label: nextTileLabel,
         notes: nextNotes,
         tags: normalizeTagsCsv(nextTags),
         mood_discipline: nextMood
@@ -24336,6 +24733,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       state.dayNoteDirty = false;
       state.noteEditSeq += 1;
     }
+    syncDayTileLabelUi();
 
     const trBody = document.getElementById("dayTradesBody");
     if (!data.trades || data.trades.length === 0) {
@@ -26528,6 +26926,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
   });
 
+  // Single delegated click listener for #calGrid day tiles (survives in-place tile syncs & month renders)
+  document.getElementById("calGrid").addEventListener("click", function(ev) {
+    const tile = ev.target && typeof ev.target.closest === "function"
+      ? ev.target.closest(".cal-tile.clickable")
+      : null;
+    if (!tile) return;
+    const dtStr = tile.getAttribute("data-date");
+    if (dtStr) {
+      runUiAction(async function(seq) {
+        const depY = sanitizeScrollY(window.scrollY);
+        const loaded = await openDayView(dtStr, seq);
+        if (loaded && seq === state.navActionSeq) {
+          commitNavHistory("push", { view: "day", date: state.selectedDate, departingScrollY: depY });
+          applyPostNavScroll(0);
+        }
+      });
+    }
+  });
+
   document.getElementById("prevActiveDayBtn").addEventListener("click", function() {
     runUiAction(async function(seq) {
       const idx = state.activeDates.indexOf(state.selectedDate);
@@ -26957,6 +27374,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       sentDaily = snap.daily;
       payload.daily_note = {
         date: sentDaily.date,
+        tile_label: sentDaily.tile_label,
         notes: sentDaily.notes,
         tags: sentDaily.tags,
         mood_discipline: sentDaily.mood_discipline,
@@ -26984,23 +27402,61 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     try {
-      await apiCall("/api/notes/flush", "POST", payload);
+      const res = await apiCall("/api/notes/flush", "POST", payload);
       const savedTradeRevMap = new Map();
-      if (sentDaily) {
-        const normDailyTags = normalizeTagsCsv(sentDaily.tags);
-        if (state.loadedNoteDate === sentDaily.date) {
-          state.dailyNoteBase = {
-            date: sentDaily.date,
-            notes: sentDaily.notes,
-            tags: normDailyTags,
-            mood_discipline: sentDaily.mood_discipline
-          };
-          if (state.dailyNoteRev === sentDaily.rev) {
-            state.dayNoteDirty = false;
-            clearStashedDayNoteDraft(sentDaily.date);
-            const statusEl = document.getElementById("dayNoteSaveStatus");
-            if (statusEl) statusEl.textContent = "Saved \u2713";
+      if (sentDaily && (!res || res.daily_saved !== false)) {
+        const sentRev = Number(sentDaily.rev || 0);
+        const prevAppliedRev = Number(state.lastAppliedDailyRevByDate.get(sentDaily.date) || 0);
+        if (sentRev >= prevAppliedRev) {
+          state.lastAppliedDailyRevByDate.set(sentDaily.date, sentRev);
+          const normDailyTags = normalizeTagsCsv(sentDaily.tags);
+          const savedTileLabel = (res && typeof res.daily_tile_label === "string")
+            ? res.daily_tile_label
+            : normalizeTileLabel(sentDaily.tile_label);
+          const rowCleared = Boolean(res && res.daily_has_note === false);
+          if (state.loadedNoteDate === sentDaily.date) {
+            state.dailyNoteBase = rowCleared
+              ? { date: sentDaily.date, tile_label: "", notes: "", tags: "", mood_discipline: "" }
+              : {
+                  date: sentDaily.date,
+                  tile_label: savedTileLabel,
+                  notes: sentDaily.notes,
+                  tags: normDailyTags,
+                  mood_discipline: sentDaily.mood_discipline
+                };
+            if (state.dailyNoteRev === sentDaily.rev) {
+              state.dayNoteDirty = false;
+              clearStashedDayNoteDraft(sentDaily.date);
+              const tileLabelEl = document.getElementById("dayTileLabelInput");
+              if (tileLabelEl && tileLabelEl.value !== savedTileLabel) {
+                tileLabelEl.value = savedTileLabel;
+              }
+              syncDayTileLabelUi();
+              const statusEl = document.getElementById("dayNoteSaveStatus");
+              if (statusEl) statusEl.textContent = "Saved \u2713";
+            }
           }
+          const hasBodyFallback = Boolean(
+            String(sentDaily.notes || "").trim() ||
+            String(sentDaily.mood_discipline || "").trim() ||
+            Boolean(normDailyTags)
+          );
+          const hasNoteFallback = Boolean(savedTileLabel || hasBodyFallback);
+          const tilePatch = {
+            has_note: (res && typeof res.daily_has_note === "boolean") ? res.daily_has_note : hasNoteFallback,
+            has_body_note: (res && typeof res.daily_has_body_note === "boolean") ? res.daily_has_body_note : hasBodyFallback,
+            tile_label: savedTileLabel
+          };
+          if (res && typeof res.daily_tile_headline === "string") {
+            tilePatch.tile_headline = res.daily_tile_headline;
+          }
+          if (res && Object.prototype.hasOwnProperty.call(res, "daily_nyse_holiday")) {
+            tilePatch.nyse_holiday = res.daily_nyse_holiday;
+          }
+          if (res && Object.prototype.hasOwnProperty.call(res, "daily_nyse_holiday_full")) {
+            tilePatch.nyse_holiday_full = res.daily_nyse_holiday_full;
+          }
+          syncCalendarTileForDate(sentDaily.date, tilePatch);
         }
       }
       sentTrades.forEach(function(t) {
@@ -27096,6 +27552,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const maxWireBytes = 56000;
     const wireDaily = snap.daily ? {
       date: snap.daily.date,
+      tile_label: snap.daily.tile_label,
       notes: snap.daily.notes,
       tags: snap.daily.tags,
       mood_discipline: snap.daily.mood_discipline,
@@ -27157,43 +27614,77 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (state.lastKeepaliveFlushedRev === revSig) state.lastKeepaliveFlushedRev = "";
           return;
         }
-        const clearedRevMap = new Map();
-        if (sentDailySnap) {
-          const normDailyTags = normalizeTagsCsv(sentDailySnap.tags);
-          if (state.loadedNoteDate === sentDailySnap.date) {
-            state.dailyNoteBase = {
-              date: sentDailySnap.date,
-              notes: sentDailySnap.notes,
-              tags: normDailyTags,
-              mood_discipline: sentDailySnap.mood_discipline
-            };
-            if (state.dailyNoteRev === sentDailySnap.rev) {
-              state.dayNoteDirty = false;
-              clearStashedDayNoteDraft(sentDailySnap.date);
-              const statusEl = document.getElementById("dayNoteSaveStatus");
-              if (statusEl) statusEl.textContent = "Saved \u2713";
+        return resp.json().catch(function() { return null; }).then(function(resData) {
+          const clearedRevMap = new Map();
+          if (sentDailySnap && (!resData || resData.daily_saved !== false)) {
+            const sentRev = Number(sentDailySnap.rev || 0);
+            const prevAppliedRev = Number(state.lastAppliedDailyRevByDate.get(sentDailySnap.date) || 0);
+            if (sentRev >= prevAppliedRev) {
+              state.lastAppliedDailyRevByDate.set(sentDailySnap.date, sentRev);
+              const normDailyTags = normalizeTagsCsv(sentDailySnap.tags);
+              const savedTileLabel = (resData && typeof resData.daily_tile_label === "string")
+                ? resData.daily_tile_label
+                : normalizeTileLabel(sentDailySnap.tile_label);
+              const rowCleared = Boolean(resData && resData.daily_has_note === false);
+              if (state.loadedNoteDate === sentDailySnap.date) {
+                state.dailyNoteBase = rowCleared
+                  ? { date: sentDailySnap.date, tile_label: "", notes: "", tags: "", mood_discipline: "" }
+                  : {
+                      date: sentDailySnap.date,
+                      tile_label: savedTileLabel,
+                      notes: sentDailySnap.notes,
+                      tags: normDailyTags,
+                      mood_discipline: sentDailySnap.mood_discipline
+                    };
+                if (state.dailyNoteRev === sentDailySnap.rev) {
+                  state.dayNoteDirty = false;
+                  clearStashedDayNoteDraft(sentDailySnap.date);
+                  const tileLabelEl = document.getElementById("dayTileLabelInput");
+                  if (tileLabelEl && tileLabelEl.value !== savedTileLabel) {
+                    tileLabelEl.value = savedTileLabel;
+                  }
+                  syncDayTileLabelUi();
+                  const statusEl = document.getElementById("dayNoteSaveStatus");
+                  if (statusEl) statusEl.textContent = "Saved \u2713";
+                }
+              }
+              if (resData) {
+                const tilePatch = {
+                  tile_label: savedTileLabel
+                };
+                if (typeof resData.daily_has_note === "boolean") tilePatch.has_note = resData.daily_has_note;
+                if (typeof resData.daily_has_body_note === "boolean") tilePatch.has_body_note = resData.daily_has_body_note;
+                if (typeof resData.daily_tile_headline === "string") tilePatch.tile_headline = resData.daily_tile_headline;
+                if (Object.prototype.hasOwnProperty.call(resData, "daily_nyse_holiday")) {
+                  tilePatch.nyse_holiday = resData.daily_nyse_holiday;
+                }
+                if (Object.prototype.hasOwnProperty.call(resData, "daily_nyse_holiday_full")) {
+                  tilePatch.nyse_holiday_full = resData.daily_nyse_holiday_full;
+                }
+                syncCalendarTileForDate(sentDailySnap.date, tilePatch);
+              }
             }
           }
-        }
-        sentTradeSnaps.forEach(function(st) {
-          const normTrTags = normalizeTagsCsv(st.tags);
-          state.tradeNoteBaseById.set(st.trade_id, { notes: st.notes, tags: normTrTags });
-          syncTradeNoteDots(st.trade_id, hasNonEmptyTradeNoteOrTags(st.notes, st.tags));
-          const live = state.dirtyTradeNotes.get(st.trade_id);
-          if (live && live.rev === st.rev) {
-            state.dirtyTradeNotes.delete(st.trade_id);
-            const msgEl = document.getElementById("trmsg-" + st.trade_id);
-            if (msgEl) msgEl.textContent = "Saved \u2713";
-          } else if (live && live.rev > st.rev) {
-            live.baseNotes = st.notes;
-            live.baseTags = normTrTags;
-          }
-          clearedRevMap.set(String(st.trade_id), st.rev);
+          sentTradeSnaps.forEach(function(st) {
+            const normTrTags = normalizeTagsCsv(st.tags);
+            state.tradeNoteBaseById.set(st.trade_id, { notes: st.notes, tags: normTrTags });
+            syncTradeNoteDots(st.trade_id, hasNonEmptyTradeNoteOrTags(st.notes, st.tags));
+            const live = state.dirtyTradeNotes.get(st.trade_id);
+            if (live && live.rev === st.rev) {
+              state.dirtyTradeNotes.delete(st.trade_id);
+              const msgEl = document.getElementById("trmsg-" + st.trade_id);
+              if (msgEl) msgEl.textContent = "Saved \u2713";
+            } else if (live && live.rev > st.rev) {
+              live.baseNotes = st.notes;
+              live.baseTags = normTrTags;
+            }
+            clearedRevMap.set(String(st.trade_id), st.rev);
+          });
+          pruneSavedItemsFromLocalStorageStash(
+            sentDailySnap ? { date: sentDailySnap.date, rev: sentDailySnap.rev } : null,
+            clearedRevMap
+          );
         });
-        pruneSavedItemsFromLocalStorageStash(
-          sentDailySnap ? { date: sentDailySnap.date, rev: sentDailySnap.rev } : null,
-          clearedRevMap
-        );
       }).catch(function() {
         if (state.lastKeepaliveFlushedRev === revSig) state.lastKeepaliveFlushedRev = "";
       });
@@ -27205,17 +27696,33 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   document.getElementById("saveDayNoteBtn").addEventListener("click", function() {
     persistDayNote();
   });
-  ["dayNotesInput", "dayTagsInput", "dayMoodInput"].forEach(function(id) {
+  document.getElementById("dayTilePresetBar").addEventListener("click", function(ev) {
+    const chip = ev.target && typeof ev.target.closest === "function"
+      ? ev.target.closest(".tile-preset-chip")
+      : null;
+    if (!chip) return;
+    const preset = String(chip.getAttribute("data-preset") || "");
+    if (!preset) return;
+    const lblEl = document.getElementById("dayTileLabelInput");
+    if (!lblEl) return;
+    lblEl.value = preset;
+    lblEl.focus();
+    syncDayTileLabelUi();
+    markDayNoteDirty(true);
+  });
+  document.getElementById("dayTileLabelClearBtn").addEventListener("click", function() {
+    const lblEl = document.getElementById("dayTileLabelInput");
+    if (!lblEl || lblEl.value === "") return;
+    lblEl.value = "";
+    lblEl.focus();
+    syncDayTileLabelUi();
+    markDayNoteDirty(true);
+  });
+  ["dayTileLabelInput", "dayNotesInput", "dayTagsInput", "dayMoodInput"].forEach(function(id) {
     const el = document.getElementById(id);
     el.addEventListener("input", function() {
-      if (!state.loadedNoteDate) return;
-      state.noteEditSeq += 1;
-      state.dailyNoteRev = nextNoteRev();
-      state.dayNoteDirty = true;
-      invalidateAiPromptPreviews("both");
-      const statusEl = document.getElementById("dayNoteSaveStatus");
-      if (statusEl) statusEl.textContent = "Unsaved...";
-      scheduleSilentNoteAutosave();
+      if (id === "dayTileLabelInput") syncDayTileLabelUi();
+      markDayNoteDirty(true);
     });
     el.addEventListener("blur", function() {
       if (state.dayNoteDirty && state.loadedNoteDate && !state.serverStopped) {
@@ -28814,9 +29321,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const btn = document.getElementById("backupExportBtn");
     state.backupExportBusy = true;
     btn.disabled = true;
-    btn.textContent = pw1 ? "Encrypting & Packaging..." : "Creating Backup...";
     setSettingsModalMsg("", "");
     try {
+      if (state.dayNoteDirty || state.dirtyTradeNotes.size > 0 || state.noteSavePromise) {
+        btn.textContent = "Saving Notes...";
+        const flushed = await flushDayNote();
+        if (!flushed) {
+          setSettingsModalMsg("Could not save pending note changes before creating backup. Please save your notes and try again.", "err");
+          return;
+        }
+      }
+      btn.textContent = pw1 ? "Encrypting & Packaging..." : "Creating Backup...";
       const resp = await fetch("/api/settings/backup/export", {
         method: "POST",
         headers: {
@@ -33133,6 +33648,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       handledDailyDate = sd.date;
       const dayDoc = fetchedByDate.get(sd.date);
       const curDn = (dayDoc && dayDoc.daily_note) || {};
+      const hasStashedLabel = Object.prototype.hasOwnProperty.call(sd, "tile_label");
+      const curLabel = normalizeTileLabel(curDn.tile_label || "");
+      const tgtLabel = hasStashedLabel ? normalizeTileLabel(sd.tile_label || "") : curLabel;
+      const baseLabel = hasStashedLabel ? normalizeTileLabel(sd.baseTileLabel || "") : curLabel;
       const curNotes = String(curDn.notes || "");
       const curTags = normalizeTagsCsv(curDn.tags || []);
       const curMood = String(curDn.mood_discipline || "");
@@ -33142,16 +33661,30 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const baseNotes = String(sd.baseNotes || "");
       const baseTags = normalizeTagsCsv(sd.baseTags || "");
       const baseMood = String(sd.baseMood || "");
-      const alreadySaved = (curNotes === tgtNotes && curTags === tgtTags && curMood === tgtMood);
-      const matchesBase = (curNotes === baseNotes && curTags === baseTags && curMood === baseMood);
+      const alreadySaved = (
+        curNotes === tgtNotes &&
+        curTags === tgtTags &&
+        curMood === tgtMood &&
+        (!hasStashedLabel || curLabel === tgtLabel)
+      );
+      const matchesBase = (
+        curNotes === baseNotes &&
+        curTags === baseTags &&
+        curMood === baseMood &&
+        (!hasStashedLabel || curLabel === baseLabel)
+      );
       if (!alreadySaved && matchesBase) {
-        replayPayload.daily_note = {
+        const dPay = {
           date: sd.date,
           notes: tgtNotes,
           tags: tgtTags,
           mood_discipline: tgtMood,
           rev: nextNoteRev()
         };
+        if (hasStashedLabel) {
+          dPay.tile_label = tgtLabel;
+        }
+        replayPayload.daily_note = dPay;
       }
     }
 
@@ -33183,7 +33716,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     if (replayPayload.daily_note || replayPayload.trade_notes) {
       try {
-        await apiCall("/api/notes/flush", "POST", replayPayload);
+        const replayRes = await apiCall("/api/notes/flush", "POST", replayPayload);
+        if (replayPayload.daily_note && replayRes && replayRes.daily_saved !== false) {
+          const tilePatch = {};
+          if (typeof replayRes.daily_tile_label === "string") tilePatch.tile_label = replayRes.daily_tile_label;
+          if (typeof replayRes.daily_tile_headline === "string") tilePatch.tile_headline = replayRes.daily_tile_headline;
+          if (typeof replayRes.daily_has_note === "boolean") tilePatch.has_note = replayRes.daily_has_note;
+          if (typeof replayRes.daily_has_body_note === "boolean") tilePatch.has_body_note = replayRes.daily_has_body_note;
+          if (Object.prototype.hasOwnProperty.call(replayRes, "daily_nyse_holiday")) {
+            tilePatch.nyse_holiday = replayRes.daily_nyse_holiday;
+          }
+          if (Object.prototype.hasOwnProperty.call(replayRes, "daily_nyse_holiday_full")) {
+            tilePatch.nyse_holiday_full = replayRes.daily_nyse_holiday_full;
+          }
+          syncCalendarTileForDate(replayPayload.daily_note.date, tilePatch);
+        }
         clearUnsavedNotesStash();
         if (handledDailyDate) clearStashedDayNoteDraft(handledDailyDate);
         showStatus("Recovered unsaved note changes from previous session.", "ok");
@@ -33219,24 +33766,48 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     try {
       const opened = await openDayView(parsed.date);
       if (!opened) return false;
+      const hasDraftLabel = Object.prototype.hasOwnProperty.call(parsed, "tile_label");
+      const curLabel = normalizeTileLabel((state.dailyNoteBase && state.dailyNoteBase.tile_label) || "");
+      const tgtLabel = hasDraftLabel ? normalizeTileLabel(parsed.tile_label || "") : curLabel;
       const curNotes = String((state.dailyNoteBase && state.dailyNoteBase.notes) || "");
       const curTags = normalizeTagsCsv((state.dailyNoteBase && state.dailyNoteBase.tags) || "");
       const curMood = String((state.dailyNoteBase && state.dailyNoteBase.mood_discipline) || "");
       const tgtNotes = String(parsed.notes || "");
       const tgtTags = normalizeTagsCsv(parsed.tags || "");
       const tgtMood = String(parsed.mood_discipline || "");
-      if (curNotes === tgtNotes && curTags === tgtTags && curMood === tgtMood) {
+      if (
+        curNotes === tgtNotes &&
+        curTags === tgtTags &&
+        curMood === tgtMood &&
+        (!hasDraftLabel || curLabel === tgtLabel)
+      ) {
         clearStashedDayNoteDraft(parsed.date);
         return false;
       }
-      if (parsed.baseNotes !== undefined || parsed.baseTags !== undefined || parsed.baseMood !== undefined) {
+      if (
+        parsed.baseNotes !== undefined ||
+        parsed.baseTags !== undefined ||
+        parsed.baseMood !== undefined ||
+        (hasDraftLabel && parsed.baseTileLabel !== undefined)
+      ) {
+        const bLabel = hasDraftLabel ? normalizeTileLabel(parsed.baseTileLabel || "") : curLabel;
         const bNotes = String(parsed.baseNotes || "");
         const bTags = normalizeTagsCsv(parsed.baseTags || "");
         const bMood = String(parsed.baseMood || "");
-        if (curNotes !== bNotes || curTags !== bTags || curMood !== bMood) {
+        if (
+          curNotes !== bNotes ||
+          curTags !== bTags ||
+          curMood !== bMood ||
+          (hasDraftLabel && curLabel !== bLabel)
+        ) {
           clearStashedDayNoteDraft(parsed.date);
           return false;
         }
+      }
+      if (hasDraftLabel) {
+        const tileLabelEl = document.getElementById("dayTileLabelInput");
+        if (tileLabelEl) tileLabelEl.value = tgtLabel;
+        syncDayTileLabelUi();
       }
       document.getElementById("dayNotesInput").value = tgtNotes;
       document.getElementById("dayTagsInput").value = parsed.tags || "";

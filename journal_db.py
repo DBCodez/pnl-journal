@@ -1632,6 +1632,270 @@ def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> dt.dat
     return dt.date(year, month, day)
 
 
+# ==============================================================================
+# Daily Tile Label Normalization, Empty-Day Headlines & Offline NYSE Holidays
+# ==============================================================================
+
+MAX_DAILY_TILE_LABEL_LEN = 80
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_TILE_LABEL_WS_RE = re.compile(r"[\t\n\x0b\x0c\r \u00a0]+")
+_TILE_LABEL_STRIP_CTRL_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0e-\x1f\x7f-\x9f\ufeff\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+_TILE_LABEL_MULTI_SPACE_RE = re.compile(r" {2,}")
+
+_MD_FENCE_RE = re.compile(r"^(?:`{3,}|~{3,})")
+_MD_HR_RE = re.compile(r"^(?:[-*_]\s*){3,}$")
+_MD_SETEXT_EQ_RE = re.compile(r"^={3,}\s*$")
+_MD_BARE_ATX_RE = re.compile(r"^#{1,6}$")
+_MD_BARE_LIST_RE = re.compile(r"^(?:[-*+]|\d{1,2}[.)])$")
+_MD_BLOCKQUOTE_RE = re.compile(r"^(?:>\s*)+")
+_MD_ATX_RE = re.compile(r"^#{1,6}\s+")
+_MD_BULLET_RE = re.compile(r"^[-*+]\s+(?:\[[ xX]\](?:\s+|$))?")
+_MD_ORDERED_RE = re.compile(r"^\d{1,2}[.)]\s+")
+
+
+def normalize_daily_tile_label(raw: Any) -> str:
+    """Authoritative normalizer for `daily_notes.tile_label` (mirrors JS `normalizeTileLabel`).
+    Strips lone UTF-16 surrogates, C0/C1 controls, BOM, and BiDi overrides/isolates while
+    preserving U+200D (ZWJ) and U+FE0F so compound emoji sequences stay intact."""
+    if raw is None:
+        return ""
+    s = str(raw)
+    s = _LONE_SURROGATE_RE.sub("", s)
+    s = _TILE_LABEL_WS_RE.sub(" ", s)
+    s = _TILE_LABEL_STRIP_CTRL_BIDI_RE.sub("", s)
+    s = _TILE_LABEL_MULTI_SPACE_RE.sub(" ", s).strip(" ")
+    if len(s) > MAX_DAILY_TILE_LABEL_LEN:
+        s = s[:MAX_DAILY_TILE_LABEL_LEN].rstrip(" ")
+    return s
+
+
+def extract_empty_day_headline(tile_label: str, notes: str, max_chars: int = 240) -> str:
+    """Returns the calendar banner headline for a 0-trade day:
+    (a) explicit normalized `tile_label` if non-empty, else
+    (b) first readable line of `notes` (bounded to 4096 chars / 25 lines) with
+    common Markdown block/list prefixes stripped and non-greedy symmetric outer
+    emphasis/inline-code wrappers unwrapped."""
+    limit = max(1, int(max_chars))
+    norm_lbl = normalize_daily_tile_label(tile_label)
+    if norm_lbl:
+        return norm_lbl[:limit].rstrip(" ")
+
+    raw_notes = str(notes or "")[:4096]
+    if not raw_notes:
+        return ""
+
+    for raw_line in raw_notes.splitlines()[:25]:
+        line = _LONE_SURROGATE_RE.sub("", raw_line)
+        line = _TILE_LABEL_WS_RE.sub(" ", line)
+        line = _TILE_LABEL_STRIP_CTRL_BIDI_RE.sub("", line)
+        line = _TILE_LABEL_MULTI_SPACE_RE.sub(" ", line).strip(" ")
+        if not line:
+            continue
+        if (
+            _MD_FENCE_RE.match(line)
+            or _MD_HR_RE.match(line)
+            or _MD_SETEXT_EQ_RE.match(line)
+            or _MD_BARE_ATX_RE.match(line)
+            or _MD_BARE_LIST_RE.match(line)
+        ):
+            continue
+
+        # Strip up to 4 layers of nested Markdown block/list prefixes (e.g., `> ## - [x] Vacation`)
+        for _ in range(4):
+            prev = line
+            line = _MD_BLOCKQUOTE_RE.sub("", line, count=1).strip(" ")
+            line = _MD_ATX_RE.sub("", line, count=1).strip(" ")
+            line = _MD_BULLET_RE.sub("", line, count=1).strip(" ")
+            line = _MD_ORDERED_RE.sub("", line, count=1).strip(" ")
+            if line == prev or not line:
+                break
+
+        if (
+            not line
+            or _MD_FENCE_RE.match(line)
+            or _MD_HR_RE.match(line)
+            or _MD_SETEXT_EQ_RE.match(line)
+            or _MD_BARE_ATX_RE.match(line)
+            or _MD_BARE_LIST_RE.match(line)
+        ):
+            continue
+
+        # Non-greedy outer emphasis/inline-code unwrap: only unwrap when the closing
+        # delimiter does NOT appear inside the inner slice (so `**A** until **B**` or
+        # `` `A` and `B` `` never leave unmatched inner markers).
+        for _ in range(3):
+            unwrapped = False
+            for delim in ("**", "__", "`"):
+                dlen = len(delim)
+                if len(line) > 2 * dlen and line.startswith(delim) and line.endswith(delim):
+                    inner = line[dlen:-dlen]
+                    if delim == "`" and (inner.startswith("`") or inner.endswith("`")):
+                        continue
+                    if delim not in inner and inner.strip(" "):
+                        line = inner.strip(" ")
+                        unwrapped = True
+                        break
+            if not unwrapped:
+                break
+
+        line = _TILE_LABEL_MULTI_SPACE_RE.sub(" ", line).strip(" ")
+        if line:
+            return line[:limit].rstrip(" ")
+
+    return ""
+
+
+def _easter_sunday_gregorian(year: int) -> dt.date:
+    """Anonymous Gregorian Computus (Meeus/Jones/Butcher integer algorithm)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return dt.date(year, month, day)
+
+
+def _observe_nyse_fixed_holiday(d: dt.date) -> Tuple[dt.date, bool]:
+    """NYSE fixed-date holiday observation rule: Sat -> preceding Fri, Sun -> following Mon."""
+    wd = d.weekday()
+    if wd == 5:
+        return (d - dt.timedelta(days=1), True)
+    if wd == 6:
+        return (d + dt.timedelta(days=1), True)
+    return (d, False)
+
+
+_NYSE_SPECIAL_CLOSURES: Dict[dt.date, Tuple[str, str]] = {
+    dt.date(2025, 1, 9): ("Day of Mourning", "National Day of Mourning (President Jimmy Carter)"),
+    dt.date(2018, 12, 5): ("Day of Mourning", "National Day of Mourning (President George H.W. Bush)"),
+    dt.date(2012, 10, 30): ("Hurricane Sandy", "NYSE Closed \u2014 Hurricane Sandy"),
+    dt.date(2012, 10, 29): ("Hurricane Sandy", "NYSE Closed \u2014 Hurricane Sandy"),
+    dt.date(2007, 1, 2): ("Day of Mourning", "National Day of Mourning (President Gerald R. Ford)"),
+    dt.date(2004, 6, 11): ("Day of Mourning", "National Day of Mourning (President Ronald Reagan)"),
+    dt.date(2001, 9, 14): ("Market Closed (9/11)", "NYSE Closed \u2014 September 11"),
+    dt.date(2001, 9, 13): ("Market Closed (9/11)", "NYSE Closed \u2014 September 11"),
+    dt.date(2001, 9, 12): ("Market Closed (9/11)", "NYSE Closed \u2014 September 11"),
+    dt.date(2001, 9, 11): ("Market Closed (9/11)", "NYSE Closed \u2014 September 11"),
+}
+
+
+@functools.lru_cache(maxsize=256)
+def _compute_nyse_holidays_for_year_cached(year: int) -> Dict[dt.date, Tuple[str, str, bool]]:
+    """Pure-stdlib offline NYSE full-day closure map for `1990 <= year <= 2199`."""
+    if year < 1990 or year > 2199:
+        return {}
+    out: Dict[dt.date, Tuple[str, str, bool]] = {}
+
+    # 1. New Year's Day (NYSE Rule 7.2: if Jan 1 is Saturday, preceding Fri Dec 31 stays OPEN)
+    jan1 = dt.date(year, 1, 1)
+    if jan1.weekday() < 5:
+        out[jan1] = ("New Year's Day", "New Year's Day", False)
+    elif jan1.weekday() == 6:
+        out[dt.date(year, 1, 2)] = ("New Year's Day", "New Year's Day (Observed)", True)
+
+    # 2. MLK Jr. Day (NYSE first observed in 1998: 3rd Monday of Jan)
+    if year >= 1998:
+        out[_nth_weekday_of_month(year, 1, 0, 3)] = (
+            "MLK Jr. Day",
+            "Martin Luther King, Jr. Day",
+            False,
+        )
+
+    # 3. Presidents' Day (3rd Monday of Feb)
+    out[_nth_weekday_of_month(year, 2, 0, 3)] = (
+        "Presidents' Day",
+        "Presidents' Day (Washington's Birthday)",
+        False,
+    )
+
+    # 4. Good Friday (Friday before Gregorian Easter Sunday)
+    out[_easter_sunday_gregorian(year) - dt.timedelta(days=2)] = (
+        "Good Friday",
+        "Good Friday",
+        False,
+    )
+
+    # 5. Memorial Day (Last Monday of May)
+    may31 = dt.date(year, 5, 31)
+    out[may31 - dt.timedelta(days=may31.weekday())] = (
+        "Memorial Day",
+        "Memorial Day",
+        False,
+    )
+
+    # 6. Juneteenth (NYSE first observed in 2022)
+    if year >= 2022:
+        jun_d, jun_obs = _observe_nyse_fixed_holiday(dt.date(year, 6, 19))
+        out[jun_d] = (
+            "Juneteenth",
+            "Juneteenth National Independence Day" + (" (Observed)" if jun_obs else ""),
+            jun_obs,
+        )
+
+    # 7. Independence Day
+    jul_d, jul_obs = _observe_nyse_fixed_holiday(dt.date(year, 7, 4))
+    out[jul_d] = (
+        "Independence Day",
+        "Independence Day" + (" (Observed)" if jul_obs else ""),
+        jul_obs,
+    )
+
+    # 8. Labor Day (1st Monday of Sep)
+    out[_nth_weekday_of_month(year, 9, 0, 1)] = (
+        "Labor Day",
+        "Labor Day",
+        False,
+    )
+
+    # 9. Thanksgiving Day (4th Thursday of Nov)
+    out[_nth_weekday_of_month(year, 11, 3, 4)] = (
+        "Thanksgiving Day",
+        "Thanksgiving Day",
+        False,
+    )
+
+    # 10. Christmas Day
+    xmas_d, xmas_obs = _observe_nyse_fixed_holiday(dt.date(year, 12, 25))
+    out[xmas_d] = (
+        "Christmas Day",
+        "Christmas Day" + (" (Observed)" if xmas_obs else ""),
+        xmas_obs,
+    )
+
+    # 11. Historical unscheduled full-day NYSE closures
+    for sp_d, (sp_short, sp_full) in _NYSE_SPECIAL_CLOSURES.items():
+        if sp_d.year == year:
+            out[sp_d] = (sp_short, sp_full, False)
+
+    return out
+
+
+def get_nyse_holiday(d: dt.date) -> Optional[Dict[str, Any]]:
+    """Returns `{"name", "full_name", "observed"}` if `d` is a full-day weekday NYSE closure
+    (1990..2199), else `None`. Weekend dates always return `None`."""
+    if not isinstance(d, dt.date) or d.weekday() >= 5 or not (1990 <= d.year <= 2199):
+        return None
+    entry = _compute_nyse_holidays_for_year_cached(d.year).get(d)
+    if entry is None:
+        return None
+    return {
+        "name": entry[0],
+        "full_name": entry[1],
+        "observed": entry[2],
+    }
+
+
 def _us_eastern_dst_bounds_local(year: int) -> Tuple[dt.datetime, dt.datetime]:
     """Post-2007 US Energy Policy Act DST transitions (naive local wall time):
     Starts 2nd Sunday in March at 02:00 local; ends 1st Sunday in November at 02:00 local."""
@@ -5050,8 +5314,9 @@ class JournalDB:
         """Initializes SQLite tables/indexes under a continuous `BEGIN IMMEDIATE` write lock
         (no `executescript` implicit commit) and automatically takes a verified one-time
         pre-migration backup (`<db>.pre-v<N>.bak` for any `SCHEMA_VERSION >= 3` bump,
-        `<db>.pre_v2.bak` for legacy v1->v2 self-heal, or `<db>.pre-v2_4.bak` before adding
-        additive v2.4 exclusion columns) BEFORE executing any migration DDL."""
+        `<db>.pre_v2.bak` for legacy v1->v2 self-heal, `<db>.pre-v2_4.bak` before adding
+        additive v2.4 exclusion columns, or `<db>.pre-v2_7.bak` before adding additive
+        `daily_notes.tile_label`) BEFORE executing any migration DDL."""
         needs_v2_heal = False
         target_version = int(SCHEMA_VERSION)
         with self._write_lock:
@@ -5082,6 +5347,17 @@ class JournalDB:
                     if has_trades_table
                     else set()
                 )
+                has_daily_notes_table = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'daily_notes'"
+                    ).fetchone()
+                    is not None
+                )
+                existing_daily_note_cols = (
+                    {str(r["name"]) for r in conn.execute("PRAGMA table_info(daily_notes)").fetchall()}
+                    if has_daily_notes_table
+                    else set()
+                )
 
                 # Universal pre-migration SQLite backup gate (runs inside BEGIN IMMEDIATE BEFORE any DDL)
                 if has_exec_table and cur_version < target_version:
@@ -5092,6 +5368,9 @@ class JournalDB:
                 elif has_exec_table and has_trades_table and "is_excluded" not in existing_trade_cols:
                     # One-time verified backup before adding additive v2-compatible exclusion columns
                     self._create_verified_backup(conn, "pre-v2_4.bak")
+                elif has_exec_table and "tile_label" not in existing_daily_note_cols:
+                    # One-time verified backup before adding additive v2-compatible daily_notes.tile_label
+                    self._create_verified_backup(conn, "pre-v2_7.bak")
 
                 for ddl_stmt in self._CORE_SCHEMA_DDL:
                     conn.execute(ddl_stmt)
@@ -5109,6 +5388,14 @@ class JournalDB:
                 lot_cols_now = {str(r["name"]) for r in conn.execute("PRAGMA table_info(lot_matches)").fetchall()}
                 if "is_excluded" not in lot_cols_now:
                     conn.execute("ALTER TABLE lot_matches ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0")
+
+                # Add `daily_notes.tile_label` strictly via ALTER TABLE so fresh and upgraded DBs share
+                # identical trailing column order (preserving v2.6.8 `.prev` explicit 5-col INSERT compatibility)
+                daily_note_cols_now = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(daily_notes)").fetchall()
+                }
+                if "tile_label" not in daily_note_cols_now:
+                    conn.execute("ALTER TABLE daily_notes ADD COLUMN tile_label TEXT NOT NULL DEFAULT ''")
 
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_trades_excl_date ON trades(is_excluded, trade_date_et, status)"
@@ -10908,37 +11195,102 @@ class JournalDB:
         notes: str,
         tags: Sequence[str] = (),
         mood_discipline: str = "",
+        tile_label: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", str(trade_date_et or "")):
+        d_str = str(trade_date_et or "")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_str):
             raise ValueError(f"Invalid trade_date_et: {trade_date_et!r}")
+        try:
+            d_obj = dt.date.fromisoformat(d_str)
+        except ValueError as exc:
+            raise ValueError(f"Invalid trade_date_et: {trade_date_et!r}") from exc
+        if tile_label is not None and not isinstance(tile_label, str):
+            raise ValueError("tile_label must be a string")
+        clean_notes = str(notes or "")
         clean_tags = [str(t).strip() for t in tags if str(t).strip()]
         tags_json = json.dumps(clean_tags)
+        clean_mood = str(mood_discipline or "")
         ts = now_utc_iso()
+        eff_tile_label = ""
+        is_all_empty = False
+        has_unfiltered_trades = False
         with self._write_lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE;")
-                conn.execute(
-                    """
-                    INSERT INTO daily_notes (trade_date_et, notes, tags_json, mood_discipline, updated_at_utc)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(trade_date_et) DO UPDATE SET
-                        notes = excluded.notes,
-                        tags_json = excluded.tags_json,
-                        mood_discipline = excluded.mood_discipline,
-                        updated_at_utc = excluded.updated_at_utc
-                    """,
-                    (trade_date_et, str(notes or ""), tags_json, str(mood_discipline or ""), ts),
-                )
-                conn.execute("COMMIT;")
+                try:
+                    if tile_label is None:
+                        prev_row = conn.execute(
+                            "SELECT tile_label FROM daily_notes WHERE trade_date_et = ?",
+                            (d_str,),
+                        ).fetchone()
+                        eff_tile_label = normalize_daily_tile_label(prev_row["tile_label"]) if prev_row else ""
+                    else:
+                        eff_tile_label = normalize_daily_tile_label(tile_label)
+
+                    is_all_empty = (
+                        eff_tile_label == ""
+                        and clean_notes.strip() == ""
+                        and len(clean_tags) == 0
+                        and clean_mood.strip() == ""
+                    )
+                    if is_all_empty:
+                        conn.execute(
+                            "DELETE FROM daily_notes WHERE trade_date_et = ?",
+                            (d_str,),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO daily_notes (
+                                trade_date_et, notes, tags_json, mood_discipline, updated_at_utc, tile_label
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(trade_date_et) DO UPDATE SET
+                                notes = excluded.notes,
+                                tags_json = excluded.tags_json,
+                                mood_discipline = excluded.mood_discipline,
+                                updated_at_utc = excluded.updated_at_utc,
+                                tile_label = excluded.tile_label
+                            """,
+                            (d_str, clean_notes, tags_json, clean_mood, ts, eff_tile_label),
+                        )
+                    has_unfiltered_trades = (
+                        conn.execute(
+                            "SELECT 1 FROM lot_matches WHERE is_excluded = 0 AND close_date_et = ? LIMIT 1",
+                            (d_str,),
+                        ).fetchone()
+                        is not None
+                    )
+                    conn.execute("COMMIT;")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
             finally:
                 conn.close()
+
+        has_body_note = bool(clean_notes.strip() or clean_mood.strip() or clean_tags)
+        hol = get_nyse_holiday(d_obj) if not has_unfiltered_trades else None
+        tile_headline = (
+            extract_empty_day_headline(eff_tile_label, clean_notes)
+            if (not has_unfiltered_trades and not is_all_empty)
+            else ""
+        )
         return {
-            "trade_date_et": trade_date_et,
-            "notes": str(notes or ""),
-            "tags": clean_tags,
-            "mood_discipline": str(mood_discipline or ""),
-            "updated_at_utc": ts,
+            "trade_date_et": d_str,
+            "tile_label": eff_tile_label,
+            "notes": "" if is_all_empty else clean_notes,
+            "tags": [] if is_all_empty else clean_tags,
+            "mood_discipline": "" if is_all_empty else clean_mood,
+            "updated_at_utc": None if is_all_empty else ts,
+            "has_note": not is_all_empty,
+            "has_body_note": has_body_note,
+            "tile_headline": tile_headline,
+            "nyse_holiday": hol["name"] if hol else None,
+            "nyse_holiday_full": hol["full_name"] if hol else None,
         }
 
     def save_trade_annotation(
@@ -11043,7 +11395,7 @@ class JournalDB:
         `trades` instead of inserting NULL-metadata orphan rows into `trade_annotations`."""
         ts = now_utc_iso()
 
-        norm_daily: Optional[Tuple[str, str, str, str]] = None
+        norm_daily: Optional[Tuple[str, dt.date, str, List[str], str, str, bool, Optional[str]]] = None
         if daily_note is not None:
             if not isinstance(daily_note, dict):
                 raise ValueError("daily_note must be an object")
@@ -11051,9 +11403,15 @@ class JournalDB:
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_str):
                 raise ValueError(f"Invalid trade_date_et: {d_str!r}")
             try:
-                dt.date.fromisoformat(d_str)
+                d_obj = dt.date.fromisoformat(d_str)
             except ValueError as exc:
                 raise ValueError(f"Invalid trade_date_et: {d_str!r}") from exc
+            has_tile_label = "tile_label" in daily_note and daily_note.get("tile_label") is not None
+            norm_lbl_opt: Optional[str] = None
+            if has_tile_label:
+                if not isinstance(daily_note["tile_label"], str):
+                    raise ValueError("tile_label must be a string")
+                norm_lbl_opt = normalize_daily_tile_label(daily_note["tile_label"])
             raw_d_tags = daily_note.get("tags")
             if isinstance(raw_d_tags, str):
                 d_tags_list = [t.strip() for t in raw_d_tags.split(",") if t.strip()]
@@ -11063,9 +11421,13 @@ class JournalDB:
                 d_tags_list = []
             norm_daily = (
                 d_str,
+                d_obj,
                 str(daily_note.get("notes") or ""),
+                d_tags_list,
                 json.dumps(d_tags_list),
                 str(daily_note.get("mood_discipline") or ""),
+                has_tile_label,
+                norm_lbl_opt,
             )
 
         if trade_notes is None:
@@ -11104,6 +11466,7 @@ class JournalDB:
             }
 
         daily_saved = False
+        daily_meta_out: Dict[str, Any] = {}
         trades_saved = 0
         skipped_missing_trade_ids: List[str] = []
 
@@ -11113,20 +11476,65 @@ class JournalDB:
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
                     if norm_daily is not None:
-                        d_str, d_notes, d_tags_json, d_mood = norm_daily
-                        conn.execute(
-                            """
-                            INSERT INTO daily_notes (trade_date_et, notes, tags_json, mood_discipline, updated_at_utc)
-                            VALUES (?, ?, ?, ?, ?)
-                            ON CONFLICT(trade_date_et) DO UPDATE SET
-                                notes = excluded.notes,
-                                tags_json = excluded.tags_json,
-                                mood_discipline = excluded.mood_discipline,
-                                updated_at_utc = excluded.updated_at_utc
-                            """,
-                            (d_str, d_notes, d_tags_json, d_mood, ts),
+                        d_str, d_obj, d_notes, d_tags_list, d_tags_json, d_mood, has_lbl, norm_lbl_opt = norm_daily
+                        if has_lbl:
+                            eff_tile_label = norm_lbl_opt if norm_lbl_opt is not None else ""
+                        else:
+                            prev_row = conn.execute(
+                                "SELECT tile_label FROM daily_notes WHERE trade_date_et = ?",
+                                (d_str,),
+                            ).fetchone()
+                            eff_tile_label = normalize_daily_tile_label(prev_row["tile_label"]) if prev_row else ""
+                        is_all_empty = (
+                            eff_tile_label == ""
+                            and d_notes.strip() == ""
+                            and len(d_tags_list) == 0
+                            and d_mood.strip() == ""
+                        )
+                        if is_all_empty:
+                            conn.execute(
+                                "DELETE FROM daily_notes WHERE trade_date_et = ?",
+                                (d_str,),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO daily_notes (
+                                    trade_date_et, notes, tags_json, mood_discipline, updated_at_utc, tile_label
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(trade_date_et) DO UPDATE SET
+                                    notes = excluded.notes,
+                                    tags_json = excluded.tags_json,
+                                    mood_discipline = excluded.mood_discipline,
+                                    updated_at_utc = excluded.updated_at_utc,
+                                    tile_label = excluded.tile_label
+                                """,
+                                (d_str, d_notes, d_tags_json, d_mood, ts, eff_tile_label),
+                            )
+                        has_unfiltered_trades = (
+                            conn.execute(
+                                "SELECT 1 FROM lot_matches WHERE is_excluded = 0 AND close_date_et = ? LIMIT 1",
+                                (d_str,),
+                            ).fetchone()
+                            is not None
+                        )
+                        has_body_note = bool(d_notes.strip() or d_mood.strip() or d_tags_list)
+                        hol = get_nyse_holiday(d_obj) if not has_unfiltered_trades else None
+                        tile_headline = (
+                            extract_empty_day_headline(eff_tile_label, d_notes)
+                            if (not has_unfiltered_trades and not is_all_empty)
+                            else ""
                         )
                         daily_saved = True
+                        daily_meta_out = {
+                            "daily_tile_label": eff_tile_label,
+                            "daily_tile_headline": tile_headline,
+                            "daily_has_note": not is_all_empty,
+                            "daily_has_body_note": has_body_note,
+                            "daily_nyse_holiday": hol["name"] if hol else None,
+                            "daily_nyse_holiday_full": hol["full_name"] if hol else None,
+                        }
 
                     for tid, t_notes, t_tags in norm_trades:
                         tr_meta = conn.execute(
@@ -11208,12 +11616,15 @@ class JournalDB:
             finally:
                 conn.close()
 
-        return {
+        out_res: Dict[str, Any] = {
             "daily_saved": daily_saved,
             "trades_saved": trades_saved,
             "skipped_trade_ids": skipped_missing_trade_ids,
             "updated_at_utc": ts,
         }
+        if daily_meta_out:
+            out_res.update(daily_meta_out)
+        return out_res
 
     def checkpoint_wal(self, busy_timeout_ms: int = 250) -> bool:
         """Best-effort bounded WAL TRUNCATE checkpoint for clean server shutdown.
@@ -11609,18 +12020,36 @@ class JournalDB:
                 [month_start_s, month_end_s, *extra_params],
             ).fetchall()
 
+            unfiltered_day_rows = conn.execute(
+                """
+                SELECT DISTINCT close_date_et AS d
+                  FROM lot_matches
+                 WHERE is_excluded = 0
+                   AND close_date_et >= ? AND close_date_et <= ?
+                """,
+                (month_start_s, month_end_s),
+            ).fetchall()
+
             note_rows = conn.execute(
                 """
-                SELECT trade_date_et, notes, tags_json, mood_discipline
+                SELECT trade_date_et, tile_label, notes, tags_json, mood_discipline
                   FROM daily_notes
                  WHERE trade_date_et >= ? AND trade_date_et <= ?
                 """,
                 (month_start_s, month_end_s),
             ).fetchall()
 
-            # Distinct available years across dataset for Year selector
+            # Distinct available years across dataset (trades + daily notes) for Year selector
             yr_rows = conn.execute(
-                "SELECT DISTINCT substr(close_date_et, 1, 4) AS y FROM lot_matches WHERE is_excluded = 0 ORDER BY y ASC"
+                """
+                SELECT DISTINCT substr(close_date_et, 1, 4) AS y
+                  FROM lot_matches
+                 WHERE is_excluded = 0
+                UNION
+                SELECT DISTINCT substr(trade_date_et, 1, 4) AS y
+                  FROM daily_notes
+                 ORDER BY y ASC
+                """
             ).fetchall()
 
             today_et_s = now_et_date_str()
@@ -11745,18 +12174,29 @@ class JournalDB:
                 "has_unavailable_fees": int(r["unavail_count"] or 0) > 0,
             }
 
+        unfiltered_traded_dates: Set[str] = {
+            str(r["d"]) for r in unfiltered_day_rows if r["d"]
+        }
+
         note_map: Dict[str, Dict[str, Any]] = {}
         for nr in note_rows:
-            has_content = bool(
-                (nr["notes"] or "").strip()
-                or (nr["mood_discipline"] or "").strip()
-                or (json.loads(nr["tags_json"] or "[]"))
-            )
-            if has_content:
+            norm_lbl = normalize_daily_tile_label(nr["tile_label"])
+            raw_notes = str(nr["notes"] or "")
+            raw_mood = str(nr["mood_discipline"] or "")
+            try:
+                parsed_tags = json.loads(nr["tags_json"] or "[]")
+                if not isinstance(parsed_tags, list):
+                    parsed_tags = []
+            except Exception:
+                parsed_tags = []
+            has_body = bool(raw_notes.strip() or raw_mood.strip() or parsed_tags)
+            if norm_lbl or has_body:
                 note_map[nr["trade_date_et"]] = {
                     "has_note": True,
-                    "preview": (nr["notes"] or "").strip()[:100],
-                    "tags": json.loads(nr["tags_json"] or "[]"),
+                    "has_body_note": has_body,
+                    "tile_label": norm_lbl,
+                    "raw_notes": raw_notes,
+                    "tags": parsed_tags,
                 }
 
         # Build Sun (weekday=6 -> col 0) through Sat (weekday=5 -> col 6) grid
@@ -11810,6 +12250,16 @@ class JournalDB:
                     elif p_dec < DEC_ZERO:
                         losing_days += 1
 
+                is_journal_empty_day = bool(
+                    in_month and t_cnt == 0 and (d_str not in unfiltered_traded_dates)
+                )
+                hol = get_nyse_holiday(cur) if is_journal_empty_day else None
+                tile_headline = (
+                    extract_empty_day_headline(n_info["tile_label"], n_info["raw_notes"])
+                    if (is_journal_empty_day and n_info)
+                    else ""
+                )
+
                 week_days.append(
                     {
                         "date": d_str,
@@ -11822,8 +12272,13 @@ class JournalDB:
                         "volume": info["volume"] if (in_month and info) else 0.0,
                         "has_provisional_fees": bool(info["has_provisional_fees"]) if (in_month and info) else False,
                         "has_unavailable_fees": bool(info["has_unavailable_fees"]) if (in_month and info) else False,
-                        "has_note": bool(n_info),
-                        "note_tags": n_info["tags"] if n_info else [],
+                        "has_note": bool(in_month and n_info),
+                        "has_body_note": bool(in_month and n_info and n_info["has_body_note"]),
+                        "tile_label": n_info["tile_label"] if (in_month and n_info) else "",
+                        "tile_headline": tile_headline,
+                        "nyse_holiday": hol["name"] if hol else None,
+                        "nyse_holiday_full": hol["full_name"] if hol else None,
+                        "note_tags": n_info["tags"] if (in_month and n_info) else [],
                     }
                 )
                 cur += dt.timedelta(days=1)
@@ -11843,7 +12298,14 @@ class JournalDB:
             week_idx += 1
 
         avail_years = sorted(
-            set([str(y) for y in range(2021, dt.date.today().year + 1)] + [r["y"] for r in yr_rows if r["y"]])
+            set(
+                [str(y) for y in range(2021, dt.date.today().year + 1)]
+                + [
+                    str(r["y"])
+                    for r in yr_rows
+                    if r["y"] and str(r["y"]).isdigit() and 2000 <= int(str(r["y"])) <= 2100
+                ]
+            )
         )
 
         provisional_fee_days = sum(1 for v in day_map.values() if v.get("has_provisional_fees"))
@@ -12070,7 +12532,7 @@ class JournalDB:
                 == "1"
             )
             note_row = conn.execute(
-                "SELECT notes, tags_json, mood_discipline, updated_at_utc FROM daily_notes WHERE trade_date_et = ?",
+                "SELECT tile_label, notes, tags_json, mood_discipline, updated_at_utc FROM daily_notes WHERE trade_date_et = ?",
                 (trade_date_et,),
             ).fetchone()
         finally:
@@ -12393,10 +12855,16 @@ class JournalDB:
                 }
             )
 
+        try:
+            day_hol = get_nyse_holiday(dt.date.fromisoformat(str(trade_date_et or "")))
+        except ValueError:
+            day_hol = None
         return {
             "date": trade_date_et,
             "pnl_mode": "gross" if pnl_col == "gross_pnl" else "net",
             "has_webull_2dp_api_only_fills": has_webull_2dp_api_only_fills,
+            "nyse_holiday": day_hol["name"] if day_hol else None,
+            "nyse_holiday_full": day_hol["full_name"] if day_hol else None,
             "summary": {
                 "day_pnl": round(float(active_day_pnl), 2),
                 "gross_pnl": round(float(day_gross), 2),
@@ -12419,6 +12887,7 @@ class JournalDB:
             "excluded_trades": excluded_trades_out,
             "open_positions": open_positions_out,
             "daily_note": {
+                "tile_label": normalize_daily_tile_label(note_row["tile_label"]) if note_row else "",
                 "notes": note_row["notes"] if note_row else "",
                 "tags": json.loads(note_row["tags_json"] or "[]") if note_row else [],
                 "mood_discipline": note_row["mood_discipline"] if note_row else "",
@@ -14351,6 +14820,7 @@ class JournalDB:
                 session_notes_list.append(
                     {
                         "date": target_d,
+                        "tile_label": normalize_daily_tile_label(dn.get("tile_label")),
                         "notes": str(dn.get("notes") or ""),
                         "tags": list(dn.get("tags") or []),
                         "mood_discipline": str(dn.get("mood_discipline") or ""),
@@ -14554,7 +15024,7 @@ class JournalDB:
 
                 note_rows = conn.execute(
                     f"""
-                    SELECT trade_date_et, notes, tags_json, mood_discipline
+                    SELECT trade_date_et, tile_label, notes, tags_json, mood_discipline
                       FROM daily_notes
                      WHERE (TRIM(notes) != '' OR TRIM(mood_discipline) != '' OR tags_json != '[]')
                        {n_sql}
@@ -14574,6 +15044,7 @@ class JournalDB:
                 session_notes_list.append(
                     {
                         "date": str(nr["trade_date_et"]),
+                        "tile_label": normalize_daily_tile_label(nr["tile_label"]),
                         "notes": str(nr["notes"] or ""),
                         "tags": list(n_tags) if isinstance(n_tags, list) else [],
                         "mood_discipline": str(nr["mood_discipline"] or ""),

@@ -147,6 +147,7 @@ from journal_db import (
     JOURNAL_DB_FILENAME,
     JournalDB,
     JournalDBBusyError,
+    MAX_DAILY_TILE_LABEL_LEN,
     MAX_PNLBAK_WIRE_BYTES,
     MIGRATION_MARKER_FILENAME,
     PNLBAK_INNER_MAGIC,
@@ -170,7 +171,10 @@ from journal_db import (
     ensure_private_dir,
     et_naive_to_utc,
     et_str_to_utc_iso,
+    extract_empty_day_headline,
     format_home_relative_display_path,
+    get_nyse_holiday,
+    normalize_daily_tile_label,
     parse_pnlbak_outer_header,
     sanitize_and_merge_restored_config,
     sanitize_config_for_backup_export,
@@ -12702,7 +12706,8 @@ class TestWebullMultiAccountResilienceAndPartialSyncUX(SandboxedJournalTestCase)
         }
         path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
 
-    def _sample_order(self, oid: str, sym: str = "AAPL", ts_iso: str = "2026-12-09T15:00:00Z") -> dict:
+    def _sample_order(self, oid: str, sym: str = "AAPL", ts_iso: str | None = None) -> dict:
+        eff_ts = ts_iso if ts_iso is not None else f"{now_et_date_str()}T15:00:00Z"
         return {
             "order_id": oid,
             "symbol": sym,
@@ -12711,7 +12716,7 @@ class TestWebullMultiAccountResilienceAndPartialSyncUX(SandboxedJournalTestCase)
             "status": "FILLED",
             "filled_qty": "10",
             "filled_price": "200.00",
-            "filled_time": ts_iso,
+            "filled_time": eff_ts,
             "fee": "0.00",
         }
 
@@ -26939,6 +26944,962 @@ class TestLocalUnreleasedChangelogAndWhatsNewModal(SandboxedJournalTestCase):
         )
         self.assertEqual(res.returncode, 0, f"Node harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("MODAL_JS_OK", res.stdout)
+
+
+class TestEmptyDayCalendarBannersAndNyseHolidays(SandboxedJournalTestCase):
+    """Comprehensive verification suite for v2.7 Empty-Day Calendar Tile Banners,
+    offline NYSE full-day holiday detection, additive `daily_notes.tile_label` migration,
+    filter isolation, preserve-on-omit semantics, privacy guards, and pure-DOM live sync."""
+
+    def _http_json(
+        self,
+        port: int,
+        path: str,
+        *,
+        method: str = "GET",
+        csrf_token: str = "",
+        body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        headers: dict[str, str] = {}
+        data_b: bytes | None = None
+        if csrf_token:
+            headers["X-Journal-Token"] = csrf_token
+        if extra_headers:
+            headers.update(extra_headers)
+        if body is not None:
+            method = "POST" if method == "GET" else method
+            data_b = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data_b, headers=headers, method=method)
+        try:
+            with opener.open(req, timeout=5.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = {"raw": raw}
+            return err.code, parsed
+
+    def _seed_closed_trade(
+        self,
+        db: JournalDB,
+        trade_date: str,
+        *,
+        symbol: str = "AAPL",
+        account: str = "SCHWAB_1111",
+        buy_px: str = "100.00",
+        sell_px: str = "105.00",
+        qty: str = "10",
+    ) -> None:
+        t_in = f"{trade_date} 09:35:00"
+        t_out = f"{trade_date} 10:05:00"
+        fills = [
+            {
+                "account": account,
+                "exec_time_utc": et_str_to_utc_iso(t_in),
+                "exec_time_et": t_in,
+                "trade_date_et": trade_date,
+                "symbol": symbol,
+                "underlying": symbol,
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": qty,
+                "price": buy_px,
+                "commission": "0.00",
+                "fees": "0.05",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": f"seed|{account}|{symbol}|{trade_date}|BUY|{buy_px}|{qty}",
+                "raw_ref": "seed_in",
+            },
+            {
+                "account": account,
+                "exec_time_utc": et_str_to_utc_iso(t_out),
+                "exec_time_et": t_out,
+                "trade_date_et": trade_date,
+                "symbol": symbol,
+                "underlying": symbol,
+                "asset_type": "EQUITY",
+                "multiplier": "1",
+                "side": "SELL",
+                "pos_effect": "TO CLOSE",
+                "qty": qty,
+                "price": sell_px,
+                "commission": "0.00",
+                "fees": "0.05",
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": f"seed|{account}|{symbol}|{trade_date}|SELL|{sell_px}|{qty}",
+                "raw_ref": "seed_out",
+            },
+        ]
+        db.ingest_executions(fills, source_label="tos_csv", target_ref="seed_trade")
+
+    def test_nyse_holiday_matrix_rule_7_2_computus_special_closures_and_weekends(self) -> None:
+        # 1. NYSE Rule 7.2: when Jan 1 falls on Saturday (2022, 2028), Fri Dec 31 stays OPEN!
+        self.assertIsNone(get_nyse_holiday(dt.date(2021, 12, 31)))
+        self.assertIsNone(get_nyse_holiday(dt.date(2027, 12, 31)))
+        self.assertIsNone(get_nyse_holiday(dt.date(2022, 1, 1)))
+        self.assertIsNone(get_nyse_holiday(dt.date(2028, 1, 1)))
+
+        # 2. When Jan 1 falls on Sunday (2023), observed Mon Jan 2
+        ny23 = get_nyse_holiday(dt.date(2023, 1, 2))
+        self.assertIsNotNone(ny23)
+        assert ny23 is not None
+        self.assertEqual(ny23["name"], "New Year's Day")
+        self.assertEqual(ny23["full_name"], "New Year's Day (Observed)")
+        self.assertTrue(ny23["observed"])
+
+        # 3. Juneteenth: pre-2022 None, 2022 Sun->Mon observed, 2027 Sat->Fri observed
+        self.assertIsNone(get_nyse_holiday(dt.date(2021, 6, 18)))
+        j22 = get_nyse_holiday(dt.date(2022, 6, 20))
+        self.assertIsNotNone(j22)
+        assert j22 is not None
+        self.assertEqual(j22["name"], "Juneteenth")
+        self.assertTrue(j22["observed"])
+        j27 = get_nyse_holiday(dt.date(2027, 6, 18))
+        self.assertIsNotNone(j27)
+        assert j27 is not None
+        self.assertEqual(j27["name"], "Juneteenth")
+        self.assertTrue(j27["observed"])
+
+        # 4. MLK Day: pre-1998 None, 1998+ 3rd Monday of Jan
+        self.assertIsNone(get_nyse_holiday(dt.date(1997, 1, 20)))
+        self.assertEqual((get_nyse_holiday(dt.date(1998, 1, 19)) or {}).get("name"), "MLK Jr. Day")
+
+        # 5. Good Friday Gregorian Computus (including 2038 latest Easter)
+        for gf_d in (
+            dt.date(2019, 4, 19),
+            dt.date(2020, 4, 10),
+            dt.date(2021, 4, 2),
+            dt.date(2022, 4, 15),
+            dt.date(2023, 4, 7),
+            dt.date(2024, 3, 29),
+            dt.date(2025, 4, 18),
+            dt.date(2026, 4, 3),
+            dt.date(2027, 3, 26),
+            dt.date(2028, 4, 14),
+            dt.date(2038, 4, 23),
+        ):
+            res = get_nyse_holiday(gf_d)
+            self.assertIsNotNone(res, f"Missing Good Friday for {gf_d}")
+            assert res is not None
+            self.assertEqual(res["name"], "Good Friday")
+            self.assertFalse(res["observed"])
+
+        # 6. Independence Day & Christmas observed Fri/Mon
+        self.assertEqual((get_nyse_holiday(dt.date(2026, 7, 3)) or {}).get("full_name"), "Independence Day (Observed)")
+        self.assertEqual((get_nyse_holiday(dt.date(2027, 7, 5)) or {}).get("full_name"), "Independence Day (Observed)")
+        self.assertEqual((get_nyse_holiday(dt.date(2021, 12, 24)) or {}).get("full_name"), "Christmas Day (Observed)")
+        self.assertEqual((get_nyse_holiday(dt.date(2022, 12, 26)) or {}).get("full_name"), "Christmas Day (Observed)")
+
+        # 7. Historical unscheduled full-day NYSE closures
+        for sp_d, exp_short in (
+            (dt.date(2025, 1, 9), "Day of Mourning"),
+            (dt.date(2018, 12, 5), "Day of Mourning"),
+            (dt.date(2012, 10, 29), "Hurricane Sandy"),
+            (dt.date(2012, 10, 30), "Hurricane Sandy"),
+            (dt.date(2007, 1, 2), "Day of Mourning"),
+            (dt.date(2004, 6, 11), "Day of Mourning"),
+            (dt.date(2001, 9, 11), "Market Closed (9/11)"),
+            (dt.date(2001, 9, 14), "Market Closed (9/11)"),
+        ):
+            sp = get_nyse_holiday(sp_d)
+            self.assertIsNotNone(sp, f"Missing special closure {sp_d}")
+            assert sp is not None
+            self.assertEqual(sp["name"], exp_short)
+
+        # 8. Every Saturday/Sunday across 2019-2028 returns None; fresh dict returned each call
+        d_cur = dt.date(2019, 1, 1)
+        d_end = dt.date(2028, 12, 31)
+        while d_cur <= d_end:
+            if d_cur.weekday() >= 5:
+                self.assertIsNone(get_nyse_holiday(d_cur), f"Weekend {d_cur} must return None")
+            d_cur += dt.timedelta(days=1)
+
+        h1 = get_nyse_holiday(dt.date(2026, 11, 26))
+        assert h1 is not None
+        h1["name"] = "MUTATED"
+        h2 = get_nyse_holiday(dt.date(2026, 11, 26))
+        self.assertEqual((h2 or {}).get("name"), "Thanksgiving Day")
+
+    def test_headline_extraction_markdown_stripping_non_greedy_unwrap_and_normalization(self) -> None:
+        # 1. Normalization: lone surrogates, controls, BiDi, NBSP, emoji ZWJ preservation, 80-char cap
+        zwj_family = "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 Family \U0001f3d6\ufe0f"
+        raw_lbl = f"  \ud800\x00\u202e{zwj_family}\t\u00a0Newport\ufeff\udfff  "
+        self.assertEqual(normalize_daily_tile_label(raw_lbl), f"{zwj_family} Newport")
+        long_lbl = ("A" * 79) + " ZZZ"
+        norm_long = normalize_daily_tile_label(long_lbl)
+        self.assertLessEqual(len(norm_long), MAX_DAILY_TILE_LABEL_LEN)
+        self.assertEqual(norm_long, "A" * 79)  # trailing space stripped after 80-char slice
+
+        # 2. Precedence: tile_label overrides notes line 1
+        self.assertEqual(
+            extract_empty_day_headline("Vacation Newport", "# Different Note Line 1\nLine 2"),
+            "Vacation Newport",
+        )
+
+        # 3. Markdown prefix stripping & preservation of hashtags/numbers
+        self.assertEqual(extract_empty_day_headline("", "# Market Choppy"), "Market Choppy")
+        self.assertEqual(extract_empty_day_headline("", "##   Heading Two  "), "Heading Two")
+        self.assertEqual(extract_empty_day_headline("", "- Bullet item"), "Bullet item")
+        self.assertEqual(extract_empty_day_headline("", "* Star item"), "Star item")
+        self.assertEqual(extract_empty_day_headline("", "- [x] Done task"), "Done task")
+        self.assertEqual(extract_empty_day_headline("", "> ## - [x] **Vacation Newport**"), "Vacation Newport")
+        self.assertEqual(extract_empty_day_headline("", "1. Ordered first"), "Ordered first")
+        self.assertEqual(extract_empty_day_headline("", "12) Ordered twelfth"), "Ordered twelfth")
+        self.assertEqual(extract_empty_day_headline("", "#1 mistake today"), "#1 mistake today")
+        self.assertEqual(extract_empty_day_headline("", "#NVDA watchlist only"), "#NVDA watchlist only")
+        self.assertEqual(extract_empty_day_headline("", "#FOMO avoidance day"), "#FOMO avoidance day")
+
+        # 4. Skipping fences, HRs, setext underlines, bare ATX, bare list markers, marker-only notes
+        self.assertEqual(
+            extract_empty_day_headline("", "```\n---\n===\n###\n- [x]\nActual Headline\nSecond line"),
+            "Actual Headline",
+        )
+        self.assertEqual(extract_empty_day_headline("", "- \nVacation Newport"), "Vacation Newport")
+        self.assertEqual(extract_empty_day_headline("", "* \nTOS Outage"), "TOS Outage")
+        self.assertEqual(extract_empty_day_headline("", "> -\nActual note"), "Actual note")
+        self.assertEqual(extract_empty_day_headline("", "1. \nNo setups"), "No setups")
+        self.assertEqual(extract_empty_day_headline("", "#\n---\n```\n~~~\n===\n-\n1.\n   "), "")
+
+        # 5. Safeguard 1: non-greedy outer bold/underline/code unwrap
+        self.assertEqual(extract_empty_day_headline("", "**TOS Outage**"), "TOS Outage")
+        self.assertEqual(extract_empty_day_headline("", "__Vacation__"), "Vacation")
+        self.assertEqual(extract_empty_day_headline("", "`Platform Down`"), "Platform Down")
+        self.assertEqual(extract_empty_day_headline("", "**`TOS Outage`**"), "TOS Outage")
+        self.assertEqual(
+            extract_empty_day_headline("", "**TOS Outage** until **11am**"),
+            "**TOS Outage** until **11am**",
+        )
+        self.assertEqual(
+            extract_empty_day_headline("", "__Morning__ and __Afternoon__"),
+            "__Morning__ and __Afternoon__",
+        )
+        self.assertEqual(
+            extract_empty_day_headline("", "`TOS` and `Webull`"),
+            "`TOS` and `Webull`",
+        )
+
+    def test_calendar_4_state_precedence_filter_isolation_open_positions_and_analytics_exclusion(self) -> None:
+        db = JournalDB(self.db_path)
+
+        # April 2026:
+        # - 2026-04-03: Good Friday (NYSE holiday) -> leave empty first, then test personal override
+        # - 2026-04-06: Traded AAPL (+50) with tile_label + session note
+        # - 2026-04-07: 0-trade personal tile_label ("Vacation Newport") + notes
+        # - 2026-04-08: 0-trade notes-only ("## No clean A+ setups\nSat on hands")
+        # - 2026-04-09: 0-trade marker-only note ("#\n---\n") -> must NOT produce blank warm banner
+        # - 2026-04-10: Open-position-only day (BUY TO OPEN swing with 0 realized closes) + label
+        # - 2026-03-31: Out-of-month cell in April 2026 grid with note -> must stay clean/empty on Apr grid
+        # - 2018-12-05: Historical note year -> must appear in available_years
+        self._seed_closed_trade(db, "2026-04-06", symbol="AAPL", buy_px="100.00", sell_px="105.00", qty="10")
+        db.save_daily_note("2026-04-06", "Strong AAPL breakout", ["A+"], "Calm", tile_label="AAPL Day")
+        db.save_daily_note("2026-04-07", "Beach trip", [], "", tile_label="Vacation Newport")
+        db.save_daily_note("2026-04-08", "## No clean A+ setups\nSat on hands", [], "")
+        db.save_daily_note("2026-04-09", "#\n---\n", [], "")
+        db.save_daily_note("2026-03-31", "Prior month note", [], "", tile_label="March Label")
+        db.save_daily_note("2018-12-05", "", [], "", tile_label="Historical Note")
+
+        # Open swing position entered on 2026-04-10 (0 closed lot_matches)
+        db.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_1111",
+                    "exec_time_utc": et_str_to_utc_iso("2026-04-10 15:50:00"),
+                    "exec_time_et": "2026-04-10 15:50:00",
+                    "trade_date_et": "2026-04-10",
+                    "symbol": "MSFT",
+                    "underlying": "MSFT",
+                    "asset_type": "EQUITY",
+                    "multiplier": "1",
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": "5",
+                    "price": "400.00",
+                    "commission": "0.00",
+                    "fees": "0.01",
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "open_swing_2026_04_10_msft",
+                    "raw_ref": "open_msft",
+                }
+            ],
+            source_label="tos_csv",
+            target_ref="open_swing",
+        )
+        db.save_daily_note("2026-04-10", "", [], "", tile_label="Swing Entry Only")
+
+        cal = db.get_calendar_month(2026, 4)
+        self.assertIn("2018", cal["available_years"])
+        days_by_date = {d["date"]: d for wk in cal["weeks"] for d in wk["days"]}
+
+        # Out-of-month cell (2026-03-31 in April grid) MUST emit empty/None metadata
+        d_oom = days_by_date["2026-03-31"]
+        self.assertFalse(d_oom["in_month"])
+        self.assertFalse(d_oom["has_note"])
+        self.assertFalse(d_oom["has_body_note"])
+        self.assertEqual(d_oom["tile_label"], "")
+        self.assertEqual(d_oom["tile_headline"], "")
+        self.assertIsNone(d_oom["nyse_holiday"])
+        self.assertIsNone(d_oom["nyse_holiday_full"])
+
+        # State 1: Traded day keeps PnL, empty tile_headline, None holiday
+        d06 = days_by_date["2026-04-06"]
+        self.assertEqual(d06["trade_count"], 1)
+        self.assertTrue(d06["has_note"])
+        self.assertTrue(d06["has_body_note"])
+        self.assertEqual(d06["tile_label"], "AAPL Day")
+        self.assertEqual(d06["tile_headline"], "")
+        self.assertIsNone(d06["nyse_holiday"])
+
+        # State 2: Personal label empty day + notes-only empty day + open-position-only day
+        d07 = days_by_date["2026-04-07"]
+        self.assertEqual(d07["trade_count"], 0)
+        self.assertTrue(d07["has_note"])
+        self.assertEqual(d07["tile_label"], "Vacation Newport")
+        self.assertEqual(d07["tile_headline"], "Vacation Newport")
+
+        d08 = days_by_date["2026-04-08"]
+        self.assertEqual(d08["trade_count"], 0)
+        self.assertTrue(d08["has_note"])
+        self.assertEqual(d08["tile_label"], "")
+        self.assertEqual(d08["tile_headline"], "No clean A+ setups")
+
+        d10 = days_by_date["2026-04-10"]
+        self.assertEqual(d10["trade_count"], 0)
+        self.assertEqual(d10["tile_headline"], "Swing Entry Only")
+
+        # Marker-only note has_note=True but tile_headline="" (falls through to neutral state 4)
+        d09 = days_by_date["2026-04-09"]
+        self.assertTrue(d09["has_note"])
+        self.assertEqual(d09["tile_headline"], "")
+
+        # State 3: Auto-detected NYSE holiday (Good Friday 2026-04-03)
+        d03 = days_by_date["2026-04-03"]
+        self.assertEqual(d03["trade_count"], 0)
+        self.assertEqual(d03["tile_headline"], "")
+        self.assertEqual(d03["nyse_holiday"], "Good Friday")
+        self.assertEqual(d03["nyse_holiday_full"], "Good Friday")
+
+        # Personal note on NYSE holiday: headline wins while preserving holiday metadata!
+        db.save_daily_note("2026-04-03", "Family Easter travel", [], "", tile_label="Easter Trip")
+        cal_hol_ov = db.get_calendar_month(2026, 4)
+        d03_ov = {d["date"]: d for wk in cal_hol_ov["weeks"] for d in wk["days"]}["2026-04-03"]
+        self.assertEqual(d03_ov["tile_headline"], "Easter Trip")
+        self.assertEqual(d03_ov["nyse_holiday"], "Good Friday")
+        self.assertEqual(d03_ov["nyse_holiday_full"], "Good Friday")
+        dd03 = db.get_day_detail("2026-04-03")
+        self.assertEqual(dd03["nyse_holiday"], "Good Friday")
+        self.assertEqual(dd03["daily_note"]["tile_label"], "Easter Trip")
+
+        # H3 Filter isolation: querying symbol="NVDA" hides AAPL trades on 2026-04-06,
+        # yet 2026-04-06 MUST NOT morph into a personal/holiday empty-day banner!
+        cal_nvda = db.get_calendar_month(2026, 4, symbol="NVDA")
+        nvda_days = {d["date"]: d for wk in cal_nvda["weeks"] for d in wk["days"]}
+        self.assertEqual(nvda_days["2026-04-06"]["trade_count"], 0)
+        self.assertEqual(nvda_days["2026-04-06"]["tile_headline"], "")
+        self.assertIsNone(nvda_days["2026-04-06"]["nyse_holiday"])
+        self.assertTrue(nvda_days["2026-04-06"]["has_note"])
+        # Genuine 0-trade days retain their banners under filter
+        self.assertEqual(nvda_days["2026-04-07"]["tile_headline"], "Vacation Newport")
+        self.assertEqual(nvda_days["2026-04-03"]["nyse_holiday"], "Good Friday")
+
+        # Traded synthetic holiday (trade on Good Friday -> State 1 wins over both holiday & label)
+        self._seed_closed_trade(db, "2026-04-03", symbol="SPY", buy_px="500.00", sell_px="501.00", qty="1")
+        cal_tr_hol = db.get_calendar_month(2026, 4)
+        d03_tr = {d["date"]: d for wk in cal_tr_hol["weeks"] for d in wk["days"]}["2026-04-03"]
+        self.assertEqual(d03_tr["trade_count"], 1)
+        self.assertEqual(d03_tr["tile_headline"], "")
+        self.assertIsNone(d03_tr["nyse_holiday"])
+
+        # Analytics & active dates exclusion: 0-trade labeled/holiday days NEVER distort stats
+        self.assertEqual(cal_tr_hol["trading_days"], 2)
+        stats = db.get_detailed_stats(year=2026)
+        self.assertEqual(stats["metrics"]["trading_days"], 2)
+        self.assertEqual(stats["metrics"]["winning_days"], 2)
+        self.assertEqual(stats["metrics"]["losing_days"], 0)
+        self.assertEqual(db.list_active_dates(), ["2026-04-03", "2026-04-06"])
+
+        # Survival across rebuild_trades / CSV re-import
+        db.rebuild_trades()
+        self.assertEqual(db.get_day_detail("2026-04-07")["daily_note"]["tile_label"], "Vacation Newport")
+
+    def test_v268_additive_migration_prev_compat_preserve_on_omit_and_clear_to_delete(self) -> None:
+        # 1. Construct a realistic v2.6.8 SQLite DB (SCHEMA_VERSION=2, executions + daily_notes WITHOUT tile_label)
+        v268_db_path = str(self.tmp_path / "v268_upgrade.db")
+        base_db = JournalDB(v268_db_path)
+        self._seed_closed_trade(base_db, "2026-03-10", symbol="NVDA")
+        conn = sqlite3.connect(v268_db_path)
+        try:
+            conn.execute("DROP TABLE daily_notes")
+            conn.execute(
+                """
+                CREATE TABLE daily_notes (
+                    trade_date_et TEXT PRIMARY KEY,
+                    notes TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    mood_discipline TEXT NOT NULL DEFAULT '',
+                    updated_at_utc TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO daily_notes (trade_date_et, notes, tags_json, mood_discipline, updated_at_utc) VALUES (?, ?, ?, ?, ?)",
+                ("2026-03-10", "Existing v2.6.8 note", '["ORB"]', "Calm", "2026-03-10T20:00:00Z"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Re-open with current JournalDB -> triggers pre-v2_7.bak + additive ALTER TABLE
+        upgraded = JournalDB(v268_db_path)
+        expected_bak = self.tmp_path / JOURNAL_BACKUPS_DIR_NAME / "v268_upgrade.db.pre-v2_7.bak"
+        self.assertTrue(expected_bak.is_file(), f"Expected pre-v2_7.bak at {expected_bak}")
+
+        conn2 = sqlite3.connect(v268_db_path)
+        try:
+            self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            cols = [r[1] for r in conn2.execute("PRAGMA table_info(daily_notes)").fetchall()]
+            self.assertEqual(cols[-1], "tile_label")
+            # v2.6.8-style explicit 5-column INSERT still works seamlessly (.prev OTA rollback compat)
+            conn2.execute(
+                "INSERT INTO daily_notes (trade_date_et, notes, tags_json, mood_discipline, updated_at_utc) VALUES (?, ?, ?, ?, ?)",
+                ("2026-03-11", "Rollback 5-col write", "[]", "", "2026-03-11T20:00:00Z"),
+            )
+            conn2.commit()
+        finally:
+            conn2.close()
+
+        self.assertEqual(upgraded.get_day_detail("2026-03-10")["daily_note"]["notes"], "Existing v2.6.8 note")
+        self.assertEqual(upgraded.get_day_detail("2026-03-11")["daily_note"]["tile_label"], "")
+
+        # 2. Preserve-on-omit (H2) & clear-to-delete across DB & HTTP routes
+        upgraded.save_daily_note("2026-03-12", "Trip notes", ["Travel"], "Relaxed", tile_label="Vacation")
+        # 4-arg call omits tile_label -> MUST preserve "Vacation"
+        res_pres = upgraded.save_daily_note("2026-03-12", "Updated trip notes", ["Travel"], "Relaxed")
+        self.assertEqual(res_pres["tile_label"], "Vacation")
+
+        # HTTP tests for /api/notes/flush and /api/day/<date>/notes
+        srv, ctx = create_journal_server(
+            db_path=v268_db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(self.tmp_path / "cfg_h2.json"),
+            token_path=str(self.tmp_path / "tok_h2.json"),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            p, tok, ep = ctx.bound_port, ctx.csrf_token, ctx.data_epoch
+
+            # Omit tile_label on /api/notes/flush -> preserves "Vacation"
+            st1, d1 = self._http_json(
+                p, "/api/notes/flush", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": ep},
+                body={"daily_note": {"date": "2026-03-12", "notes": "Flush without label", "tags": ["Travel"], "mood_discipline": "Relaxed", "rev": 1}},
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(d1["daily_tile_label"], "Vacation")
+            self.assertEqual(d1["daily_tile_headline"], "Vacation")
+
+            # Non-string tile_label -> 400 on both endpoints
+            st_bad1, _ = self._http_json(
+                p, "/api/notes/flush", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": ep},
+                body={"daily_note": {"date": "2026-03-12", "notes": "x", "tile_label": 12345}},
+            )
+            self.assertEqual(st_bad1, 400)
+            st_bad2, _ = self._http_json(
+                p, "/api/day/2026-03-12/notes", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": ep},
+                body={"notes": "x", "tile_label": ["bad"]},
+            )
+            self.assertEqual(st_bad2, 400)
+
+            # POST /api/day/<date>/notes with null tile_label -> preserves "Vacation"
+            st_null, d_null = self._http_json(
+                p, "/api/day/2026-03-12/notes", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": ep},
+                body={"notes": "Null label preserves", "tags": [], "mood_discipline": "", "tile_label": None, "rev": 2},
+            )
+            self.assertEqual(st_null, 200)
+            self.assertEqual(d_null["daily_note"]["tile_label"], "Vacation")
+
+            # Explicit tile_label="" clears label, keeps notes -> headline falls back to notes line 1
+            st_clr, d_clr = self._http_json(
+                p, "/api/notes/flush", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": ep},
+                body={"daily_note": {"date": "2026-03-12", "tile_label": "", "notes": "## Fallback Line", "tags": [], "mood_discipline": "", "rev": 3}},
+            )
+            self.assertEqual(st_clr, 200)
+            self.assertEqual(d_clr["daily_tile_label"], "")
+            self.assertEqual(d_clr["daily_tile_headline"], "Fallback Line")
+
+            # Stale rev (< 3) is ignored without clobbering DB state
+            st_stale, d_stale = self._http_json(
+                p, "/api/notes/flush", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": ep},
+                body={"daily_note": {"date": "2026-03-12", "tile_label": "STALE_OVERWRITE", "notes": "stale", "rev": 2}},
+            )
+            self.assertEqual(st_stale, 200)
+            self.assertFalse(d_stale["daily_saved"])
+            self.assertEqual(d_stale["skipped_stale_count"], 1)
+            self.assertEqual(ctx.db.get_day_detail("2026-03-12")["daily_note"]["tile_label"], "")
+
+            # /api/bootstrap available_years unions daily_notes-only years (bounded to 2000..2100)
+            ctx.db.save_daily_note("2018-12-05", "", [], "", tile_label="Historical 2018")
+            ctx.db.save_daily_note("1999-05-05", "", [], "", tile_label="Out of calendar range")
+            st_boot, d_boot = self._http_json(p, "/api/bootstrap", csrf_token=tok)
+            self.assertEqual(st_boot, 200)
+            self.assertIn("2018", d_boot["available_years"])
+            self.assertNotIn("1999", d_boot["available_years"])
+            cal_chk = ctx.db.get_calendar_month(2026, 3)
+            self.assertIn("2018", cal_chk["available_years"])
+            self.assertNotIn("1999", cal_chk["available_years"])
+
+            # Clearing all 4 fields deletes the daily_notes row cleanly
+            st_del, d_del = self._http_json(
+                p, "/api/notes/flush", csrf_token=tok,
+                extra_headers={"X-Journal-Data-Epoch": ep},
+                body={"daily_note": {"date": "2026-03-12", "tile_label": "   ", "notes": "  ", "tags": "", "mood_discipline": " ", "rev": 4}},
+            )
+            self.assertEqual(st_del, 200)
+            self.assertTrue(d_del["daily_saved"])
+            self.assertFalse(d_del["daily_has_note"])
+            self.assertEqual(d_del["daily_tile_label"], "")
+            self.assertEqual(d_del["daily_tile_headline"], "")
+            c_chk = sqlite3.connect(v268_db_path)
+            try:
+                self.assertIsNone(
+                    c_chk.execute("SELECT 1 FROM daily_notes WHERE trade_date_et = '2026-03-12'").fetchone()
+                )
+            finally:
+                c_chk.close()
+        finally:
+            srv.shutdown()
+            t.join(timeout=2.0)
+            srv.server_close()
+
+    def test_pnlbak_roundtrip_legacy_upgrade_support_bundle_and_ai_digest_isolation(self) -> None:
+        # 1. .pnlbak round-trip preserves label-only + mixed daily_notes
+        src_db_path = str(self.tmp_path / "bak_src.db")
+        src_db = JournalDB(src_db_path)
+        self._seed_closed_trade(src_db, "2026-04-06", symbol="AAPL")
+        src_db.save_daily_note("2026-04-07", "", [], "", tile_label="Vacation Only")
+        src_db.save_daily_note("2026-04-06", "Followed plan cleanly", ["A+"], "Calm", tile_label="Solid Green")
+
+        bak_file = str(self.tmp_path / "roundtrip.pnlbak")
+        write_journal_backup_file(
+            db=src_db,
+            dest_path=bak_file,
+            app_version=APP_VERSION,
+            passphrase="",
+            include_secrets=False,
+        )
+        stage_dir = str(self.tmp_path / "stage_rt")
+        staged = stage_journal_backup_restore(bak_file, stage_dir=stage_dir)
+        dst_db_path = str(self.tmp_path / "bak_dst.db")
+        restored = JournalDB(dst_db_path)
+        apply_staged_db_restore(restored, staged["staged_db_path"])
+        self.assertEqual(restored.get_day_detail("2026-04-07")["daily_note"]["tile_label"], "Vacation Only")
+        self.assertEqual(restored.get_day_detail("2026-04-06")["daily_note"]["tile_label"], "Solid Green")
+        self.assertEqual(restored.get_day_detail("2026-04-06")["daily_note"]["notes"], "Followed plan cleanly")
+
+        # 2. Pre-tile_label legacy .pnlbak upgrades cleanly on restore
+        leg_src_path = str(self.tmp_path / "bak_leg_src.db")
+        leg_db = JournalDB(leg_src_path)
+        self._seed_closed_trade(leg_db, "2026-04-06", symbol="AAPL")
+        lc = sqlite3.connect(leg_src_path)
+        try:
+            lc.execute("DROP TABLE daily_notes")
+            lc.execute(
+                """
+                CREATE TABLE daily_notes (
+                    trade_date_et TEXT PRIMARY KEY,
+                    notes TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    mood_discipline TEXT NOT NULL DEFAULT '',
+                    updated_at_utc TEXT NOT NULL
+                )
+                """
+            )
+            lc.execute(
+                "INSERT INTO daily_notes (trade_date_et, notes, tags_json, mood_discipline, updated_at_utc) VALUES (?, ?, ?, ?, ?)",
+                ("2026-04-08", "Legacy backup note", "[]", "Focused", "2026-04-08T19:00:00Z"),
+            )
+            lc.commit()
+        finally:
+            lc.close()
+        leg_bak = str(self.tmp_path / "legacy_pre_v27.pnlbak")
+        write_journal_backup_file(
+            db=leg_db,
+            dest_path=leg_bak,
+            app_version="2.6.8",
+            passphrase="",
+            include_secrets=False,
+        )
+        leg_staged = stage_journal_backup_restore(leg_bak, stage_dir=str(self.tmp_path / "stage_leg"))
+        leg_dst_path = str(self.tmp_path / "bak_leg_dst.db")
+        leg_restored = JournalDB(leg_dst_path)
+        apply_staged_db_restore(leg_restored, leg_staged["staged_db_path"])
+        self.assertEqual(leg_restored.get_day_detail("2026-04-08")["daily_note"]["notes"], "Legacy backup note")
+        self.assertEqual(leg_restored.get_day_detail("2026-04-08")["daily_note"]["tile_label"], "")
+
+        # 3. Support bundle forbidden key guard rejects tile_label & tile_headline
+        for bad_k in ("tile_label", "tile_headline"):
+            bad_env = {
+                "schema": SUPPORT_PACKET_SCHEMA,
+                "app": SUPPORT_PACKET_APP,
+                "version": APP_VERSION,
+                "generated_at_utc": "2026-04-10T00:00:00Z",
+                "platform": {},
+                "install_health": {},
+                "broker_health": {},
+                "database_health": {bad_k: "Vacation Newport"},
+                "recent_diagnostic_events": [],
+                "bug_signatures": [],
+                "log_files": [],
+                "user_note": "",
+                "truncated": False,
+            }
+            with self.assertRaises(ValueError):
+                _assert_safe_support_packet_envelope(bad_env)
+
+        # 4. AI Range Digest LIMIT 10 is NOT crowded out by label-only vacation rows (M4)
+        ai_db = JournalDB(str(self.tmp_path / "ai_digest_iso.db"))
+        for idx in range(1, 11):
+            d_tr = f"2026-03-{idx:02d}"
+            self._seed_closed_trade(ai_db, d_tr, symbol="NVDA")
+            ai_db.save_daily_note(d_tr, f"Trading session note #{idx}", ["Plan"], "Calm", tile_label=f"Session {idx}")
+        # Add 15 more recent label-only vacation days (2026-04-01..15)
+        for idx in range(1, 16):
+            ai_db.save_daily_note(f"2026-04-{idx:02d}", "", [], "", tile_label=f"Vacation Day {idx}")
+
+        digest = ai_db.build_behavioral_digest(scope_type="range", date_from="2026-03-01", date_to="2026-04-30")
+        sn_dates = [sn["date"] for sn in digest["session_notes"]]
+        self.assertEqual(len(sn_dates), 10)
+        self.assertTrue(all(d.startswith("2026-03-") for d in sn_dates))
+        self.assertEqual(digest["session_notes"][-1]["tile_label"], "Session 10")
+
+        prompt_inc = build_sanitized_ai_prompt(digest, exclude_notes=False)
+        self.assertIn("Label: Session 10", prompt_inc["prompt_text"])
+        prompt_exc = build_sanitized_ai_prompt(digest, exclude_notes=True)
+        self.assertNotIn("Label: Session 10", prompt_exc["prompt_text"])
+
+        # Session scope digest + dollar-masking on tile_label
+        ai_db.save_daily_note("2026-03-10", "Stopped out cleanly", ["Plan"], "Calm", tile_label="Down $500 early")
+        sess_digest = ai_db.build_behavioral_digest(scope_type="session", trade_date_et="2026-03-10")
+        self.assertEqual(sess_digest["session_notes"][0]["tile_label"], "Down $500 early")
+        sess_prompt = build_sanitized_ai_prompt(sess_digest, mask_dollars=True, exclude_notes=False)
+        self.assertIn("Label: Down", sess_prompt["prompt_text"])
+        self.assertNotIn("$500", sess_prompt["prompt_text"])
+
+    def test_pure_dom_calgrid_live_tile_sync_legacy_stash_and_backup_flush_js(self) -> None:
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(self.tmp_path / "js_dom_cfg.json"),
+            token_path=str(self.tmp_path / "js_dom_tok.json"),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{ctx.bound_port}/", timeout=3.0) as resp:
+                html_txt = resp.read().decode("utf-8")
+        finally:
+            srv.shutdown()
+            t.join(timeout=2.0)
+            srv.server_close()
+
+        m_script = re.search(r"<script>([\s\S]*?)</script>", html_txt)
+        self.assertIsNotNone(m_script)
+        assert m_script is not None
+        js_code = m_script.group(1)
+
+        # Static checks: zero innerHTML inside #calGrid renderer/helpers, single delegated listener, backup flush guard
+        fn_cal_start = js_code.index("function buildCalendarTileElement(")
+        fn_cal_end = js_code.index("const legEl = document.getElementById(\"calFeeLegendStrip\");", fn_cal_start)
+        cal_js_block = js_code[fn_cal_start:fn_cal_end]
+        self.assertNotIn("innerHTML", cal_js_block)
+        self.assertIn("createDocumentFragment()", cal_js_block)
+        self.assertIn('document.getElementById("calGrid").addEventListener("click"', js_code)
+        self.assertIn('id="dayTileLabelInput"', html_txt)
+        self.assertIn('id="dayTileLabelClearBtn"', html_txt)
+        self.assertIn('id="dayTilePresetBar"', html_txt)
+        self.assertIn('id="dayHolidayBadge"', html_txt)
+
+        # Backup export handler flushes dirty notes / noteSavePromise and aborts on failure
+        bk_start = js_code.index('document.getElementById("backupExportBtn").addEventListener("click"')
+        bk_end = js_code.index('document.getElementById("backupImportChooseBtn")', bk_start)
+        bk_block = js_code[bk_start:bk_end]
+        self.assertIn("state.noteSavePromise", bk_block)
+        self.assertIn("await flushDayNote()", bk_block)
+        self.assertIn("if (!flushed)", bk_block)
+
+        def _extract_js_fn(src: str, sig: str) -> str:
+            idx = src.index(sig)
+            brace = src.index("{", idx)
+            depth = 0
+            in_str = None
+            esc_ch = False
+            in_sl = False
+            in_ml = False
+            i = brace
+            while i < len(src):
+                ch = src[i]
+                nxt = src[i + 1] if i + 1 < len(src) else ""
+                if in_sl:
+                    if ch == "\n":
+                        in_sl = False
+                elif in_ml:
+                    if ch == "*" and nxt == "/":
+                        in_ml = False
+                        i += 1
+                elif in_str:
+                    if esc_ch:
+                        esc_ch = False
+                    elif ch == "\\":
+                        esc_ch = True
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch == "/" and nxt == "/":
+                        in_sl = True
+                        i += 1
+                    elif ch == "/" and nxt == "*":
+                        in_ml = True
+                        i += 1
+                    elif ch in ("'", '"', "`"):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return src[idx : i + 1]
+                i += 1
+            raise AssertionError(f"Could not extract JS function {sig}")
+
+        extracted = "\n\n".join(
+            _extract_js_fn(js_code, sig)
+            for sig in (
+                "function normalizeTagsCsv(",
+                "function normalizeTileLabel(",
+                "function syncDayTileLabelUi(",
+                "function encodeUtf8Bytes(",
+                "function buildCombinedDirtyRevSig(",
+                "function collectCurrentDirtyNotesSnapshot(",
+                "function buildCalendarTileElement(",
+                "function syncCalendarTileForDate(",
+                "async function persistDirtyNotesOnce(",
+                "function flushNotesOnHide(",
+                "async function reconcileUnsavedNotesStashOnBoot(",
+                "async function restoreStashedDayNoteDraftIfAny(",
+            )
+        )
+        self.assertIn("syncCalendarTileForDate(", extracted)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        harness_js = (
+            "const assert = require('assert');\n"
+            "class FakeClassList {\n"
+            "  constructor(el) { this.el = el; }\n"
+            "  toggle(cls, force) {\n"
+            "    const set = new Set((this.el.className || '').split(/\\s+/).filter(Boolean));\n"
+            "    const on = (force === undefined) ? !set.has(cls) : Boolean(force);\n"
+            "    if (on) set.add(cls); else set.delete(cls);\n"
+            "    this.el.className = Array.from(set).join(' ');\n"
+            "  }\n"
+            "  contains(cls) { return (this.el.className || '').split(/\\s+/).includes(cls); }\n"
+            "}\n"
+            "class FakeEl {\n"
+            "  constructor(tag) {\n"
+            "    this.tagName = tag.toUpperCase(); this.className = ''; this.textContent = '';\n"
+            "    this.title = ''; this.value = ''; this.disabled = false; this.style = {};\n"
+            "    this.attrs = {}; this.children = []; this.parentNode = null;\n"
+            "    this.classList = new FakeClassList(this);\n"
+            "  }\n"
+            "  setAttribute(k, v) { this.attrs[k] = String(v); }\n"
+            "  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }\n"
+            "  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }\n"
+            "  replaceChild(n, o) { const i = this.children.indexOf(o); if (i >= 0) { n.parentNode = this; o.parentNode = null; this.children[i] = n; } return o; }\n"
+            "  querySelectorAll(sel) {\n"
+            "    const cls = sel.startsWith('.') ? sel.slice(1) : '';\n"
+            "    const out = [];\n"
+            "    const walk = (node) => {\n"
+            "      for (const ch of node.children || []) {\n"
+            "        if (!cls || (ch.className || '').split(/\\s+/).includes(cls)) out.push(ch);\n"
+            "        walk(ch);\n"
+            "      }\n"
+            "    };\n"
+            "    walk(this); return out;\n"
+            "  }\n"
+            "}\n"
+            "const els = {\n"
+            "  calGrid: new FakeEl('div'),\n"
+            "  dayTileLabelInput: new FakeEl('input'),\n"
+            "  dayTileLabelClearBtn: new FakeEl('button'),\n"
+            "  dayTilePresetBar: new FakeEl('div'),\n"
+            "  dayNotesInput: new FakeEl('textarea'),\n"
+            "  dayTagsInput: new FakeEl('input'),\n"
+            "  dayMoodInput: new FakeEl('input'),\n"
+            "  dayNoteSaveStatus: new FakeEl('span'),\n"
+            "};\n"
+            "for (const p of ['Vacation', 'Platform Outage', 'No Setups', 'Personal']) {\n"
+            "  const b = new FakeEl('button'); b.className = 'tile-preset-chip'; b.setAttribute('data-preset', p); els.dayTilePresetBar.appendChild(b);\n"
+            "}\n"
+            "const document = {\n"
+            "  getElementById: (id) => els[id] || null,\n"
+            "  createElement: (tag) => new FakeEl(tag),\n"
+            "  createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt) }),\n"
+            "};\n"
+            "const lsMap = new Map();\n"
+            "const ssMap = new Map();\n"
+            "const window = {\n"
+            "  localStorage: { getItem: (k) => lsMap.has(k) ? lsMap.get(k) : null, setItem: (k, v) => lsMap.set(k, String(v)), removeItem: (k) => lsMap.delete(k) },\n"
+            "  sessionStorage: { getItem: (k) => ssMap.has(k) ? ssMap.get(k) : null, setItem: (k, v) => ssMap.set(k, String(v)), removeItem: (k) => ssMap.delete(k) },\n"
+            "};\n"
+            "const SERVER_DB_ID = 'db1'; const CSRF_TOKEN = 'csrf1';\n"
+            "const UNSAVED_NOTES_STASH_KEY = 'pj_unsaved_notes_stash_v1'; const DRAFT_STORAGE_KEY = 'pj_day_note_draft_v1';\n"
+            "let revCounter = 1;\n"
+            "const nextNoteRev = () => ++revCounter;\n"
+            "const isValidIsoDate = (s) => /^\\d{4}-\\d{2}-\\d{2}$/.test(String(s || ''));\n"
+            "const fmtMoney = (v) => '$' + Number(v).toFixed(2);\n"
+            "const pnlClass = (v) => v > 0 ? 'pos' : (v < 0 ? 'neg' : 'flat');\n"
+            "const clearStashedDayNoteDraft = (d) => { if (!d) ssMap.delete(DRAFT_STORAGE_KEY); else ssMap.delete(DRAFT_STORAGE_KEY); };\n"
+            "const clearUnsavedNotesStash = () => lsMap.delete(UNSAVED_NOTES_STASH_KEY);\n"
+            "const writeUnsavedNotesStashToLocalStorage = () => {};\n"
+            "const pruneSavedItemsFromLocalStorageStash = () => {};\n"
+            "const syncTradeNoteDots = () => {};\n"
+            "const hasNonEmptyTradeNoteOrTags = () => false;\n"
+            "const showStatus = () => {};\n"
+            "const state = {\n"
+            "  serverStopped: false, shuttingDown: false, dataEpoch: 'ep1', loadedNoteDate: '2026-04-03', dayNoteDirty: false,\n"
+            "  dailyNoteBase: { date: '2026-04-03', tile_label: 'Vacation', notes: 'Line 1', tags: '', mood_discipline: '' },\n"
+            "  dailyNoteRev: 1, noteEditSeq: 0, lastKeepaliveFlushedRev: '', dirtyTradeNotes: new Map(), tradeNoteBaseById: new Map(),\n"
+            "  calendarDaysByDate: new Map(), lastAppliedDailyRevByDate: new Map(),\n"
+            "};\n"
+            "const apiCalls = [];\n"
+            "let nextFlushResp = null;\n"
+            "let nextDayGetResp = null;\n"
+            "let fetchDeferred = null;\n"
+            "function fetch() {\n"
+            "  return new Promise((resolve) => { fetchDeferred = resolve; });\n"
+            "}\n"
+            "async function openDayView(d) {\n"
+            "  state.loadedNoteDate = d;\n"
+            "  els.dayTileLabelInput.value = 'Keep Draft Label';\n"
+            "  state.dailyNoteBase = { date: d, tile_label: 'Keep Draft Label', notes: 'OldDraft', tags: '', mood_discipline: '' };\n"
+            "  return true;\n"
+            "}\n"
+            "async function persistDayNote() { return await persistDirtyNotesOnce(false); }\n"
+            "async function apiCall(path, method, payload) {\n"
+            "  apiCalls.push({ path, method, payload });\n"
+            "  if (method === 'GET') return nextDayGetResp;\n"
+            "  return nextFlushResp;\n"
+            "}\n"
+            + extracted
+            + "\n(async () => {\n"
+            "  // 1. JS normalizeTileLabel parity: emoji ZWJ + lone surrogates + controls + 80 code points\n"
+            "  const fam = '\\u{1F468}\\u200D\\u{1F469}\\u200D\\u{1F467}\\u200D\\u{1F466}';\n"
+            "  assert.strictEqual(normalizeTileLabel('  \\uD800' + fam + '\\t\\u202EBeach\\uDFFF  '), fam + ' Beach');\n"
+            "  assert.strictEqual(normalizeTileLabel('A'.repeat(79) + ' ZZZ'), 'A'.repeat(79));\n"
+            "  // 2. Pure-DOM 4-state tile rendering + XSS textContent safety\n"
+            "  const xssDay = { date: '2026-04-03', day: 3, in_month: true, trade_count: 0, pnl: null, has_note: true, has_body_note: true, tile_label: 'Vacation', tile_headline: '<img src=x onerror=alert(1)>', nyse_holiday: 'Good Friday', nyse_holiday_full: 'Good Friday' };\n"
+            "  state.calendarDaysByDate.set('2026-04-03', Object.assign({}, xssDay));\n"
+            "  els.calGrid.appendChild(buildCalendarTileElement(xssDay));\n"
+            "  const t0 = els.calGrid.children[0];\n"
+            "  assert.ok(t0.classList.contains('personal-empty'));\n"
+            "  assert.strictEqual(t0.querySelectorAll('.cal-empty-headline')[0].textContent, '<img src=x onerror=alert(1)>');\n"
+            "  assert.strictEqual(t0.querySelectorAll('.cal-empty-sub')[0].textContent, 'NYSE Closed \\u00b7 Good Friday');\n"
+            "  // 3. Safeguard 2: live #calGrid sync when has_note stays true -> true (Vacation -> TOS Outage)\n"
+            "  els.dayTileLabelInput.value = 'TOS Outage';\n"
+            "  els.dayNotesInput.value = 'Line 1';\n"
+            "  state.dayNoteDirty = true; state.dailyNoteRev = 5;\n"
+            "  nextFlushResp = { ok: true, daily_saved: true, daily_tile_label: 'TOS Outage', daily_tile_headline: 'TOS Outage', daily_has_note: true, daily_has_body_note: true, daily_nyse_holiday: 'Good Friday', daily_nyse_holiday_full: 'Good Friday' };\n"
+            "  assert.strictEqual(await persistDirtyNotesOnce(false), true);\n"
+            "  const t1 = els.calGrid.children[0];\n"
+            "  assert.ok(t1.classList.contains('personal-empty'));\n"
+            "  assert.strictEqual(t1.querySelectorAll('.cal-empty-headline')[0].textContent, 'TOS Outage');\n"
+            "  // 4. Safeguard 2: live #calGrid sync when clearing tile_label & editing Session Notes line 1 (has_note true -> true)\n"
+            "  els.dayTileLabelInput.value = '';\n"
+            "  els.dayNotesInput.value = '## New Headline From Notes';\n"
+            "  state.dayNoteDirty = true; state.dailyNoteRev = 6;\n"
+            "  nextFlushResp = { ok: true, daily_saved: true, daily_tile_label: '', daily_tile_headline: 'New Headline From Notes', daily_has_note: true, daily_has_body_note: true, daily_nyse_holiday: 'Good Friday', daily_nyse_holiday_full: 'Good Friday' };\n"
+            "  assert.strictEqual(await persistDirtyNotesOnce(false), true);\n"
+            "  const t2 = els.calGrid.children[0];\n"
+            "  assert.strictEqual(t2.querySelectorAll('.cal-empty-headline')[0].textContent, 'New Headline From Notes');\n"
+            "  // 5. Safeguard 2 + Audit #3: whitespace-only clear-to-delete reverts #calGrid to .nyse-holiday & aligns dailyNoteBase to ''\n"
+            "  els.dayTileLabelInput.value = '   '; els.dayNotesInput.value = '\\n'; els.dayMoodInput.value = ' ';\n"
+            "  state.dayNoteDirty = true; state.dailyNoteRev = 7;\n"
+            "  nextFlushResp = { ok: true, daily_saved: true, daily_tile_label: '', daily_tile_headline: '', daily_has_note: false, daily_has_body_note: false, daily_nyse_holiday: 'Good Friday', daily_nyse_holiday_full: 'Good Friday' };\n"
+            "  assert.strictEqual(await persistDirtyNotesOnce(false), true);\n"
+            "  const t3 = els.calGrid.children[0];\n"
+            "  assert.ok(t3.classList.contains('nyse-holiday'));\n"
+            "  assert.strictEqual(t3.querySelectorAll('.cal-holiday-eyebrow')[0].textContent, 'MARKET CLOSED');\n"
+            "  assert.strictEqual(t3.querySelectorAll('.cal-holiday-name')[0].textContent, 'Good Friday');\n"
+            "  assert.strictEqual(state.dailyNoteBase.notes, '');\n"
+            "  assert.strictEqual(state.dailyNoteBase.mood_discipline, '');\n"
+            "  // 6. Audit #2: Out-of-order keepalive flushNotesOnHide (rev=8) resolving AFTER persistDirtyNotesOnce (rev=9) MUST NOT regress tile/base\n"
+            "  els.dayTileLabelInput.value = 'Old Hide Label'; els.dayNotesInput.value = '';\n"
+            "  state.dayNoteDirty = true; state.dailyNoteRev = 8;\n"
+            "  flushNotesOnHide();\n"
+            "  assert.ok(typeof fetchDeferred === 'function');\n"
+            "  els.dayTileLabelInput.value = 'Newer Live Label';\n"
+            "  state.dayNoteDirty = true; state.dailyNoteRev = 9;\n"
+            "  nextFlushResp = { ok: true, daily_saved: true, daily_tile_label: 'Newer Live Label', daily_tile_headline: 'Newer Live Label', daily_has_note: true, daily_has_body_note: false, daily_nyse_holiday: 'Good Friday', daily_nyse_holiday_full: 'Good Friday' };\n"
+            "  assert.strictEqual(await persistDirtyNotesOnce(false), true);\n"
+            "  assert.strictEqual(els.calGrid.children[0].querySelectorAll('.cal-empty-headline')[0].textContent, 'Newer Live Label');\n"
+            "  // Now resolve the delayed rev=8 keepalive response -> MUST NOT revert tile or dailyNoteBase!\n"
+            "  fetchDeferred({ ok: true, json: async () => ({ ok: true, daily_saved: true, daily_tile_label: 'Old Hide Label', daily_tile_headline: 'Old Hide Label', daily_has_note: true, daily_has_body_note: false }) });\n"
+            "  await new Promise((r) => setTimeout(r, 10));\n"
+            "  assert.strictEqual(els.calGrid.children[0].querySelectorAll('.cal-empty-headline')[0].textContent, 'Newer Live Label');\n"
+            "  assert.strictEqual(state.dailyNoteBase.tile_label, 'Newer Live Label');\n"
+            "  // 7. Legacy v2.6.8 localStorage stash (no tile_label key) omits tile_label on replay so DB label survives\n"
+            "  apiCalls.length = 0;\n"
+            "  lsMap.set(UNSAVED_NOTES_STASH_KEY, JSON.stringify({\n"
+            "    db_id: 'db1', data_epoch: 'ep1', ts: Date.now(),\n"
+            "    daily_note: { date: '2026-04-07', notes: 'Recovered legacy note', tags: '', mood_discipline: '', baseNotes: 'Old', baseTags: '', baseMood: '', rev: 1 },\n"
+            "    trade_notes: []\n"
+            "  }));\n"
+            "  nextDayGetResp = { daily_note: { tile_label: 'Keep Me', notes: 'Old', tags: [], mood_discipline: '' }, trades: [] };\n"
+            "  nextFlushResp = { ok: true, daily_saved: true, daily_tile_label: 'Keep Me' };\n"
+            "  assert.strictEqual(await reconcileUnsavedNotesStashOnBoot(), true);\n"
+            "  const flushCall = apiCalls.find(c => c.path === '/api/notes/flush');\n"
+            "  assert.ok(flushCall && flushCall.payload && flushCall.payload.daily_note);\n"
+            "  assert.strictEqual(Object.prototype.hasOwnProperty.call(flushCall.payload.daily_note, 'tile_label'), false);\n"
+            "  // 8. Legacy v2.6.8 sessionStorage draft (no tile_label key) preserves hydrated tile_label\n"
+            "  ssMap.set(DRAFT_STORAGE_KEY, JSON.stringify({\n"
+            "    db_id: 'db1', data_epoch: 'ep1', ts: Date.now(), date: '2026-04-08',\n"
+            "    notes: 'Recovered session draft', tags: '', mood_discipline: '', baseNotes: 'OldDraft', baseTags: '', baseMood: ''\n"
+            "  }));\n"
+            "  nextFlushResp = { ok: true, daily_saved: true, daily_tile_label: 'Keep Draft Label', daily_tile_headline: 'Keep Draft Label', daily_has_note: true, daily_has_body_note: true };\n"
+            "  assert.strictEqual(await restoreStashedDayNoteDraftIfAny(), true);\n"
+            "  assert.strictEqual(els.dayTileLabelInput.value, 'Keep Draft Label');\n"
+            "  assert.strictEqual(state.dailyNoteBase.tile_label, 'Keep Draft Label');\n"
+            "  console.log('CAL_BANNER_JS_OK');\n"
+            "})().catch(err => { console.error(err); process.exit(1); });\n"
+        )
+        res = subprocess.run(
+            [node_bin, "-e", harness_js],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        self.assertEqual(res.returncode, 0, f"Node calendar banner harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("CAL_BANNER_JS_OK", res.stdout)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):
