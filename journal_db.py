@@ -2811,30 +2811,176 @@ def classify_hold_bucket(hold_seconds: Optional[int], is_multiday: bool = False)
     return "4:00:00 >"
 
 
-PRICE_TIERS_ORDERED = [
-    "< $1.00",
-    "$1.00 - $1.99",
-    "$2 - $4.99",
-    "$5 - $9.99",
-    "$10 - $19.99",
-    "$20 - $49.99",
-    "$50 - $99.99",
-    "$100 - $199.99",
-    "$200 - $499.99",
-    "$500+",
+PRICE_TIER_SPECS: List[Tuple[str, float, Optional[float]]] = [
+    ("< $0.50", 0.0, 0.50),
+    ("$0.50 - $0.99", 0.50, 1.00),
+    ("$1.00 - $1.49", 1.00, 1.50),
+    ("$1.50 - $1.99", 1.50, 2.00),
+    ("$2.00 - $2.99", 2.00, 3.00),
+    ("$3.00 - $4.99", 3.00, 5.00),
+    ("$5 - $9.99", 5.00, 10.00),
+    ("$10 - $19.99", 10.00, 20.00),
+    ("$20 - $49.99", 20.00, 50.00),
+    ("$50 - $99.99", 50.00, 100.00),
+    ("$100 - $199.99", 100.00, 200.00),
+    ("$200 - $499.99", 200.00, 500.00),
+    ("$500+", 500.00, None),
 ]
+
+PRICE_TIERS_ORDERED: List[str] = [lbl for lbl, _, _ in PRICE_TIER_SPECS]
+PRICE_TIER_BOUNDS_BY_LABEL: Dict[str, Tuple[float, Optional[float]]] = {
+    lbl: (lo, hi) for lbl, lo, hi in PRICE_TIER_SPECS
+}
+
+_PRICE_BOUND_STR_RE = re.compile(r"[0-9]{1,7}(?:\.[0-9]{1,6})?")
+_PRICE_BOUND_MAX_DEC = Decimal("10000000")
+
+STATS_DRILLDOWN_SUBSETS = frozenset(
+    {
+        "tail_losses",
+        "rapid_reentry",
+        "tilt_streak",
+        "ticker_churn",
+        "best_worst_ticker",
+    }
+)
+
+
+def normalize_price_filter_bounds(
+    min_price: Any = None,
+    max_price: Any = None,
+    max_price_lt: Any = None,
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Strictly validates and normalizes optional `min_price` (>=), `max_price` (<=),
+    and `max_price_lt` (<) filter bounds to SQLite REAL floats (`AVG_PRICE_QUANT`)."""
+
+    def _parse_one(val: Any) -> Optional[Decimal]:
+        if val is None:
+            return None
+        if isinstance(val, (bool, list, dict, tuple, set)):
+            raise ValueError("Invalid price filter bound")
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            if not _PRICE_BOUND_STR_RE.fullmatch(s):
+                raise ValueError("Invalid price filter bound")
+            d = Decimal(s)
+        elif isinstance(val, int):
+            if val < 0:
+                raise ValueError("Invalid price filter bound")
+            d = Decimal(val)
+        elif isinstance(val, float):
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError("Invalid price filter bound")
+            d = Decimal(str(val))
+        elif isinstance(val, Decimal):
+            if not val.is_finite() or val < DEC_ZERO:
+                raise ValueError("Invalid price filter bound")
+            d = val
+        else:
+            raise ValueError("Invalid price filter bound")
+        if not d.is_finite() or d < DEC_ZERO or d >= _PRICE_BOUND_MAX_DEC:
+            raise ValueError("Invalid price filter bound")
+        q = d.quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP)
+        if q >= _PRICE_BOUND_MAX_DEC:
+            raise ValueError("Invalid price filter bound")
+        return DEC_ZERO if q == DEC_ZERO else q
+
+    min_d = _parse_one(min_price)
+    max_d = _parse_one(max_price)
+    max_lt_d = _parse_one(max_price_lt)
+
+    if max_d is not None and max_lt_d is not None:
+        raise ValueError("Cannot specify both max_price and max_price_lt")
+    if min_d is not None and min_d == DEC_ZERO:
+        min_d = None
+    if max_d is not None and min_d is not None and min_d > max_d:
+        raise ValueError("Invalid price filter bound: min_price cannot exceed max_price")
+    if max_lt_d is not None and (max_lt_d <= DEC_ZERO or (min_d is not None and min_d >= max_lt_d)):
+        raise ValueError("Invalid price filter bound: invalid max_price_lt bound")
+
+    return (
+        float(min_d) if min_d is not None else None,
+        float(max_d) if max_d is not None else None,
+        float(max_lt_d) if max_lt_d is not None else None,
+    )
+
+
+def _format_price_bound_display(val: float) -> str:
+    d = Decimal(str(val)).quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP)
+    s = format(d, "f")
+    if "." in s:
+        whole, frac = s.split(".", 1)
+        frac = frac.rstrip("0")
+        if len(frac) < 2:
+            frac = frac.ljust(2, "0")
+        return f"${whole}.{frac}"
+    return f"${s}.00"
+
+
+def _format_price_filter_canon_and_label(
+    min_f: Optional[float],
+    max_f: Optional[float],
+    max_lt_f: Optional[float],
+) -> Tuple[str, str]:
+    if min_f is None and max_f is None and max_lt_f is None:
+        return "", ""
+    parts: List[str] = []
+    if min_f is not None:
+        parts.append(f"GE{dec_str(Decimal(str(min_f)), AVG_PRICE_QUANT)}")
+    if max_f is not None:
+        parts.append(f"LE{dec_str(Decimal(str(max_f)), AVG_PRICE_QUANT)}")
+    if max_lt_f is not None:
+        parts.append(f"LT{dec_str(Decimal(str(max_lt_f)), AVG_PRICE_QUANT)}")
+    canon = "_".join(parts)
+
+    # Display label: check exact tier/preset matches for half-open bounds first
+    if max_f is None:
+        lo_cmp = 0.0 if min_f is None else float(min_f)
+        for lbl, t_lo, t_hi in PRICE_TIER_SPECS:
+            if abs(lo_cmp - t_lo) < 1e-9 and (
+                (t_hi is None and max_lt_f is None)
+                or (t_hi is not None and max_lt_f is not None and abs(float(max_lt_f) - t_hi) < 1e-9)
+            ):
+                return canon, lbl
+        if min_f is None and max_lt_f is not None and abs(max_lt_f - 1.0) < 1e-9:
+            return canon, "< $1.00"
+        if min_f is not None and max_lt_f is not None:
+            if abs(min_f - 1.0) < 1e-9 and abs(max_lt_f - 2.0) < 1e-9:
+                return canon, "$1.00 - $1.99"
+            if abs(min_f - 2.0) < 1e-9 and abs(max_lt_f - 5.0) < 1e-9:
+                return canon, "$2.00 - $4.99"
+            return canon, f"{_format_price_bound_display(min_f)} ≤ px < {_format_price_bound_display(max_lt_f)}"
+        if min_f is not None:
+            if abs(min_f - 10.0) < 1e-9:
+                return canon, "$10+"
+            return canon, f"px ≥ {_format_price_bound_display(min_f)}"
+        if max_lt_f is not None:
+            return canon, f"px < {_format_price_bound_display(max_lt_f)}"
+    else:
+        if min_f is not None:
+            return canon, f"{_format_price_bound_display(min_f)} ≤ px ≤ {_format_price_bound_display(max_f)}"
+        return canon, f"px ≤ {_format_price_bound_display(max_f)}"
+    return canon, ""
 
 
 def classify_price_tier(avg_entry: Any) -> str:
     p = to_decimal(avg_entry, DEC_ZERO)
     if p is None:
         p = DEC_ZERO
+    if p < Decimal("0.50"):
+        return "< $0.50"
     if p < Decimal("1"):
-        return "< $1.00"
+        return "$0.50 - $0.99"
+    if p < Decimal("1.50"):
+        return "$1.00 - $1.49"
     if p < Decimal("2"):
-        return "$1.00 - $1.99"
+        return "$1.50 - $1.99"
+    if p < Decimal("3"):
+        return "$2.00 - $2.99"
     if p < Decimal("5"):
-        return "$2 - $4.99"
+        return "$3.00 - $4.99"
     if p < Decimal("10"):
         return "$5 - $9.99"
     if p < Decimal("20"):
@@ -11797,6 +11943,31 @@ class JournalDB:
             conn.close()
 
     @staticmethod
+    def _build_price_where_clause(
+        col_expr: str,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
+    ) -> Tuple[str, List[Any]]:
+        min_f, max_f, max_lt_f = normalize_price_filter_bounds(
+            min_price=min_price, max_price=max_price, max_price_lt=max_price_lt
+        )
+        parts: List[str] = []
+        params: List[Any] = []
+        if min_f is not None:
+            parts.append(f"{col_expr} >= ?")
+            params.append(min_f)
+        if max_f is not None:
+            parts.append(f"{col_expr} <= ?")
+            params.append(max_f)
+        if max_lt_f is not None:
+            parts.append(f"{col_expr} < ?")
+            params.append(max_lt_f)
+        if not parts:
+            return "", []
+        return " AND " + " AND ".join(parts), params
+
+    @staticmethod
     def _build_date_and_symbol_where(
         date_col: str,
         symbol: Optional[str] = None,
@@ -11804,6 +11975,10 @@ class JournalDB:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         account: Optional[str] = None,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
+        price_target: str = "trades",
     ) -> Tuple[str, List[Any]]:
         clauses: List[str] = []
         params: List[Any] = []
@@ -11833,6 +12008,40 @@ class JournalDB:
         if dt_s and re.match(r"^\d{4}-\d{2}-\d{2}$", dt_s):
             clauses.append(f"{date_col} <= ?")
             params.append(dt_s)
+
+        min_f, max_f, max_lt_f = normalize_price_filter_bounds(
+            min_price=min_price, max_price=max_price, max_price_lt=max_price_lt
+        )
+        if min_f is not None or max_f is not None or max_lt_f is not None:
+            if price_target == "trades":
+                p_col = "avg_entry"
+            elif price_target == "trades_alias:t":
+                p_col = "t.avg_entry"
+            elif price_target == "lot_matches":
+                p_col = "_tp.avg_entry"
+            else:
+                raise ValueError(f"Unsupported price_target: {price_target!r}")
+            p_preds: List[str] = []
+            p_params: List[Any] = []
+            if min_f is not None:
+                p_preds.append(f"{p_col} >= ?")
+                p_params.append(min_f)
+            if max_f is not None:
+                p_preds.append(f"{p_col} <= ?")
+                p_params.append(max_f)
+            if max_lt_f is not None:
+                p_preds.append(f"{p_col} < ?")
+                p_params.append(max_lt_f)
+            if price_target == "lot_matches":
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM trades _tp WHERE _tp.trade_id = lot_matches.trade_id AND "
+                    + " AND ".join(p_preds)
+                    + ")"
+                )
+            else:
+                clauses.extend(p_preds)
+            params.extend(p_params)
+
         where_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
         return where_sql, params
 
@@ -11980,10 +12189,15 @@ class JournalDB:
         disabled_sync_accounts: Optional[Iterable[str]] = None,
         webull_account_count: Optional[int] = None,
         known_sync_accounts: Optional[Iterable[str]] = None,
+        scratch_threshold: float = 0.0,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
     ) -> Dict[str, Any]:
         """Returns monthly calendar grid (Sun..Sat weeks + weekly totals) summing realized P&L
         from `lot_matches` by `close_date_et` so multi-day/overnight exits land on the exact day realized."""
         pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
+        scratch_tol = abs(float(scratch_threshold or 0.0))
         first_day = dt.date(year, month, 1)
         if month == 12:
             next_month = dt.date(year + 1, 1, 1)
@@ -11995,7 +12209,16 @@ class JournalDB:
         month_end_s = last_day.strftime("%Y-%m-%d")
 
         extra_where, extra_params = self._build_date_and_symbol_where(
-            "close_date_et", symbol=symbol, year=None, date_from=date_from, date_to=date_to, account=account
+            "close_date_et",
+            symbol=symbol,
+            year=None,
+            date_from=date_from,
+            date_to=date_to,
+            account=account,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+            price_target="lot_matches",
         )
         disabled_set: Set[str] = {
             str(a).strip().upper() for a in (disabled_sync_accounts or ()) if str(a).strip()
@@ -12003,6 +12226,7 @@ class JournalDB:
 
         conn = self._connect()
         try:
+            conn.execute("BEGIN DEFERRED;")
             day_rows = conn.execute(
                 f"""
                 SELECT close_date_et AS d,
@@ -12016,6 +12240,29 @@ class JournalDB:
                    AND close_date_et >= ? AND close_date_et <= ?
                    {extra_where}
                  GROUP BY close_date_et
+                """,
+                [month_start_s, month_end_s, *extra_params],
+            ).fetchall()
+
+            month_lot_rows = conn.execute(
+                f"""
+                SELECT lm.match_id, lm.trade_id, lm.account, lm.symbol, lm.underlying, lm.asset_type,
+                       lm.close_date_et, lm.close_time_et, lm.gross_pnl, lm.net_pnl,
+                       t.trade_id AS joined_trade_id, t.entry_date_et AS t_entry_date_et,
+                       t.entry_time_utc AS t_entry_time_utc, t.underlying AS t_underlying,
+                       t.asset_type AS t_asset_type,
+                       ex_c.exec_time_utc AS close_exec_time_utc
+                  FROM (
+                        SELECT match_id, trade_id, account, symbol, underlying, asset_type,
+                               close_date_et, close_time_et, close_exec_id, gross_pnl, net_pnl
+                          FROM lot_matches
+                         WHERE is_excluded = 0
+                           AND close_date_et >= ? AND close_date_et <= ?
+                           {extra_where}
+                       ) AS lm
+                  LEFT JOIN trades t ON t.trade_id = lm.trade_id
+                  LEFT JOIN executions ex_c ON ex_c.exec_id = lm.close_exec_id
+                 ORDER BY lm.close_date_et ASC, lm.close_time_et ASC, lm.match_id ASC
                 """,
                 [month_start_s, month_end_s, *extra_params],
             ).fetchall()
@@ -12097,7 +12344,13 @@ class JournalDB:
                 "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_fee_attempted_dates_v1'"
             ).fetchone()
             att_raw = att_row["meta_value"] if att_row else ""
+            conn.execute("COMMIT;")
         finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except Exception:
+                pass
             conn.close()
 
         now_epoch = int(dt.datetime.now(dt.timezone.utc).timestamp())
@@ -12174,6 +12427,196 @@ class JournalDB:
                 "has_unavailable_fees": int(r["unavail_count"] or 0) > 0,
             }
 
+        # Enrich traded days from single-snapshot `month_lot_rows` (100% reconciled with `get_day_detail`)
+        curve_by_day: Dict[str, "collections.OrderedDict[str, Decimal]"] = collections.defaultdict(
+            collections.OrderedDict
+        )
+        ticker_by_day: Dict[str, Dict[str, Dict[str, Any]]] = collections.defaultdict(dict)
+        trade_day_rollup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+        for mlr in month_lot_rows:
+            d_k = str(mlr["close_date_et"] or "")
+            if not d_k:
+                continue
+            active_d = Decimal(str(mlr[pnl_col]))
+            c_et = str(mlr["close_time_et"] or "")
+            t_only = c_et.split(" ")[1] if " " in c_et else c_et
+            curve_by_day[d_k][t_only] = curve_by_day[d_k].get(t_only, DEC_ZERO) + active_d
+
+            sym_s = str(mlr["symbol"] or "")
+            und_s = str(mlr["t_underlying"] or mlr["underlying"] or "").strip()
+            atype_u = str(mlr["t_asset_type"] or mlr["asset_type"] or "").strip().upper()
+            short_sym = (und_s or sym_s) if atype_u == "OPTION" else sym_s
+            dtk = ticker_by_day[d_k]
+            if sym_s not in dtk:
+                dtk[sym_s] = {"symbol": sym_s, "short_symbol": short_sym, "pnl": DEC_ZERO}
+            dtk[sym_s]["pnl"] += active_d
+
+            # Skip orphan lots without a `trades` row for per-trade outcomes & behavioral alerts (matches `get_day_detail`)
+            if mlr["joined_trade_id"] is None:
+                continue
+            tid_s = str(mlr["trade_id"])
+            td_key = (d_k, tid_s)
+            c_utc = str(mlr["close_exec_time_utc"] or "").strip()
+            if td_key not in trade_day_rollup:
+                trade_day_rollup[td_key] = {
+                    "trade_id": tid_s,
+                    "account": str(mlr["account"] or ""),
+                    "symbol": sym_s,
+                    "underlying": und_s or sym_s,
+                    "entry_date_et": str(mlr["t_entry_date_et"] or d_k),
+                    "close_date_et": d_k,
+                    "entry_time_utc": str(mlr["t_entry_time_utc"] or "").strip() or None,
+                    "max_close_exec_utc": c_utc,
+                    "last_close_et": c_et,
+                    "active_pnl_d": DEC_ZERO,
+                }
+            rec = trade_day_rollup[td_key]
+            rec["active_pnl_d"] += active_d
+            if c_utc and (not rec["max_close_exec_utc"] or c_utc > rec["max_close_exec_utc"]):
+                rec["max_close_exec_utc"] = c_utc
+            if c_et and (not rec["last_close_et"] or c_et > rec["last_close_et"]):
+                rec["last_close_et"] = c_et
+
+        day_outcomes: Dict[str, Dict[str, Any]] = {}
+        cal_beh_records: List[Dict[str, Any]] = []
+        for (d_k, _tid_s), rec in trade_day_rollup.items():
+            close_utc = rec["max_close_exec_utc"]
+            if not close_utc and rec["last_close_et"]:
+                try:
+                    close_utc = et_str_to_utc_iso(rec["last_close_et"])
+                except Exception:
+                    close_utc = None
+            day_act_d: Decimal = rec["active_pnl_d"]
+            day_act_f = round(float(day_act_d), 2)
+            if d_k not in day_outcomes:
+                day_outcomes[d_k] = {
+                    "wins": 0,
+                    "losses": 0,
+                    "scratches": 0,
+                    "win_sum": DEC_ZERO,
+                    "loss_sum": DEC_ZERO,
+                }
+            oc = day_outcomes[d_k]
+            if abs(day_act_f) <= scratch_tol:
+                oc["scratches"] += 1
+            elif day_act_f > 0:
+                oc["wins"] += 1
+                oc["win_sum"] += day_act_d
+            else:
+                oc["losses"] += 1
+                oc["loss_sum"] += abs(day_act_d)
+            cal_beh_records.append(
+                {
+                    "trade_id": rec["trade_id"],
+                    "account": rec["account"],
+                    "symbol": rec["symbol"],
+                    "underlying": rec["underlying"],
+                    "entry_date_et": rec["entry_date_et"],
+                    "close_date_et": d_k,
+                    "entry_time_utc": rec["entry_time_utc"],
+                    "close_time_utc": close_utc,
+                    "active_pnl_d": day_act_d,
+                }
+            )
+
+        cal_beh = self._analyze_intraday_behavioral_leaks(cal_beh_records, scratch_tol)
+        cal_beh_per_day = cal_beh["per_day"]
+
+        day_enrich: Dict[str, Dict[str, Any]] = {}
+        for d_k, d_info in day_map.items():
+            oc = day_outcomes.get(
+                d_k,
+                {"wins": 0, "losses": 0, "scratches": 0, "win_sum": DEC_ZERO, "loss_sum": DEC_ZERO},
+            )
+            w_c = int(oc["wins"])
+            l_c = int(oc["losses"])
+            s_c = int(oc["scratches"])
+            wl_d = w_c + l_c
+            t_c_day = int(d_info.get("trade_count") or 0)
+            if wl_d > 0:
+                wr_v: Optional[float] = round(100.0 * w_c / wl_d, 1)
+            elif t_c_day > 0:
+                wr_v = 0.0
+            else:
+                wr_v = None
+            pf_v: Optional[float] = None
+            pf_inf_v = False
+            if oc["loss_sum"] > DEC_ZERO:
+                pf_v = round(float(oc["win_sum"] / oc["loss_sum"]), 2)
+            elif oc["win_sum"] > DEC_ZERO:
+                pf_inf_v = True
+
+            # Intraday curve peak, trough & fade detection
+            c_map = curve_by_day.get(d_k)
+            run_c = DEC_ZERO
+            max_c = DEC_ZERO
+            min_c = DEC_ZERO
+            if c_map:
+                for dl_d in c_map.values():
+                    run_c += dl_d
+                    if run_c > max_c:
+                        max_c = run_c
+                    if run_c < min_c:
+                        min_c = run_c
+            is_fade_v = bool(max_c >= Decimal("250") and run_c <= max_c * Decimal("0.5"))
+
+            # Dominant winner / loser ticker drivers
+            dtk = ticker_by_day.get(d_k) or {}
+            pos_tks = [v for v in dtk.values() if round(float(v["pnl"]), 2) > 0]
+            driver_top: Optional[Dict[str, Any]] = None
+            if pos_tks:
+                best_tk = min(pos_tks, key=lambda v: (-v["pnl"], v["symbol"]))
+                driver_top = {
+                    "symbol": best_tk["symbol"],
+                    "short_symbol": best_tk["short_symbol"],
+                    "pnl": round(float(best_tk["pnl"]), 2),
+                }
+            neg_tks = [
+                v
+                for v in dtk.values()
+                if round(float(v["pnl"]), 2) < 0
+                and (driver_top is None or v["symbol"] != driver_top["symbol"])
+            ]
+            driver_worst: Optional[Dict[str, Any]] = None
+            if neg_tks:
+                worst_tk = min(neg_tks, key=lambda v: (v["pnl"], v["symbol"]))
+                driver_worst = {
+                    "symbol": worst_tk["symbol"],
+                    "short_symbol": worst_tk["short_symbol"],
+                    "pnl": round(float(worst_tk["pnl"]), 2),
+                }
+
+            b_day = cal_beh_per_day.get(d_k) or {}
+            tilt_reasons: List[str] = []
+            max_ls_day = int(b_day.get("max_day_loss_streak") or 0)
+            rr_cnt_day = int(b_day.get("rapid_reentry_count") or 0)
+            max_lt_day = int(b_day.get("max_losing_tries_one_ticker") or 0)
+            max_lt_tk = str(b_day.get("max_losing_ticker") or "")
+            if max_ls_day >= 5:
+                tilt_reasons.append(f"{max_ls_day}-trade loss streak")
+            if rr_cnt_day >= 3:
+                tilt_reasons.append(f"{rr_cnt_day} rapid re-entries (<2m)")
+            if max_lt_day >= 4:
+                tk_sfx = f" on {max_lt_tk}" if max_lt_tk else " on one ticker"
+                tilt_reasons.append(f"{max_lt_day} losing tries{tk_sfx}")
+
+            day_enrich[d_k] = {
+                "wins": w_c,
+                "losses": l_c,
+                "scratches": s_c,
+                "win_rate": wr_v,
+                "profit_factor": pf_v,
+                "profit_factor_infinite": pf_inf_v,
+                "driver_top": driver_top,
+                "driver_worst": driver_worst,
+                "intraday_peak": round(float(max_c), 2) or 0.0,
+                "intraday_trough": round(float(min_c), 2) or 0.0,
+                "is_fade": is_fade_v,
+                "tilt_alert": bool(tilt_reasons),
+                "tilt_reasons": tilt_reasons,
+            }
+
         unfiltered_traded_dates: Set[str] = {
             str(r["d"]) for r in unfiltered_day_rows if r["d"]
         }
@@ -12222,6 +12665,10 @@ class JournalDB:
             wk_trades = 0
             wk_weekend_pnl = Decimal("0")
             wk_weekend_trades = 0
+            wk_winning_days = 0
+            wk_losing_days = 0
+            wk_wins = 0
+            wk_losses = 0
             has_in_month_weekdays = False
             for col_idx in range(7):
                 d_str = cur.strftime("%Y-%m-%d")
@@ -12230,6 +12677,7 @@ class JournalDB:
                 if in_month and not is_weekend:
                     has_in_month_weekdays = True
                 info = day_map.get(d_str)
+                enr = day_enrich.get(d_str) if (in_month and info) else None
                 n_info = note_map.get(d_str)
                 pnl_val = info["pnl"] if (in_month and info) else None
                 t_cnt = info["trade_count"] if (in_month and info) else 0
@@ -12247,8 +12695,13 @@ class JournalDB:
                     trading_days += 1
                     if p_dec > DEC_ZERO:
                         winning_days += 1
+                        wk_winning_days += 1
                     elif p_dec < DEC_ZERO:
                         losing_days += 1
+                        wk_losing_days += 1
+                    if enr:
+                        wk_wins += int(enr["wins"])
+                        wk_losses += int(enr["losses"])
 
                 is_journal_empty_day = bool(
                     in_month and t_cnt == 0 and (d_str not in unfiltered_traded_dates)
@@ -12270,6 +12723,19 @@ class JournalDB:
                         "pnl": round(float(pnl_val), 2) if pnl_val is not None else None,
                         "trade_count": t_cnt,
                         "volume": info["volume"] if (in_month and info) else 0.0,
+                        "wins": enr["wins"] if enr else 0,
+                        "losses": enr["losses"] if enr else 0,
+                        "scratches": enr["scratches"] if enr else 0,
+                        "win_rate": enr["win_rate"] if enr else None,
+                        "profit_factor": enr["profit_factor"] if enr else None,
+                        "profit_factor_infinite": bool(enr["profit_factor_infinite"]) if enr else False,
+                        "driver_top": enr["driver_top"] if enr else None,
+                        "driver_worst": enr["driver_worst"] if enr else None,
+                        "intraday_peak": enr["intraday_peak"] if enr else None,
+                        "intraday_trough": enr["intraday_trough"] if enr else None,
+                        "is_fade": bool(enr["is_fade"]) if enr else False,
+                        "tilt_alert": bool(enr["tilt_alert"]) if enr else False,
+                        "tilt_reasons": list(enr["tilt_reasons"]) if enr else [],
                         "has_provisional_fees": bool(info["has_provisional_fees"]) if (in_month and info) else False,
                         "has_unavailable_fees": bool(info["has_unavailable_fees"]) if (in_month and info) else False,
                         "has_note": bool(in_month and n_info),
@@ -12283,6 +12749,8 @@ class JournalDB:
                 )
                 cur += dt.timedelta(days=1)
 
+            wk_wl = wk_wins + wk_losses
+            wk_wr = round(100.0 * wk_wins / wk_wl, 1) if wk_wl > 0 else (0.0 if wk_trades > 0 else None)
             weeks.append(
                 {
                     "week_number": week_idx,
@@ -12292,6 +12760,11 @@ class JournalDB:
                     "trade_count": wk_trades,
                     "weekend_pnl": round(float(wk_weekend_pnl), 2),
                     "weekend_trade_count": wk_weekend_trades,
+                    "winning_days": wk_winning_days,
+                    "losing_days": wk_losing_days,
+                    "wins": wk_wins,
+                    "losses": wk_losses,
+                    "win_rate": wk_wr,
                     "has_in_month_weekdays": has_in_month_weekdays,
                 }
             )
@@ -12343,6 +12816,9 @@ class JournalDB:
         pnl_mode: str = "net",
         scratch_threshold: float = 0.0,
         account: Optional[str] = None,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
     ) -> Dict[str, Any]:
         """Returns complete Day Drill-Down payload for `trade_date_et`:
         session header stats (reconciling 100% with Calendar tile `lot_matches`),
@@ -12350,10 +12826,23 @@ class JournalDB:
         round-trip trades with expandable underlying raw fills, and daily notes."""
         pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
         sym_where, sym_params = self._build_date_and_symbol_where(
-            "close_date_et", symbol=symbol, account=account
+            "close_date_et",
+            symbol=symbol,
+            account=account,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+            price_target="lot_matches",
         )
         open_where, open_params = self._build_date_and_symbol_where(
-            "entry_date_et", symbol=symbol, date_to=trade_date_et, account=account
+            "entry_date_et",
+            symbol=symbol,
+            date_to=trade_date_et,
+            account=account,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+            price_target="trades",
         )
         today_et_now = now_et_date_str()
         scratch_tol = abs(float(scratch_threshold or 0.0))
@@ -12920,15 +13409,24 @@ class JournalDB:
         trade_date_et: str,
         account: Optional[str] = None,
         pnl_mode: str = "net",
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
     ) -> Dict[str, Any]:
         """Returns exact session fills, per-trade P&L bridge anchors, asset type, and traded-pair
         verification for `(symbol, trade_date_et)` respecting `is_excluded = 0`, dynamic `B4`
-        overnight-open swing exclusion, and the 3-case account filter."""
+        overnight-open swing exclusion, and the 3-case account + optional price filter."""
         sym = normalize_chart_symbol(symbol)
         et_date_utc_bounds(trade_date_et)
         pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
         acct_sql_e, acct_params_e = self._build_exact_account_clause("e.account", account)
         acct_sql_l, acct_params_l = self._build_exact_account_clause("lm.account", account)
+        price_sql_t, price_params_t = self._build_price_where_clause(
+            "t.avg_entry",
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+        )
         today_et_now = now_et_date_str()
 
         conn = self._connect()
@@ -12961,9 +13459,10 @@ class JournalDB:
                    AND COALESCE(t.exclude_reason, '') != 'deleted'
                    AND t.is_excluded = 0
                    {acct_sql_e}
+                   {price_sql_t}
                  ORDER BY e.exec_time_utc ASC, e.source_seq ASC, te.leg_role ASC, e.exec_id ASC
                 """,
-                [trade_date_et, sym, *acct_params_e],
+                [trade_date_et, sym, *acct_params_e, *price_params_t],
             ).fetchall()
 
             lot_rows = conn.execute(
@@ -12980,9 +13479,10 @@ class JournalDB:
                    AND lm.close_date_et = ?
                    AND UPPER(lm.symbol) = ?
                    {acct_sql_l}
+                   {price_sql_t}
                  ORDER BY lm.close_time_et ASC, lm.match_id ASC
                 """,
-                [trade_date_et, sym, *acct_params_l],
+                [trade_date_et, sym, *acct_params_l, *price_params_t],
             ).fetchall()
         finally:
             conn.close()
@@ -13577,8 +14077,287 @@ class JournalDB:
         }
 
     # --------------------------------------------------------------------------
-    # Detailed Tradervue-Grade Statistics & Breakdowns Calculator
     # --------------------------------------------------------------------------
+    # Execution Scan, Intraday Behavioral Classifier & Detailed Statistics
+    # --------------------------------------------------------------------------
+
+    @staticmethod
+    def _subset_win_rate(wins: int, losses: int, total: int) -> Optional[float]:
+        denom = wins + losses
+        if denom > 0:
+            return round(100.0 * wins / denom, 1)
+        return 0.0 if total > 0 else None
+
+    @staticmethod
+    def _scan_closed_trade_executions(
+        conn: sqlite3.Connection,
+        t_where: str,
+        t_params: Sequence[Any],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Single linear pass over `trade_executions` for filtered CLOSED non-excluded trades.
+        Computes per-trade `(min_fill, max_fill, peak_qty, cluster_count)` collapsing same-second
+        partial fills with the same `(leg_role, exec_time_et)` into a single order cluster."""
+        exec_rows = conn.execute(
+            f"""
+            SELECT te.trade_id, te.leg_role, te.matched_qty, te.price, te.exec_time_et
+              FROM trade_executions te
+             WHERE te.trade_id IN (
+                   SELECT trade_id FROM trades
+                    WHERE status = 'CLOSED' AND is_excluded = 0 {t_where}
+             )
+             ORDER BY te.trade_id ASC, te.exec_time_et ASC, te.leg_role ASC, te.exec_id ASC
+            """,
+            list(t_params),
+        ).fetchall()
+
+        out: Dict[str, Dict[str, Any]] = {}
+        cur_tid: Optional[str] = None
+        min_f: Optional[Decimal] = None
+        max_f: Optional[Decimal] = None
+        open_q = DEC_ZERO
+        peak_q = DEC_ZERO
+        clusters = 0
+        last_ck: Optional[Tuple[str, str]] = None
+
+        def _flush() -> None:
+            if cur_tid is not None:
+                out[cur_tid] = {
+                    "min_fill": min_f,
+                    "max_fill": max_f,
+                    "peak_qty": peak_q,
+                    "cluster_count": clusters,
+                }
+
+        for r in exec_rows:
+            tid = str(r["trade_id"])
+            if tid != cur_tid:
+                _flush()
+                cur_tid = tid
+                min_f = None
+                max_f = None
+                open_q = DEC_ZERO
+                peak_q = DEC_ZERO
+                clusters = 0
+                last_ck = None
+
+            p_d = to_decimal(r["price"], None)
+            if p_d is not None:
+                if min_f is None or p_d < min_f:
+                    min_f = p_d
+                if max_f is None or p_d > max_f:
+                    max_f = p_d
+
+            q_d = to_decimal(r["matched_qty"], DEC_ZERO) or DEC_ZERO
+            role = str(r["leg_role"] or "").strip().upper()
+            if role == "ENTRY":
+                open_q += q_d
+                if open_q > peak_q:
+                    peak_q = open_q
+            else:
+                open_q = max(DEC_ZERO, open_q - q_d)
+
+            ck = (role, str(r["exec_time_et"] or ""))
+            if ck != last_ck:
+                clusters += 1
+                last_ck = ck
+
+        _flush()
+        return out
+
+    @classmethod
+    def _analyze_intraday_behavioral_leaks(
+        cls,
+        records: Sequence[Dict[str, Any]],
+        scratch_tol: float,
+    ) -> Dict[str, Any]:
+        """Pure deterministic behavioral leak classifier shared by `get_detailed_stats`,
+        `get_stats_drilldown`, and `get_calendar_month`.
+
+        - Groups close events by `(close_date_et, account, close_epoch_sec)` so simultaneous
+          multi-leg option closes on the same account net together without netting unrelated
+          same-second closes across different accounts in `All Accounts` view.
+        - Applies strict causality at `close_ep == entry_ep` (excludes self and same-second or
+          later intraday entries).
+        - Computes per-record `rapid_reentry` (<2m after prior same-account loss), `tilt_streak`
+          (entered after >=3 consecutive intraday loss events), and `attempt_num` (ticker churn
+          by `(entry_date_et, underlying_key)`), plus per-day `max_day_loss_streak`,
+          `rapid_reentry_count`, and `max_losing_tries_one_ticker` for Calendar alerts."""
+        n = len(records)
+        per_record: List[Dict[str, Any]] = [
+            {
+                "rapid_reentry": False,
+                "gap_seconds": None,
+                "is_zero_sec_flip": False,
+                "tilt_streak": False,
+                "prior_loss_streak": 0,
+                "attempt_num": 1,
+                "is_ticker_churn": False,
+            }
+            for _ in range(n)
+        ]
+        per_day: Dict[str, Dict[str, Any]] = {}
+
+        # 1. Build per-day & per-(day, account) spread-safe close events
+        # day -> {(close_ep, acct) -> [items]}
+        raw_day_events: Dict[str, Dict[Tuple[int, str], List[Dict[str, Any]]]] = collections.defaultdict(
+            lambda: collections.defaultdict(list)
+        )
+        parsed_meta: List[Dict[str, Any]] = []
+        churn_groups: Dict[Tuple[str, str], List[Tuple[str, str, str, int]]] = collections.defaultdict(list)
+        losing_tries_day_und: Dict[str, Dict[str, int]] = collections.defaultdict(lambda: collections.defaultdict(int))
+
+        for idx, rec in enumerate(records):
+            d_close = str(rec.get("close_date_et") or "").strip()
+            d_entry = str(rec.get("entry_date_et") or d_close).strip()
+            acct = str(rec.get("account") or "").strip().upper()
+            tid = str(rec.get("trade_id") or "")
+            sym = str(rec.get("symbol") or "").strip()
+            und_key = (str(rec.get("underlying") or "").strip() or sym).upper()
+            ent_utc = str(rec.get("entry_time_utc") or "").strip()
+            cls_utc = str(rec.get("close_time_utc") or "").strip()
+            ent_ep = cls._parse_utc_iso_epoch(ent_utc)
+            cls_ep = cls._parse_utc_iso_epoch(cls_utc)
+            pnl_d: Decimal = rec["active_pnl_d"]
+            carried_in = bool(d_entry and d_close and d_entry != d_close)
+
+            parsed_meta.append(
+                {
+                    "trade_id": tid,
+                    "account": acct,
+                    "d_close": d_close,
+                    "d_entry": d_entry,
+                    "ent_ep": ent_ep,
+                    "cls_ep": cls_ep,
+                    "intraday": bool(d_entry and d_close and d_entry == d_close),
+                }
+            )
+
+            if d_close and cls_ep is not None:
+                raw_day_events[d_close][(cls_ep, acct)].append(
+                    {
+                        "trade_id": tid,
+                        "entry_ep": ent_ep,
+                        "carried_in": carried_in,
+                        "pnl_d": pnl_d,
+                    }
+                )
+
+            churn_groups[(d_entry, und_key)].append((ent_utc, cls_utc, tid, idx))
+
+            if d_close and round(float(pnl_d), 2) < -scratch_tol:
+                losing_tries_day_und[d_close][und_key] += 1
+
+        # 2. Assign Ticker Churn attempt numbers per `(entry_date_et, underlying_key)`
+        for _grp_key, items_g in churn_groups.items():
+            items_g.sort(key=lambda t: (t[0], t[1], t[2]))
+            for attempt_i, (_eu, _cu, _tid, rec_idx) in enumerate(items_g, start=1):
+                per_record[rec_idx]["attempt_num"] = attempt_i
+                per_record[rec_idx]["is_ticker_churn"] = attempt_i >= 4
+
+        # 3. Sort close events per day and per (day, account); compute full-day max_day_loss_streak
+        day_events_sorted: Dict[str, List[Tuple[int, str, List[Dict[str, Any]]]]] = {}
+        day_acct_events_sorted: Dict[Tuple[str, str], List[Tuple[int, List[Dict[str, Any]]]]] = collections.defaultdict(
+            list
+        )
+
+        all_days = set(raw_day_events.keys()) | set(losing_tries_day_und.keys())
+        for d_k in all_days:
+            ev_map = raw_day_events.get(d_k) or {}
+            ev_list = [(ts, ac, ev_map[(ts, ac)]) for (ts, ac) in sorted(ev_map.keys())]
+            day_events_sorted[d_k] = ev_list
+            cur_ls = 0
+            max_ls = 0
+            for ts, ac, items in ev_list:
+                day_acct_events_sorted[(d_k, ac)].append((ts, items))
+                tot_ev_d = sum((it["pnl_d"] for it in items), DEC_ZERO)
+                tot_ev_f = round(float(tot_ev_d), 2)
+                if tot_ev_f < -scratch_tol:
+                    cur_ls += 1
+                    if cur_ls > max_ls:
+                        max_ls = cur_ls
+                else:
+                    cur_ls = 0
+
+            lt_map = losing_tries_day_und.get(d_k) or {}
+            max_lt = 0
+            max_lt_tk = ""
+            if lt_map:
+                best_lt_tk, best_lt_cnt = min(lt_map.items(), key=lambda kv: (-kv[1], kv[0]))
+                max_lt = int(best_lt_cnt)
+                max_lt_tk = str(best_lt_tk)
+
+            per_day[d_k] = {
+                "max_day_loss_streak": max_ls,
+                "rapid_reentry_count": 0,
+                "max_losing_tries_one_ticker": max_lt,
+                "max_losing_ticker": max_lt_tk,
+            }
+
+        def _eligible_event_pnl(
+            c_ts: int,
+            items: Sequence[Dict[str, Any]],
+            cand_tid: str,
+            cand_ent_ep: int,
+        ) -> Optional[Decimal]:
+            elig = [
+                it
+                for it in items
+                if it["trade_id"] != cand_tid
+                and (
+                    c_ts < cand_ent_ep
+                    or it["carried_in"]
+                    or (it["entry_ep"] is not None and it["entry_ep"] < cand_ent_ep)
+                )
+            ]
+            if not elig:
+                return None
+            return sum((it["pnl_d"] for it in elig), DEC_ZERO)
+
+        # 4. Evaluate per-record Rapid Re-Entry (<2m) and Intraday Loss Streak (3L+)
+        for idx, meta in enumerate(parsed_meta):
+            if not meta["intraday"] or meta["ent_ep"] is None:
+                continue
+            d_k = meta["d_close"]
+            cand_tid = meta["trade_id"]
+            cand_ent_ep = int(meta["ent_ep"])
+            cand_acct = meta["account"]
+
+            # 4a. Rapid Re-Entry (<2m): latest eligible close event on same `(d, account)`
+            acct_evs = day_acct_events_sorted.get((d_k, cand_acct)) or []
+            for c_ts, items in reversed(acct_evs):
+                if c_ts > cand_ent_ep:
+                    continue
+                ev_pnl = _eligible_event_pnl(c_ts, items, cand_tid, cand_ent_ep)
+                if ev_pnl is None:
+                    continue
+                gap_s = cand_ent_ep - c_ts
+                if round(float(ev_pnl), 2) < -scratch_tol and 0 <= gap_s < 120:
+                    per_record[idx]["rapid_reentry"] = True
+                    per_record[idx]["gap_seconds"] = gap_s
+                    per_record[idx]["is_zero_sec_flip"] = gap_s == 0
+                    if d_k in per_day:
+                        per_day[d_k]["rapid_reentry_count"] += 1
+                break
+
+            # 4b. Intraday Loss Streak (3L+): walk day `d`'s eligible `(d, account, close_epoch_sec)` events
+            day_evs = day_events_sorted.get(d_k) or []
+            loss_streak = 0
+            for c_ts, _ac, items in day_evs:
+                if c_ts > cand_ent_ep:
+                    break
+                ev_pnl = _eligible_event_pnl(c_ts, items, cand_tid, cand_ent_ep)
+                if ev_pnl is None:
+                    continue
+                ev_f = round(float(ev_pnl), 2)
+                if ev_f < -scratch_tol:
+                    loss_streak += 1
+                else:
+                    loss_streak = 0
+            if loss_streak >= 3:
+                per_record[idx]["tilt_streak"] = True
+                per_record[idx]["prior_loss_streak"] = loss_streak
+
+        return {"per_record": per_record, "per_day": per_day}
 
     def get_detailed_stats(
         self,
@@ -13589,20 +14368,41 @@ class JournalDB:
         pnl_mode: str = "net",
         scratch_threshold: float = 0.0,
         account: Optional[str] = None,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
     ) -> Dict[str, Any]:
         pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
         scratch_tol = abs(float(scratch_threshold or 0.0))
 
         t_where, t_params = self._build_date_and_symbol_where(
-            "trade_date_et", symbol=symbol, year=year, date_from=date_from, date_to=date_to, account=account
+            "trade_date_et",
+            symbol=symbol,
+            year=year,
+            date_from=date_from,
+            date_to=date_to,
+            account=account,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+            price_target="trades",
         )
         l_where, l_params = self._build_date_and_symbol_where(
-            "close_date_et", symbol=symbol, year=year, date_from=date_from, date_to=date_to, account=account
+            "close_date_et",
+            symbol=symbol,
+            year=year,
+            date_from=date_from,
+            date_to=date_to,
+            account=account,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+            price_target="lot_matches",
         )
 
         conn = self._connect()
         try:
-            # Single read-only WAL snapshot across trades (+ inline execution price bounds) and lot_matches
+            # Single read-only WAL snapshot across trades, indexed trade_executions scan, and lot_matches
             conn.execute("BEGIN DEFERRED;")
             closed_trades = conn.execute(
                 f"""
@@ -13610,9 +14410,7 @@ class JournalDB:
                        entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
                        entry_date_et, trade_date_et, hold_seconds, total_shares,
                        avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl,
-                       fees_status, mae, mfe, entry_bucket_et,
-                       (SELECT MIN(te.price) FROM trade_executions te WHERE te.trade_id = trades.trade_id) AS min_fill,
-                       (SELECT MAX(te.price) FROM trade_executions te WHERE te.trade_id = trades.trade_id) AS max_fill
+                       fees_status, mae, mfe, entry_bucket_et
                   FROM trades
                  WHERE status = 'CLOSED'
                    AND is_excluded = 0
@@ -13621,6 +14419,8 @@ class JournalDB:
                 """,
                 t_params,
             ).fetchall()
+
+            exec_scan_map = self._scan_closed_trade_executions(conn, t_where, t_params)
 
             daily_lot_rows = conn.execute(
                 f"""
@@ -13646,8 +14446,11 @@ class JournalDB:
 
         n_trades = len(closed_trades)
         pnls: List[float] = []
+        pnl_decimals: List[Decimal] = []
         wins_list: List[float] = []
         losses_list: List[float] = []
+        win_decimals: List[Decimal] = []
+        loss_decimals: List[Decimal] = []
         hold_wins: List[int] = []
         hold_losses: List[int] = []
         hold_scratches: List[int] = []
@@ -13671,9 +14474,10 @@ class JournalDB:
         cur_wins = 0
         cur_losses = 0
 
-        # Cumulative P&L & drawdown accumulators (exact unrounded Decimal; peak anchored at $0)
+        # Cumulative P&L, peak/trough & drawdown accumulators (exact unrounded Decimal; anchored at $0)
         cum_trade_d = DEC_ZERO
         peak_trade_d = DEC_ZERO
+        min_trade_cum_d = DEC_ZERO
         max_dd_trade_d = DEC_ZERO
         by_trade_curve_full: List[Dict[str, Any]] = []
         daily_closed_map: Dict[str, Dict[str, Any]] = {}
@@ -13734,7 +14538,40 @@ class JournalDB:
             else:
                 b["scratches"] += 1
 
+        # New KPI accumulators
+        def _new_sub_acc() -> Dict[str, Any]:
+            return {"count": 0, "wins": 0, "losses": 0, "scratches": 0, "pnl": DEC_ZERO}
+
+        def _acc_sub(acc: Dict[str, Any], p_dec: Decimal, outcome: str) -> None:
+            acc["count"] += 1
+            acc["pnl"] += p_dec
+            if outcome == "W":
+                acc["wins"] += 1
+            elif outcome == "L":
+                acc["losses"] += 1
+            else:
+                acc["scratches"] += 1
+
+        acc_pre = _new_sub_acc()
+        acc_rth = _new_sub_acc()
+        acc_ah = _new_sub_acc()
+        acc_open_hr = _new_sub_acc()
+        acc_rest_rth = _new_sub_acc()
+        acc_scaled = _new_sub_acc()
+        acc_oneshot = _new_sub_acc()
+
+        eq_peaks: List[Decimal] = []
+        opt_peaks: List[Decimal] = []
+        other_peaks: List[Decimal] = []
+        all_notionals: List[Decimal] = []
+        notionals_by_asset: Dict[str, List[Decimal]] = collections.defaultdict(list)
+        trade_notional_meta: List[Tuple[str, Decimal, Decimal, str]] = []
+        first_trade_by_day: Dict[str, Tuple[Tuple[str, str, str], sqlite3.Row, Decimal, str]] = {}
+        beh_records: List[Dict[str, Any]] = []
+        trade_outcomes: List[Tuple[Decimal, str]] = []
+
         for idx_tr, tr in enumerate(closed_trades, start=1):
+            tid_s = str(tr["trade_id"])
             g_d = Decimal(str(tr["gross_pnl"]))
             n_d = Decimal(str(tr["net_pnl"]))
             c_d = Decimal(str(tr["commissions"]))
@@ -13758,6 +14595,7 @@ class JournalDB:
             p_dec = g_d if pnl_col == "gross_pnl" else n_d
             p_val = float(p_dec)
             pnls.append(p_val)
+            pnl_decimals.append(p_dec)
 
             h_sec = int(tr["hold_seconds"] or 0)
             p_cent = round(p_val, 2)
@@ -13771,6 +14609,7 @@ class JournalDB:
                 outcome = "W"
                 total_win_pnl_d += p_dec
                 wins_list.append(p_val)
+                win_decimals.append(p_dec)
                 hold_wins.append(h_sec)
                 cur_wins += 1
                 cur_losses = 0
@@ -13780,11 +14619,14 @@ class JournalDB:
                 outcome = "L"
                 total_loss_pnl_d += p_dec
                 losses_list.append(p_val)
+                loss_decimals.append(p_dec)
                 hold_losses.append(h_sec)
                 cur_losses += 1
                 cur_wins = 0
                 if cur_losses > max_consec_losses:
                     max_consec_losses = cur_losses
+
+            trade_outcomes.append((p_dec, outcome))
 
             if tr["mae"] is not None:
                 maes.append(float(tr["mae"]))
@@ -13796,10 +14638,12 @@ class JournalDB:
             exit_et_str = tr["exit_time_et"] or tr["entry_time_et"] or ""
             exit_t_part = exit_et_str.split(" ")[1] if " " in exit_et_str else exit_et_str
 
-            # Exact trade-by-trade cumulative P&L and peak-to-trough drawdown
+            # Exact trade-by-trade cumulative P&L, peak/trough, and peak-to-trough drawdown
             cum_trade_d += p_dec
             if cum_trade_d > peak_trade_d:
                 peak_trade_d = cum_trade_d
+            if cum_trade_d < min_trade_cum_d:
+                min_trade_cum_d = cum_trade_d
             dd_trade_d = cum_trade_d - peak_trade_d
             if dd_trade_d < max_dd_trade_d:
                 max_dd_trade_d = dd_trade_d
@@ -13841,6 +14685,19 @@ class JournalDB:
             active_hours_1h.append(ent_hh)
             active_slots_30m.append(ent_hh * 2 + (1 if ent_mm >= 30 else 0))
 
+            # Pre / RTH / AH & Opening Hour vs. Rest of RTH
+            hm = (ent_hh, ent_mm)
+            if hm < (9, 30):
+                _acc_sub(acc_pre, p_dec, outcome)
+            elif hm < (16, 0):
+                _acc_sub(acc_rth, p_dec, outcome)
+                if hm < (10, 30):
+                    _acc_sub(acc_open_hr, p_dec, outcome)
+                else:
+                    _acc_sub(acc_rest_rth, p_dec, outcome)
+            else:
+                _acc_sub(acc_ah, p_dec, outcome)
+
             _acc_bucket(bd_tod_custom, classify_time_bucket_custom(entry_et), p_dec, outcome, rt_vol_d)
             _acc_bucket(bd_tod_1h_raw, classify_time_bucket_1h(entry_et), p_dec, outcome, rt_vol_d)
             _acc_bucket(bd_tod_30m_raw, classify_time_bucket_30m(entry_et), p_dec, outcome, rt_vol_d)
@@ -13856,20 +14713,70 @@ class JournalDB:
             _acc_bucket(bd_price, classify_price_tier(tr["avg_entry"]), p_dec, outcome, rt_vol_d)
             _acc_bucket(bd_vol, classify_volume_tier(rt_vol_d), p_dec, outcome, rt_vol_d)
 
-            # Execution fill-to-fill price span (max fill - min fill) in Decimal
-            min_fill_v = tr["min_fill"]
-            max_fill_v = tr["max_fill"]
+            # Indexed execution scan metrics: fill span, peak position size, scale in/out clusters
+            scan_info = exec_scan_map.get(tid_s)
+            if scan_info is not None:
+                min_fill_v = scan_info["min_fill"]
+                max_fill_v = scan_info["max_fill"]
+                peak_qty_d = scan_info["peak_qty"] if scan_info["peak_qty"] > DEC_ZERO else sh_d
+                cluster_cnt = int(scan_info["cluster_count"])
+            else:
+                min_fill_v = None
+                max_fill_v = None
+                peak_qty_d = sh_d
+                cluster_cnt = 2
+
             if min_fill_v is not None and max_fill_v is not None:
-                span_d = max(DEC_ZERO, Decimal(str(max_fill_v)) - Decimal(str(min_fill_v)))
+                span_d = max(DEC_ZERO, max_fill_v - min_fill_v)
             elif tr["avg_exit"] is not None:
                 span_d = abs(Decimal(str(tr["avg_exit"])) - Decimal(str(tr["avg_entry"])))
             else:
                 span_d = DEC_ZERO
             _acc_bucket(bd_fill_span, classify_fill_price_span(span_d), p_dec, outcome, rt_vol_d)
 
+            if asset_lbl == "Equity":
+                eq_peaks.append(peak_qty_d)
+            elif asset_lbl == "Option":
+                opt_peaks.append(peak_qty_d)
+            else:
+                other_peaks.append(peak_qty_d)
+
+            mult_d = to_decimal(tr["multiplier"], Decimal("1")) or Decimal("1")
+            avg_ent_d = to_decimal(tr["avg_entry"], DEC_ZERO) or DEC_ZERO
+            entry_notional_d = sh_d * avg_ent_d * mult_d
+            all_notionals.append(entry_notional_d)
+            notionals_by_asset[asset_lbl].append(entry_notional_d)
+            trade_notional_meta.append((asset_lbl, entry_notional_d, p_dec, outcome))
+
+            if cluster_cnt >= 3:
+                _acc_sub(acc_scaled, p_dec, outcome)
+            else:
+                _acc_sub(acc_oneshot, p_dec, outcome)
+
             side_lbl = str(tr["side"] or "Long")
             _acc_bucket(bd_side, side_lbl, p_dec, outcome, rt_vol_d)
             _acc_bucket(bd_asset, asset_lbl, p_dec, outcome, rt_vol_d)
+
+            # Earliest intraday 1st trade of day (`entry_date_et == trade_date_et == d`)
+            if entry_d_str and exit_d_str and entry_d_str == exit_d_str:
+                ft_sort_key = (str(tr["entry_time_utc"] or ""), str(tr["exit_time_utc"] or ""), tid_s)
+                prev_ft = first_trade_by_day.get(exit_d_str)
+                if prev_ft is None or ft_sort_key < prev_ft[0]:
+                    first_trade_by_day[exit_d_str] = (ft_sort_key, tr, p_dec, outcome)
+
+            beh_records.append(
+                {
+                    "trade_id": tid_s,
+                    "account": str(tr["account"] or ""),
+                    "symbol": str(tr["symbol"] or ""),
+                    "underlying": str(tr["underlying"] or tr["symbol"] or ""),
+                    "entry_date_et": entry_d_str,
+                    "close_date_et": exit_d_str,
+                    "entry_time_utc": tr["entry_time_utc"],
+                    "close_time_utc": tr["exit_time_utc"],
+                    "active_pnl_d": p_dec,
+                }
+            )
 
         # Build contiguous RTH-anchored 1-hour and 30-min maps extending to earliest/latest active slot
         min_h_1h = min([9] + active_hours_1h)
@@ -13923,6 +14830,9 @@ class JournalDB:
         active_total_d = total_gross_d if pnl_col == "gross_pnl" else total_net_d
         total_pnl = round(float(active_total_d), 2)
 
+        lot_day_pnl_by_date: Dict[str, float] = {
+            str(r["d"]): float(r["day_pnl"] or 0.0) for r in daily_lot_rows
+        }
         lot_day_pnl_sum_d = sum(
             ((to_decimal(r["day_pnl"], DEC_ZERO) or DEC_ZERO) for r in daily_lot_rows),
             DEC_ZERO,
@@ -13979,9 +14889,11 @@ class JournalDB:
                 p_one_tail = student_t_one_tailed_pvalue(t_val, n_trades - 1)
                 prob_random_pct = round(100.0 * p_one_tail, 2)
 
-        # Kelly % and Payoff Ratio (Reward/Risk = Avg Win / |Avg Loss|) over non-scratch trades
+        # Kelly %, Payoff Ratio, and Breakeven Win Rate over non-scratch trades
         kelly_pct: Optional[float] = None
         payoff_ratio: Optional[float] = None
+        breakeven_win_rate_pct: Optional[float] = None
+        win_rate_edge_pts: Optional[float] = None
         if n_wins > 0 and n_losses > 0:
             w_prob = n_wins / wl_total
             mean_win_raw = sum_wins / n_wins
@@ -13991,6 +14903,9 @@ class JournalDB:
                 if r_ratio > 0:
                     payoff_ratio = round(r_ratio, 2)
                     kelly_pct = round(100.0 * (w_prob - (1.0 - w_prob) / r_ratio), 2)
+                    be_raw = 100.0 / (1.0 + r_ratio)
+                    breakeven_win_rate_pct = round(be_raw, 2)
+                    win_rate_edge_pts = round((100.0 * w_prob) - be_raw, 2)
 
         # K-Ratio (OLS slope of cumulative P&L C_i over x = 1..N, fitted intercept, N >= 3)
         k_ratio: Optional[float] = None
@@ -14013,7 +14928,225 @@ class JournalDB:
                 if se_slope > 1e-12:
                     k_ratio = round(slope / (se_slope * math.sqrt(n_trades)), 3)
 
-        def _finalize_breakdown(bmap: Dict[str, Dict[str, Any]], sort_by: Optional[str] = None) -> List[Dict[str, Any]]:
+        # New KPI #2: Median Win / Loss & Median Payoff Ratio
+        med_win_d: Optional[Decimal] = Decimal(str(statistics.median(win_decimals))) if win_decimals else None
+        med_loss_d: Optional[Decimal] = Decimal(str(statistics.median(loss_decimals))) if loss_decimals else None
+        med_trade_d: Optional[Decimal] = Decimal(str(statistics.median(pnl_decimals))) if pnl_decimals else None
+        median_winning_trade = round(float(med_win_d), 2) if med_win_d is not None else None
+        median_losing_trade = round(float(med_loss_d), 2) if med_loss_d is not None else None
+        median_trade_pnl = round(float(med_trade_d), 2) if med_trade_d is not None else None
+        median_payoff_ratio = (
+            round(float(med_win_d / abs(med_loss_d)), 2)
+            if (med_win_d is not None and med_loss_d is not None and abs(med_loss_d) > DEC_ZERO)
+            else None
+        )
+
+        # New KPI #3: Ex-Outlier P&L
+        if n_trades > 0:
+            max_win_d = max(win_decimals) if win_decimals else DEC_ZERO
+            min_loss_d = min(loss_decimals) if loss_decimals else DEC_ZERO
+            ex_largest_win_pnl = round(float(active_total_d - max_win_d), 2)
+            ex_largest_loss_pnl = round(float(active_total_d - min_loss_d), 2)
+            largest_win_pct_of_gross_profit = (
+                round(100.0 * float(max_win_d / total_win_pnl_d), 1)
+                if total_win_pnl_d > DEC_ZERO
+                else None
+            )
+        else:
+            ex_largest_win_pnl = 0.0
+            ex_largest_loss_pnl = 0.0
+            largest_win_pct_of_gross_profit = None
+
+        # New KPI #4: Tail Losses (>2x Median |Loss|, gated at n_losses >= 3)
+        tail_loss_ready = n_losses >= 3
+        tail_loss_count = 0
+        tail_loss_pnl = 0.0
+        tail_loss_threshold: Optional[float] = None
+        tail_loss_pct_of_gross_loss: Optional[float] = None
+        if tail_loss_ready:
+            med_abs_loss_d = Decimal(str(statistics.median([abs(d) for d in loss_decimals])))
+            thr_d = Decimal("2") * med_abs_loss_d
+            tail_sum_d = DEC_ZERO
+            for p_dec_i, oc_i in trade_outcomes:
+                if oc_i == "L" and abs(p_dec_i) > thr_d:
+                    tail_loss_count += 1
+                    tail_sum_d += p_dec_i
+            tail_loss_pnl = round(float(tail_sum_d), 2) or 0.0
+            tail_loss_threshold = round(float(thr_d), 2)
+            tail_loss_pct_of_gross_loss = (
+                round(100.0 * float(abs(tail_sum_d) / abs(total_loss_pnl_d)), 1)
+                if total_loss_pnl_d < DEC_ZERO
+                else 0.0
+            )
+
+        # New KPIs #5, #6, #7: Rapid Re-Entry (<2m), Tilt Streak (3L+), Ticker Churn (Try 4+)
+        beh_res = self._analyze_intraday_behavioral_leaks(beh_records, scratch_tol)
+        beh_per_rec = beh_res["per_record"]
+        acc_rr = _new_sub_acc()
+        rr_zero_sec = 0
+        acc_tilt = _new_sub_acc()
+        acc_churn = _new_sub_acc()
+        acc_tries_1_3 = _new_sub_acc()
+        for idx_b, b_info in enumerate(beh_per_rec):
+            p_dec_i, oc_i = trade_outcomes[idx_b]
+            if b_info["rapid_reentry"]:
+                _acc_sub(acc_rr, p_dec_i, oc_i)
+                if b_info["is_zero_sec_flip"]:
+                    rr_zero_sec += 1
+            if b_info["tilt_streak"]:
+                _acc_sub(acc_tilt, p_dec_i, oc_i)
+            if b_info["is_ticker_churn"]:
+                _acc_sub(acc_churn, p_dec_i, oc_i)
+            else:
+                _acc_sub(acc_tries_1_3, p_dec_i, oc_i)
+
+        # New KPI #8: 1st Trade of Day
+        acc_first = _new_sub_acc()
+        first_win_green_days = 0
+        for d_ft, (_sk, _tr_ft, ft_p_d, ft_oc) in first_trade_by_day.items():
+            _acc_sub(acc_first, ft_p_d, ft_oc)
+            if ft_oc == "W" and lot_day_pnl_by_date.get(d_ft, 0.0) > 0.0:
+                first_win_green_days += 1
+        first_trade_green_day_after_win_pct = (
+            round(100.0 * first_win_green_days / acc_first["wins"], 1)
+            if acc_first["wins"] > 0
+            else None
+        )
+        first_trade_single: Optional[Dict[str, Any]] = None
+        if n_days == 1 and acc_first["count"] == 1:
+            d_only, (_sk, tr_only, p_only_d, oc_only) = next(iter(first_trade_by_day.items()))
+            first_trade_single = {
+                "symbol": str(tr_only["symbol"] or ""),
+                "time_et": str(tr_only["entry_time_et"] or ""),
+                "pnl": round(float(p_only_d), 2),
+                "outcome": oc_only,
+                "date": d_only,
+            }
+
+        # New KPI #9: Long vs. Short (exact parity with bd_side)
+        b_long = bd_side.get("Long", _new_bucket("Long"))
+        b_short = bd_side.get("Short", _new_bucket("Short"))
+
+        # New KPI #12: Best & Worst Ticker (unrounded Decimal comparison)
+        unique_tickers = len(bd_ticker)
+        best_ticker_obj: Optional[Dict[str, Any]] = None
+        worst_ticker_obj: Optional[Dict[str, Any]] = None
+        if unique_tickers >= 1:
+            best_b = min(bd_ticker.values(), key=lambda b: (-b["pnl"], -b["trades"], b["label"]))
+            best_ticker_obj = {
+                "symbol": best_b["label"],
+                "pnl": round(float(best_b["pnl"]), 2),
+                "trades": best_b["trades"],
+                "win_rate": self._subset_win_rate(best_b["wins"], best_b["losses"], best_b["trades"]),
+            }
+            if unique_tickers >= 2:
+                other_tks = [b for b in bd_ticker.values() if b["label"] != best_b["label"]]
+                worst_b = min(other_tks, key=lambda b: (b["pnl"], -b["trades"], b["label"]))
+                worst_ticker_obj = {
+                    "symbol": worst_b["label"],
+                    "pnl": round(float(worst_b["pnl"]), 2),
+                    "trades": worst_b["trades"],
+                    "win_rate": self._subset_win_rate(worst_b["wins"], worst_b["losses"], worst_b["trades"]),
+                }
+
+        # New KPI #13: Avg / Max Position Size & Oversized Trades (>1.5x per-asset median notional, >=5 trades)
+        avg_peak_equity_shares = (
+            round(float(sum(eq_peaks, DEC_ZERO) / len(eq_peaks)), 2) if eq_peaks else None
+        )
+        max_peak_equity_shares = round(float(max(eq_peaks)), 2) if eq_peaks else None
+        avg_peak_option_contracts = (
+            round(float(sum(opt_peaks, DEC_ZERO) / len(opt_peaks)), 2) if opt_peaks else None
+        )
+        max_peak_option_contracts = round(float(max(opt_peaks)), 2) if opt_peaks else None
+        avg_peak_other_contracts = (
+            round(float(sum(other_peaks, DEC_ZERO) / len(other_peaks)), 2) if other_peaks else None
+        )
+        max_peak_other_contracts = round(float(max(other_peaks)), 2) if other_peaks else None
+        avg_position_notional = (
+            round(float(sum(all_notionals, DEC_ZERO) / len(all_notionals)), 2) if all_notionals else None
+        )
+        med_notional_by_asset: Dict[str, Decimal] = {
+            a_lbl: Decimal(str(statistics.median(n_list)))
+            for a_lbl, n_list in notionals_by_asset.items()
+            if len(n_list) >= 5
+        }
+        oversized_ready = bool(med_notional_by_asset)
+        acc_oversized = _new_sub_acc()
+        if oversized_ready:
+            for a_lbl, not_d, p_dec_i, oc_i in trade_notional_meta:
+                med_n = med_notional_by_asset.get(a_lbl)
+                if med_n is not None and med_n > DEC_ZERO and not_d > Decimal("1.5") * med_n:
+                    _acc_sub(acc_oversized, p_dec_i, oc_i)
+
+        # New KPI #15: Median Hold & Ratio
+        med_hold_win_raw = float(statistics.median(hold_wins)) if hold_wins else None
+        med_hold_loss_raw = float(statistics.median(hold_losses)) if hold_losses else None
+        median_hold_win_seconds = int(round(med_hold_win_raw)) if med_hold_win_raw is not None else None
+        median_hold_loss_seconds = int(round(med_hold_loss_raw)) if med_hold_loss_raw is not None else None
+        hold_loss_to_win_ratio = (
+            round(med_hold_loss_raw / med_hold_win_raw, 2)
+            if (med_hold_win_raw is not None and med_hold_loss_raw is not None and med_hold_win_raw > 0)
+            else None
+        )
+
+        # New KPI #16: Peak Giveback & Bounce
+        cum_peak_d = max(DEC_ZERO, peak_trade_d)
+        cum_peak_pnl = round(float(cum_peak_d), 2) or 0.0
+        peak_giveback_pnl = round(float(cum_peak_d - cum_trade_d), 2) or 0.0
+        min_cum_d = min(DEC_ZERO, min_trade_cum_d)
+        cum_trough_pnl = round(float(min_cum_d), 2) or 0.0
+        trough_bounce_pnl = (
+            (round(float(cum_trade_d - min_cum_d), 2) or 0.0) if min_cum_d < DEC_ZERO else None
+        )
+
+        # New KPI #17: Green Days & Recovery / 1-Traded-Day Trade Cadence
+        winning_days_pct = round(100.0 * win_days / n_days, 1) if n_days > 0 else None
+        recovery_factor = (
+            round(float(active_total_d / abs(max_dd_trade_d)), 2) if max_dd_trade_d < DEC_ZERO else None
+        )
+        recovery_factor_infinite = bool(n_trades > 0 and max_dd_trade_d == DEC_ZERO and active_total_d > DEC_ZERO)
+        cadence_span_seconds: Optional[int] = None
+        trades_per_active_hour: Optional[float] = None
+        if n_days == 1 and n_trades >= 1:
+            d_single = str(daily_lot_rows[0]["d"])
+            try:
+                rth_open_ep = self._parse_utc_iso_epoch(et_str_to_utc_iso(f"{d_single} 09:30:00"))
+            except Exception:
+                rth_open_ep = None
+            same_day_activity: List[int] = []
+            for tr in closed_trades:
+                en_ep = self._parse_utc_iso_epoch(tr["entry_time_utc"])
+                ex_ep = self._parse_utc_iso_epoch(tr["exit_time_utc"])
+                if str(tr["entry_date_et"] or "") == d_single and en_ep is not None:
+                    same_day_activity.append(en_ep)
+                if str(tr["trade_date_et"] or "") == d_single and ex_ep is not None:
+                    same_day_activity.append(ex_ep)
+            earliest_same_day = min(same_day_activity) if same_day_activity else None
+            starts_ep: List[int] = []
+            ends_ep: List[int] = []
+            for tr in closed_trades:
+                en_ep = self._parse_utc_iso_epoch(tr["entry_time_utc"])
+                ex_ep = self._parse_utc_iso_epoch(tr["exit_time_utc"])
+                if str(tr["entry_date_et"] or "") == d_single and en_ep is not None:
+                    starts_ep.append(en_ep)
+                else:
+                    clamp_cands = [x for x in (rth_open_ep, earliest_same_day, ex_ep) if x is not None]
+                    if clamp_cands:
+                        starts_ep.append(min(clamp_cands))
+                if ex_ep is not None:
+                    ends_ep.append(ex_ep)
+            if starts_ep and ends_ep:
+                cadence_span_seconds = max(0, max(ends_ep) - min(starts_ep))
+            else:
+                cadence_span_seconds = 0
+            if n_trades >= 2 and cadence_span_seconds >= 1800:
+                trades_per_active_hour = round(n_trades / (cadence_span_seconds / 3600.0), 1)
+
+        def _finalize_breakdown(
+            bmap: Dict[str, Dict[str, Any]],
+            sort_by: Optional[str] = None,
+            attach_price_bounds: bool = False,
+        ) -> List[Dict[str, Any]]:
             out: List[Dict[str, Any]] = []
             for _, b in bmap.items():
                 t_c = b["trades"]
@@ -14030,21 +15163,25 @@ class JournalDB:
                     pf_b = round(win_sum_f / loss_sum_f, 2)
                 elif win_sum_f > 0.0:
                     pf_b_inf = True
-                out.append(
-                    {
-                        "label": b["label"],
-                        "trades": t_c,
-                        "wins": w_c,
-                        "losses": l_c,
-                        "scratches": b["scratches"],
-                        "win_rate": round(100.0 * w_c / denom, 1) if denom > 0 else 0.0,
-                        "profit_factor": pf_b,
-                        "profit_factor_infinite": pf_b_inf,
-                        "pnl": round(pnl_f, 2),
-                        "avg_pnl": round(pnl_f / t_c, 2) if t_c > 0 else 0.0,
-                        "volume": round(vol_f, 2),
-                    }
-                )
+                item_d: Dict[str, Any] = {
+                    "label": b["label"],
+                    "trades": t_c,
+                    "wins": w_c,
+                    "losses": l_c,
+                    "scratches": b["scratches"],
+                    "win_rate": round(100.0 * w_c / denom, 1) if denom > 0 else 0.0,
+                    "profit_factor": pf_b,
+                    "profit_factor_infinite": pf_b_inf,
+                    "pnl": round(pnl_f, 2),
+                    "avg_pnl": round(pnl_f / t_c, 2) if t_c > 0 else 0.0,
+                    "volume": round(vol_f, 2),
+                }
+                if attach_price_bounds:
+                    lo_hi = PRICE_TIER_BOUNDS_BY_LABEL.get(b["label"])
+                    if lo_hi is not None:
+                        item_d["lo"] = lo_hi[0]
+                        item_d["hi"] = lo_hi[1]
+                out.append(item_d)
             if sort_by == "key_asc":
                 out.sort(key=lambda r: r["label"])
             elif sort_by == "dow":
@@ -14106,6 +15243,98 @@ class JournalDB:
                 "non_equity_trades": non_equity_trades,
                 "avg_mae": round(sum(maes) / len(maes), 2) if maes else None,
                 "avg_mfe": round(sum(mfes) / len(mfes), 2) if mfes else None,
+                # 17 new KPI metrics (v2.8.0 42-tile grid)
+                "breakeven_win_rate_pct": breakeven_win_rate_pct,
+                "win_rate_edge_pts": win_rate_edge_pts,
+                "median_winning_trade": median_winning_trade,
+                "median_losing_trade": median_losing_trade,
+                "median_payoff_ratio": median_payoff_ratio,
+                "median_trade_pnl": median_trade_pnl,
+                "ex_largest_win_pnl": ex_largest_win_pnl,
+                "ex_largest_loss_pnl": ex_largest_loss_pnl,
+                "largest_win_pct_of_gross_profit": largest_win_pct_of_gross_profit,
+                "tail_loss_ready": tail_loss_ready,
+                "tail_loss_count": tail_loss_count,
+                "tail_loss_pnl": tail_loss_pnl,
+                "tail_loss_threshold": tail_loss_threshold,
+                "tail_loss_pct_of_gross_loss": tail_loss_pct_of_gross_loss,
+                "rapid_reentry_count": acc_rr["count"],
+                "rapid_reentry_pnl": round(float(acc_rr["pnl"]), 2),
+                "rapid_reentry_win_rate": self._subset_win_rate(acc_rr["wins"], acc_rr["losses"], acc_rr["count"]),
+                "rapid_reentry_zero_sec_count": rr_zero_sec,
+                "tilt_streak_count": acc_tilt["count"],
+                "tilt_streak_pnl": round(float(acc_tilt["pnl"]), 2),
+                "tilt_streak_win_rate": self._subset_win_rate(acc_tilt["wins"], acc_tilt["losses"], acc_tilt["count"]),
+                "ticker_churn_count": acc_churn["count"],
+                "ticker_churn_pnl": round(float(acc_churn["pnl"]), 2),
+                "ticker_churn_win_rate": self._subset_win_rate(acc_churn["wins"], acc_churn["losses"], acc_churn["count"]),
+                "ticker_tries_1_3_count": acc_tries_1_3["count"],
+                "ticker_tries_1_3_pnl": round(float(acc_tries_1_3["pnl"]), 2),
+                "first_trade_days": acc_first["count"],
+                "first_trade_pnl": round(float(acc_first["pnl"]), 2),
+                "first_trade_win_rate": self._subset_win_rate(acc_first["wins"], acc_first["losses"], acc_first["count"]),
+                "first_trade_wins": acc_first["wins"],
+                "first_trade_win_green_days": first_win_green_days,
+                "first_trade_green_day_after_win_pct": first_trade_green_day_after_win_pct,
+                "first_trade_single": first_trade_single,
+                "long_trades": b_long["trades"],
+                "long_pnl": round(float(b_long["pnl"]), 2),
+                "long_win_rate": self._subset_win_rate(b_long["wins"], b_long["losses"], b_long["trades"]),
+                "short_trades": b_short["trades"],
+                "short_pnl": round(float(b_short["pnl"]), 2),
+                "short_win_rate": self._subset_win_rate(b_short["wins"], b_short["losses"], b_short["trades"]),
+                "premarket_pnl": round(float(acc_pre["pnl"]), 2),
+                "premarket_trades": acc_pre["count"],
+                "premarket_win_rate": self._subset_win_rate(acc_pre["wins"], acc_pre["losses"], acc_pre["count"]),
+                "rth_pnl": round(float(acc_rth["pnl"]), 2),
+                "rth_trades": acc_rth["count"],
+                "rth_win_rate": self._subset_win_rate(acc_rth["wins"], acc_rth["losses"], acc_rth["count"]),
+                "afterhours_pnl": round(float(acc_ah["pnl"]), 2),
+                "afterhours_trades": acc_ah["count"],
+                "afterhours_win_rate": self._subset_win_rate(acc_ah["wins"], acc_ah["losses"], acc_ah["count"]),
+                "opening_hour_pnl": round(float(acc_open_hr["pnl"]), 2),
+                "opening_hour_trades": acc_open_hr["count"],
+                "opening_hour_win_rate": self._subset_win_rate(acc_open_hr["wins"], acc_open_hr["losses"], acc_open_hr["count"]),
+                "rest_of_rth_pnl": round(float(acc_rest_rth["pnl"]), 2),
+                "rest_of_rth_trades": acc_rest_rth["count"],
+                "rest_of_rth_win_rate": self._subset_win_rate(acc_rest_rth["wins"], acc_rest_rth["losses"], acc_rest_rth["count"]),
+                "unique_tickers": unique_tickers,
+                "best_ticker": best_ticker_obj,
+                "worst_ticker": worst_ticker_obj,
+                "avg_peak_equity_shares": avg_peak_equity_shares,
+                "max_peak_equity_shares": max_peak_equity_shares,
+                "equity_trades_count": len(eq_peaks),
+                "avg_peak_option_contracts": avg_peak_option_contracts,
+                "max_peak_option_contracts": max_peak_option_contracts,
+                "option_trades_count": len(opt_peaks),
+                "avg_peak_other_contracts": avg_peak_other_contracts,
+                "max_peak_other_contracts": max_peak_other_contracts,
+                "other_trades_count": len(other_peaks),
+                "avg_position_notional": avg_position_notional,
+                "oversized_ready": oversized_ready,
+                "oversized_trades_count": acc_oversized["count"],
+                "oversized_trades_pnl": round(float(acc_oversized["pnl"]), 2),
+                "oversized_trades_win_rate": self._subset_win_rate(
+                    acc_oversized["wins"], acc_oversized["losses"], acc_oversized["count"]
+                ),
+                "scaled_trades_count": acc_scaled["count"],
+                "scaled_trades_pnl": round(float(acc_scaled["pnl"]), 2),
+                "scaled_trades_win_rate": self._subset_win_rate(acc_scaled["wins"], acc_scaled["losses"], acc_scaled["count"]),
+                "oneshot_trades_count": acc_oneshot["count"],
+                "oneshot_trades_pnl": round(float(acc_oneshot["pnl"]), 2),
+                "oneshot_trades_win_rate": self._subset_win_rate(acc_oneshot["wins"], acc_oneshot["losses"], acc_oneshot["count"]),
+                "median_hold_win_seconds": median_hold_win_seconds,
+                "median_hold_loss_seconds": median_hold_loss_seconds,
+                "hold_loss_to_win_ratio": hold_loss_to_win_ratio,
+                "cum_peak_pnl": cum_peak_pnl,
+                "peak_giveback_pnl": peak_giveback_pnl,
+                "cum_trough_pnl": cum_trough_pnl,
+                "trough_bounce_pnl": trough_bounce_pnl,
+                "winning_days_pct": winning_days_pct,
+                "recovery_factor": recovery_factor,
+                "recovery_factor_infinite": recovery_factor_infinite,
+                "cadence_span_seconds": cadence_span_seconds,
+                "trades_per_active_hour": trades_per_active_hour,
             },
             "breakdowns": {
                 "time_of_day_custom": _finalize_breakdown(bd_tod_custom),
@@ -14116,7 +15345,7 @@ class JournalDB:
                 "month_of_year": _finalize_breakdown(bd_month),
                 "ticker": _finalize_breakdown(bd_ticker, sort_by="pnl_desc"),
                 "hold_duration": _finalize_breakdown(bd_hold),
-                "price_tiers": _finalize_breakdown(bd_price),
+                "price_tiers": _finalize_breakdown(bd_price, attach_price_bounds=True),
                 "volume_tiers": _finalize_breakdown(bd_vol),
                 "fill_price_span": _finalize_breakdown(bd_fill_span),
                 "side": _finalize_breakdown(bd_side),
@@ -14130,6 +15359,223 @@ class JournalDB:
                 "by_trade_total": n_trades,
                 "by_trade_downsampled": by_trade_downsampled,
             },
+        }
+
+    def get_stats_drilldown(
+        self,
+        subset: str,
+        symbol: Optional[str] = None,
+        year: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        pnl_mode: str = "net",
+        scratch_threshold: float = 0.0,
+        account: Optional[str] = None,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
+        limit: int = 500,
+    ) -> Dict[str, Any]:
+        """Lazy drill-down endpoint backend for clickable KPI leak / ticker tiles.
+        Reuses exact `get_detailed_stats` filtering and `_analyze_intraday_behavioral_leaks`."""
+        sub_norm = str(subset or "").strip().lower()
+        if sub_norm not in STATS_DRILLDOWN_SUBSETS:
+            raise ValueError(f"Invalid drilldown subset: {subset!r}")
+        if isinstance(limit, bool) or isinstance(limit, (list, dict, tuple, set)):
+            raise ValueError("Invalid integer 'limit'")
+        try:
+            cap = int(limit if limit not in (None, "") else 500)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid integer 'limit'") from exc
+        cap = max(1, min(500, cap))
+
+        pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
+        scratch_tol = abs(float(scratch_threshold or 0.0))
+        t_where, t_params = self._build_date_and_symbol_where(
+            "trade_date_et",
+            symbol=symbol,
+            year=year,
+            date_from=date_from,
+            date_to=date_to,
+            account=account,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+            price_target="trades",
+        )
+
+        conn = self._connect()
+        try:
+            closed_trades = conn.execute(
+                f"""
+                SELECT trade_id, account, symbol, underlying, asset_type, side,
+                       entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
+                       entry_date_et, trade_date_et, hold_seconds, total_shares,
+                       avg_entry, avg_exit, gross_pnl, net_pnl
+                  FROM trades
+                 WHERE status = 'CLOSED'
+                   AND is_excluded = 0
+                   {t_where}
+                 ORDER BY exit_time_utc ASC, trade_id ASC
+                """,
+                t_params,
+            ).fetchall()
+        finally:
+            conn.close()
+
+        trade_meta: List[Tuple[sqlite3.Row, Decimal, str]] = []
+        loss_decimals: List[Decimal] = []
+        beh_records: List[Dict[str, Any]] = []
+        tk_agg: Dict[str, Dict[str, Any]] = {}
+
+        for tr in closed_trades:
+            p_dec = Decimal(str(tr[pnl_col]))
+            p_cent = round(float(p_dec), 2)
+            if abs(p_cent) <= scratch_tol:
+                oc = "S"
+            elif p_cent > 0:
+                oc = "W"
+            else:
+                oc = "L"
+                loss_decimals.append(p_dec)
+            trade_meta.append((tr, p_dec, oc))
+            exit_d = str(tr["trade_date_et"] or tr["entry_date_et"] or "")
+            entry_d = str(tr["entry_date_et"] or exit_d)
+            beh_records.append(
+                {
+                    "trade_id": str(tr["trade_id"]),
+                    "account": str(tr["account"] or ""),
+                    "symbol": str(tr["symbol"] or ""),
+                    "underlying": str(tr["underlying"] or tr["symbol"] or ""),
+                    "entry_date_et": entry_d,
+                    "close_date_et": exit_d,
+                    "entry_time_utc": tr["entry_time_utc"],
+                    "close_time_utc": tr["exit_time_utc"],
+                    "active_pnl_d": p_dec,
+                }
+            )
+            sym_s = str(tr["symbol"] or "")
+            if sym_s not in tk_agg:
+                tk_agg[sym_s] = {"label": sym_s, "pnl": DEC_ZERO, "trades": 0}
+            tk_agg[sym_s]["pnl"] += p_dec
+            tk_agg[sym_s]["trades"] += 1
+
+        matched_rows: List[Tuple[Tuple[Any, ...], Dict[str, Any], Decimal, str]] = []
+        best_sym: Optional[str] = None
+        worst_sym: Optional[str] = None
+        tail_threshold: Optional[float] = None
+
+        def _make_item(tr: sqlite3.Row, p_dec: Decimal, badge: str) -> Dict[str, Any]:
+            exit_d = str(tr["trade_date_et"] or tr["entry_date_et"] or "")
+            return {
+                "trade_id": str(tr["trade_id"]),
+                "date": exit_d,
+                "entry_time_et": str(tr["entry_time_et"] or ""),
+                "exit_time_et": str(tr["exit_time_et"] or ""),
+                "account": str(tr["account"] or ""),
+                "symbol": str(tr["symbol"] or ""),
+                "underlying": str(tr["underlying"] or tr["symbol"] or ""),
+                "side": str(tr["side"] or "Long"),
+                "asset_type": _normalize_asset_type_label(tr["asset_type"]),
+                "shares": round(float(tr["total_shares"] or 0.0), 4),
+                "avg_entry": round(float(tr["avg_entry"] or 0.0), 6),
+                "avg_exit": round(float(tr["avg_exit"]), 6) if tr["avg_exit"] is not None else None,
+                "hold_seconds": int(tr["hold_seconds"] or 0),
+                "pnl": round(float(p_dec), 2),
+                "badge": badge,
+            }
+
+        if sub_norm == "tail_losses":
+            if len(loss_decimals) >= 3:
+                med_abs_loss_d = Decimal(str(statistics.median([abs(d) for d in loss_decimals])))
+                thr_d = Decimal("2") * med_abs_loss_d
+                tail_threshold = round(float(thr_d), 2)
+                for tr, p_dec, oc in trade_meta:
+                    if oc == "L" and abs(p_dec) > thr_d:
+                        mult_txt = (
+                            f"{float(abs(p_dec) / med_abs_loss_d):.1f}x med"
+                            if med_abs_loss_d > DEC_ZERO
+                            else ">2x med"
+                        )
+                        matched_rows.append(
+                            ((p_dec, str(tr["exit_time_utc"] or ""), str(tr["trade_id"])), _make_item(tr, p_dec, mult_txt), p_dec, oc)
+                        )
+                matched_rows.sort(key=lambda x: x[0])
+        elif sub_norm in ("rapid_reentry", "tilt_streak", "ticker_churn"):
+            beh_per_rec = self._analyze_intraday_behavioral_leaks(beh_records, scratch_tol)["per_record"]
+            for idx_m, (tr, p_dec, oc) in enumerate(trade_meta):
+                bi = beh_per_rec[idx_m]
+                if sub_norm == "rapid_reentry" and bi["rapid_reentry"]:
+                    badge = "0s flip" if bi["is_zero_sec_flip"] else f"{int(bi['gap_seconds'])}s after loss"
+                    matched_rows.append(
+                        ((str(tr["exit_time_utc"] or ""), str(tr["trade_id"])), _make_item(tr, p_dec, badge), p_dec, oc)
+                    )
+                elif sub_norm == "tilt_streak" and bi["tilt_streak"]:
+                    badge = f"After {int(bi['prior_loss_streak'])}L"
+                    matched_rows.append(
+                        ((str(tr["exit_time_utc"] or ""), str(tr["trade_id"])), _make_item(tr, p_dec, badge), p_dec, oc)
+                    )
+                elif sub_norm == "ticker_churn" and bi["is_ticker_churn"]:
+                    badge = f"Try #{int(bi['attempt_num'])}"
+                    matched_rows.append(
+                        ((str(tr["exit_time_utc"] or ""), str(tr["trade_id"])), _make_item(tr, p_dec, badge), p_dec, oc)
+                    )
+            matched_rows.sort(key=lambda x: x[0], reverse=True)
+        elif sub_norm == "best_worst_ticker":
+            if tk_agg:
+                best_b = min(tk_agg.values(), key=lambda b: (-b["pnl"], -b["trades"], b["label"]))
+                best_sym = best_b["label"]
+                if len(tk_agg) >= 2:
+                    others = [b for b in tk_agg.values() if b["label"] != best_sym]
+                    worst_b = min(others, key=lambda b: (b["pnl"], -b["trades"], b["label"]))
+                    worst_sym = worst_b["label"]
+                for tr, p_dec, oc in trade_meta:
+                    sym_s = str(tr["symbol"] or "")
+                    if sym_s == best_sym:
+                        matched_rows.append(
+                            ((str(tr["exit_time_utc"] or ""), str(tr["trade_id"])), _make_item(tr, p_dec, "Best Ticker"), p_dec, oc)
+                        )
+                    elif worst_sym is not None and sym_s == worst_sym:
+                        matched_rows.append(
+                            ((str(tr["exit_time_utc"] or ""), str(tr["trade_id"])), _make_item(tr, p_dec, "Worst Ticker"), p_dec, oc)
+                        )
+                matched_rows.sort(key=lambda x: x[0], reverse=True)
+
+        total_count = len(matched_rows)
+        total_pnl_d = sum((x[2] for x in matched_rows), DEC_ZERO)
+        w_cnt = sum(1 for x in matched_rows if x[3] == "W")
+        l_cnt = sum(1 for x in matched_rows if x[3] == "L")
+        s_cnt = total_count - w_cnt - l_cnt
+
+        if sub_norm == "best_worst_ticker" and worst_sym is not None and total_count > cap:
+            best_only = [x for x in matched_rows if x[1]["symbol"] == best_sym]
+            worst_only = [x for x in matched_rows if x[1]["symbol"] == worst_sym]
+            half = cap // 2
+            take_best = min(len(best_only), half)
+            take_worst = min(len(worst_only), cap - take_best)
+            rem = cap - (take_best + take_worst)
+            if rem > 0 and take_best < len(best_only):
+                take_best = min(len(best_only), take_best + rem)
+            selected_rows = best_only[:take_best] + worst_only[:take_worst]
+            selected_rows.sort(key=lambda x: x[0], reverse=True)
+        else:
+            selected_rows = matched_rows[:cap]
+
+        return {
+            "subset": sub_norm,
+            "pnl_mode": "gross" if pnl_col == "gross_pnl" else "net",
+            "total_count": total_count,
+            "total_pnl": round(float(total_pnl_d), 2),
+            "wins": w_cnt,
+            "losses": l_cnt,
+            "scratches": s_cnt,
+            "win_rate": self._subset_win_rate(w_cnt, l_cnt, total_count),
+            "truncated": total_count > cap,
+            "limit": cap,
+            "best_symbol": best_sym,
+            "worst_symbol": worst_sym,
+            "tail_loss_threshold": tail_threshold,
+            "trades": [x[1] for x in selected_rows],
         }
 
     # --------------------------------------------------------------------------
@@ -14148,6 +15594,9 @@ class JournalDB:
         symbol: Optional[str] = None,
         pnl_mode: str = "net",
         scratch_threshold: float = 0.0,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
     ) -> Dict[str, Any]:
         """Normalizes a session or range review scope into a deterministic, account-key-free
         `scope_key` + privacy-safe `scope_label` + structured filter columns."""
@@ -14162,6 +15611,11 @@ class JournalDB:
         sym_norm = str(symbol or "").strip().upper()[:24]
         if sym_norm and not re.match(r"^[A-Z0-9 ./_-]{1,24}$", sym_norm):
             raise ValueError("Invalid symbol filter")
+
+        min_f, max_f, max_lt_f = normalize_price_filter_bounds(
+            min_price=min_price, max_price=max_price, max_price_lt=max_price_lt
+        )
+        price_spec, price_label = _format_price_filter_canon_and_label(min_f, max_f, max_lt_f)
 
         mode_norm = "gross" if str(pnl_mode or "net").strip().lower() == "gross" else "net"
         if isinstance(scratch_threshold, bool) or isinstance(scratch_threshold, (list, dict, tuple, set)):
@@ -14194,9 +15648,13 @@ class JournalDB:
                 raise ValueError("Valid YYYY-MM-DD session date is required")
             dt.date.fromisoformat(d_s)
             scope_key = f"{d_s}|SYM:{sym_norm}" if sym_norm else d_s
+            if price_spec:
+                scope_key = f"{scope_key}|PRC:{price_spec}"
             lbl_parts = [f"Session {d_s}"]
             if sym_norm:
                 lbl_parts.append(sym_norm)
+            if price_label:
+                lbl_parts.append(price_label)
             if acct_raw != "ALL":
                 lbl_parts.append(acct_display)
             return {
@@ -14209,6 +15667,11 @@ class JournalDB:
                 "account_filter": acct_raw,
                 "account_display": acct_display,
                 "symbol_filter": sym_norm,
+                "min_price": min_f,
+                "max_price": max_f,
+                "max_price_lt": max_lt_f,
+                "price_spec": price_spec,
+                "price_label": price_label,
                 "pnl_mode": mode_norm,
                 "scratch_threshold": scratch_norm,
                 "scope_label": " · ".join(lbl_parts),
@@ -14262,9 +15725,13 @@ class JournalDB:
             span_lbl = "All Dates"
 
         scope_key = f"{span_key}|SYM:{sym_norm}" if sym_norm else span_key
+        if price_spec:
+            scope_key = f"{scope_key}|PRC:{price_spec}"
         lbl_parts = [span_lbl]
         if sym_norm:
             lbl_parts.append(sym_norm)
+        if price_label:
+            lbl_parts.append(price_label)
         if acct_raw != "ALL":
             lbl_parts.append(acct_display)
 
@@ -14278,6 +15745,11 @@ class JournalDB:
             "account_filter": acct_raw,
             "account_display": acct_display,
             "symbol_filter": sym_norm,
+            "min_price": min_f,
+            "max_price": max_f,
+            "max_price_lt": max_lt_f,
+            "price_spec": price_spec,
+            "price_label": price_label,
             "pnl_mode": mode_norm,
             "scratch_threshold": scratch_norm,
             "scope_label": " · ".join(lbl_parts),
@@ -14328,6 +15800,9 @@ class JournalDB:
         symbol: Optional[str] = None,
         pnl_mode: str = "net",
         scratch_threshold: float = 0.0,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
         source: str = "handoff",
         provider: str = "manual",
         model: str = "",
@@ -14381,6 +15856,9 @@ class JournalDB:
                 symbol=symbol,
                 pnl_mode=pnl_mode,
                 scratch_threshold=scratch_threshold,
+                min_price=min_price,
+                max_price=max_price,
+                max_price_lt=max_price_lt,
             )
 
         ts = now_utc_iso()
@@ -14521,10 +15999,13 @@ class JournalDB:
         symbol: Optional[str] = None,
         pnl_mode: str = "net",
         scratch_threshold: float = 0.0,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
         limit: int = 30,
     ) -> Dict[str, Any]:
         """Lists saved AI reviews for `scope_type`:
-        - `session`: returns all saved reviews for `trade_date_et` (across symbol/account sub-filters on that day) newest-first.
+        - `session`: returns all saved reviews for `trade_date_et` (across symbol/account/price sub-filters on that day) newest-first.
         - `range`: returns `reviews` matching the active `scope_key` newest-first PLUS `recent_other_reviews`
           so historical weekly/monthly range reviews remain accessible after dates or filters change."""
         scope_info = self.canonicalize_ai_scope(
@@ -14537,6 +16018,9 @@ class JournalDB:
             symbol=symbol,
             pnl_mode=pnl_mode,
             scratch_threshold=scratch_threshold,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
         )
         if isinstance(limit, bool) or isinstance(limit, (list, dict, tuple, set)):
             raise ValueError("Invalid integer 'limit'.")
@@ -14564,7 +16048,7 @@ class JournalDB:
                      ORDER BY created_at_utc DESC, review_id DESC
                      LIMIT ?
                     """,
-                    (base_d, f"{base_d}|SYM:%", base_d, cap),
+                    (base_d, f"{base_d}|%", base_d, cap),
                 ).fetchall()
                 return {
                     "scope": scope_info,
@@ -14755,6 +16239,9 @@ class JournalDB:
         pnl_mode: str = "net",
         scratch_threshold: float = 0.0,
         account: Optional[str] = None,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
     ) -> Dict[str, Any]:
         """Pre-computes compact, high-signal behavioral coaching stats directly reconciled against
         `get_day_detail` (`session` mode) and `get_detailed_stats` (`range` mode):
@@ -14775,9 +16262,15 @@ class JournalDB:
             symbol=symbol,
             pnl_mode=pnl_mode,
             scratch_threshold=scratch_threshold,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
         )
         pnl_col = "gross_pnl" if scope_info["pnl_mode"] == "gross" else "net_pnl"
         scratch_tol = scope_info["scratch_threshold"]
+        p_min = scope_info["min_price"]
+        p_max = scope_info["max_price"]
+        p_max_lt = scope_info["max_price_lt"]
 
         normalized_trades: List[Dict[str, Any]] = []
         session_notes_list: List[Dict[str, Any]] = []
@@ -14792,6 +16285,9 @@ class JournalDB:
                 pnl_mode=scope_info["pnl_mode"],
                 scratch_threshold=scratch_tol,
                 account=scope_info["account_filter"],
+                min_price=p_min,
+                max_price=p_max,
+                max_price_lt=p_max_lt,
             )
             s = day_detail["summary"]
             headline = {
@@ -14836,6 +16332,10 @@ class JournalDB:
                     "close_date_et",
                     symbol=scope_info["symbol_filter"] or None,
                     account=scope_info["account_filter"],
+                    min_price=p_min,
+                    max_price=p_max,
+                    max_price_lt=p_max_lt,
+                    price_target="lot_matches",
                 )
                 placeholders = ",".join("?" for _ in tids)
                 conn = self._connect()
@@ -14961,6 +16461,9 @@ class JournalDB:
                 pnl_mode=scope_info["pnl_mode"],
                 scratch_threshold=scratch_tol,
                 account=scope_info["account_filter"],
+                min_price=p_min,
+                max_price=p_max,
+                max_price_lt=p_max_lt,
             )
             m = detailed["metrics"]
             wl_denom = int(m["winning_trades"]) + int(m["losing_trades"])
@@ -14993,6 +16496,10 @@ class JournalDB:
                 date_from=scope_info["date_from"] or None,
                 date_to=scope_info["date_to"] or None,
                 account=scope_info["account_filter"],
+                min_price=p_min,
+                max_price=p_max,
+                max_price_lt=p_max_lt,
+                price_target="trades",
             )
             n_where: List[str] = []
             n_params: List[Any] = []

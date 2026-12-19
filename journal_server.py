@@ -368,7 +368,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -1858,6 +1858,7 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/trades/undo-expiry",
         "/api/swing-rules",
         "/api/stats",
+        "/api/stats/drilldown",
         "/api/import-csv-files",
         "/api/import-csv-folder",
         "/api/import-tos",
@@ -10215,10 +10216,21 @@ class JournalAppContext:
         trade_date_et: str,
         account: Optional[str] = None,
         pnl_mode: str = "net",
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
     ) -> Dict[str, Any]:
         """100% offline SQLite read + local broker eligibility snapshot for `GET /api/chart-bars`."""
         sym = normalize_chart_symbol(symbol)
-        session_ctx = self.db.get_chart_session_context(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+        session_ctx = self.db.get_chart_session_context(
+            sym,
+            trade_date_et,
+            account=account,
+            pnl_mode=pnl_mode,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+        )
         bar_data = self.db.get_ohlcv_day_bars(sym, trade_date_et)
         pref_b = self.read_user_preferences_and_relay()
         broker_st = self._evaluate_chart_broker_state(session_ctx, pref_b)
@@ -10233,9 +10245,12 @@ class JournalAppContext:
         split_adj: Optional[Dict[str, Any]] = None
         if bars_list:
             acct_filtered = bool(account and str(account).strip().upper() != "ALL")
+            price_filtered = any(
+                v is not None and str(v).strip() != "" for v in (min_price, max_price, max_price_lt)
+            )
             ref_fills = (
                 self.db.verify_symbol_traded_on_date(sym, trade_date_et)["fills"]
-                if acct_filtered
+                if (acct_filtered or price_filtered)
                 else session_ctx["fills"]
             )
             if ref_fills:
@@ -10352,11 +10367,28 @@ class JournalAppContext:
         account: Optional[str] = None,
         pnl_mode: str = "net",
         manual: bool = False,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
     ) -> Tuple[int, Dict[str, Any]]:
         """Coordinated, consent-enforced, circuit-broken intraday bar fetcher for
         `POST /api/chart-bars/fetch` with breadth-first `1m -> 5m -> 15m` fallback on past sessions."""
         sym = normalize_chart_symbol(symbol)
         et_date_utc_bounds(trade_date_et)
+        self.db._build_price_where_clause(
+            "t.avg_entry", min_price=min_price, max_price=max_price, max_price_lt=max_price_lt
+        )
+
+        def _snap_cur() -> Dict[str, Any]:
+            return self.get_chart_bars_snapshot(
+                sym,
+                trade_date_et,
+                account=account,
+                pnl_mode=pnl_mode,
+                min_price=min_price,
+                max_price=max_price,
+                max_price_lt=max_price_lt,
+            )
 
         auth_ctx = self.db.verify_symbol_traded_on_date(sym, trade_date_et)
         if not auth_ctx["traded"]:
@@ -10371,12 +10403,12 @@ class JournalAppContext:
 
         pref_b = self.read_user_preferences_and_relay()
         if not manual and not pref_b["preferences"]["auto_fetch_chart_bars"]:
-            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            snap = _snap_cur()
             snap.update({"fetched": False, "reason": "auto_fetch_disabled"})
             return 200, snap
 
         if auth_ctx["asset_type"] != "EQUITY" or not is_equity_chart_symbol(sym):
-            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            snap = _snap_cur()
             snap.update({"fetched": False, "reason": "option_contract"})
             return 200, snap
 
@@ -10384,14 +10416,14 @@ class JournalAppContext:
         cur_meta = cur_bars.get("day_meta")
         if not manual and cur_bars["bars"] and cur_meta:
             if is_csv_ohlcv_source(cur_meta.get("source")) or cur_meta.get("is_complete"):
-                snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                snap = _snap_cur()
                 snap.update({"fetched": False, "reason": "cache_hit"})
                 return 200, snap
             if trade_date_et == now_et_date_str() and cur_meta.get("fetched_at_utc"):
                 try:
                     f_dt = dt.datetime.strptime(cur_meta["fetched_at_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
                     if (dt.datetime.now(dt.timezone.utc) - f_dt).total_seconds() < 60.0:
-                        snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                        snap = _snap_cur()
                         snap.update({"fetched": False, "reason": "fresh_cache"})
                         return 200, snap
                 except ValueError:
@@ -10400,12 +10432,12 @@ class JournalAppContext:
         broker_st = self._evaluate_chart_broker_state(auth_ctx, pref_b)
         candidates = list(broker_st["manual_brokers"] if manual else broker_st["auto_brokers"])
         if not candidates:
-            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            snap = _snap_cur()
             snap.update({"fetched": False, "reason": "no_eligible_broker"})
             return 200, snap
 
         if not self._chart_fetch_lock.acquire(timeout=0.15):
-            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            snap = _snap_cur()
             busy_msg = "Another chart fetch is running — wait a moment and retry."
             snap.update(
                 {
@@ -10425,7 +10457,7 @@ class JournalAppContext:
             if not manual and re_bars["bars"] and re_meta and (
                 is_csv_ohlcv_source(re_meta.get("source")) or re_meta.get("is_complete")
             ):
-                snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                snap = _snap_cur()
                 snap.update({"fetched": False, "reason": "cache_hit"})
                 return 200, snap
 
@@ -10461,7 +10493,7 @@ class JournalAppContext:
                     # H2: API manual re-fetch may only upgrade CSV to a strictly finer interval
                     raw_ladder = [iv for iv in raw_ladder if iv < existing_iv]
                     if not raw_ladder:
-                        snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                        snap = _snap_cur()
                         keep_msg = f"Keeping imported {existing_iv}m CSV bars (import a new CSV to replace)."
                         snap.update({"fetched": False, "reason": "csv_protected", "fetch_subtitle": keep_msg})
                         return 200, snap
@@ -10473,7 +10505,7 @@ class JournalAppContext:
                     raw_ladder = [iv for iv in raw_ladder if iv <= existing_iv]
 
             if not raw_ladder:
-                snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                snap = _snap_cur()
                 snap.update({"fetched": False, "reason": "cache_hit", "fetch_subtitle": ""})
                 return 200, snap
 
@@ -10492,7 +10524,7 @@ class JournalAppContext:
                 )
                 if tot_f == 0 or cov_f >= tot_f:
                     self.db.finalize_ohlcv_day_complete(sym, trade_date_et)
-                    snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+                    snap = _snap_cur()
                     snap.update({"fetched": False, "reason": "partial_finalized", "fetch_subtitle": ""})
                     return 200, snap
 
@@ -10724,7 +10756,7 @@ class JournalAppContext:
                     max_p = max(max_probed_by_broker.values(), default=existing_iv or 1)
                     last_subtitle = f"No newer {max_p}m bars returned (keeping cached {existing_iv}m bars)."
 
-            snap = self.get_chart_bars_snapshot(sym, trade_date_et, account=account, pnl_mode=pnl_mode)
+            snap = _snap_cur()
             if not snap["bars"] and last_subtitle:
                 snap["subtitle"] = last_subtitle
             snap.update(
@@ -10993,6 +11025,9 @@ def make_request_handler(ctx: JournalAppContext):
                     cal_wb_known = ctx.known_sync_account_keys_for_broker(
                         "WEBULL", wb_cal_st, pref_cal["discovered_accounts_cache"]
                     )
+                    cal_scratch_t = float(_q("scratch_threshold", "0") or 0.0)
+                    if not math.isfinite(cal_scratch_t):
+                        raise ValueError("Invalid numeric scratch_threshold")
                     data = ctx.db.get_calendar_month(
                         year=yr,
                         month=mo,
@@ -11004,6 +11039,10 @@ def make_request_handler(ctx: JournalAppContext):
                         disabled_sync_accounts=cal_disabled_set,
                         webull_account_count=len(cal_wb_known) if cal_wb_known else None,
                         known_sync_accounts=cal_wb_known,
+                        scratch_threshold=cal_scratch_t,
+                        min_price=_q("min_price") or None,
+                        max_price=_q("max_price") or None,
+                        max_price_lt=_q("max_price_lt") or None,
                     )
                     self._send_json(
                         200,
@@ -11025,6 +11064,9 @@ def make_request_handler(ctx: JournalAppContext):
                         trade_date_et=date_s,
                         account=_q("account") or None,
                         pnl_mode=_q("pnl_mode", "net"),
+                        min_price=_q("min_price") or None,
+                        max_price=_q("max_price") or None,
+                        max_price_lt=_q("max_price_lt") or None,
                     )
                     self._send_json(200, snap_c)
                 elif path.startswith("/api/day/"):
@@ -11040,6 +11082,9 @@ def make_request_handler(ctx: JournalAppContext):
                         pnl_mode=_q("pnl_mode", "net"),
                         scratch_threshold=scratch_t,
                         account=_q("account") or None,
+                        min_price=_q("min_price") or None,
+                        max_price=_q("max_price") or None,
+                        max_price_lt=_q("max_price_lt") or None,
                     )
                     self._send_json(200, {"ok": True, **data})
                 elif path == "/api/stats":
@@ -11052,6 +11097,29 @@ def make_request_handler(ctx: JournalAppContext):
                         pnl_mode=_q("pnl_mode", "net"),
                         scratch_threshold=scratch_t,
                         account=_q("account") or None,
+                        min_price=_q("min_price") or None,
+                        max_price=_q("max_price") or None,
+                        max_price_lt=_q("max_price_lt") or None,
+                    )
+                    self._send_json(200, {"ok": True, **data})
+                elif path == "/api/stats/drilldown":
+                    scratch_t = float(_q("scratch_threshold", "0") or 0.0)
+                    if not math.isfinite(scratch_t):
+                        raise ValueError("Invalid numeric scratch_threshold")
+                    lim_raw = _q("limit", "500")
+                    data = ctx.db.get_stats_drilldown(
+                        subset=_q("subset"),
+                        symbol=_q("symbol") or None,
+                        year=_q("year") or None,
+                        date_from=_q("from") or None,
+                        date_to=_q("to") or None,
+                        pnl_mode=_q("pnl_mode", "net"),
+                        scratch_threshold=scratch_t,
+                        account=_q("account") or None,
+                        min_price=_q("min_price") or None,
+                        max_price=_q("max_price") or None,
+                        max_price_lt=_q("max_price_lt") or None,
+                        limit=lim_raw,  # type: ignore[arg-type]
                     )
                     self._send_json(200, {"ok": True, **data})
                 elif path == "/api/swing-rules":
@@ -11078,6 +11146,9 @@ def make_request_handler(ctx: JournalAppContext):
                         symbol=_q("symbol") or None,
                         pnl_mode=_q("pnl_mode", "net"),
                         scratch_threshold=_q("scratch_threshold", "0"),  # type: ignore[arg-type]
+                        min_price=_q("min_price") or None,
+                        max_price=_q("max_price") or None,
+                        max_price_lt=_q("max_price_lt") or None,
                         limit=_q("limit", "30"),  # type: ignore[arg-type]
                     )
                     self._send_json(200, {"ok": True, **data})
@@ -12685,6 +12756,9 @@ def make_request_handler(ctx: JournalAppContext):
                             account=(str(body.get("account") or "").strip() or None),
                             pnl_mode=str(body.get("pnl_mode") or "net"),
                             manual=raw_manual,
+                            min_price=body.get("min_price"),
+                            max_price=body.get("max_price"),
+                            max_price_lt=body.get("max_price_lt"),
                         )
                     except JournalDBBusyError as busy_err:
                         self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
@@ -12701,6 +12775,12 @@ def make_request_handler(ctx: JournalAppContext):
                         return
                     sym_norm = normalize_chart_symbol(sym_s)
                     et_date_utc_bounds(date_s)
+                    ctx.db._build_price_where_clause(
+                        "t.avg_entry",
+                        min_price=body.get("min_price"),
+                        max_price=body.get("max_price"),
+                        max_price_lt=body.get("max_price_lt"),
+                    )
                     auth_ctx = ctx.db.verify_symbol_traded_on_date(sym_norm, date_s)
                     if not auth_ctx["traded"]:
                         self._send_json(
@@ -12765,6 +12845,9 @@ def make_request_handler(ctx: JournalAppContext):
                         trade_date_et=date_s,
                         account=(str(body.get("account") or "").strip() or None),
                         pnl_mode=str(body.get("pnl_mode") or "net"),
+                        min_price=body.get("min_price"),
+                        max_price=body.get("max_price"),
+                        max_price_lt=body.get("max_price_lt"),
                     )
                     snap_imp.update(
                         {
@@ -13927,6 +14010,9 @@ def make_request_handler(ctx: JournalAppContext):
                         pnl_mode=str(body.get("pnl_mode") or "net"),
                         scratch_threshold=body.get("scratch_threshold", 0.0),
                         account=str(body.get("account") or "").strip() or None,
+                        min_price=body.get("min_price"),
+                        max_price=body.get("max_price"),
+                        max_price_lt=body.get("max_price_lt"),
                     )
                     known_sec, known_accts, canaries = ctx.collect_known_redaction_tokens()
                     built = build_sanitized_ai_prompt(
@@ -14006,6 +14092,9 @@ def make_request_handler(ctx: JournalAppContext):
                         symbol=str(body.get("symbol") or "").strip() or None,
                         pnl_mode=str(body.get("pnl_mode") or "net"),
                         scratch_threshold=body.get("scratch_threshold", 0.0),
+                        min_price=body.get("min_price"),
+                        max_price=body.get("max_price"),
+                        max_price_lt=body.get("max_price_lt"),
                         source=src_norm,
                         provider=prov_in,
                         model=str(body.get("model") or ""),
@@ -14342,6 +14431,9 @@ def make_request_handler(ctx: JournalAppContext):
                         pnl_mode=str(body.get("pnl_mode") or "net"),
                         scratch_threshold=body.get("scratch_threshold", 0.0),
                         account=str(body.get("account") or "").strip() or None,
+                        min_price=body.get("min_price"),
+                        max_price=body.get("max_price"),
+                        max_price_lt=body.get("max_price_lt"),
                     )
                     known_sec, known_accts, canaries = ctx.collect_known_redaction_tokens(
                         journal_doc_override=j_doc,
@@ -14540,6 +14632,9 @@ def make_request_handler(ctx: JournalAppContext):
                                 symbol=c_scope["symbol_filter"] or None,
                                 pnl_mode=c_scope["pnl_mode"],
                                 scratch_threshold=c_scope["scratch_threshold"],
+                                min_price=c_scope.get("min_price"),
+                                max_price=c_scope.get("max_price"),
+                                max_price_lt=c_scope.get("max_price_lt"),
                                 source=source_tag,
                                 provider=act_prov,
                                 model=extracted["model"],
@@ -15874,7 +15969,74 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 4px;
   }
+  .cal-top-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .cal-sq-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 4px;
+    user-select: none;
+  }
+  .cal-sq-pill.tilt {
+    color: #fca5a5;
+    background: rgba(239, 68, 68, 0.22);
+    border: 1px solid rgba(248, 113, 113, 0.45);
+  }
+  .cal-sq-pill.fade {
+    color: var(--amber-fg);
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(251, 191, 36, 0.36);
+  }
+  .cal-sq-micro {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    line-height: 1.25;
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cal-sq-micro.driver {
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .cal-sq-popover-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+  .cal-sq-trigger {
+    font-size: 12px;
+    padding: 5px 10px;
+  }
+  .cal-sq-trigger.has-active {
+    border-color: rgba(125, 211, 252, 0.48);
+    color: var(--accent-sky);
+  }
+  .cal-sq-popover {
+    display: none;
+    position: absolute;
+    top: calc(100% + 7px);
+    left: 0;
+    min-width: 248px;
+    background: var(--bg-elevated);
+    border: 1px solid #2d4463;
+    border-radius: 9px;
+    padding: 10px 12px;
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+    z-index: 46;
+  }
+  .cal-sq-popover.open { display: block; }
   .cal-day-num {
     font-size: 12px;
     font-weight: 700;
@@ -16077,6 +16239,18 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     border: 1px solid var(--border-subtle);
     border-radius: 9px;
     padding: 11px 14px;
+    min-width: 0;
+  }
+  .stat-card.clickable {
+    cursor: pointer;
+    transition: border-color 0.14s, background 0.14s, transform 0.1s;
+  }
+  .stat-card.clickable:hover,
+  .stat-card.clickable:focus-visible {
+    border-color: rgba(125, 211, 252, 0.55);
+    background: #142033;
+    transform: translateY(-1px);
+    outline: none;
   }
   .stat-card .k {
     font-size: 11px;
@@ -16085,15 +16259,33 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     letter-spacing: 0.4px;
     color: var(--text-muted);
     margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
   }
+  .stat-drill-arrow {
+    color: var(--accent-sky);
+    font-size: 11.5px;
+    font-weight: 700;
+    opacity: 0.78;
+    flex-shrink: 0;
+  }
+  .stat-card.clickable:hover .stat-drill-arrow { opacity: 1; }
   .stat-card .v {
     font-size: 18px;
     font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .stat-card .sub {
     font-size: 11.5px;
     color: var(--text-muted);
     margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .drill-split {
@@ -16743,9 +16935,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .metrics-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    grid-template-columns: repeat(7, minmax(0, 1fr));
     gap: 10px;
     margin-bottom: 16px;
+  }
+  @media (max-width: 1439px) {
+    .metrics-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  }
+  @media (max-width: 1179px) {
+    .metrics-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 679px) {
+    .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 439px) {
+    .metrics-grid { grid-template-columns: 1fr; }
   }
   .report-tabs-wrap {
     display: flex;
@@ -17389,6 +17593,168 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     opacity: 0.62;
     border-style: dashed;
   }
+
+  /* Global Price Filter Popover, Clickable Price Bars & Drill-Down Modal */
+  .price-filter-group { position: relative; }
+  .price-trigger {
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 1px 4px;
+    border-radius: 5px;
+    white-space: nowrap;
+  }
+  .price-trigger:hover { color: var(--accent-sky); }
+  .price-trigger.active {
+    background: rgba(56, 189, 248, 0.16);
+    color: var(--accent-sky);
+    padding: 2px 7px;
+  }
+  .price-popover {
+    display: none;
+    position: absolute;
+    top: calc(100% + 7px);
+    left: 0;
+    width: 286px;
+    background: var(--bg-elevated);
+    border: 1px solid #2d4463;
+    border-radius: 9px;
+    padding: 10px 12px;
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+    z-index: 47;
+  }
+  .price-popover.open { display: block; }
+  .price-pop-hdr {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.45px;
+    color: var(--text-muted);
+    margin-bottom: 7px;
+  }
+  .price-preset-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+    margin-bottom: 10px;
+  }
+  .price-preset-btn {
+    border: 1px solid var(--border-subtle);
+    background: #101a29;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 5px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    text-align: center;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .price-preset-btn:hover {
+    border-color: #35527a;
+    color: var(--text-primary);
+    background: #17263a;
+  }
+  .price-preset-btn.active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: var(--accent-sky);
+    color: #e0f2fe;
+  }
+  .price-pop-custom {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 8px;
+    margin-bottom: 8px;
+  }
+  .price-custom-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .price-num-input {
+    width: 74px;
+    background: #0c1420;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 4px 7px;
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+  .price-num-input:focus { border-color: var(--accent-sky); }
+  .price-pop-err {
+    margin-top: 5px;
+    font-size: 11px;
+    color: var(--red-fg);
+  }
+  .price-pop-cap {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    line-height: 1.38;
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 6px;
+  }
+  .price-hide-empty-btn {
+    border: 1px solid var(--border-subtle);
+    background: #101a29;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .price-hide-empty-btn:hover {
+    border-color: #35527a;
+    color: var(--text-primary);
+  }
+  .price-hide-empty-btn.active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: var(--accent-sky);
+    color: #e0f2fe;
+  }
+  .hbar-row-group.clickable { cursor: pointer; }
+  .hbar-row-group.active-filter .hbar-row-bg {
+    fill: rgba(56, 189, 248, 0.16);
+    stroke: rgba(125, 211, 252, 0.55);
+    stroke-width: 1;
+  }
+  .modal-drilldown {
+    width: min(980px, 94vw);
+    max-height: 86vh;
+    display: flex;
+    flex-direction: column;
+  }
+  .drilldown-table-wrap {
+    overflow: auto;
+    max-height: 54vh;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: #0c1420;
+  }
+  .drilldown-badge {
+    display: inline-block;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(56, 189, 248, 0.13);
+    color: var(--accent-sky);
+    white-space: nowrap;
+  }
+  .drilldown-badge.warn {
+    background: rgba(239, 68, 68, 0.16);
+    color: #fca5a5;
+  }
+  .drilldown-badge.good {
+    background: rgba(16, 185, 129, 0.16);
+    color: #6ee7b7;
+  }
   .trade-edit-toolbar {
     display: flex;
     align-items: center;
@@ -17487,6 +17853,36 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="clear-btn" id="clearSymbolBtn" title="Clear ticker" type="button">&times;</button>
         </div>
 
+        <div class="ctrl-group price-filter-group" id="priceFilterWrap">
+          <span class="ctrl-label">Price</span>
+          <button type="button" class="price-trigger num" id="fPriceBtn" aria-expanded="false" aria-controls="priceFilterPopover" title="Filter round-trip avg entry price">All Prices &#9662;</button>
+          <button class="clear-btn" id="clearPriceBtn" title="Clear price filter" type="button" style="display:none;">&times;</button>
+          <div class="price-popover" id="priceFilterPopover" role="dialog" aria-label="Price Filter">
+            <div class="price-pop-hdr">Quick Presets (Avg Entry)</div>
+            <div class="price-preset-grid" id="pricePresetGrid">
+              <button type="button" class="price-preset-btn" data-pmin="" data-pmaxlt="">All Prices</button>
+              <button type="button" class="price-preset-btn" data-pmin="" data-pmaxlt="0.5">&lt; $0.50</button>
+              <button type="button" class="price-preset-btn" data-pmin="0.5" data-pmaxlt="1">$0.50 - $0.99</button>
+              <button type="button" class="price-preset-btn" data-pmin="" data-pmaxlt="1">All &lt; $1.00</button>
+              <button type="button" class="price-preset-btn" data-pmin="1" data-pmaxlt="2">$1.00 - $1.99</button>
+              <button type="button" class="price-preset-btn" data-pmin="2" data-pmaxlt="5">$2.00 - $4.99</button>
+              <button type="button" class="price-preset-btn" data-pmin="5" data-pmaxlt="10">$5.00 - $9.99</button>
+              <button type="button" class="price-preset-btn" data-pmin="10" data-pmaxlt="">$10+</button>
+            </div>
+            <div class="price-pop-custom">
+              <div class="price-pop-hdr" style="margin-bottom:6px;">Custom Inclusive Range ($)</div>
+              <div class="price-custom-row">
+                <input type="text" inputmode="decimal" id="fPriceMin" class="price-num-input num" placeholder="Min $" aria-label="Minimum average entry price">
+                <span style="color:var(--text-muted);font-size:11px;">to</span>
+                <input type="text" inputmode="decimal" id="fPriceMax" class="price-num-input num" placeholder="Max $" aria-label="Maximum average entry price">
+                <button type="button" class="btn" id="applyCustomPriceBtn" style="padding:4px 10px;font-size:11.5px;">Apply</button>
+              </div>
+              <div id="priceFilterErr" class="price-pop-err" style="display:none;"></div>
+            </div>
+            <div class="price-pop-cap">Filters round-trip avg entry price (stock $/sh or option contract premium).</div>
+          </div>
+        </div>
+
         <div class="ctrl-group">
           <span class="ctrl-label">Year</span>
           <select id="fYear">
@@ -17510,7 +17906,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button type="button" class="preset-btn" data-preset="ytd">YTD</button>
         </div>
 
-        <button type="button" class="clear-all-btn" id="clearAllFiltersBtn" title="Reset Account, Ticker, Year, and Date Range filters">
+        <button type="button" class="clear-all-btn" id="clearAllFiltersBtn" title="Reset Account, Ticker, Price, Year, and Date Range filters">
           &times; Clear Filters
         </button>
       </div>
@@ -17557,6 +17953,29 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="toggle-pill" title="Toggle Mon-Fri workweek vs. full 7-day calendar">
           <button type="button" id="calModeWorkweekBtn" class="active">Mon&ndash;Fri</button>
           <button type="button" id="calModeFullBtn">7-Day</button>
+        </div>
+
+        <div class="toggle-pill" title="Toggle clean minimal calendar squares vs. detailed overlay metrics">
+          <button type="button" id="calViewCleanBtn" class="active">Clean</button>
+          <button type="button" id="calViewDetailsBtn">Details</button>
+        </div>
+
+        <div class="cal-sq-popover-wrap" id="calSquareInfoWrap">
+          <button type="button" class="btn btn-subtle cal-sq-trigger" id="calSquareInfoBtn" aria-expanded="false" aria-controls="calSquareInfoPopover" title="Choose optional metrics to show on traded calendar squares">Square Info &#9662;</button>
+          <div class="cal-sq-popover" id="calSquareInfoPopover" role="dialog" aria-label="Calendar Square Overlays">
+            <div class="price-pop-hdr" style="margin-bottom:6px;">Traded Square Overlays</div>
+            <label class="sync-acct-item"><input type="checkbox" id="calSqChkWinRate" data-sq-key="win_rate"><span>Win Rate (% WR)</span></label>
+            <label class="sync-acct-item"><input type="checkbox" id="calSqChkDriverTicker" data-sq-key="driver_ticker"><span>Driver Ticker (+Best / -Worst)</span></label>
+            <label class="sync-acct-item"><input type="checkbox" id="calSqChkPeakFade" data-sq-key="peak_fade"><span>Peak / Trough &amp; Fade Badge</span></label>
+            <label class="sync-acct-item"><input type="checkbox" id="calSqChkTiltAlert" data-sq-key="tilt_alert"><span>Behavioral Tilt Alert (!)</span></label>
+            <label class="sync-acct-item"><input type="checkbox" id="calSqChkProfitFactor" data-sq-key="profit_factor"><span>Profit Factor (PF)</span></label>
+            <label class="sync-acct-item"><input type="checkbox" id="calSqChkShareVolume" data-sq-key="share_volume"><span>Share / Contract Volume</span></label>
+            <label class="sync-acct-item"><input type="checkbox" id="calSqChkWeeklyExtras" data-sq-key="weekly_extras"><span>Weekly W/L Days &amp; WR</span></label>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px;padding-top:6px;border-top:1px solid var(--border-subtle);">
+              <span style="font-size:10.5px;color:var(--text-muted);">Off by default</span>
+              <button type="button" class="btn btn-subtle" id="calSqResetBtn" style="padding:3px 8px;font-size:11px;">Reset All Off</button>
+            </div>
+          </div>
         </div>
 
         <button type="button" class="wknd-pill" id="calWeekendNoticeBtn"></button>
@@ -18767,6 +19186,54 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- KPI Behavioral / Leak Drill-Down Modal -->
+<div class="modal-backdrop" id="statsDrilldownModal" role="dialog" aria-modal="true" aria-labelledby="drilldownModalTitle">
+  <div class="modal modal-drilldown">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;">
+      <div>
+        <h3 id="drilldownModalTitle" style="margin:0;">Trade Drill-Down</h3>
+        <div id="drilldownModalSub" class="num" style="font-size:12px;color:var(--text-muted);margin-top:3px;">Loading...</div>
+      </div>
+      <button class="clear-btn" id="closeDrilldownModalTopBtn" type="button" title="Close">&times;</button>
+    </div>
+
+    <div id="drilldownControlsBar" style="display:none;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+      <div class="toggle-pill" id="drilldownBwPills">
+        <button type="button" id="drillBwAllBtn" class="active">All</button>
+        <button type="button" id="drillBwBestBtn">Best</button>
+        <button type="button" id="drillBwWorstBtn">Worst</button>
+      </div>
+      <button type="button" class="btn btn-subtle" id="drillFilterSymBtn" style="display:none;padding:4px 10px;font-size:12px;">Filter Dashboard</button>
+    </div>
+
+    <div id="drilldownNoticeBar" style="display:none;font-size:11.5px;color:var(--amber-fg);background:rgba(245,158,11,0.1);border:1px solid rgba(251,191,36,0.3);border-radius:6px;padding:6px 10px;margin-bottom:8px;"></div>
+
+    <div class="drilldown-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Entry / Exit (ET)</th>
+            <th>Ticker</th>
+            <th>Side</th>
+            <th class="r">Qty</th>
+            <th class="r">Avg Entry</th>
+            <th class="r">Hold</th>
+            <th>Signal</th>
+            <th class="r">P&amp;L</th>
+            <th class="r">Session</th>
+          </tr>
+        </thead>
+        <tbody id="drilldownTableBody"></tbody>
+      </table>
+    </div>
+
+    <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:12px;">
+      <button class="btn btn-subtle" id="closeDrilldownModalBtn" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
 <!-- Full-Screen Offline Overlay (Silent Background Auto-Reconnect) -->
 <div class="offline-backdrop" id="offlineOverlay" role="dialog" aria-modal="true" aria-labelledby="offlineTitle" tabindex="-1" style="outline:none;">
   <div class="offline-card warn" id="offlineCard">
@@ -18835,16 +19302,65 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   const SELECTED_ACCOUNT_STORAGE_KEY = "pj_selected_account";
   const LAST_FOLDER_STORAGE_KEY = "pj_last_import_folder";
   const CSRF_RELOAD_TS_KEY = "pj_csrf_reload_ts";
+  const CAL_SQUARE_PREFS_KEY = "pj_cal_sq_fields_v1";
+  const CAL_SQUARE_VIEW_KEY = "pj_cal_sq_view_v1";
+  const PRICE_HIDE_EMPTY_KEY = "pj_price_hide_empty";
   const importModal = document.getElementById("importModal");
   const settingsModal = document.getElementById("settingsModal");
   const updateModal = document.getElementById("updateModal");
   const bugReportModal = document.getElementById("bugReportModal");
+  const statsDrilldownModal = document.getElementById("statsDrilldownModal");
   const offlineOverlay = document.getElementById("offlineOverlay");
   const csvFileInput = document.getElementById("csvFileInput");
   const csvDropzone = document.getElementById("csvDropzone");
   let symTimer = null;
   let folderInTimer = null;
   let bugNotePreviewTimer = null;
+
+  const CAL_SQUARE_PREF_KEYS = [
+    "win_rate",
+    "driver_ticker",
+    "peak_fade",
+    "tilt_alert",
+    "profit_factor",
+    "share_volume",
+    "weekly_extras"
+  ];
+  function defaultCalSquarePrefs() {
+    return {
+      win_rate: false,
+      driver_ticker: false,
+      peak_fade: false,
+      tilt_alert: false,
+      profit_factor: false,
+      share_volume: false,
+      weekly_extras: false
+    };
+  }
+  function loadSavedCalSquarePrefs() {
+    const def = defaultCalSquarePrefs();
+    try {
+      const raw = safeStorageGet(CAL_SQUARE_PREFS_KEY, "");
+      if (!raw) return def;
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object") return def;
+      CAL_SQUARE_PREF_KEYS.forEach(function(k) {
+        if (obj[k] === true) def[k] = true;
+      });
+    } catch (_) {}
+    return def;
+  }
+  function saveCalSquarePrefs() {
+    try {
+      safeStorageSet(CAL_SQUARE_PREFS_KEY, JSON.stringify(state.calSquarePrefs));
+    } catch (_) {}
+  }
+  function loadSavedCalSquareView() {
+    return safeStorageGet(CAL_SQUARE_VIEW_KEY, "clean") === "details" ? "details" : "clean";
+  }
+  function saveCalSquareView() {
+    safeStorageSet(CAL_SQUARE_VIEW_KEY, state.calSquareView === "details" ? "details" : "clean");
+  }
 
   const DAY_CHART_PREFS_STORAGE_KEY = "pj_day_chart_prefs_v2";
   function loadSavedDayChartPrefs() {
@@ -18881,6 +19397,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     calYear: new Date().getFullYear(),
     calMonth: new Date().getMonth() + 1,
     calWeekMode: safeStorageGet("pj_cal_week_mode", "workweek") === "full" ? "full" : "workweek",
+    calSquareView: loadSavedCalSquareView(),
+    calSquarePrefs: loadSavedCalSquarePrefs(),
+    calendarMonthCache: null,
     selectedDate: null,
     activeDates: [],
     latestTradeDate: null,
@@ -18908,6 +19427,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     currentDayExpandableSymbols: [],
     currentDayTradesBySymbol: new Map(),
     symbol: "",
+    priceFilter: { min: null, max: null, max_lt: null },
+    priceHideEmpty: safeStorageGet(PRICE_HIDE_EMPTY_KEY, "0") === "1",
+    drilldownState: { open: false, subset: "", data: null, bwFilter: "all", reqSeq: 0, returnFocusEl: null },
     yearFilter: "ALL",
     dateFrom: "",
     dateTo: "",
@@ -19067,7 +19589,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       (importModal && importModal.classList.contains("open")) ||
       (settingsModal && settingsModal.classList.contains("open")) ||
       (updateModal && updateModal.classList.contains("open")) ||
-      (bugReportModal && bugReportModal.classList.contains("open"))
+      (bugReportModal && bugReportModal.classList.contains("open")) ||
+      (statsDrilldownModal && statsDrilldownModal.classList.contains("open"))
     );
     if (modalOrOfflineOpen) {
       if (document.activeElement && shell.contains(document.activeElement)) {
@@ -19098,6 +19621,18 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (n < 0) return "-$" + absStr;
     if (n > 0 && showPlus) return "+$" + absStr;
     return "$" + absStr;
+  }
+
+  function fmtCompactMoney(val, showPlus) {
+    if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+    const n = Number(val);
+    const abs = Math.abs(n);
+    const sign = n < 0 ? "-" : (n > 0 && showPlus ? "+" : "");
+    if (abs >= 1000000) return sign + "$" + (abs / 1000000).toFixed(abs >= 10000000 ? 1 : 2) + "M";
+    if (abs >= 1000) return sign + "$" + (abs / 1000).toFixed(abs >= 10000 ? 1 : 2).replace(/\.00$/, "") + "k";
+    if (abs >= 100) return sign + "$" + Math.round(abs).toLocaleString("en-US");
+    if (abs === 0) return "$0";
+    return sign + "$" + abs.toFixed(abs % 1 === 0 ? 0 : 2);
   }
 
   function fmtInt(val) {
@@ -19217,6 +19752,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     return Boolean(
       (state.accountFilter && state.accountFilter !== "ALL") ||
       state.symbol ||
+      (typeof hasActivePriceFilter === "function" && hasActivePriceFilter(state.priceFilter)) ||
       (state.yearFilter && state.yearFilter !== "ALL") ||
       state.dateFrom ||
       state.dateTo
@@ -19986,6 +20522,92 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     return Math.min(Math.round(n), 2000000);
   }
 
+  function parsePriceBoundStrict(raw) {
+    if (raw === null || raw === undefined) return { ok: true, val: null };
+    if (typeof raw === "boolean" || typeof raw === "object") return { ok: false, val: null };
+    const s = String(raw).trim();
+    if (!s) return { ok: true, val: null };
+    if (!/^[0-9]{1,7}(?:\.[0-9]{1,6})?$/.test(s)) return { ok: false, val: null };
+    const n = Number(s);
+    if (!Number.isFinite(n) || n < 0 || n >= 10000000) return { ok: false, val: null };
+    const q = Math.round(n * 1000000) / 1000000;
+    return { ok: true, val: q };
+  }
+
+  function fmtCanonPriceNum(n) {
+    if (n === null || n === undefined || !Number.isFinite(Number(n))) return "";
+    const s = Number(n).toFixed(6).replace(/\.?0+$/, "");
+    return s || "0";
+  }
+
+  function emptyPriceFilter() {
+    return { min: null, max: null, max_lt: null };
+  }
+
+  function normalizePriceFilterObj(raw) {
+    if (!raw || typeof raw !== "object") return emptyPriceFilter();
+    const pMin = parsePriceBoundStrict(raw.min !== undefined ? raw.min : raw.min_price);
+    const pMax = parsePriceBoundStrict(raw.max !== undefined ? raw.max : raw.max_price);
+    const pMaxLt = parsePriceBoundStrict(raw.max_lt !== undefined ? raw.max_lt : raw.max_price_lt);
+    if (!pMin.ok || !pMax.ok || !pMaxLt.ok) return emptyPriceFilter();
+    let minV = pMin.val;
+    const maxV = pMax.val;
+    const maxLtV = pMaxLt.val;
+    if (maxV !== null && maxLtV !== null) return emptyPriceFilter();
+    if (minV === 0) minV = null;
+    if (maxV !== null && minV !== null && minV > maxV) return emptyPriceFilter();
+    if (maxLtV !== null && (maxLtV <= 0 || (minV !== null && minV >= maxLtV))) return emptyPriceFilter();
+    return { min: minV, max: maxV, max_lt: maxLtV };
+  }
+
+  function hasActivePriceFilter(pf) {
+    const n = normalizePriceFilterObj(pf);
+    return n.min !== null || n.max !== null || n.max_lt !== null;
+  }
+
+  function priceFilterToKey(pf) {
+    const n = normalizePriceFilterObj(pf);
+    const parts = [];
+    if (n.min !== null) parts.push("ge" + fmtCanonPriceNum(n.min));
+    if (n.max !== null) parts.push("le" + fmtCanonPriceNum(n.max));
+    if (n.max_lt !== null) parts.push("lt" + fmtCanonPriceNum(n.max_lt));
+    return parts.join("_");
+  }
+
+  function parsePriceFilterFromSearch(searchStr) {
+    try {
+      const sp = new URLSearchParams(String(searchStr || ""));
+      const rawMin = sp.get("min_price");
+      const rawMax = sp.get("max_price");
+      const rawMaxLt = sp.get("max_price_lt");
+      if (rawMin === null && rawMax === null && rawMaxLt === null) return emptyPriceFilter();
+      const pMin = parsePriceBoundStrict(rawMin);
+      const pMax = parsePriceBoundStrict(rawMax);
+      const pMaxLt = parsePriceBoundStrict(rawMaxLt);
+      if (!pMin.ok || !pMax.ok || !pMaxLt.ok) return emptyPriceFilter();
+      return normalizePriceFilterObj({ min: pMin.val, max: pMax.val, max_lt: pMaxLt.val });
+    } catch (_) {
+      return emptyPriceFilter();
+    }
+  }
+
+  function buildNavSearchWithPrice(baseSearch, pf) {
+    try {
+      const sp = new URLSearchParams(String(baseSearch || ""));
+      sp.delete("min_price");
+      sp.delete("max_price");
+      sp.delete("max_price_lt");
+      const n = normalizePriceFilterObj(pf);
+      if (n.min !== null) sp.set("min_price", fmtCanonPriceNum(n.min));
+      if (n.max !== null) sp.set("max_price", fmtCanonPriceNum(n.max));
+      if (n.max_lt !== null) sp.set("max_price_lt", fmtCanonPriceNum(n.max_lt));
+      const qs = sp.toString();
+      return qs ? ("?" + qs) : "";
+    } catch (_) {
+      return String(baseSearch || "");
+    }
+  }
+
   function buildNavHash(entry) {
     if (entry && entry.view === "day" && isValidIsoDate(entry.date)) {
       return "#day/" + entry.date;
@@ -20003,7 +20625,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function buildNavUrl(entry) {
-    return (window.location.pathname || "/") + (window.location.search || "") + buildNavHash(entry);
+    const pf = normalizePriceFilterObj(
+      entry && entry.priceFilter !== undefined ? entry.priceFilter : (state && state.priceFilter)
+    );
+    const searchOut = buildNavSearchWithPrice((window.location && window.location.search) || "", pf);
+    return ((window.location && window.location.pathname) || "/") + searchOut + buildNavHash(entry);
   }
 
   function parseNavHash(hashStr) {
@@ -20041,6 +20667,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const idx = Number.isInteger(rawState.idx) && rawState.idx >= 0 ? rawState.idx : null;
     if (!sid || idx === null) return null;
     const view = rawState.view;
+    const pf = normalizePriceFilterObj(rawState.priceFilter);
+    const pk = priceFilterToKey(pf);
     if (view === "day") {
       if (!isValidIsoDate(rawState.date)) return null;
       const hasYm = isValidYearMonth(rawState.calYear, rawState.calMonth);
@@ -20053,7 +20681,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         calYear: hasYm ? Number(rawState.calYear) : Number(rawState.date.slice(0, 4)),
         calMonth: hasYm ? Number(rawState.calMonth) : Number(rawState.date.slice(5, 7)),
         fromCal: Boolean(rawState.fromCal),
-        scrollY: sanitizeScrollY(rawState.scrollY)
+        scrollY: sanitizeScrollY(rawState.scrollY),
+        priceFilter: pf,
+        priceKey: pk
       };
     }
     if (view === "stats" || view === "calendar") {
@@ -20067,7 +20697,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         calYear: hasYm ? Number(rawState.calYear) : null,
         calMonth: hasYm ? Number(rawState.calMonth) : null,
         fromCal: false,
-        scrollY: sanitizeScrollY(rawState.scrollY)
+        scrollY: sanitizeScrollY(rawState.scrollY),
+        priceFilter: pf,
+        priceKey: pk
       };
     }
     return null;
@@ -20083,9 +20715,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function navEntryRouteKey(entry) {
     if (!entry) return "";
-    if (entry.view === "day") return "day:" + String(entry.date || "");
-    if (entry.view === "stats") return "stats";
-    return "calendar";
+    let base = "calendar";
+    if (entry.view === "day") base = "day:" + String(entry.date || "");
+    else if (entry.view === "stats") base = "stats";
+    const pk = (entry.priceKey !== undefined && entry.priceKey !== null)
+      ? String(entry.priceKey)
+      : priceFilterToKey(entry.priceFilter);
+    return pk ? (base + "|prc:" + pk) : base;
   }
 
   function isSameRenderedEntry(a, b) {
@@ -20094,7 +20730,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       a.sid === b.sid &&
       a.idx === b.idx &&
       a.view === b.view &&
-      (a.view !== "day" || a.date === b.date)
+      (a.view !== "day" || a.date === b.date) &&
+      String(a.priceKey || "") === String(b.priceKey || "")
     );
   }
 
@@ -20168,6 +20805,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const finalView = (v === "day" && !dt) ? "calendar" : v;
     const cy = isValidYearMonth(o.calYear, o.calMonth) ? Number(o.calYear) : state.calYear;
     const cm = isValidYearMonth(o.calYear, o.calMonth) ? Number(o.calMonth) : state.calMonth;
+    const pf = normalizePriceFilterObj(o.priceFilter !== undefined ? o.priceFilter : (state && state.priceFilter));
     return {
       pjNav: 1,
       sid: sid || state.navSid,
@@ -20177,7 +20815,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       calYear: isValidYearMonth(cy, cm) ? cy : null,
       calMonth: isValidYearMonth(cy, cm) ? cm : null,
       fromCal: finalView === "day" ? Boolean(o.fromCal) : false,
-      scrollY: sanitizeScrollY(o.scrollY)
+      scrollY: sanitizeScrollY(o.scrollY),
+      priceFilter: pf,
+      priceKey: priceFilterToKey(pf)
     };
   }
 
@@ -20190,7 +20830,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       : (state.renderedNav && state.renderedNav.sid === state.navSid ? state.renderedNav.idx : 0);
 
     const viewName = o.view || state.activeView;
-    const targetRouteKey = navEntryRouteKey({ view: viewName, date: o.date || state.selectedDate });
+    const targetPf = normalizePriceFilterObj(
+      o.priceFilter !== undefined ? o.priceFilter : (state && state.priceFilter)
+    );
+    const targetRouteKey = navEntryRouteKey({
+      view: viewName,
+      date: o.date || state.selectedDate,
+      priceFilter: targetPf
+    });
     const liveRouteKey = liveSameSid ? navEntryRouteKey(live) : "";
 
     let effectiveMode = mode === "push" ? "push" : "replace";
@@ -20214,7 +20861,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         calYear: o.calYear,
         calMonth: o.calMonth,
         fromCal: cameFromCal,
-        scrollY: 0
+        scrollY: 0,
+        priceFilter: targetPf
       });
       safeHistoryPush(nextEntry, buildNavUrl(nextEntry));
       const readBack = getLiveHistoryEntry();
@@ -20243,7 +20891,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       calYear: o.calYear,
       calMonth: o.calMonth,
       fromCal: keepFromCal,
-      scrollY: keepScrollY
+      scrollY: keepScrollY,
+      priceFilter: targetPf
     });
     safeHistoryReplace(replEntry, buildNavUrl(replEntry));
     const readBack = getLiveHistoryEntry();
@@ -20279,8 +20928,24 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (btn) btn.setAttribute("aria-expanded", "false");
   }
 
+  function closePriceFilterPopover() {
+    const pop = document.getElementById("priceFilterPopover");
+    const btn = document.getElementById("fPriceBtn");
+    if (pop) pop.classList.remove("open");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+
+  function closeCalSquareInfoPopover() {
+    const pop = document.getElementById("calSquareInfoPopover");
+    const btn = document.getElementById("calSquareInfoBtn");
+    if (pop) pop.classList.remove("open");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+
   function hasOpenModalLayer() {
+    const dm = document.getElementById("statsDrilldownModal");
     return Boolean(
+      (dm && dm.classList.contains("open")) ||
       (bugReportModal && bugReportModal.classList.contains("open")) ||
       (updateModal && updateModal.classList.contains("open")) ||
       (settingsModal && settingsModal.classList.contains("open")) ||
@@ -20289,6 +20954,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function dismissTopLayer(includeQuitDisarm) {
+    const dm = document.getElementById("statsDrilldownModal");
+    if (dm && dm.classList.contains("open")) {
+      if (typeof closeStatsDrilldownModal === "function") closeStatsDrilldownModal(true);
+      else dm.classList.remove("open");
+      return true;
+    }
     if (bugReportModal && bugReportModal.classList.contains("open")) {
       closeBugReportModal();
       return true;
@@ -20305,6 +20976,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       closeImportModal(true);
       return true;
     }
+    const pPop = document.getElementById("priceFilterPopover");
+    if (pPop && pPop.classList.contains("open")) {
+      closePriceFilterPopover();
+      return true;
+    }
+    const cPop = document.getElementById("calSquareInfoPopover");
+    if (cPop && cPop.classList.contains("open")) {
+      closeCalSquareInfoPopover();
+      return true;
+    }
+    const sPop = document.getElementById("syncAccountsPopover");
+    if (sPop && sPop.classList.contains("open")) {
+      closeSyncAccountsPopover();
+      return true;
+    }
     if (includeQuitDisarm && state.quitArmMode && !state.quitBusy && !state.shuttingDown) {
       disarmQuitServerBtn();
       return true;
@@ -20315,6 +21001,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   function revertPopstateToRendered(rawEvState) {
     const rendered = state.renderedNav;
     if (!rendered) return;
+    state.priceFilter = normalizePriceFilterObj(rendered.priceFilter);
+    if (typeof syncPriceFilterUi === "function") syncPriceFilterUi();
     const evEntry = readValidatedHistoryState(rawEvState);
     if (evEntry && evEntry.sid === rendered.sid && evEntry.idx !== rendered.idx) {
       const delta = rendered.idx - evEntry.idx;
@@ -20331,7 +21019,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       calYear: state.calYear,
       calMonth: state.calMonth,
       fromCal: false,
-      scrollY: sanitizeScrollY(window.scrollY)
+      scrollY: sanitizeScrollY(window.scrollY),
+      priceFilter: rendered.priceFilter
     });
     safeHistoryReplace(restored, buildNavUrl(restored));
     const readBack = getLiveHistoryEntry();
@@ -20381,6 +21070,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     clearTimeout(symTimer);
     closeSyncAccountsPopover();
+    closePriceFilterPopover();
+    closeCalSquareInfoPopover();
     if (state.quitArmMode && !state.quitBusy && !state.shuttingDown) {
       disarmQuitServerBtn();
     }
@@ -20396,6 +21087,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (!target) {
       adoptedForeignOrNull = true;
       const parsedHash = parseNavHash(window.location.hash);
+      const urlPriceFilter = parsePriceFilterFromSearch(window.location.search);
       const freshSid = mintNavSessionId();
       if (parsedHash) {
         explicitHashMonth = Boolean(
@@ -20406,14 +21098,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           calYear: parsedHash.calYear || state.calYear,
           calMonth: parsedHash.calMonth || state.calMonth,
           fromCal: false,
-          scrollY: 0
+          scrollY: 0,
+          priceFilter: urlPriceFilter
         });
       } else {
         target = makeNavEntry("calendar", freshSid, 0, {
           calYear: state.calYear,
           calMonth: state.calMonth,
           fromCal: false,
-          scrollY: 0
+          scrollY: 0,
+          priceFilter: urlPriceFilter
         });
       }
     } else if (target.sid !== state.navSid) {
@@ -20453,6 +21147,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const actionRes = await runUiAction(async function(seq) {
       myPopSeq = seq;
       state.navPopstateInFlightSeq = seq;
+      state.priceFilter = normalizePriceFilterObj(target.priceFilter);
+      if (typeof syncPriceFilterUi === "function") syncPriceFilterUi();
+      if (typeof syncFilterBarHighlights === "function") syncFilterBarHighlights();
       if (target.view === "day") {
         const ok = await openDayView(target.date, seq);
         if (!ok || seq !== state.navActionSeq) return false;
@@ -20582,6 +21279,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     p.set("pnl_mode", state.pnlMode);
     if (state.accountFilter && state.accountFilter !== "ALL") p.set("account", state.accountFilter);
     if (state.symbol) p.set("symbol", state.symbol);
+    const pf = normalizePriceFilterObj(state.priceFilter);
+    if (pf.min !== null) p.set("min_price", fmtCanonPriceNum(pf.min));
+    if (pf.max !== null) p.set("max_price", fmtCanonPriceNum(pf.max));
+    if (pf.max_lt !== null) p.set("max_price_lt", fmtCanonPriceNum(pf.max_lt));
     if (state.yearFilter && state.yearFilter !== "ALL") p.set("year", state.yearFilter);
     if (state.dateFrom) p.set("from", state.dateFrom);
     if (state.dateTo) p.set("to", state.dateTo);
@@ -20606,6 +21307,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       pnlMode: state.pnlMode,
       accountFilter: state.accountFilter,
       symbol: state.symbol,
+      priceFilter: normalizePriceFilterObj(state.priceFilter),
       yearFilter: state.yearFilter,
       dateFrom: state.dateFrom,
       dateTo: state.dateTo,
@@ -20624,6 +21326,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.pnlMode = snap.pnlMode;
     state.accountFilter = snap.accountFilter;
     state.symbol = snap.symbol;
+    state.priceFilter = normalizePriceFilterObj(snap.priceFilter);
     state.yearFilter = snap.yearFilter;
     state.dateFrom = snap.dateFrom;
     state.dateTo = snap.dateTo;
@@ -20634,6 +21337,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (fAcct) fAcct.value = snap.accountFilter;
     const fSym = document.getElementById("fSymbol");
     if (fSym) fSym.value = snap.symbol;
+    if (typeof syncPriceFilterUi === "function") syncPriceFilterUi();
     const fYr = document.getElementById("fYear");
     if (fYr) fYr.value = snap.yearFilter;
     const fFr = document.getElementById("fFrom");
@@ -20683,11 +21387,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
-  async function refreshCurrentView(actionSeq) {
+  async function refreshCurrentView(actionSeq, opts) {
     syncFilterBarHighlights();
     if (state.activeView === "calendar") {
       const ok = await loadCalendar(actionSeq);
-      if (ok) syncCalendarHashIfActive();
+      if (ok && !(opts && opts.skipCalendarHashSync)) syncCalendarHashIfActive();
     } else if (state.activeView === "day" && state.selectedDate) {
       await loadDayDetail(state.selectedDate, actionSeq);
     } else if (state.activeView === "stats") {
@@ -20704,6 +21408,27 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function buildCalendarTileElement(d) {
+    const sqPrefs = (typeof state !== "undefined" && state && state.calSquareView === "details" && state.calSquarePrefs)
+      ? state.calSquarePrefs
+      : null;
+
+    function _fmtSqMoney(val, showPlus) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "\u2014";
+      const n = Number(val);
+      const abs = Math.abs(n);
+      const sign = n < 0 ? "-" : (n > 0 && showPlus ? "+" : "");
+      if (abs >= 1000000) return sign + "$" + (abs / 1000000).toFixed(1) + "M";
+      if (abs >= 1000) return sign + "$" + (abs / 1000).toFixed(abs >= 10000 ? 0 : 1).replace(/\.0$/, "") + "k";
+      return sign + "$" + Math.round(abs).toLocaleString("en-US");
+    }
+
+    function _fmtSqVol(val) {
+      const n = Math.abs(Number(val || 0));
+      if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
+      if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, "") + "k";
+      return String(Math.round(n));
+    }
+
     const tile = document.createElement("div");
     const hasTrades = Boolean(d.in_month && Number(d.trade_count || 0) > 0);
     const tileHeadline = String(d.tile_headline || "");
@@ -20736,7 +21461,43 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     dayNum.textContent = String(d.day !== undefined && d.day !== null ? d.day : "");
     top.appendChild(dayNum);
 
-    if (d.in_month && d.has_note) {
+    const showTiltPill = Boolean(hasTrades && sqPrefs && sqPrefs.tilt_alert && d.tilt_alert);
+    const showFadePill = Boolean(hasTrades && sqPrefs && sqPrefs.peak_fade && d.is_fade);
+    const showNoteBadge = Boolean(d.in_month && d.has_note);
+
+    if (showTiltPill || showFadePill) {
+      const badgeWrap = document.createElement("span");
+      badgeWrap.className = "cal-top-badges";
+      if (showTiltPill) {
+        const tiltEl = document.createElement("span");
+        tiltEl.className = "cal-sq-pill tilt";
+        tiltEl.textContent = "!";
+        const rList = Array.isArray(d.tilt_reasons) ? d.tilt_reasons.join(" \u00b7 ") : "";
+        tiltEl.title = rList ? ("Tilt alert: " + rList) : "Behavioral tilt alert";
+        badgeWrap.appendChild(tiltEl);
+      }
+      if (showFadePill) {
+        const fadeEl = document.createElement("span");
+        fadeEl.className = "cal-sq-pill fade";
+        fadeEl.textContent = "\u21b7";
+        fadeEl.title = "Intraday fade: Peak " + fmtMoney(d.intraday_peak, true) + " -> Close " + fmtMoney(d.pnl, true);
+        badgeWrap.appendChild(fadeEl);
+      }
+      if (showNoteBadge) {
+        const badge = document.createElement("span");
+        badge.className = isPersonalEmpty ? "cal-note-badge amber" : "cal-note-badge";
+        badge.textContent = "\u270e";
+        if (d.has_body_note) {
+          badge.title = "Has session note";
+        } else if (d.tile_label) {
+          badge.title = "Calendar tile label: " + String(d.tile_label);
+        } else {
+          badge.title = "Has session note";
+        }
+        badgeWrap.appendChild(badge);
+      }
+      top.appendChild(badgeWrap);
+    } else if (showNoteBadge) {
       const badge = document.createElement("span");
       badge.className = isPersonalEmpty ? "cal-note-badge amber" : "cal-note-badge";
       badge.textContent = "\u270e";
@@ -20760,7 +21521,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const metaDiv = document.createElement("div");
       metaDiv.className = "cal-meta";
       const metaSpan = document.createElement("span");
-      metaSpan.textContent = String(d.trade_count) + (d.trade_count === 1 ? " trade" : " trades");
+      let metaText = String(d.trade_count) + (d.trade_count === 1 ? " trade" : " trades");
+      if (sqPrefs && sqPrefs.win_rate && d.win_rate !== null && d.win_rate !== undefined) {
+        metaText += " \u00b7 " + String(Math.round(Number(d.win_rate))) + "% WR";
+        metaSpan.title = "Win rate: " + Number(d.win_rate).toFixed(1) + "% (" + String(d.wins || 0) + "W / " + String(d.losses || 0) + "L)";
+      }
+      metaSpan.textContent = metaText;
       if (d.has_provisional_fees) {
         metaSpan.appendChild(document.createTextNode(" "));
         const provSpan = document.createElement("span");
@@ -20771,6 +21537,64 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       metaDiv.appendChild(metaSpan);
       tile.appendChild(metaDiv);
+
+      if (sqPrefs) {
+        const row1Parts = [];
+        if (sqPrefs.profit_factor) {
+          if (d.profit_factor_infinite) {
+            row1Parts.push("PF \u221e");
+          } else if (d.profit_factor !== null && d.profit_factor !== undefined) {
+            row1Parts.push("PF " + Number(d.profit_factor).toFixed(2));
+          }
+        }
+        if (sqPrefs.share_volume && Number(d.volume || 0) > 0) {
+          row1Parts.push(_fmtSqVol(d.volume) + " sh");
+        }
+        if (sqPrefs.peak_fade && !d.is_fade && (d.intraday_peak !== null || d.intraday_trough !== null)) {
+          row1Parts.push("Pk " + _fmtSqMoney(d.intraday_peak, true) + " / Lo " + _fmtSqMoney(d.intraday_trough, false));
+        }
+        if (row1Parts.length > 0) {
+          const r1 = document.createElement("div");
+          r1.className = "cal-sq-micro num";
+          r1.textContent = row1Parts.join(" \u00b7 ");
+          if (sqPrefs.peak_fade && !d.is_fade && (d.intraday_peak !== null || d.intraday_trough !== null)) {
+            r1.title = "Intraday Peak " + fmtMoney(d.intraday_peak, true) + " / Low " + fmtMoney(d.intraday_trough, false);
+          }
+          tile.appendChild(r1);
+        }
+
+        if (sqPrefs.driver_ticker && (d.driver_top || d.driver_worst)) {
+          const r2 = document.createElement("div");
+          r2.className = "cal-sq-micro driver num";
+          if (d.driver_top && d.driver_worst) {
+            const topSp = document.createElement("span");
+            topSp.className = "pos";
+            topSp.textContent = "+" + String(d.driver_top.short_symbol || d.driver_top.symbol || "");
+            const sepNode = document.createTextNode(" / ");
+            const worstSp = document.createElement("span");
+            worstSp.className = "neg";
+            worstSp.textContent = "-" + String(d.driver_worst.short_symbol || d.driver_worst.symbol || "");
+            r2.appendChild(topSp);
+            r2.appendChild(sepNode);
+            r2.appendChild(worstSp);
+            r2.title = "Best: " + String(d.driver_top.symbol) + " " + fmtMoney(d.driver_top.pnl, true)
+              + " | Worst: " + String(d.driver_worst.symbol) + " " + fmtMoney(d.driver_worst.pnl, true);
+          } else if (d.driver_top) {
+            const topSp = document.createElement("span");
+            topSp.className = "pos";
+            topSp.textContent = "+" + String(d.driver_top.short_symbol || d.driver_top.symbol || "") + " " + _fmtSqMoney(d.driver_top.pnl, true);
+            r2.appendChild(topSp);
+            r2.title = "Best: " + String(d.driver_top.symbol) + " " + fmtMoney(d.driver_top.pnl, true);
+          } else if (d.driver_worst) {
+            const worstSp = document.createElement("span");
+            worstSp.className = "neg";
+            worstSp.textContent = "-" + String(d.driver_worst.short_symbol || d.driver_worst.symbol || "") + " " + _fmtSqMoney(d.driver_worst.pnl, false);
+            r2.appendChild(worstSp);
+            r2.title = "Worst: " + String(d.driver_worst.symbol) + " " + fmtMoney(d.driver_worst.pnl, true);
+          }
+          tile.appendChild(r2);
+        }
+      }
     } else if (isPersonalEmpty) {
       const banner = document.createElement("div");
       banner.className = "cal-empty-banner";
@@ -20828,6 +21652,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (patch.nyse_holiday !== undefined) nextDay.nyse_holiday = patch.nyse_holiday || null;
     if (patch.nyse_holiday_full !== undefined) nextDay.nyse_holiday_full = patch.nyse_holiday_full || null;
     state.calendarDaysByDate.set(dateStr, nextDay);
+    if (state.calendarMonthCache && Array.isArray(state.calendarMonthCache.weeks)) {
+      for (let wi = 0; wi < state.calendarMonthCache.weeks.length; wi++) {
+        const wkDays = state.calendarMonthCache.weeks[wi].days || [];
+        for (let di = 0; di < wkDays.length; di++) {
+          if (wkDays[di] && wkDays[di].in_month && String(wkDays[di].date) === dateStr) {
+            wkDays[di] = Object.assign({}, nextDay);
+            break;
+          }
+        }
+      }
+    }
     const grid = document.getElementById("calGrid");
     if (!grid) return;
     const tiles = grid.querySelectorAll(".cal-tile");
@@ -20842,36 +21677,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
-  async function loadCalendar(actionSeq) {
-    const seq = (actionSeq !== undefined && actionSeq !== null) ? actionSeq : state.navActionSeq;
-    const q = buildFilterQuery({ year: state.calYear, month: state.calMonth });
-    const data = await apiCall("/api/calendar?" + q, "GET");
-    if (seq !== state.navActionSeq) return false;
-    applyWeekModeButtons();
-
-    document.getElementById("calMonthTitle").textContent = data.month_name;
-    const mPnlEl = document.getElementById("calMonthlyPnl");
-    mPnlEl.textContent = fmtMoney(data.monthly_pnl, true);
-    mPnlEl.className = "cal-stat-val num " + pnlClass(data.monthly_pnl);
-
-    document.getElementById("calDaysSummary").textContent =
-      data.trading_days + " (" + data.winning_days + "W / " + data.losing_days + "L)";
-    document.getElementById("calMonthlyTrades").textContent = fmtInt(data.monthly_trades);
-
+  function renderCalendarGrid(data) {
+    if (!data || !Array.isArray(data.weeks)) return;
     const isWorkweek = state.calWeekMode === "workweek";
-    const wkndBtn = document.getElementById("calWeekendNoticeBtn");
-    const wkndCnt = Number(data.weekend_trades || 0);
-    if (isWorkweek && wkndCnt > 0) {
-      wkndBtn.textContent = "Weekend trades (" + wkndCnt + ") — Show 7-Day";
-      wkndBtn.classList.add("visible");
-    } else {
-      wkndBtn.classList.remove("visible");
-    }
-
+    const sqPrefs = (state.calSquareView === "details" && state.calSquarePrefs) ? state.calSquarePrefs : null;
     const dows = isWorkweek
       ? ["Mon", "Tue", "Wed", "Thu", "Fri", "Total"]
       : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Total"];
-    state.calendarDaysByDate.clear();
     const frag = document.createDocumentFragment();
     dows.forEach(function(dowLbl) {
       const dowEl = document.createElement("div");
@@ -20888,10 +21700,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (isWorkweek && d.is_weekend) {
           return; // Omit Sun/Sat DOM tiles so 6-column CSS grid aligns cleanly
         }
-        if (d.in_month && d.date) {
-          state.calendarDaysByDate.set(String(d.date), Object.assign({}, d));
-        }
-        frag.appendChild(buildCalendarTileElement(d));
+        const liveDay = (d.in_month && d.date && state.calendarDaysByDate && state.calendarDaysByDate.get(String(d.date))) || d;
+        frag.appendChild(buildCalendarTileElement(liveDay));
       });
 
       const wkDiv = document.createElement("div");
@@ -20924,12 +21734,62 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       wkMetaSpan.textContent = wk.trade_count > 0 ? (String(wk.trade_count) + " trades") : "0 trades";
       wkMeta.appendChild(wkMetaSpan);
       wkDiv.appendChild(wkMeta);
+
+      if (sqPrefs && sqPrefs.weekly_extras && Number(wk.trade_count || 0) > 0) {
+        const wkExtra = document.createElement("div");
+        wkExtra.className = "cal-sq-micro num";
+        let exTxt = String(wk.winning_days || 0) + "W / " + String(wk.losing_days || 0) + "L d";
+        if (wk.win_rate !== null && wk.win_rate !== undefined) {
+          exTxt += " \u00b7 " + String(Math.round(Number(wk.win_rate))) + "% WR";
+        }
+        wkExtra.textContent = exTxt;
+        wkDiv.appendChild(wkExtra);
+      }
       frag.appendChild(wkDiv);
     });
 
     const grid = document.getElementById("calGrid");
+    if (!grid) return;
     while (grid.firstChild) grid.removeChild(grid.firstChild);
     grid.appendChild(frag);
+  }
+
+  async function loadCalendar(actionSeq) {
+    const seq = (actionSeq !== undefined && actionSeq !== null) ? actionSeq : state.navActionSeq;
+    const q = buildFilterQuery({ year: state.calYear, month: state.calMonth });
+    const data = await apiCall("/api/calendar?" + q, "GET");
+    if (seq !== state.navActionSeq) return false;
+    applyWeekModeButtons();
+
+    document.getElementById("calMonthTitle").textContent = data.month_name;
+    const mPnlEl = document.getElementById("calMonthlyPnl");
+    mPnlEl.textContent = fmtMoney(data.monthly_pnl, true);
+    mPnlEl.className = "cal-stat-val num " + pnlClass(data.monthly_pnl);
+
+    document.getElementById("calDaysSummary").textContent =
+      data.trading_days + " (" + data.winning_days + "W / " + data.losing_days + "L)";
+    document.getElementById("calMonthlyTrades").textContent = fmtInt(data.monthly_trades);
+
+    const isWorkweek = state.calWeekMode === "workweek";
+    const wkndBtn = document.getElementById("calWeekendNoticeBtn");
+    const wkndCnt = Number(data.weekend_trades || 0);
+    if (isWorkweek && wkndCnt > 0) {
+      wkndBtn.textContent = "Weekend trades (" + wkndCnt + ") — Show 7-Day";
+      wkndBtn.classList.add("visible");
+    } else {
+      wkndBtn.classList.remove("visible");
+    }
+
+    state.calendarDaysByDate.clear();
+    (data.weeks || []).forEach(function(wk) {
+      (wk.days || []).forEach(function(d) {
+        if (d.in_month && d.date) {
+          state.calendarDaysByDate.set(String(d.date), Object.assign({}, d));
+        }
+      });
+    });
+    state.calendarMonthCache = data;
+    renderCalendarGrid(data);
 
     if (typeof data.enforcer_running === "boolean") {
       state.webullEnforcerRunning = data.enforcer_running;
@@ -22575,14 +23435,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         try {
           const b64 = await readBlobAsBase64(file);
           if (ctrl.destroyed) return;
-          const payload = {
+          const payload = assignPriceFilterToBody({
             date: ctrl.date,
             symbol: ctrl.sym,
             account: (state.accountFilter && state.accountFilter !== "ALL") ? state.accountFilter : "",
             pnl_mode: state.pnlMode,
             file_name: file.name,
             content_b64: b64
-          };
+          });
           const res = await apiCall("/api/chart-bars/import-csv", "POST", payload);
           if (ctrl.destroyed) return;
           if (res && res.needs_split_confirm) {
@@ -24100,13 +24960,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderToolbarAndSubtitle();
       try {
         const sig = ctrl.abortCtrl ? ctrl.abortCtrl.signal : null;
-        const res = await apiCall("/api/chart-bars/fetch", "POST", {
+        const res = await apiCall("/api/chart-bars/fetch", "POST", assignPriceFilterToBody({
           date: ctrl.date,
           symbol: ctrl.sym,
           account: (state.accountFilter && state.accountFilter !== "ALL") ? state.accountFilter : "",
           pnl_mode: state.pnlMode,
           manual: Boolean(isManual)
-        }, sig);
+        }), sig);
         if (ctrl.destroyed) return;
         ctrl.data = res;
         if (!isManual && res && res.busy && ctrl.busyRetryCount < 3) {
@@ -24204,6 +25064,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (state.accountFilter && state.accountFilter !== "ALL") {
         p.set("account", state.accountFilter);
       }
+      appendPriceFilterToParams(p);
       try {
         const sig = ctrl.abortCtrl ? ctrl.abortCtrl.signal : null;
         const res = await apiCall("/api/chart-bars?" + p.toString(), "GET", undefined, sig);
@@ -25501,6 +26362,204 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     svgEl.addEventListener("mouseleave", function() { tip.style.display = "none"; });
   }
 
+  /* ---------------- GLOBAL PRICE FILTER & CALENDAR OVERLAY UI HELPERS ---------------- */
+  const PRICE_TIER_LABELS_JS = [
+    { label: "< $0.50", lo: 0, hi: 0.5 },
+    { label: "$0.50 - $0.99", lo: 0.5, hi: 1 },
+    { label: "$1.00 - $1.49", lo: 1, hi: 1.5 },
+    { label: "$1.50 - $1.99", lo: 1.5, hi: 2 },
+    { label: "$2.00 - $2.99", lo: 2, hi: 3 },
+    { label: "$3.00 - $4.99", lo: 3, hi: 5 },
+    { label: "$5 - $9.99", lo: 5, hi: 10 },
+    { label: "$10 - $19.99", lo: 10, hi: 20 },
+    { label: "$20 - $49.99", lo: 20, hi: 50 },
+    { label: "$50 - $99.99", lo: 50, hi: 100 },
+    { label: "$100 - $199.99", lo: 100, hi: 200 },
+    { label: "$200 - $499.99", lo: 200, hi: 500 },
+    { label: "$500+", lo: 500, hi: null }
+  ];
+
+  function fmtPriceBoundLabelNum(n) {
+    const num = Number(n);
+    const s = num.toFixed(6).replace(/0+$/, "");
+    const parts = s.split(".");
+    const frac = (parts[1] || "").length < 2 ? (parts[1] || "").padEnd(2, "0") : parts[1];
+    return "$" + parts[0] + "." + frac;
+  }
+
+  function formatPriceFilterLabel(pf) {
+    const n = normalizePriceFilterObj(pf);
+    if (n.min === null && n.max === null && n.max_lt === null) return "All Prices";
+    if (n.max === null) {
+      const loCmp = n.min === null ? 0 : n.min;
+      for (let i = 0; i < PRICE_TIER_LABELS_JS.length; i++) {
+        const sp = PRICE_TIER_LABELS_JS[i];
+        if (
+          Math.abs(loCmp - sp.lo) < 1e-9 &&
+          ((sp.hi === null && n.max_lt === null) ||
+            (sp.hi !== null && n.max_lt !== null && Math.abs(n.max_lt - sp.hi) < 1e-9))
+        ) {
+          return sp.label;
+        }
+      }
+      if (n.min === null && n.max_lt !== null && Math.abs(n.max_lt - 1) < 1e-9) return "All < $1.00";
+      if (n.min !== null && n.max_lt !== null) {
+        if (Math.abs(n.min - 1) < 1e-9 && Math.abs(n.max_lt - 2) < 1e-9) return "$1.00 - $1.99";
+        if (Math.abs(n.min - 2) < 1e-9 && Math.abs(n.max_lt - 5) < 1e-9) return "$2.00 - $4.99";
+        if (Math.abs(n.min - 5) < 1e-9 && Math.abs(n.max_lt - 10) < 1e-9) return "$5.00 - $9.99";
+        return fmtPriceBoundLabelNum(n.min) + " \u2264 px < " + fmtPriceBoundLabelNum(n.max_lt);
+      }
+      if (n.min !== null) {
+        if (Math.abs(n.min - 10) < 1e-9) return "$10+";
+        return "px \u2265 " + fmtPriceBoundLabelNum(n.min);
+      }
+      if (n.max_lt !== null) return "px < " + fmtPriceBoundLabelNum(n.max_lt);
+    } else {
+      if (n.min !== null) {
+        return fmtPriceBoundLabelNum(n.min) + " \u2264 px \u2264 " + fmtPriceBoundLabelNum(n.max);
+      }
+      return "px \u2264 " + fmtPriceBoundLabelNum(n.max);
+    }
+    return "All Prices";
+  }
+
+  function appendPriceFilterToParams(urlParams, pfOpt) {
+    const n = normalizePriceFilterObj(pfOpt !== undefined ? pfOpt : state.priceFilter);
+    if (n.min !== null) urlParams.set("min_price", fmtCanonPriceNum(n.min));
+    if (n.max !== null) urlParams.set("max_price", fmtCanonPriceNum(n.max));
+    if (n.max_lt !== null) urlParams.set("max_price_lt", fmtCanonPriceNum(n.max_lt));
+    return urlParams;
+  }
+
+  function assignPriceFilterToBody(obj, pfOpt) {
+    const n = normalizePriceFilterObj(pfOpt !== undefined ? pfOpt : state.priceFilter);
+    if (n.min !== null) obj.min_price = fmtCanonPriceNum(n.min);
+    if (n.max !== null) obj.max_price = fmtCanonPriceNum(n.max);
+    if (n.max_lt !== null) obj.max_price_lt = fmtCanonPriceNum(n.max_lt);
+    return obj;
+  }
+
+  function isPriceRowExactMatch(row, pfOpt) {
+    if (!row || row.lo === undefined) return false;
+    const n = normalizePriceFilterObj(pfOpt !== undefined ? pfOpt : state.priceFilter);
+    if (n.min === null && n.max === null && n.max_lt === null) return false;
+    if (n.max !== null) return false;
+    const rLo = Number(row.lo || 0);
+    const rHi = (row.hi === null || row.hi === undefined) ? null : Number(row.hi);
+    const fLo = n.min === null ? 0 : n.min;
+    const fHi = n.max_lt;
+    return Math.abs(fLo - rLo) < 1e-9 &&
+      ((rHi === null && fHi === null) || (rHi !== null && fHi !== null && Math.abs(fHi - rHi) < 1e-9));
+  }
+
+  function isPriceRowActiveInFilter(row, pfOpt) {
+    if (!row || row.lo === undefined) return false;
+    const n = normalizePriceFilterObj(pfOpt !== undefined ? pfOpt : state.priceFilter);
+    if (n.min === null && n.max === null && n.max_lt === null) return false;
+    const rLo = Number(row.lo || 0);
+    const rHi = (row.hi === null || row.hi === undefined) ? null : Number(row.hi);
+    const fLo = n.min === null ? 0 : n.min;
+    if (rLo + 1e-9 < fLo) return false;
+    if (n.max_lt !== null) {
+      return rHi !== null && rHi <= n.max_lt + 1e-9;
+    }
+    if (n.max !== null) {
+      return rHi !== null && rHi <= n.max + 1e-9;
+    }
+    return true;
+  }
+
+  function syncPriceFilterUi() {
+    const n = normalizePriceFilterObj(state.priceFilter);
+    const active = hasActivePriceFilter(n);
+    const btn = document.getElementById("fPriceBtn");
+    const clr = document.getElementById("clearPriceBtn");
+    const minIn = document.getElementById("fPriceMin");
+    const maxIn = document.getElementById("fPriceMax");
+    const errEl = document.getElementById("priceFilterErr");
+    if (btn) {
+      btn.textContent = formatPriceFilterLabel(n) + " \u25BE";
+      btn.classList.toggle("active", active);
+    }
+    if (clr) {
+      clr.style.display = active ? "inline-block" : "none";
+    }
+    if (minIn) {
+      minIn.value = (n.max_lt === null && n.min !== null) ? fmtCanonPriceNum(n.min) : "";
+    }
+    if (maxIn) {
+      maxIn.value = n.max !== null ? fmtCanonPriceNum(n.max) : "";
+    }
+    if (errEl) {
+      errEl.style.display = "none";
+      errEl.textContent = "";
+    }
+    document.querySelectorAll("#pricePresetGrid .price-preset-btn").forEach(function(pb) {
+      const pMinStr = pb.getAttribute("data-pmin") || "";
+      const pMaxLtStr = pb.getAttribute("data-pmaxlt") || "";
+      const pObj = normalizePriceFilterObj({ min: pMinStr || null, max: null, max_lt: pMaxLtStr || null });
+      const isMatch = priceFilterToKey(pObj) === priceFilterToKey(n);
+      pb.classList.toggle("active", isMatch);
+    });
+    syncFilterBarHighlights();
+  }
+
+  function syncCalSquareControlsUi() {
+    const isDetails = state.calSquareView === "details";
+    const cleanBtn = document.getElementById("calViewCleanBtn");
+    const detBtn = document.getElementById("calViewDetailsBtn");
+    const infoBtn = document.getElementById("calSquareInfoBtn");
+    if (cleanBtn) cleanBtn.classList.toggle("active", !isDetails);
+    if (detBtn) detBtn.classList.toggle("active", isDetails);
+    let enabledCnt = 0;
+    const idMap = {
+      win_rate: "calSqChkWinRate",
+      driver_ticker: "calSqChkDriverTicker",
+      peak_fade: "calSqChkPeakFade",
+      tilt_alert: "calSqChkTiltAlert",
+      profit_factor: "calSqChkProfitFactor",
+      share_volume: "calSqChkShareVolume",
+      weekly_extras: "calSqChkWeeklyExtras"
+    };
+    CAL_SQUARE_PREF_KEYS.forEach(function(k) {
+      const on = Boolean(state.calSquarePrefs && state.calSquarePrefs[k]);
+      if (on) enabledCnt += 1;
+      const chk = document.getElementById(idMap[k]);
+      if (chk) chk.checked = on;
+    });
+    if (infoBtn) {
+      infoBtn.textContent = (enabledCnt > 0 ? ("Square Info (" + enabledCnt + ") ") : "Square Info ") + "\u25BE";
+      infoBtn.classList.toggle("has-active", isDetails && enabledCnt > 0);
+    }
+  }
+
+  function applyPriceFilterAndRefresh(nextPf) {
+    const norm = normalizePriceFilterObj(nextPf);
+    const prevKey = priceFilterToKey(state.priceFilter);
+    const nextKey = priceFilterToKey(norm);
+    closePriceFilterPopover();
+    if (prevKey === nextKey) {
+      syncPriceFilterUi();
+      return;
+    }
+    runUiAction(async function(seq) {
+      const depY = sanitizeScrollY(window.scrollY);
+      state.priceFilter = norm;
+      syncPriceFilterUi();
+      await refreshCurrentView(seq, { skipCalendarHashSync: true });
+      if (seq === state.navActionSeq) {
+        commitNavHistory("push", {
+          view: state.activeView,
+          date: state.selectedDate,
+          calYear: state.calYear,
+          calMonth: state.calMonth,
+          priceFilter: norm,
+          departingScrollY: depY
+        });
+      }
+    });
+  }
+
   /* ---------------- DETAILED STATS & TRADERVUE REPORTS ENGINE ---------------- */
   function formatActiveScopeLabel() {
     const parts = [];
@@ -25512,6 +26571,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       parts.push("All Accounts");
     }
     if (state.symbol) parts.push(state.symbol);
+    if (hasActivePriceFilter(state.priceFilter)) {
+      parts.push(formatPriceFilterLabel(state.priceFilter));
+    }
     if (state.dateFrom || state.dateTo) {
       parts.push((state.dateFrom || "Start") + " to " + (state.dateTo || "Now"));
     } else if (state.yearFilter && state.yearFilter !== "ALL") {
@@ -25766,12 +26828,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     });
 
+    const isClickable = typeof cfg.onRowClick === "function";
+    const isActiveFn = typeof cfg.isActiveRowFn === "function" ? cfg.isActiveRowFn : null;
+
     let barsSvg = "";
     rows.forEach(function(r, idx) {
       const yTop = innerTop + idx * rowH;
       const barY = yTop + (rowH - barH) / 2;
       const val = Number(r[valueKey] || 0);
       const dispLbl = truncateLabel(labelFmt(r.label), maxChars);
+      const rowActive = isActiveFn ? Boolean(isActiveFn(r)) : false;
       let barRect = "";
       if (Math.abs(val) > 1e-9) {
         const targetX = xAt(val);
@@ -25789,9 +26855,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         barRect = '<rect x="' + bx.toFixed(1) + '" y="' + barY.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + barH + '" rx="2.5" fill="' + col + '"/>';
       }
-      barsSvg += '<g class="hbar-row-group" data-idx="' + idx + '">'
+      const gCls = "hbar-row-group" + (isClickable ? " clickable" : "") + (rowActive ? " active-filter" : "");
+      barsSvg += '<g class="' + gCls + '" data-idx="' + idx + '">'
         + '<rect class="hbar-row-bg" x="0" y="' + yTop.toFixed(1) + '" width="' + W + '" height="' + rowH + '" rx="3"/>'
-        + '<text x="' + (padL - 8) + '" y="' + (yTop + rowH / 2 + 3.5).toFixed(1) + '" fill="#cbd5e1" font-size="11" font-family="Segoe UI, sans-serif" text-anchor="end">' + esc(dispLbl) + '</text>'
+        + '<text x="' + (padL - 8) + '" y="' + (yTop + rowH / 2 + 3.5).toFixed(1) + '" fill="' + (rowActive ? "#e0f2fe" : "#cbd5e1") + '" font-size="11" font-weight="' + (rowActive ? "700" : "400") + '" font-family="Segoe UI, sans-serif" text-anchor="end">' + esc(dispLbl) + '</text>'
         + barRect
         + '</g>';
     });
@@ -25819,17 +26886,32 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const pfTxt = r.profit_factor_infinite ? "∞" : (r.profit_factor !== null && r.profit_factor !== undefined ? Number(r.profit_factor).toFixed(2) : "—");
         const wrTxt = Number(r.trades || 0) > 0 ? (Number(r.win_rate || 0).toFixed(1) + "%") : "—";
         const pnlCls = pnlClass(r.pnl);
+        const clickHint = isClickable
+          ? ('<div style="font-size:10.5px;color:var(--accent-sky);margin-top:3px;">'
+            + esc(cfg.clickHintFn ? cfg.clickHintFn(r) : "Click bar to filter dashboard")
+            + '</div>')
+          : "";
         tipEl.innerHTML =
           '<div style="font-weight:700;color:var(--text-primary);margin-bottom:3px;">' + esc(r.label) + '</div>'
           + '<div class="num" style="font-size:11.5px;">Trades: <strong>' + esc(fmtInt(r.trades)) + '</strong> (' + esc(fmtInt(r.wins)) + 'W / ' + esc(fmtInt(r.losses)) + 'L' + (r.scratches ? (' / ' + esc(fmtInt(r.scratches)) + 'S') : '') + ')</div>'
           + '<div class="num" style="font-size:11.5px;">Win Rate: ' + esc(wrTxt) + ' &nbsp;|&nbsp; PF: ' + esc(pfTxt) + '</div>'
-          + '<div class="num" style="font-size:11.5px;">P&amp;L: <strong class="' + pnlCls + '">' + esc(fmtMoney(r.pnl, true)) + '</strong> &nbsp;(Avg ' + esc(fmtMoney(r.avg_pnl, true)) + ')</div>';
+          + '<div class="num" style="font-size:11.5px;">P&amp;L: <strong class="' + pnlCls + '">' + esc(fmtMoney(r.pnl, true)) + '</strong> &nbsp;(Avg ' + esc(fmtMoney(r.avg_pnl, true)) + ')</div>'
+          + clickHint;
       }
       positionChartTooltip(hostEl, tipEl, ev.clientX, ev.clientY);
     });
     svgEl.addEventListener("mouseleave", function() {
       tipEl.style.display = "none";
     });
+    if (isClickable) {
+      svgEl.addEventListener("click", function(ev) {
+        const grp = ev.target && ev.target.closest ? ev.target.closest("[data-idx]") : null;
+        if (!grp) return;
+        const idx = Number(grp.getAttribute("data-idx"));
+        const r = rows[idx];
+        if (r) cfg.onRowClick(r);
+      });
+    }
   }
 
   function renderDonutChart(hostEl, metrics) {
@@ -26319,6 +27401,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } else {
       rows = bds[state.tableDatasetKey] || [];
     }
+    if (state.tableDatasetKey === "price_tiers" && state.priceHideEmpty) {
+      rows = rows.filter(function(r) { return Number(r.trades || 0) > 0; });
+    }
     if (!rows.length) {
       tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:18px;">No matching closed trades for this breakdown.</td></tr>';
       return;
@@ -26421,10 +27506,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderHorizontalBarChart(host.querySelector("#rcHoldDist"), holdRows, { mode: "count", padL: 116, rowHeight: 22, barHeight: 12 });
       renderHorizontalBarChart(host.querySelector("#rcHoldPerf"), holdRows, { mode: "pnl", padL: 116, rowHeight: 22, barHeight: 12 });
     } else if (state.reportTab === "price_volume") {
+      const hideBtnCls = "price-hide-empty-btn" + (state.priceHideEmpty ? " active" : "");
       host.innerHTML =
         '<div class="report-grid-2">'
-        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Price</span><span class="report-chart-cap">Avg entry price' + esc(optNote) + '</span></div><div class="chart-wrap" id="rcPriceDist"></div></div>'
-        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Price</span><span class="report-chart-cap">Avg entry price' + esc(optNote) + '</span></div><div class="chart-wrap" id="rcPricePerf"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Trade Distribution by Price</span><div style="display:flex;align-items:center;gap:8px;"><button type="button" id="priceHideEmptyBtn" class="' + hideBtnCls + '" aria-pressed="' + (state.priceHideEmpty ? "true" : "false") + '" title="Hide price tiers with 0 trades">Hide Empty</button><span class="report-chart-cap">Click bar to filter' + esc(optNote) + '</span></div></div><div class="chart-wrap" id="rcPriceDist"></div></div>'
+        + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Price</span><span class="report-chart-cap">Click bar to filter' + esc(optNote) + '</span></div><div class="chart-wrap" id="rcPricePerf"></div></div>'
         + '</div>'
         + '<div class="report-grid-2">'
         + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Distribution by Volume Traded</span><span class="report-chart-cap">Buy + sell shares/contracts</span></div><div class="chart-wrap" id="rcVolDist"></div></div>'
@@ -26435,9 +27521,43 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         + '<div class="report-chart-card"><div class="report-chart-hdr"><span class="report-chart-title">Performance by Fill Price Span</span><span class="report-chart-cap" title="Computed strictly from local execution fills (max fill minus min fill); does not use external market tick High-Low bars">Max fill − min fill</span></div><div class="chart-wrap" id="rcSpanPerf"></div></div>'
         + '</div>';
 
-      const priceRows = bds.price_tiers || [];
-      renderHorizontalBarChart(host.querySelector("#rcPriceDist"), priceRows, { mode: "count", padL: 108, rowHeight: 22, barHeight: 12 });
-      renderHorizontalBarChart(host.querySelector("#rcPricePerf"), priceRows, { mode: "pnl", padL: 108, rowHeight: 22, barHeight: 12 });
+      const hideBtn = host.querySelector("#priceHideEmptyBtn");
+      if (hideBtn) {
+        hideBtn.addEventListener("click", function() {
+          state.priceHideEmpty = !state.priceHideEmpty;
+          safeStorageSet(PRICE_HIDE_EMPTY_KEY, state.priceHideEmpty ? "1" : "0");
+          renderActiveReportTab();
+        });
+      }
+
+      const rawPriceRows = bds.price_tiers || [];
+      const priceRows = state.priceHideEmpty
+        ? rawPriceRows.filter(function(r) { return Number(r.trades || 0) > 0; })
+        : rawPriceRows;
+      function handlePriceBarClick(r) {
+        if (!r || r.lo === undefined) return;
+        if (isPriceRowExactMatch(r, state.priceFilter)) {
+          applyPriceFilterAndRefresh(emptyPriceFilter());
+          return;
+        }
+        const loNum = Number(r.lo || 0);
+        const hiNum = (r.hi === null || r.hi === undefined) ? null : Number(r.hi);
+        applyPriceFilterAndRefresh({ min: loNum > 0 ? loNum : null, max: null, max_lt: hiNum });
+      }
+      const priceBarCommon = {
+        padL: 112,
+        rowHeight: 22,
+        barHeight: 12,
+        onRowClick: handlePriceBarClick,
+        isActiveRowFn: function(r) { return isPriceRowActiveInFilter(r, state.priceFilter); },
+        clickHintFn: function(r) {
+          return isPriceRowExactMatch(r, state.priceFilter)
+            ? "Click to clear active price filter"
+            : ("Click to filter dashboard to " + String(r.label || ""));
+        }
+      };
+      renderHorizontalBarChart(host.querySelector("#rcPriceDist"), priceRows, Object.assign({ mode: "count" }, priceBarCommon));
+      renderHorizontalBarChart(host.querySelector("#rcPricePerf"), priceRows, Object.assign({ mode: "pnl" }, priceBarCommon));
 
       const volRows = bds.volume_tiers || [];
       renderHorizontalBarChart(host.querySelector("#rcVolDist"), volRows, { mode: "count", padL: 108, rowHeight: 22, barHeight: 12 });
@@ -26558,6 +27678,186 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (m.unavailable_fee_trades > 0) {
       feeSubStr += " · " + m.unavailable_fee_trades + " Webull N/A";
     }
+    function _fmtWr(wr) {
+      return (wr !== null && wr !== undefined) ? (Number(wr).toFixed(1) + "%") : "\u2014";
+    }
+
+    // 26. Breakeven Win Rate
+    const beVal = m.breakeven_win_rate_pct !== null && m.breakeven_win_rate_pct !== undefined
+      ? (Number(m.breakeven_win_rate_pct).toFixed(1) + "%")
+      : "\u2014";
+    const beEdge = m.win_rate_edge_pts !== null && m.win_rate_edge_pts !== undefined
+      ? ((Number(m.win_rate_edge_pts) >= 0 ? "+" : "") + Number(m.win_rate_edge_pts).toFixed(1) + " pts vs " + (m.scratch_trades > 0 ? "ex-scratch WR" : "actual WR"))
+      : "Need wins & losses";
+
+    // 27. Median Win / Loss
+    const medWlVal = (m.median_winning_trade !== null && m.median_winning_trade !== undefined ? fmtCompactMoney(m.median_winning_trade, true) : "\u2014")
+      + " / "
+      + (m.median_losing_trade !== null && m.median_losing_trade !== undefined ? fmtCompactMoney(m.median_losing_trade, false) : "\u2014");
+    const medWlSub = (m.median_payoff_ratio !== null && m.median_payoff_ratio !== undefined ? ("Med R:R " + Number(m.median_payoff_ratio).toFixed(2) + "x") : "Median Win / Loss")
+      + (m.median_trade_pnl !== null && m.median_trade_pnl !== undefined ? (" \u00b7 Med " + fmtCompactMoney(m.median_trade_pnl, true)) : "");
+    const medWlTip = "Median Win: " + fmtMoney(m.median_winning_trade, true)
+      + " | Median Loss: " + fmtMoney(m.median_losing_trade, false)
+      + " | Median Trade: " + fmtMoney(m.median_trade_pnl, true);
+
+    // 28. Ex-Outlier P&L
+    const exOutVal = m.total_trades > 0 ? ("No Best: " + fmtCompactMoney(m.ex_largest_win_pnl, true)) : "\u2014";
+    const exOutSub = m.total_trades > 0
+      ? ("No Worst: " + fmtCompactMoney(m.ex_largest_loss_pnl, true)
+        + (m.largest_win_pct_of_gross_profit !== null && m.largest_win_pct_of_gross_profit !== undefined
+          ? (" \u00b7 Best " + Number(m.largest_win_pct_of_gross_profit).toFixed(0) + "% GP")
+          : ""))
+      : "No closed trades";
+    const exOutTip = "Ex-Largest Win: " + fmtMoney(m.ex_largest_win_pnl, true)
+      + " | Ex-Largest Loss: " + fmtMoney(m.ex_largest_loss_pnl, true);
+
+    // 29. Tail Losses (>2x Med) [clickable]
+    const tailVal = m.tail_loss_ready
+      ? (fmtInt(m.tail_loss_count) + " (" + fmtCompactMoney(m.tail_loss_pnl, false) + ")")
+      : "\u2014";
+    const tailSub = m.tail_loss_ready
+      ? ((m.tail_loss_pct_of_gross_loss !== null && m.tail_loss_pct_of_gross_loss !== undefined ? Number(m.tail_loss_pct_of_gross_loss).toFixed(0) + "% gross loss" : "0% gross loss")
+        + " \u00b7 >" + fmtCompactMoney(m.tail_loss_threshold, false))
+      : ("Need 3+ losses (n=" + fmtInt(m.losing_trades) + ")");
+    const tailTip = m.tail_loss_ready
+      ? ("Click to inspect " + fmtInt(m.tail_loss_count) + " tail losses exceeding " + fmtMoney(m.tail_loss_threshold, false) + " (Total: " + fmtMoney(m.tail_loss_pnl, false) + ")")
+      : "Requires at least 3 losing trades to establish 2x median loss threshold";
+
+    // 30. Rapid Re-Entry (<2m) [clickable]
+    const rrVal = m.rapid_reentry_count > 0
+      ? (fmtInt(m.rapid_reentry_count) + " (" + fmtCompactMoney(m.rapid_reentry_pnl, true) + ")")
+      : "0 ($0)";
+    const rrSub = m.rapid_reentry_count > 0
+      ? (_fmtWr(m.rapid_reentry_win_rate) + " WR" + (m.rapid_reentry_zero_sec_count > 0 ? (" \u00b7 " + fmtInt(m.rapid_reentry_zero_sec_count) + " 0s flips") : " \u00b7 <2m after loss"))
+      : "Entries <2m after prior loss";
+    const rrTip = "Click to inspect " + fmtInt(m.rapid_reentry_count) + " rapid re-entries (<2m after same-account loss). Total: " + fmtMoney(m.rapid_reentry_pnl, true);
+
+    // 31. Tilt Streak P&L (3L+) [clickable]
+    const tiltVal = m.tilt_streak_count > 0
+      ? (fmtInt(m.tilt_streak_count) + " (" + fmtCompactMoney(m.tilt_streak_pnl, true) + ")")
+      : "0 ($0)";
+    const tiltSub = m.tilt_streak_count > 0
+      ? (_fmtWr(m.tilt_streak_win_rate) + " WR \u00b7 After 3L+ streak")
+      : "Entries after 3+ intraday losses";
+    const tiltTip = "Click to inspect " + fmtInt(m.tilt_streak_count) + " trades entered after 3+ consecutive intraday losses. Total: " + fmtMoney(m.tilt_streak_pnl, true);
+
+    // 32. Ticker Churn (Try 4+) [clickable]
+    const churnVal = m.ticker_churn_count > 0
+      ? (fmtInt(m.ticker_churn_count) + " (" + fmtCompactMoney(m.ticker_churn_pnl, true) + ")")
+      : "0 ($0)";
+    const churnSub = m.ticker_churn_count > 0
+      ? (_fmtWr(m.ticker_churn_win_rate) + " WR \u00b7 Tries 1\u20133: " + fmtCompactMoney(m.ticker_tries_1_3_pnl, true))
+      : ("Tries 1\u20133: " + fmtCompactMoney(m.ticker_tries_1_3_pnl, true));
+    const churnTip = "Click to inspect " + fmtInt(m.ticker_churn_count) + " Try 4+ same-day re-attempts (" + fmtMoney(m.ticker_churn_pnl, true) + "). Tries 1-3: " + fmtMoney(m.ticker_tries_1_3_pnl, true);
+
+    // 33. Best & Worst Ticker [clickable]
+    const bwBest = m.best_ticker;
+    const bwWorst = m.worst_ticker;
+    const bwVal = bwBest ? (bwBest.symbol + " " + fmtCompactMoney(bwBest.pnl, true)) : "\u2014";
+    const bwSub = bwWorst
+      ? (bwWorst.symbol + " " + fmtCompactMoney(bwWorst.pnl, true) + " \u00b7 " + fmtInt(m.unique_tickers) + " syms")
+      : (m.unique_tickers === 1 ? "Only 1 ticker in scope" : "No closed trades");
+    const bwTip = (bwBest ? ("Best: " + bwBest.symbol + " " + fmtMoney(bwBest.pnl, true) + " (" + bwBest.trades + "t)") : "No tickers")
+      + (bwWorst ? (" | Worst: " + bwWorst.symbol + " " + fmtMoney(bwWorst.pnl, true) + " (" + bwWorst.trades + "t)") : "")
+      + " — Click to drill down";
+
+    // 34. 1st Trade of Day
+    const ftSingle = m.first_trade_single;
+    const ftVal = ftSingle
+      ? (ftSingle.symbol + " " + fmtCompactMoney(ftSingle.pnl, true))
+      : (m.first_trade_days > 0 ? fmtMoney(m.first_trade_pnl, true) : "\u2014");
+    const ftCls = ftSingle ? pnlClass(ftSingle.pnl) : (m.first_trade_days > 0 ? pnlClass(m.first_trade_pnl) : "");
+    const ftSub = ftSingle
+      ? ("1st entry " + String(ftSingle.time_et || "").slice(11, 16) + " ET")
+      : (m.first_trade_days > 0
+        ? (fmtInt(m.first_trade_days) + "d \u00b7 " + _fmtWr(m.first_trade_win_rate) + " WR"
+          + (m.first_trade_green_day_after_win_pct !== null && m.first_trade_green_day_after_win_pct !== undefined
+            ? (" \u00b7 " + Number(m.first_trade_green_day_after_win_pct).toFixed(0) + "% green day")
+            : ""))
+        : "No intraday 1st trades");
+
+    // 35. Long vs. Short P&L
+    const lsVal = "L " + fmtCompactMoney(m.long_pnl, true) + " / S " + fmtCompactMoney(m.short_pnl, true);
+    const lsSub = fmtInt(m.long_trades) + "L (" + _fmtWr(m.long_win_rate) + ") \u00b7 " + fmtInt(m.short_trades) + "S (" + _fmtWr(m.short_win_rate) + ")";
+    const lsTip = "Long: " + fmtMoney(m.long_pnl, true) + " (" + fmtInt(m.long_trades) + " trades, " + _fmtWr(m.long_win_rate) + " WR) | Short: "
+      + fmtMoney(m.short_pnl, true) + " (" + fmtInt(m.short_trades) + " trades, " + _fmtWr(m.short_win_rate) + " WR)";
+
+    // 36. Pre / RTH / AH P&L
+    const sessVal = "RTH " + fmtCompactMoney(m.rth_pnl, true);
+    const sessSub = "Pre " + fmtCompactMoney(m.premarket_pnl, true) + " \u00b7 AH " + fmtCompactMoney(m.afterhours_pnl, true);
+    const sessTip = "Pre (<09:30): " + fmtMoney(m.premarket_pnl, true) + " (" + fmtInt(m.premarket_trades) + "t) | RTH (09:30-16:00): "
+      + fmtMoney(m.rth_pnl, true) + " (" + fmtInt(m.rth_trades) + "t) | AH (16:00+): " + fmtMoney(m.afterhours_pnl, true) + " (" + fmtInt(m.afterhours_trades) + "t)";
+
+    // 37. Opening Hr vs. Rest
+    const openHrVal = "Open " + fmtCompactMoney(m.opening_hour_pnl, true);
+    const openHrSub = "Rest RTH " + fmtCompactMoney(m.rest_of_rth_pnl, true) + " (" + fmtInt(m.opening_hour_trades) + "/" + fmtInt(m.rest_of_rth_trades) + ")";
+    const openHrTip = "Opening Hour (09:30-10:30): " + fmtMoney(m.opening_hour_pnl, true) + " (" + fmtInt(m.opening_hour_trades) + "t, " + _fmtWr(m.opening_hour_win_rate)
+      + " WR) | Rest of RTH (10:30-16:00): " + fmtMoney(m.rest_of_rth_pnl, true) + " (" + fmtInt(m.rest_of_rth_trades) + "t, " + _fmtWr(m.rest_of_rth_win_rate) + " WR)";
+
+    // 38. Avg / Max Position Size
+    let posSizeVal = "\u2014";
+    if (m.equity_trades_count > 0 && m.option_trades_count > 0) {
+      posSizeVal = fmtShares(Math.round(m.avg_peak_equity_shares || 0)) + " sh \u00b7 " + fmtShares(Math.round(m.avg_peak_option_contracts || 0)) + " opt";
+    } else if (m.equity_trades_count > 0) {
+      posSizeVal = fmtShares(Math.round(m.avg_peak_equity_shares || 0)) + " / " + fmtShares(Math.round(m.max_peak_equity_shares || 0)) + " sh";
+    } else if (m.option_trades_count > 0) {
+      posSizeVal = fmtShares(Math.round(m.avg_peak_option_contracts || 0)) + " / " + fmtShares(Math.round(m.max_peak_option_contracts || 0)) + " ctr";
+    } else if (m.other_trades_count > 0) {
+      posSizeVal = fmtShares(Math.round(m.avg_peak_other_contracts || 0)) + " / " + fmtShares(Math.round(m.max_peak_other_contracts || 0)) + " qty";
+    }
+    const posSizeSub = m.oversized_ready
+      ? ("Oversized >1.5x: " + fmtInt(m.oversized_trades_count) + " (" + fmtCompactMoney(m.oversized_trades_pnl, true) + ")")
+      : (m.avg_position_notional !== null && m.avg_position_notional !== undefined ? ("Avg notional " + fmtCompactMoney(m.avg_position_notional, false)) : "Peak open size");
+    const posSizeTip = "Avg Notional: " + fmtMoney(m.avg_position_notional, false)
+      + (m.equity_trades_count > 0 ? (" | Equity peak avg/max: " + fmtShares(m.avg_peak_equity_shares) + " / " + fmtShares(m.max_peak_equity_shares) + " sh") : "")
+      + (m.option_trades_count > 0 ? (" | Option peak avg/max: " + fmtShares(m.avg_peak_option_contracts) + " / " + fmtShares(m.max_peak_option_contracts) + " ctr") : "")
+      + (m.oversized_ready ? (" | Oversized (>1.5x median notional): " + fmtInt(m.oversized_trades_count) + " trades (" + fmtMoney(m.oversized_trades_pnl, true) + ")") : "");
+
+    // 39. Scale In/Out vs. 1-Shot
+    const scaleVal = "Scaled " + fmtCompactMoney(m.scaled_trades_pnl, true);
+    const scaleSub = "1-Shot " + fmtCompactMoney(m.oneshot_trades_pnl, true) + " (" + fmtInt(m.scaled_trades_count) + "/" + fmtInt(m.oneshot_trades_count) + ")";
+    const scaleTip = "Scaled (3+ order clusters): " + fmtMoney(m.scaled_trades_pnl, true) + " (" + fmtInt(m.scaled_trades_count) + "t, " + _fmtWr(m.scaled_trades_win_rate)
+      + " WR) | 1-Shot (<=2 clusters): " + fmtMoney(m.oneshot_trades_pnl, true) + " (" + fmtInt(m.oneshot_trades_count) + "t, " + _fmtWr(m.oneshot_trades_win_rate) + " WR)";
+
+    // 40. Median Hold & Ratio
+    const medHoldVal = fmtHold(m.median_hold_win_seconds) + " / " + fmtHold(m.median_hold_loss_seconds);
+    const medHoldSub = m.hold_loss_to_win_ratio !== null && m.hold_loss_to_win_ratio !== undefined
+      ? ("Loss/Win hold: " + Number(m.hold_loss_to_win_ratio).toFixed(2) + "x")
+      : "Median Win / Loss hold";
+
+    // 41. Peak Giveback & Bounce
+    const gbVal = Number(m.peak_giveback_pnl || 0) > 0 ? ("-" + fmtMoney(m.peak_giveback_pnl, false)) : "$0.00";
+    const gbCls = Number(m.peak_giveback_pnl || 0) > 0 ? "neg" : "flat";
+    const gbSub = "Peak " + fmtCompactMoney(m.cum_peak_pnl, true)
+      + (m.trough_bounce_pnl !== null && m.trough_bounce_pnl !== undefined
+        ? (" \u00b7 Bounce +" + fmtCompactMoney(m.trough_bounce_pnl, false))
+        : " \u00b7 No red trough");
+    const gbTip = "Cumulative Peak: " + fmtMoney(m.cum_peak_pnl, true)
+      + " | Giveback from Peak: " + fmtMoney(m.peak_giveback_pnl, false)
+      + " | Trough: " + fmtMoney(m.cum_trough_pnl, true)
+      + (m.trough_bounce_pnl !== null && m.trough_bounce_pnl !== undefined ? (" | Bounce from Trough: +" + fmtMoney(m.trough_bounce_pnl, false)) : "");
+
+    // 42. Green Days & Recovery (auto-switches to Trade Cadence on 1 traded day)
+    const isSingleDayCadence = Number(m.trading_days || 0) === 1 && Number(m.total_trades || 0) >= 1;
+    const rfStr = m.recovery_factor_infinite
+      ? "\u221e"
+      : (m.recovery_factor !== null && m.recovery_factor !== undefined ? Number(m.recovery_factor).toFixed(2) : "\u2014");
+    const card42 = isSingleDayCadence
+      ? {
+          k: "Trade Cadence",
+          v: m.trades_per_active_hour !== null && m.trades_per_active_hour !== undefined
+            ? (Number(m.trades_per_active_hour).toFixed(1) + " / hr")
+            : (fmtInt(m.total_trades) + (m.total_trades === 1 ? " trade" : " trades")),
+          cls: "",
+          sub: "Span " + fmtHold(m.cadence_span_seconds) + (m.trades_per_active_hour === null ? " (need 2+ & 30m+)" : "")
+        }
+      : {
+          k: "Green Days & Recovery",
+          v: (m.winning_days_pct !== null && m.winning_days_pct !== undefined ? (Number(m.winning_days_pct).toFixed(1) + "%") : "\u2014") + " \u00b7 RF " + rfStr,
+          cls: m.recovery_factor !== null && m.recovery_factor !== undefined ? pnlClass(m.recovery_factor) : "",
+          sub: fmtInt(m.winning_days) + "W / " + fmtInt(m.losing_days) + "L of " + fmtInt(m.trading_days) + "d"
+        };
+
     const items = [
       { k: "Total Gain / Loss", v: fmtMoney(m.total_pnl, true), cls: pnlClass(m.total_pnl), sub: "Gross " + fmtMoney(m.gross_pnl, true) },
       { k: "Avg Daily Gain / Loss", v: fmtMoney(m.avg_daily_pnl, true), cls: pnlClass(m.avg_daily_pnl), sub: m.trading_days + " days (" + m.winning_days + "W / " + m.losing_days + "L)" },
@@ -26583,12 +27883,41 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       { k: "K-Ratio", v: m.k_ratio !== null ? m.k_ratio.toFixed(3) : "—", cls: pnlClass(m.k_ratio), sub: "Equity curve consistency" },
       { k: "Prob. of Random Chance", v: m.prob_random_chance_pct !== null ? m.prob_random_chance_pct.toFixed(2) + "%" : "—", cls: "", sub: "One-tailed Student-t" },
       { k: "Total Commissions & Fees", v: (m.total_trades > 0 && m.unavailable_fee_trades === m.total_trades) ? "N/A" : fmtMoney(m.total_commissions_and_fees, false), cls: "", sub: feeSubStr },
-      { k: "Avg Position MAE / MFE", v: (m.avg_mae !== null ? fmtMoney(m.avg_mae, false) : "—") + " / " + (m.avg_mfe !== null ? fmtMoney(m.avg_mfe, true) : "—"), cls: "", sub: "Excursion tracking ready" }
+      { k: "Avg Position MAE / MFE", v: (m.avg_mae !== null ? fmtMoney(m.avg_mae, false) : "—") + " / " + (m.avg_mfe !== null ? fmtMoney(m.avg_mfe, true) : "—"), cls: "", sub: "Excursion tracking ready" },
+      // Slots 26..28 — Edge & Outliers
+      { k: "Breakeven Win Rate", v: beVal, cls: m.win_rate_edge_pts !== null ? pnlClass(m.win_rate_edge_pts) : "", sub: beEdge },
+      { k: "Median Win / Loss", v: medWlVal, cls: "", sub: medWlSub, tip: medWlTip },
+      { k: "Ex-Outlier P&L", v: exOutVal, cls: m.total_trades > 0 ? pnlClass(m.ex_largest_win_pnl) : "", sub: exOutSub, tip: exOutTip },
+      // Slots 29..33 — 5 Contiguous Clickable Behavioral / Ticker Leak Tiles
+      { k: "Tail Losses (>2x Med)", v: tailVal, cls: (m.tail_loss_ready && m.tail_loss_count > 0) ? "neg" : "flat", sub: tailSub, tip: tailTip, drill: "tail_losses" },
+      { k: "Rapid Re-Entry (<2m)", v: rrVal, cls: m.rapid_reentry_count > 0 ? pnlClass(m.rapid_reentry_pnl) : "flat", sub: rrSub, tip: rrTip, drill: "rapid_reentry" },
+      { k: "Tilt Streak P&L (3L+)", v: tiltVal, cls: m.tilt_streak_count > 0 ? pnlClass(m.tilt_streak_pnl) : "flat", sub: tiltSub, tip: tiltTip, drill: "tilt_streak" },
+      { k: "Ticker Churn (Try 4+)", v: churnVal, cls: m.ticker_churn_count > 0 ? pnlClass(m.ticker_churn_pnl) : "flat", sub: churnSub, tip: churnTip, drill: "ticker_churn" },
+      { k: "Best & Worst Ticker", v: bwVal, cls: bwBest ? pnlClass(bwBest.pnl) : "flat", sub: bwSub, tip: bwTip, drill: "best_worst_ticker" },
+      // Slots 34..40 — Session, Side, Sizing & Execution Structure
+      { k: "1st Trade of Day", v: ftVal, cls: ftCls, sub: ftSub },
+      { k: "Long vs. Short P&L", v: lsVal, cls: "", sub: lsSub, tip: lsTip },
+      { k: "Pre / RTH / AH P&L", v: sessVal, cls: pnlClass(m.rth_pnl), sub: sessSub, tip: sessTip },
+      { k: "Opening Hr vs. Rest", v: openHrVal, cls: pnlClass(m.opening_hour_pnl), sub: openHrSub, tip: openHrTip },
+      { k: "Avg / Max Position Size", v: posSizeVal, cls: "", sub: posSizeSub, tip: posSizeTip },
+      { k: "Scale In/Out vs. 1-Shot", v: scaleVal, cls: pnlClass(m.scaled_trades_pnl), sub: scaleSub, tip: scaleTip },
+      { k: "Median Hold & Ratio", v: medHoldVal, cls: "", sub: medHoldSub },
+      // Slots 41..42 — Equity Curve Giveback & Green Days / Cadence
+      { k: "Peak Giveback & Bounce", v: gbVal, cls: gbCls, sub: gbSub, tip: gbTip },
+      card42
     ];
 
     document.getElementById("statsMetricsGrid").innerHTML = items.map(function(it) {
-      return '<div class="stat-card"><div class="k">' + esc(it.k) + '</div>'
-           + '<div class="v num ' + esc(it.cls) + '" style="font-size:16.5px;">' + esc(it.v) + '</div>'
+      const isDrill = Boolean(it.drill);
+      const cardCls = isDrill ? "stat-card clickable" : "stat-card";
+      const drillAttrs = isDrill
+        ? (' role="button" tabindex="0" data-drill-subset="' + esc(it.drill) + '"')
+        : "";
+      const tipAttr = it.tip ? (' title="' + esc(it.tip) + '"') : "";
+      const arrowHtml = isDrill ? '<span class="stat-drill-arrow" aria-hidden="true">&#8599;</span>' : "";
+      return '<div class="' + cardCls + '"' + drillAttrs + tipAttr + '>'
+           + '<div class="k"><span>' + esc(it.k) + '</span>' + arrowHtml + '</div>'
+           + '<div class="v num ' + esc(it.cls) + '" style="font-size:15.5px;">' + esc(it.v) + '</div>'
            + '<div class="sub num">' + esc(it.sub) + '</div></div>';
     }).join("");
 
@@ -26918,6 +28247,52 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       await loadCalendar(seq);
     });
   });
+  document.getElementById("calViewCleanBtn").addEventListener("click", function() {
+    state.calSquareView = "clean";
+    saveCalSquareView();
+    syncCalSquareControlsUi();
+    if (state.calendarMonthCache) renderCalendarGrid(state.calendarMonthCache);
+  });
+  document.getElementById("calViewDetailsBtn").addEventListener("click", function() {
+    state.calSquareView = "details";
+    saveCalSquareView();
+    syncCalSquareControlsUi();
+    if (state.calendarMonthCache) renderCalendarGrid(state.calendarMonthCache);
+  });
+  document.getElementById("calSquareInfoBtn").addEventListener("click", function(ev) {
+    ev.stopPropagation();
+    closePriceFilterPopover();
+    closeSyncAccountsPopover();
+    const pop = document.getElementById("calSquareInfoPopover");
+    const btn = document.getElementById("calSquareInfoBtn");
+    if (!pop || !btn) return;
+    const isOpen = pop.classList.toggle("open");
+    btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  });
+  document.querySelectorAll("#calSquareInfoPopover input[data-sq-key]").forEach(function(chk) {
+    chk.addEventListener("change", function() {
+      const k = chk.getAttribute("data-sq-key");
+      if (!k || CAL_SQUARE_PREF_KEYS.indexOf(k) < 0) return;
+      const wasOff = !state.calSquarePrefs[k];
+      state.calSquarePrefs[k] = Boolean(chk.checked);
+      if (wasOff && chk.checked && state.calSquareView !== "details") {
+        state.calSquareView = "details";
+        saveCalSquareView();
+      }
+      saveCalSquarePrefs();
+      syncCalSquareControlsUi();
+      if (state.calendarMonthCache) renderCalendarGrid(state.calendarMonthCache);
+    });
+  });
+  document.getElementById("calSqResetBtn").addEventListener("click", function() {
+    state.calSquarePrefs = defaultCalSquarePrefs();
+    state.calSquareView = "clean";
+    saveCalSquarePrefs();
+    saveCalSquareView();
+    syncCalSquareControlsUi();
+    closeCalSquareInfoPopover();
+    if (state.calendarMonthCache) renderCalendarGrid(state.calendarMonthCache);
+  });
   document.getElementById("calWeekendNoticeBtn").addEventListener("click", function() {
     runUiAction(async function(seq) {
       state.calWeekMode = "full";
@@ -27182,6 +28557,352 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       pop.classList.remove("open");
       if (btn) btn.setAttribute("aria-expanded", "false");
     }
+    const pWrap = document.getElementById("priceFilterWrap");
+    const pPop = document.getElementById("priceFilterPopover");
+    if (pPop && pPop.classList.contains("open") && pWrap && !pWrap.contains(ev.target)) {
+      closePriceFilterPopover();
+    }
+    const cWrap = document.getElementById("calSquareInfoWrap");
+    const cPop = document.getElementById("calSquareInfoPopover");
+    if (cPop && cPop.classList.contains("open") && cWrap && !cWrap.contains(ev.target)) {
+      closeCalSquareInfoPopover();
+    }
+  });
+
+  // Global Price Filter Popover & Controls
+  document.getElementById("fPriceBtn").addEventListener("click", function(ev) {
+    ev.stopPropagation();
+    closeSyncAccountsPopover();
+    closeCalSquareInfoPopover();
+    const pop = document.getElementById("priceFilterPopover");
+    const btn = document.getElementById("fPriceBtn");
+    if (!pop || !btn) return;
+    const isOpen = pop.classList.toggle("open");
+    btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    if (isOpen) {
+      const errEl = document.getElementById("priceFilterErr");
+      if (errEl) { errEl.style.display = "none"; errEl.textContent = ""; }
+    }
+  });
+  document.getElementById("clearPriceBtn").addEventListener("click", function(ev) {
+    ev.stopPropagation();
+    applyPriceFilterAndRefresh(emptyPriceFilter());
+  });
+  document.querySelectorAll("#pricePresetGrid .price-preset-btn").forEach(function(pb) {
+    pb.addEventListener("click", function() {
+      const pMinStr = pb.getAttribute("data-pmin") || "";
+      const pMaxLtStr = pb.getAttribute("data-pmaxlt") || "";
+      applyPriceFilterAndRefresh({
+        min: pMinStr ? Number(pMinStr) : null,
+        max: null,
+        max_lt: pMaxLtStr ? Number(pMaxLtStr) : null
+      });
+    });
+  });
+  function submitCustomPriceRange() {
+    const minIn = document.getElementById("fPriceMin");
+    const maxIn = document.getElementById("fPriceMax");
+    const errEl = document.getElementById("priceFilterErr");
+    const pMin = parsePriceBoundStrict(minIn ? minIn.value : "");
+    const pMax = parsePriceBoundStrict(maxIn ? maxIn.value : "");
+    function _showErr(msg) {
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.style.display = "block";
+      }
+    }
+    if (!pMin.ok || !pMax.ok) {
+      _showErr("Enter valid non-negative prices (e.g. 0.50 and 4.99).");
+      return;
+    }
+    let minV = pMin.val;
+    const maxV = pMax.val;
+    if (minV === 0) minV = null;
+    if (minV !== null && maxV !== null && minV > maxV) {
+      _showErr("Min price cannot exceed Max price.");
+      return;
+    }
+    if (errEl) { errEl.style.display = "none"; errEl.textContent = ""; }
+    applyPriceFilterAndRefresh({ min: minV, max: maxV, max_lt: null });
+  }
+  document.getElementById("applyCustomPriceBtn").addEventListener("click", submitCustomPriceRange);
+  ["fPriceMin", "fPriceMax"].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener("keydown", function(ev) {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          submitCustomPriceRange();
+        }
+      });
+    }
+  });
+
+  // 42-Tile KPI Behavioral / Leak Drill-Down Modal (Pure DOM rendering)
+  const DRILLDOWN_TITLES = {
+    tail_losses: "Tail Losses (>2x Median |Loss|)",
+    rapid_reentry: "Rapid Re-Entry (<2m After Loss)",
+    tilt_streak: "Tilt Streak Entries (After 3L+)",
+    ticker_churn: "Ticker Churn (Try 4+ Same Day)",
+    best_worst_ticker: "Best & Worst Ticker Trades"
+  };
+
+  function closeStatsDrilldownModal(restoreFocus) {
+    if (!statsDrilldownModal) return;
+    statsDrilldownModal.classList.remove("open");
+    state.drilldownState.open = false;
+    syncAppInertState();
+    const target = state.drilldownState.returnFocusEl;
+    state.drilldownState.returnFocusEl = null;
+    if (restoreFocus && target && typeof target.focus === "function" && !state.serverStopped) {
+      try { target.focus(); } catch (_) {}
+    }
+  }
+
+  function renderStatsDrilldownTable() {
+    const bodyEl = document.getElementById("drilldownTableBody");
+    const ctrlBar = document.getElementById("drilldownControlsBar");
+    const filterSymBtn = document.getElementById("drillFilterSymBtn");
+    if (!bodyEl) return;
+    while (bodyEl.firstChild) bodyEl.removeChild(bodyEl.firstChild);
+
+    const ds = state.drilldownState;
+    const data = ds.data;
+    if (!data) return;
+
+    const isBw = ds.subset === "best_worst_ticker";
+    if (ctrlBar) ctrlBar.style.display = isBw ? "flex" : "none";
+    if (isBw) {
+      const bAll = document.getElementById("drillBwAllBtn");
+      const bBest = document.getElementById("drillBwBestBtn");
+      const bWorst = document.getElementById("drillBwWorstBtn");
+      if (bAll) bAll.classList.toggle("active", ds.bwFilter === "all");
+      if (bBest) {
+        bBest.classList.toggle("active", ds.bwFilter === "best");
+        bBest.textContent = data.best_symbol ? ("Best (" + data.best_symbol + ")") : "Best";
+        bBest.disabled = !data.best_symbol;
+      }
+      if (bWorst) {
+        bWorst.classList.toggle("active", ds.bwFilter === "worst");
+        bWorst.textContent = data.worst_symbol ? ("Worst (" + data.worst_symbol + ")") : "Worst";
+        bWorst.disabled = !data.worst_symbol;
+      }
+      if (filterSymBtn) {
+        const targetSym = ds.bwFilter === "worst" ? data.worst_symbol : (ds.bwFilter === "best" ? data.best_symbol : data.best_symbol);
+        if (targetSym) {
+          filterSymBtn.style.display = "inline-flex";
+          filterSymBtn.textContent = "Filter Dashboard to " + targetSym;
+          filterSymBtn.setAttribute("data-sym", targetSym);
+        } else {
+          filterSymBtn.style.display = "none";
+        }
+      }
+    }
+
+    let rows = Array.isArray(data.trades) ? data.trades : [];
+    if (isBw && ds.bwFilter === "best" && data.best_symbol) {
+      rows = rows.filter(function(r) { return r.symbol === data.best_symbol; });
+    } else if (isBw && ds.bwFilter === "worst" && data.worst_symbol) {
+      rows = rows.filter(function(r) { return r.symbol === data.worst_symbol; });
+    }
+
+    if (!rows.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 10;
+      td.style.textAlign = "center";
+      td.style.color = "var(--text-muted)";
+      td.style.padding = "22px";
+      td.textContent = "No matching closed trades in this subset for the active filters.";
+      tr.appendChild(td);
+      bodyEl.appendChild(tr);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    rows.forEach(function(r) {
+      const tr = document.createElement("tr");
+
+      const tdDate = document.createElement("td");
+      tdDate.className = "num";
+      tdDate.textContent = String(r.date || "");
+      tr.appendChild(tdDate);
+
+      const tdTime = document.createElement("td");
+      tdTime.className = "num";
+      const eT = String(r.entry_time_et || "").slice(11, 19);
+      const xT = String(r.exit_time_et || "").slice(11, 19);
+      tdTime.textContent = (eT || "\u2014") + " \u2192 " + (xT || "\u2014");
+      tr.appendChild(tdTime);
+
+      const tdSym = document.createElement("td");
+      tdSym.style.fontWeight = "700";
+      tdSym.style.color = "var(--text-primary)";
+      tdSym.textContent = String(r.symbol || "");
+      tr.appendChild(tdSym);
+
+      const tdSide = document.createElement("td");
+      tdSide.textContent = String(r.side || "");
+      tr.appendChild(tdSide);
+
+      const tdQty = document.createElement("td");
+      tdQty.className = "r num";
+      tdQty.textContent = fmtShares(r.shares);
+      tr.appendChild(tdQty);
+
+      const tdPx = document.createElement("td");
+      tdPx.className = "r num";
+      tdPx.textContent = fmtPrice(r.avg_entry);
+      tr.appendChild(tdPx);
+
+      const tdHold = document.createElement("td");
+      tdHold.className = "r num";
+      tdHold.textContent = fmtHold(r.hold_seconds);
+      tr.appendChild(tdHold);
+
+      const tdBadge = document.createElement("td");
+      const bSpan = document.createElement("span");
+      const bTxt = String(r.badge || "");
+      bSpan.className = "drilldown-badge" + (bTxt === "Best Ticker" ? " good" : (bTxt === "Worst Ticker" || ds.subset === "tail_losses" ? " warn" : ""));
+      bSpan.textContent = bTxt;
+      tdBadge.appendChild(bSpan);
+      tr.appendChild(tdBadge);
+
+      const tdPnl = document.createElement("td");
+      tdPnl.className = "r num " + pnlClass(r.pnl);
+      tdPnl.style.fontWeight = "700";
+      tdPnl.textContent = fmtMoney(r.pnl, true);
+      tr.appendChild(tdPnl);
+
+      const tdAct = document.createElement("td");
+      tdAct.className = "r";
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn btn-subtle";
+      openBtn.style.padding = "2px 8px";
+      openBtn.style.fontSize = "11px";
+      openBtn.textContent = "Open Session \u2197";
+      openBtn.addEventListener("click", function() {
+        const dTarget = String(r.date || "");
+        if (!dTarget) return;
+        closeStatsDrilldownModal(false);
+        runUiAction(async function(seq) {
+          const depY = sanitizeScrollY(window.scrollY);
+          const loaded = await openDayView(dTarget, seq);
+          if (loaded && seq === state.navActionSeq) {
+            commitNavHistory("push", { view: "day", date: state.selectedDate, departingScrollY: depY });
+            applyPostNavScroll(0);
+          }
+        });
+      });
+      tdAct.appendChild(openBtn);
+      tr.appendChild(tdAct);
+
+      frag.appendChild(tr);
+    });
+    bodyEl.appendChild(frag);
+  }
+
+  async function openStatsDrilldownModal(subset, returnFocusEl) {
+    if (!statsDrilldownModal || !subset) return;
+    disarmQuitServerBtn();
+    closePriceFilterPopover();
+    closeSyncAccountsPopover();
+    closeCalSquareInfoPopover();
+
+    const ds = state.drilldownState;
+    const mySeq = ++ds.reqSeq;
+    ds.open = true;
+    ds.subset = subset;
+    ds.data = null;
+    ds.bwFilter = "all";
+    ds.returnFocusEl = returnFocusEl || null;
+
+    const titleEl = document.getElementById("drilldownModalTitle");
+    const subEl = document.getElementById("drilldownModalSub");
+    const noticeEl = document.getElementById("drilldownNoticeBar");
+    const ctrlBar = document.getElementById("drilldownControlsBar");
+    const bodyEl = document.getElementById("drilldownTableBody");
+    if (titleEl) titleEl.textContent = DRILLDOWN_TITLES[subset] || "Trade Drill-Down";
+    if (subEl) subEl.textContent = "Loading matching closed trades...";
+    if (noticeEl) { noticeEl.style.display = "none"; noticeEl.textContent = ""; }
+    if (ctrlBar) ctrlBar.style.display = "none";
+    if (bodyEl) while (bodyEl.firstChild) bodyEl.removeChild(bodyEl.firstChild);
+
+    statsDrilldownModal.classList.add("open");
+    syncAppInertState();
+    const closeTop = document.getElementById("closeDrilldownModalTopBtn");
+    if (closeTop) { try { closeTop.focus(); } catch (_) {} }
+
+    try {
+      const q = buildFilterQuery({ subset: subset, limit: 500 });
+      const res = await apiCall("/api/stats/drilldown?" + q, "GET");
+      if (mySeq !== ds.reqSeq || !ds.open) return;
+      ds.data = res;
+      const wrTxt = (res.win_rate !== null && res.win_rate !== undefined) ? (Number(res.win_rate).toFixed(1) + "% WR") : "\u2014 WR";
+      if (subEl) {
+        subEl.textContent = fmtInt(res.total_count) + " trades \u00b7 Total " + fmtMoney(res.total_pnl, true)
+          + " \u00b7 " + fmtInt(res.wins) + "W / " + fmtInt(res.losses) + "L" + (res.scratches ? (" / " + fmtInt(res.scratches) + "S") : "")
+          + " (" + wrTxt + ")";
+      }
+      if (noticeEl && res.truncated) {
+        noticeEl.textContent = "Showing top " + fmtInt(res.limit) + " of " + fmtInt(res.total_count) + " matching trades. Summary totals reflect all " + fmtInt(res.total_count) + " trades.";
+        noticeEl.style.display = "block";
+      }
+      renderStatsDrilldownTable();
+    } catch (e) {
+      if (mySeq !== ds.reqSeq || !ds.open) return;
+      if (subEl) subEl.textContent = (e && e.message) ? ("Could not load drill-down: " + e.message) : "Could not load drill-down.";
+    }
+  }
+
+  document.getElementById("statsMetricsGrid").addEventListener("click", function(ev) {
+    const card = ev.target && typeof ev.target.closest === "function"
+      ? ev.target.closest(".stat-card.clickable[data-drill-subset]")
+      : null;
+    if (!card) return;
+    const sub = card.getAttribute("data-drill-subset");
+    if (sub) openStatsDrilldownModal(sub, card);
+  });
+  document.getElementById("statsMetricsGrid").addEventListener("keydown", function(ev) {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const card = ev.target && typeof ev.target.closest === "function"
+      ? ev.target.closest(".stat-card.clickable[data-drill-subset]")
+      : null;
+    if (!card) return;
+    ev.preventDefault();
+    const sub = card.getAttribute("data-drill-subset");
+    if (sub) openStatsDrilldownModal(sub, card);
+  });
+  document.getElementById("closeDrilldownModalTopBtn").addEventListener("click", function() { closeStatsDrilldownModal(true); });
+  document.getElementById("closeDrilldownModalBtn").addEventListener("click", function() { closeStatsDrilldownModal(true); });
+  if (statsDrilldownModal) {
+    statsDrilldownModal.addEventListener("click", function(ev) {
+      if (ev.target === statsDrilldownModal) closeStatsDrilldownModal(true);
+    });
+  }
+  document.getElementById("drillBwAllBtn").addEventListener("click", function() {
+    state.drilldownState.bwFilter = "all";
+    renderStatsDrilldownTable();
+  });
+  document.getElementById("drillBwBestBtn").addEventListener("click", function() {
+    state.drilldownState.bwFilter = "best";
+    renderStatsDrilldownTable();
+  });
+  document.getElementById("drillBwWorstBtn").addEventListener("click", function() {
+    state.drilldownState.bwFilter = "worst";
+    renderStatsDrilldownTable();
+  });
+  document.getElementById("drillFilterSymBtn").addEventListener("click", function() {
+    const sym = document.getElementById("drillFilterSymBtn").getAttribute("data-sym") || "";
+    if (!sym) return;
+    closeStatsDrilldownModal(false);
+    runUiAction(async function(seq) {
+      state.symbol = sym.toUpperCase();
+      const fSym = document.getElementById("fSymbol");
+      if (fSym) fSym.value = state.symbol;
+      await refreshCurrentView(seq);
+    });
   });
 
   // Ticker filter
@@ -27291,9 +29012,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!flushed) throw makeNoteFlushAbortError();
       }
       const acctChanged = state.accountFilter !== "ALL";
+      const priceWasActive = hasActivePriceFilter(state.priceFilter);
+      const depY = sanitizeScrollY(window.scrollY);
       state.accountFilter = "ALL";
       safeStorageRemove(SELECTED_ACCOUNT_STORAGE_KEY);
       state.symbol = "";
+      state.priceFilter = emptyPriceFilter();
       state.yearFilter = "ALL";
       state.dateFrom = "";
       state.dateTo = "";
@@ -27301,6 +29025,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       document.getElementById("fAccount").value = "ALL";
       document.getElementById("fSymbol").value = "";
+      syncPriceFilterUi();
       document.getElementById("fYear").value = "ALL";
       document.getElementById("fFrom").value = "";
       document.getElementById("fTo").value = "";
@@ -27313,7 +29038,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         state.calYear = Number(anchor.slice(0, 4));
         state.calMonth = Number(anchor.slice(5, 7));
       }
-      await refreshCurrentView(seq);
+      await refreshCurrentView(seq, priceWasActive ? { skipCalendarHashSync: true } : undefined);
+      if (priceWasActive && seq === state.navActionSeq) {
+        commitNavHistory("push", {
+          view: state.activeView,
+          date: state.selectedDate,
+          calYear: state.calYear,
+          calMonth: state.calMonth,
+          priceFilter: emptyPriceFilter(),
+          departingScrollY: depY
+        });
+      }
     });
   });
 
@@ -31487,10 +33222,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function buildFallbackAiScope(scopeType) {
+    const pf = normalizePriceFilterObj(state.priceFilter);
+    const pLbl = hasActivePriceFilter(pf) ? formatPriceFilterLabel(pf) : "";
     if (scopeType === "session") {
       const d = state.selectedDate || state.latestTradeDate || state.todayEt || "";
       const lblParts = [d ? ("Session " + d) : "Session"];
       if (state.symbol) lblParts.push(state.symbol);
+      if (pLbl) lblParts.push(pLbl);
       return {
         scope_type: "session",
         date: d,
@@ -31499,6 +33237,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         to: d,
         account: state.accountFilter || "ALL",
         symbol: state.symbol || "",
+        min_price: pf.min !== null ? fmtCanonPriceNum(pf.min) : "",
+        max_price: pf.max !== null ? fmtCanonPriceNum(pf.max) : "",
+        max_price_lt: pf.max_lt !== null ? fmtCanonPriceNum(pf.max_lt) : "",
+        price_key: priceFilterToKey(pf),
         pnl_mode: state.pnlMode || "net",
         scratch_threshold: Number(state.scratchThreshold || 0),
         scope_label: lblParts.join(" · "),
@@ -31519,6 +33261,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     const rParts = [spanLbl];
     if (state.symbol) rParts.push(state.symbol);
+    if (pLbl) rParts.push(pLbl);
     return {
       scope_type: "range",
       date: "",
@@ -31527,6 +33270,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       to: state.dateTo || "",
       account: state.accountFilter || "ALL",
       symbol: state.symbol || "",
+      min_price: pf.min !== null ? fmtCanonPriceNum(pf.min) : "",
+      max_price: pf.max !== null ? fmtCanonPriceNum(pf.max) : "",
+      max_price_lt: pf.max_lt !== null ? fmtCanonPriceNum(pf.max_lt) : "",
+      price_key: priceFilterToKey(pf),
       pnl_mode: state.pnlMode || "net",
       scratch_threshold: Number(state.scratchThreshold || 0),
       scope_label: rParts.join(" · "),
@@ -31539,11 +33286,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   function previewMatchesActiveView(scopeType, snap) {
     if (!snap || snap.scope_type !== scopeType) return false;
     const cur = buildFallbackAiScope(scopeType);
+    const snapPk = snap.price_key !== undefined
+      ? String(snap.price_key || "")
+      : priceFilterToKey({ min: snap.min_price, max: snap.max_price, max_lt: snap.max_price_lt });
     if (scopeType === "session") {
       return (
         snap.date === cur.date &&
         snap.account === cur.account &&
         snap.symbol === cur.symbol &&
+        snapPk === cur.price_key &&
         snap.pnl_mode === cur.pnl_mode &&
         Math.abs(Number(snap.scratch_threshold || 0) - Number(cur.scratch_threshold || 0)) < 1e-6
       );
@@ -31554,6 +33305,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       snap.to === cur.to &&
       snap.account === cur.account &&
       snap.symbol === cur.symbol &&
+      snapPk === cur.price_key &&
       snap.pnl_mode === cur.pnl_mode &&
       Math.abs(Number(snap.scratch_threshold || 0) - Number(cur.scratch_threshold || 0)) < 1e-6
     );
@@ -32262,6 +34014,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (curScope.to) params.set("to", curScope.to);
     if (curScope.account) params.set("account", curScope.account);
     if (curScope.symbol) params.set("symbol", curScope.symbol);
+    if (curScope.min_price) params.set("min_price", curScope.min_price);
+    if (curScope.max_price) params.set("max_price", curScope.max_price);
+    if (curScope.max_price_lt) params.set("max_price_lt", curScope.max_price_lt);
     params.set("pnl_mode", curScope.pnl_mode);
     params.set("scratch_threshold", String(curScope.scratch_threshold));
 
@@ -32345,6 +34100,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         to: reqScope.to,
         account: reqScope.account,
         symbol: reqScope.symbol,
+        min_price: reqScope.min_price || null,
+        max_price: reqScope.max_price || null,
+        max_price_lt: reqScope.max_price_lt || null,
         pnl_mode: reqScope.pnl_mode,
         scratch_threshold: reqScope.scratch_threshold,
         exclude_notes: excludeNotes
@@ -32360,6 +34118,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         to: reqScope.to,
         account: srvScope.account_filter || reqScope.account,
         symbol: srvScope.symbol_filter || reqScope.symbol,
+        min_price: reqScope.min_price || "",
+        max_price: reqScope.max_price || "",
+        max_price_lt: reqScope.max_price_lt || "",
+        price_key: reqScope.price_key || "",
         pnl_mode: srvScope.pnl_mode || reqScope.pnl_mode,
         scratch_threshold: Number(srvScope.scratch_threshold !== undefined ? srvScope.scratch_threshold : reqScope.scratch_threshold),
         scope_label: srvScope.scope_label || reqScope.scope_label,
@@ -32429,6 +34191,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       to: curScope.to,
       account: srvScope.account_filter || curScope.account,
       symbol: srvScope.symbol_filter || curScope.symbol,
+      min_price: curScope.min_price || "",
+      max_price: curScope.max_price || "",
+      max_price_lt: curScope.max_price_lt || "",
+      price_key: curScope.price_key || "",
       pnl_mode: srvScope.pnl_mode || curScope.pnl_mode,
       scratch_threshold: Number(srvScope.scratch_threshold !== undefined ? srvScope.scratch_threshold : curScope.scratch_threshold),
       scope_label: srvScope.scope_label || curScope.scope_label,
@@ -32580,6 +34346,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       to: reqScope.to,
       account: reqScope.account,
       symbol: reqScope.symbol,
+      min_price: reqScope.min_price || null,
+      max_price: reqScope.max_price || null,
+      max_price_lt: reqScope.max_price_lt || null,
       pnl_mode: reqScope.pnl_mode,
       scratch_threshold: reqScope.scratch_threshold,
       exclude_notes: excludeNotes,
@@ -32750,6 +34519,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         to: effScope.to,
         account: effScope.account,
         symbol: effScope.symbol,
+        min_price: effScope.min_price || null,
+        max_price: effScope.max_price || null,
+        max_price_lt: effScope.max_price_lt || null,
         pnl_mode: effScope.pnl_mode,
         scratch_threshold: effScope.scratch_threshold,
         source: draftMeta ? draftMeta.source : "handoff",
@@ -33882,9 +35654,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const initSeq = state.navActionSeq;
     const initialHist = getLiveHistoryEntry();
     const initialHash = parseNavHash(window.location.hash);
+    const urlInitPrice = parsePriceFilterFromSearch(window.location.search);
+    state.priceFilter = hasActivePriceFilter(urlInitPrice)
+      ? urlInitPrice
+      : normalizePriceFilterObj(initialHist ? initialHist.priceFilter : null);
     state.navSid = initialHist ? initialHist.sid : mintNavSessionId();
     try {
       applyWeekModeButtons();
+      syncPriceFilterUi();
+      syncCalSquareControlsUi();
       updateSyncLookbackTooltip();
       initAiCloudStaticDatalists();
       const boot = await reloadBootstrapMeta(true);

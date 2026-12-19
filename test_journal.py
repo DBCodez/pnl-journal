@@ -152,6 +152,8 @@ from journal_db import (
     MIGRATION_MARKER_FILENAME,
     PNLBAK_INNER_MAGIC,
     PNLBAK_MAGIC,
+    PRICE_TIERS_ORDERED,
+    PRICE_TIER_SPECS,
     SCHEMA_VERSION,
     _MigrationFileLock,
     _decimate_trade_curve,
@@ -175,6 +177,7 @@ from journal_db import (
     format_home_relative_display_path,
     get_nyse_holiday,
     normalize_daily_tile_label,
+    normalize_price_filter_bounds,
     parse_pnlbak_outer_header,
     sanitize_and_merge_restored_config,
     sanitize_config_for_backup_export,
@@ -6328,7 +6331,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.7.0")
+        self.assertEqual(APP_VERSION, "2.8.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -8114,12 +8117,27 @@ class TestTradervueReportsAndEquityCurve(SandboxedJournalTestCase):
         self.assertEqual(classify_hold_bucket(14400), "4:00:00 >")
         self.assertEqual(classify_hold_bucket(30, is_multiday=True), "Multi-day")
 
-        # Price tiers (split < $1.00 and $1.00 - $1.99 + Tradervue rungs + $500+)
-        self.assertEqual(classify_price_tier(Decimal("0.9999")), "< $1.00")
-        self.assertEqual(classify_price_tier(Decimal("1.00")), "$1.00 - $1.99")
-        self.assertEqual(classify_price_tier(Decimal("1.9999")), "$1.00 - $1.99")
-        self.assertEqual(classify_price_tier(Decimal("2.00")), "$2 - $4.99")
-        self.assertEqual(classify_price_tier(Decimal("499.99")), "$200 - $499.99")
+        # Price tiers (13 finer small-cap tiers + unrounded Decimal parity for sub-penny averages)
+        self.assertEqual(len(PRICE_TIERS_ORDERED), 13)
+        self.assertEqual(classify_price_tier(Decimal("0.4999")), "< $0.50")
+        self.assertEqual(classify_price_tier(Decimal("0.50")), "$0.50 - $0.99")
+        self.assertEqual(classify_price_tier(Decimal("0.9960")), "$0.50 - $0.99")
+        self.assertEqual(classify_price_tier(Decimal("0.9999")), "$0.50 - $0.99")
+        self.assertEqual(classify_price_tier(Decimal("1.00")), "$1.00 - $1.49")
+        self.assertEqual(classify_price_tier(Decimal("1.4999")), "$1.00 - $1.49")
+        self.assertEqual(classify_price_tier(Decimal("1.50")), "$1.50 - $1.99")
+        self.assertEqual(classify_price_tier(Decimal("1.9999")), "$1.50 - $1.99")
+        self.assertEqual(classify_price_tier(Decimal("2.00")), "$2.00 - $2.99")
+        self.assertEqual(classify_price_tier(Decimal("2.9999")), "$2.00 - $2.99")
+        self.assertEqual(classify_price_tier(Decimal("3.00")), "$3.00 - $4.99")
+        self.assertEqual(classify_price_tier(Decimal("4.9999")), "$3.00 - $4.99")
+        self.assertEqual(classify_price_tier(Decimal("5.00")), "$5 - $9.99")
+        self.assertEqual(classify_price_tier(Decimal("10.00")), "$10 - $19.99")
+        self.assertEqual(classify_price_tier(Decimal("20.00")), "$20 - $49.99")
+        self.assertEqual(classify_price_tier(Decimal("50.00")), "$50 - $99.99")
+        self.assertEqual(classify_price_tier(Decimal("100.00")), "$100 - $199.99")
+        self.assertEqual(classify_price_tier(Decimal("200.00")), "$200 - $499.99")
+        self.assertEqual(classify_price_tier(Decimal("499.9999")), "$200 - $499.99")
         self.assertEqual(classify_price_tier(Decimal("500.00")), "$500+")
 
         # Volume traded (2x round-trip shares/contracts, non-overlapping)
@@ -27900,6 +27918,721 @@ class TestEmptyDayCalendarBannersAndNyseHolidays(SandboxedJournalTestCase):
         )
         self.assertEqual(res.returncode, 0, f"Node calendar banner harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("CAL_BANNER_JS_OK", res.stdout)
+
+
+class TestV280AnalyticsPriceFilterAndCalendarOverlays(SandboxedJournalTestCase):
+    """Covers v2.8.0: 13 small-cap price tiers + global price filter across all views/APIs,
+    42-tile KPI grid (17 new metrics) + lazy /api/stats/drilldown parity, and default-OFF
+    calendar square overlays with single-snapshot per-(date, trade_id) rollup & OPEN guard."""
+
+    def _mk_exec(
+        self,
+        *,
+        exec_id: str,
+        dt_et: str,
+        symbol: str,
+        side: str,
+        pos_effect: str,
+        qty: str,
+        price: str,
+        account: str = "SCHWAB_1111",
+        asset_type: str = "EQUITY",
+        underlying: str | None = None,
+        multiplier: str = "1",
+        comm: str = "0",
+        fees: str = "0",
+    ) -> dict[str, Any]:
+        utc_iso = et_str_to_utc_iso(dt_et)
+        return {
+            "exec_id": exec_id,
+            "source": "tos_csv",
+            "source_key": f"v280|{exec_id}",
+            "source_seq": 0,
+            "account": account,
+            "symbol": symbol,
+            "underlying": underlying or symbol,
+            "asset_type": asset_type,
+            "multiplier": Decimal(multiplier),
+            "side": side,
+            "pos_effect": pos_effect,
+            "qty": Decimal(qty),
+            "price": Decimal(price),
+            "exec_time_utc": utc_iso,
+            "exec_time_et": dt_et,
+            "trade_date_et": dt_et[:10],
+            "commission": Decimal(comm),
+            "fees": Decimal(fees),
+            "fees_status": "final",
+            "raw_ref": exec_id,
+        }
+
+    def _http_req(
+        self,
+        base: str,
+        path: str,
+        method: str = "GET",
+        body: dict[str, Any] | None = None,
+        csrf: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        hdrs: dict[str, str] = {}
+        data_bytes = None
+        if csrf:
+            hdrs["X-Journal-Token"] = csrf
+        if body is not None:
+            hdrs["Content-Type"] = "application/json"
+            data_bytes = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"{base}{path}", data=data_bytes, headers=hdrs, method=method)
+        try:
+            with opener.open(req, timeout=4.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            return he.code, json.loads(he.read().decode("utf-8"))
+
+    def test_13_price_tiers_strict_validation_and_cross_view_partition_reconciliation(self) -> None:
+        # 1. Strict normalize_price_filter_bounds validation matrix
+        self.assertEqual(normalize_price_filter_bounds(None, None, None), (None, None, None))
+        self.assertEqual(normalize_price_filter_bounds("0", None, "0.50"), (None, None, 0.5))
+        self.assertEqual(normalize_price_filter_bounds("0.5", "0.99", None), (0.5, 0.99, None))
+        self.assertEqual(normalize_price_filter_bounds("0", "0", None), (None, 0.0, None))
+        # L1 audit regression: -0.0 normalizes cleanly to +0.0 without negative sign; rounding ceiling rejected
+        res_neg_zero = normalize_price_filter_bounds(None, -0.0, None)
+        self.assertEqual(res_neg_zero, (None, 0.0, None))
+        self.assertFalse(math.copysign(1.0, res_neg_zero[1]) < 0)
+        for bad_args in (
+            (True, None, None),
+            (None, False, None),
+            ([1], None, None),
+            ({"a": 1}, None, None),
+            ("-1", None, None),
+            (None, "-0.01", None),
+            (float("nan"), None, None),
+            (float("inf"), None, None),
+            ("1.1234567", None, None),
+            ("10000000", None, None),
+            (None, 9999999.9999999, None),  # L1: rounds up to 10000000.0 after quantize
+            ("$1.00", None, None),
+            ("abc", None, None),
+            ("1.00", "2.00", "2.00"),  # simultaneous max_price and max_price_lt
+            ("5.00", "4.00", None),    # min > max
+            (None, None, "0"),         # max_price_lt <= 0
+            ("2.00", None, "2.00"),    # min >= max_price_lt
+            ("2.50", None, "2.00"),    # min >= max_price_lt
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_args!r}"):
+                normalize_price_filter_bounds(*bad_args)
+
+        # 2. Seed trades across small-cap & large-cap tiers, including:
+        #    - sub-penny $0.9960 (inside $0.50-$0.99, excluded by inclusive <=0.99, included by <1.00)
+        #    - multi-fill trade spanning $0.95 & $1.10 -> avg_entry = $1.025 (lives in $1.00-$1.49)
+        #    - high-priced $520.00 trade ($500+)
+        execs = [
+            # Trade A: < $0.50 ($0.35 -> $0.45, +$100)
+            self._mk_exec(exec_id="p_a1", dt_et="2026-06-03 09:35:00", symbol="PENNY", side="BUY", pos_effect="TO OPEN", qty="1000", price="0.35"),
+            self._mk_exec(exec_id="p_a2", dt_et="2026-06-03 09:40:00", symbol="PENNY", side="SELL", pos_effect="TO CLOSE", qty="1000", price="0.45"),
+            # Trade B: sub-penny $0.9960 ($0.9960 -> $1.0960, +$100)
+            self._mk_exec(exec_id="p_b1", dt_et="2026-06-03 09:50:00", symbol="SUBP", side="BUY", pos_effect="TO OPEN", qty="1000", price="0.9960"),
+            self._mk_exec(exec_id="p_b2", dt_et="2026-06-03 09:55:00", symbol="SUBP", side="SELL", pos_effect="TO CLOSE", qty="1000", price="1.0960"),
+            # Trade C: multi-fill scale-in across $0.95 (100sh) + $1.10 (100sh) -> avg_entry = $1.025; exit $1.225 (+$40)
+            self._mk_exec(exec_id="p_c1", dt_et="2026-06-03 10:00:00", symbol="SPAN", side="BUY", pos_effect="TO OPEN", qty="100", price="0.95"),
+            self._mk_exec(exec_id="p_c2", dt_et="2026-06-03 10:01:00", symbol="SPAN", side="BUY", pos_effect="TO OPEN", qty="100", price="1.10"),
+            self._mk_exec(exec_id="p_c3", dt_et="2026-06-03 10:05:00", symbol="SPAN", side="SELL", pos_effect="TO CLOSE", qty="200", price="1.225"),
+            # Trade D: $3.00-$4.99 ($4.00 -> $3.50, -$50)
+            self._mk_exec(exec_id="p_d1", dt_et="2026-06-03 10:15:00", symbol="SMCP", side="BUY", pos_effect="TO OPEN", qty="100", price="4.00"),
+            self._mk_exec(exec_id="p_d2", dt_et="2026-06-03 10:20:00", symbol="SMCP", side="SELL", pos_effect="TO CLOSE", qty="100", price="3.50"),
+            # Trade E: $500+ ($520 -> $522, +$20)
+            self._mk_exec(exec_id="p_e1", dt_et="2026-06-03 11:00:00", symbol="MEGA", side="BUY", pos_effect="TO OPEN", qty="10", price="520.00"),
+            self._mk_exec(exec_id="p_e2", dt_et="2026-06-03 11:10:00", symbol="MEGA", side="SELL", pos_effect="TO CLOSE", qty="10", price="522.00"),
+        ]
+        self.db.ingest_executions(execs)
+        self.db.rebuild_trades()
+
+        unfilt_stats = self.db.get_detailed_stats()
+        unfilt_cal = self.db.get_calendar_month(2026, 6)
+        self.assertAlmostEqual(unfilt_stats["metrics"]["total_pnl"], 210.0, places=2)
+        self.assertAlmostEqual(unfilt_cal["monthly_pnl"], 210.0, places=2)
+
+        # Verify all 13 price_tiers rows carry exact numeric `lo` / `hi` bounds
+        pt_rows = unfilt_stats["breakdowns"]["price_tiers"]
+        self.assertEqual([r["label"] for r in pt_rows], PRICE_TIERS_ORDERED)
+        for row, (exp_lbl, exp_lo, exp_hi) in zip(pt_rows, PRICE_TIER_SPECS):
+            self.assertEqual(row["label"], exp_lbl)
+            self.assertEqual(row["lo"], exp_lo)
+            self.assertEqual(row["hi"], exp_hi)
+
+        # Partition sum across all 13 half-open [lo, hi) tiers == unfiltered totals 100%
+        sum_stats_pnl = 0.0
+        sum_stats_cnt = 0
+        sum_cal_pnl = 0.0
+        sum_cal_cnt = 0
+        sum_day_pnl = 0.0
+        sum_digest_pnl = 0.0
+        for _lbl, lo, hi in PRICE_TIER_SPECS:
+            st_t = self.db.get_detailed_stats(min_price=lo, max_price_lt=hi)
+            cal_t = self.db.get_calendar_month(2026, 6, min_price=lo, max_price_lt=hi)
+            day_t = self.db.get_day_detail("2026-06-03", min_price=lo, max_price_lt=hi)
+            dig_t = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-06-03", min_price=lo, max_price_lt=hi)
+            self.assertAlmostEqual(st_t["metrics"]["total_pnl"], cal_t["monthly_pnl"], places=2)
+            self.assertAlmostEqual(cal_t["monthly_pnl"], day_t["summary"]["day_pnl"], places=2)
+            self.assertAlmostEqual(day_t["summary"]["day_pnl"], dig_t["headline"]["total_pnl"], places=2)
+            sum_stats_pnl += st_t["metrics"]["total_pnl"]
+            sum_stats_cnt += st_t["metrics"]["total_trades"]
+            sum_cal_pnl += cal_t["monthly_pnl"]
+            sum_cal_cnt += cal_t["monthly_trades"]
+            sum_day_pnl += day_t["summary"]["day_pnl"]
+            sum_digest_pnl += dig_t["headline"]["total_pnl"]
+
+        self.assertEqual(sum_stats_cnt, 5)
+        self.assertEqual(sum_cal_cnt, 5)
+        self.assertAlmostEqual(sum_stats_pnl, 210.0, places=2)
+        self.assertAlmostEqual(sum_cal_pnl, 210.0, places=2)
+        self.assertAlmostEqual(sum_day_pnl, 210.0, places=2)
+        self.assertAlmostEqual(sum_digest_pnl, 210.0, places=2)
+
+        # Multi-fill SPAN (fills $0.95 & $1.10 -> avg_entry $1.025) MUST belong strictly to [$1.00, $1.50), NOT <$1.00
+        under1_day = self.db.get_day_detail("2026-06-03", max_price_lt=1.0)
+        self.assertEqual([t["symbol"] for t in under1_day["trades"]], ["PENNY", "SUBP"])
+        self.assertAlmostEqual(under1_day["summary"]["day_pnl"], 200.0, places=2)
+        # Inclusive max_price=0.99 EXCLUDES $0.9960 SUBP while half-open max_price_lt=1.00 INCLUDES it
+        incl_99_day = self.db.get_day_detail("2026-06-03", max_price=0.99)
+        self.assertEqual([t["symbol"] for t in incl_99_day["trades"]], ["PENNY"])
+        self.assertAlmostEqual(incl_99_day["summary"]["day_pnl"], 100.0, places=2)
+
+        # Chart session context filters markers by trades.avg_entry
+        ctx_span_out = self.db.get_chart_session_context("SPAN", "2026-06-03", max_price_lt=1.0)
+        self.assertEqual(len(ctx_span_out["fills"]), 0)
+        ctx_span_in = self.db.get_chart_session_context("SPAN", "2026-06-03", min_price=1.0, max_price_lt=1.5)
+        self.assertEqual(len(ctx_span_in["fills"]), 3)
+
+        # AI scope backward compatibility: unfiltered scope_key has NO |PRC: suffix; filtered adds |PRC:
+        sc_unfilt = self.db.canonicalize_ai_scope("session", trade_date_et="2026-06-03")
+        self.assertEqual(sc_unfilt["scope_key"], "2026-06-03")
+        sc_filt = self.db.canonicalize_ai_scope("session", trade_date_et="2026-06-03", min_price="0.50", max_price_lt="1.00")
+        self.assertEqual(sc_filt["scope_key"], "2026-06-03|PRC:GE0.5_LT1")
+        self.assertIn("$0.50 - $0.99", sc_filt["scope_label"])
+
+        # HTTP endpoint validation & reconciliation
+        sandbox_cfg = str(self.tmp_path / "sandbox_enforcer_config.json")
+        sandbox_tok = str(self.tmp_path / "sandbox_schwab_token.json")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path, port=0, max_port_tries=1, config_path=sandbox_cfg, token_path=sandbox_tok
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{ctx.bound_port}"
+            tok = ctx.csrf_token
+            st1, cal_j = self._http_req(base, "/api/calendar?year=2026&month=6&min_price=1&max_price_lt=1.5", csrf=tok)
+            st2, day_j = self._http_req(base, "/api/day/2026-06-03?min_price=1&max_price_lt=1.5", csrf=tok)
+            st3, stats_j = self._http_req(base, "/api/stats?min_price=1&max_price_lt=1.5", csrf=tok)
+            st4, cb_j = self._http_req(base, "/api/chart-bars?date=2026-06-03&symbol=SPAN&max_price_lt=1.0", csrf=tok)
+            st5, dd_j = self._http_req(base, "/api/stats/drilldown?subset=best_worst_ticker&min_price=1&max_price_lt=1.5", csrf=tok)
+            self.assertEqual((st1, st2, st3, st4, st5), (200, 200, 200, 200, 200))
+            self.assertAlmostEqual(cal_j["monthly_pnl"], 40.0, places=2)
+            self.assertAlmostEqual(day_j["summary"]["day_pnl"], 40.0, places=2)
+            self.assertAlmostEqual(stats_j["metrics"]["total_pnl"], 40.0, places=2)
+            self.assertEqual(len(cb_j["fills"]), 0)
+            self.assertEqual(dd_j["total_count"], 1)
+            self.assertAlmostEqual(dd_j["total_pnl"], 40.0, places=2)
+
+            # Invalid price / subset / non-finite scratch_threshold params return HTTP 400 (incl. L4 & M1 pre-mutation guard)
+            for bad_url in (
+                "/api/calendar?year=2026&month=6&min_price=-5",
+                "/api/calendar?year=2026&month=6&scratch_threshold=nan",
+                "/api/day/2026-06-03?max_price=1&max_price_lt=1",
+                "/api/stats?min_price=5&max_price=2",
+                "/api/stats/drilldown?subset=tail_losses&max_price_lt=0",
+                "/api/stats/drilldown?subset=rapid_reentry&scratch_threshold=inf",
+                "/api/stats/drilldown?subset=invalid_subset",
+                "/api/chart-bars?date=2026-06-03&symbol=SPAN&min_price=abc",
+            ):
+                code, _ = self._http_req(base, bad_url, csrf=tok)
+                self.assertEqual(code, 400, f"Expected 400 for {bad_url}")
+
+            # M1 audit regression: POST /api/chart-bars/import-csv rejects invalid price BEFORE touching SQLite
+            csv_b64 = base64.b64encode(b"time,open,high,low,close,volume\n2026-06-03 09:35:00,1.0,1.1,0.9,1.05,1000\n").decode("ascii")
+            imp_code, _ = self._http_req(
+                base,
+                "/api/chart-bars/import-csv",
+                method="POST",
+                body={
+                    "date": "2026-06-03",
+                    "symbol": "SPAN",
+                    "file_name": "bars.csv",
+                    "content_b64": csv_b64,
+                    "min_price": -5,
+                },
+                csrf=tok,
+            )
+            self.assertEqual(imp_code, 400)
+            self.assertEqual(self.db.get_ohlcv_day_bars("SPAN", "2026-06-03")["bars"], [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_all_17_new_kpis_edge_cases_behavioral_classifiers_and_drilldown_parity(self) -> None:
+        # 1. Empty DB edge case (valid JSON with allow_nan=False)
+        empty_s = self.db.get_detailed_stats()
+        json.dumps(empty_s, allow_nan=False)
+        em = empty_s["metrics"]
+        self.assertIsNone(em["breakeven_win_rate_pct"])
+        self.assertIsNone(em["median_winning_trade"])
+        self.assertFalse(em["tail_loss_ready"])
+        self.assertIsNone(em["tail_loss_threshold"])
+        self.assertIsNone(em["trough_bounce_pnl"])
+        self.assertIsNone(em["best_ticker"])
+        self.assertIsNone(em["worst_ticker"])
+        self.assertIsNone(em["trades_per_active_hour"])
+
+        # 2. Seed rich multi-day dataset testing:
+        #    - Day 1 (2026-06-01):
+        #        * T1 (Acct A, 08:30 Pre, AAPL): +$100 win (1st trade of day; same-second split fills -> 1-Shot!)
+        #        * T2 (Acct A, 09:35 OpenHr, NVDA): -$40 loss (closes 09:40:00)
+        #        * T3 (Acct B, 09:36 OpenHr, TSLA): +$200 win (closes 09:40:00 SAME SECOND as Acct A loss! Must NOT net Acct A's loss!)
+        #        * T4 (Acct A, 09:40:00 -> 0s flip! Rapid Re-Entry <2m after Acct A's T2 loss; -$50 loss, closes 09:42:00)
+        #        * T5 (Acct A, 09:43:00 -> 60s Rapid Re-Entry <2m; -$60 loss, closes 09:45:00)
+        #        * T6 (Acct A, 09:46:00 -> 60s Rapid Re-Entry <2m; -$300 TAIL LOSS >2x med! closes 09:48:00)
+        #        * T7 (Acct A, 09:50:00 -> Entered AFTER 3L+ streak (T4, T5, T6; note T2 was followed by T3 win on Acct B at 09:40:00 so streak at 09:50 is 3L: T4,T5,T6)!
+        #              AND Ticker Churn Try #4 on NVDA! Scale-in/out 3 clusters -> Scaled! Option contract! +$20 win)
+        #    - Day 2 (2026-06-02):
+        #        * T8 (Acct A, 11:00 Rest RTH, SHORT AMD): +$500 win (closes 11:10:00)
+        #        * T9 (Acct A, 16:30 AH, SCRATCH AAPL): $0.00 scratch (closes 16:35:00)
+        execs = [
+            # T1: 08:30 Pre, AAPL, 2 same-second entry fills (50 + 50 at 08:30:00) + 1 exit -> 2 clusters (1-Shot!), peak 100 sh, +$100
+            self._mk_exec(exec_id="k1a", dt_et="2026-06-01 08:30:00", symbol="AAPL", side="BUY", pos_effect="TO OPEN", qty="50", price="10.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k1b", dt_et="2026-06-01 08:30:00", symbol="AAPL", side="BUY", pos_effect="TO OPEN", qty="50", price="10.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k1c", dt_et="2026-06-01 08:35:00", symbol="AAPL", side="SELL", pos_effect="TO CLOSE", qty="100", price="11.00", account="SCHWAB_AAAA"),
+            # T2: 09:35 OpenHr, NVDA Try #1, Acct A, -$40, closes 09:40:00
+            self._mk_exec(exec_id="k2a", dt_et="2026-06-01 09:35:00", symbol="NVDA", side="BUY", pos_effect="TO OPEN", qty="100", price="10.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k2b", dt_et="2026-06-01 09:40:00", symbol="NVDA", side="SELL", pos_effect="TO CLOSE", qty="100", price="9.60", account="SCHWAB_AAAA"),
+            # T3: 09:36 OpenHr, TSLA, Acct B, +$200, closes 09:40:00 (cross-account same-second win)
+            self._mk_exec(exec_id="k3a", dt_et="2026-06-01 09:36:00", symbol="TSLA", side="BUY", pos_effect="TO OPEN", qty="100", price="20.00", account="SCHWAB_BBBB"),
+            self._mk_exec(exec_id="k3b", dt_et="2026-06-01 09:40:00", symbol="TSLA", side="SELL", pos_effect="TO CLOSE", qty="100", price="22.00", account="SCHWAB_BBBB"),
+            # T4: 09:40:00 (0s flip on Acct A!), NVDA Try #2, -$50, closes 09:42:00
+            self._mk_exec(exec_id="k4a", dt_et="2026-06-01 09:40:00", symbol="NVDA", side="BUY", pos_effect="TO OPEN", qty="100", price="10.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k4b", dt_et="2026-06-01 09:42:00", symbol="NVDA", side="SELL", pos_effect="TO CLOSE", qty="100", price="9.50", account="SCHWAB_AAAA"),
+            # T5: 09:43:00 (60s after T4), NVDA Try #3, -$60, closes 09:45:00
+            self._mk_exec(exec_id="k5a", dt_et="2026-06-01 09:43:00", symbol="NVDA", side="BUY", pos_effect="TO OPEN", qty="100", price="10.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k5b", dt_et="2026-06-01 09:45:00", symbol="NVDA", side="SELL", pos_effect="TO CLOSE", qty="100", price="9.40", account="SCHWAB_AAAA"),
+            # T6: 09:46:00 (60s after T5), NVDA Try #4 (Churn!), -$300 (Tail Loss > 2x median |loss| = 2*55 = 110!), closes 09:48:00
+            self._mk_exec(exec_id="k6a", dt_et="2026-06-01 09:46:00", symbol="NVDA", side="BUY", pos_effect="TO OPEN", qty="100", price="10.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k6b", dt_et="2026-06-01 09:48:00", symbol="NVDA", side="SELL", pos_effect="TO CLOSE", qty="100", price="7.00", account="SCHWAB_AAAA"),
+            # T7: 09:50:00 (120s == NOT <2m! Entered after 3L streak T4,T5,T6 -> Tilt Streak 3L+! NVDA Option Try #5 -> Churn! 3 clusters -> Scaled! +$20)
+            self._mk_exec(exec_id="k7a", dt_et="2026-06-01 09:50:00", symbol="NVDA 260619C100", underlying="NVDA", asset_type="OPTION", multiplier="100", side="BUY", pos_effect="TO OPEN", qty="1", price="1.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k7b", dt_et="2026-06-01 09:51:00", symbol="NVDA 260619C100", underlying="NVDA", asset_type="OPTION", multiplier="100", side="BUY", pos_effect="TO OPEN", qty="1", price="1.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k7c", dt_et="2026-06-01 09:54:00", symbol="NVDA 260619C100", underlying="NVDA", asset_type="OPTION", multiplier="100", side="SELL", pos_effect="TO CLOSE", qty="2", price="1.10", account="SCHWAB_AAAA"),
+            # T8: Day 2, 11:00 Rest RTH, Short AMD, 500 shares -> oversized equity notional ($10,000 vs median $1,000), +$500
+            self._mk_exec(exec_id="k8a", dt_et="2026-06-02 11:00:00", symbol="AMD", side="SELL", pos_effect="TO OPEN", qty="500", price="20.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k8b", dt_et="2026-06-02 11:10:00", symbol="AMD", side="BUY", pos_effect="TO CLOSE", qty="500", price="19.00", account="SCHWAB_AAAA"),
+            # T9: Day 2, 16:30 AH, AAPL scratch ($0.00)
+            self._mk_exec(exec_id="k9a", dt_et="2026-06-02 16:30:00", symbol="AAPL", side="BUY", pos_effect="TO OPEN", qty="100", price="10.00", account="SCHWAB_AAAA"),
+            self._mk_exec(exec_id="k9b", dt_et="2026-06-02 16:35:00", symbol="AAPL", side="SELL", pos_effect="TO CLOSE", qty="100", price="10.00", account="SCHWAB_AAAA"),
+        ]
+        self.db.ingest_executions(execs)
+        self.db.rebuild_trades()
+
+        stats = self.db.get_detailed_stats()
+        json.dumps(stats, allow_nan=False)
+        m = stats["metrics"]
+
+        # Total trades = 9 (4W: 100, 200, 20, 500 = +820; 4L: -40, -50, -60, -300 = -450; 1S: 0 -> total +370)
+        self.assertEqual(m["total_trades"], 9)
+        self.assertAlmostEqual(m["total_pnl"], 370.0, places=2)
+        # 1. Breakeven WR: avg_win=205, |avg_loss|=112.5, r=205/112.5=1.8222..., BE=100/(1+r)=35.43%, WR_ex=50% -> edge=+14.57
+        self.assertAlmostEqual(m["breakeven_win_rate_pct"], 35.43, places=2)
+        self.assertAlmostEqual(m["win_rate_edge_pts"], 14.57, places=2)
+        # 2. Median Win / Loss: wins [20,100,200,500] -> 150; losses [-300,-60,-50,-40] -> -55; med_rr = 150/55 = 2.73
+        self.assertAlmostEqual(m["median_winning_trade"], 150.0, places=2)
+        self.assertAlmostEqual(m["median_losing_trade"], -55.0, places=2)
+        self.assertAlmostEqual(m["median_payoff_ratio"], 2.73, places=2)
+        self.assertAlmostEqual(m["median_trade_pnl"], 0.0, places=2)
+        # 3. Ex-Outlier P&L: total 370 - 500 = -130; total 370 - (-300) = +670; 500/820 = 61.0%
+        self.assertAlmostEqual(m["ex_largest_win_pnl"], -130.0, places=2)
+        self.assertAlmostEqual(m["ex_largest_loss_pnl"], 670.0, places=2)
+        self.assertAlmostEqual(m["largest_win_pct_of_gross_profit"], 61.0, places=1)
+        # 4. Tail Losses (>2x med |loss| = $110): only T6 (-$300) matches -> count=1, pnl=-300, 66.7% of -450
+        self.assertTrue(m["tail_loss_ready"])
+        self.assertEqual(m["tail_loss_count"], 1)
+        self.assertAlmostEqual(m["tail_loss_pnl"], -300.0, places=2)
+        self.assertAlmostEqual(m["tail_loss_threshold"], 110.0, places=2)
+        self.assertAlmostEqual(m["tail_loss_pct_of_gross_loss"], 66.7, places=1)
+        # 5. Rapid Re-Entry (<2m): T4 (0s flip despite Acct B win!), T5 (60s), T6 (60s); T7 is 120s (NOT <120) -> 3 trades, -$410, 1 zero-sec flip
+        self.assertEqual(m["rapid_reentry_count"], 3)
+        self.assertEqual(m["rapid_reentry_zero_sec_count"], 1)
+        self.assertAlmostEqual(m["rapid_reentry_pnl"], -410.0, places=2)
+        self.assertAlmostEqual(m["rapid_reentry_win_rate"], 0.0, places=1)
+        # 6. Tilt Streak (3L+): T7 entered at 09:50 after 3L streak (T4, T5, T6) -> count=1, pnl=+$20, 100.0% WR
+        self.assertEqual(m["tilt_streak_count"], 1)
+        self.assertAlmostEqual(m["tilt_streak_pnl"], 20.0, places=2)
+        self.assertAlmostEqual(m["tilt_streak_win_rate"], 100.0, places=1)
+        # 7. Ticker Churn (Try 4+ on NVDA underlying: T6 #4 -$300 + T7 #5 +$20 = -$280; Tries 1-3 = +$650; sum == +$370!)
+        self.assertEqual(m["ticker_churn_count"], 2)
+        self.assertAlmostEqual(m["ticker_churn_pnl"], -280.0, places=2)
+        self.assertAlmostEqual(m["ticker_churn_win_rate"], 50.0, places=1)
+        self.assertEqual(m["ticker_tries_1_3_count"], 7)
+        self.assertAlmostEqual(m["ticker_tries_1_3_pnl"], 650.0, places=2)
+        self.assertAlmostEqual(m["ticker_churn_pnl"] + m["ticker_tries_1_3_pnl"], m["total_pnl"], places=2)
+        # 8. 1st Trade of Day: Day 1 T1 (+100, day finished red -130), Day 2 T8 (+500, day finished green +500)
+        self.assertEqual(m["first_trade_days"], 2)
+        self.assertAlmostEqual(m["first_trade_pnl"], 600.0, places=2)
+        self.assertAlmostEqual(m["first_trade_win_rate"], 100.0, places=1)
+        self.assertEqual(m["first_trade_wins"], 2)
+        self.assertEqual(m["first_trade_win_green_days"], 1)
+        self.assertAlmostEqual(m["first_trade_green_day_after_win_pct"], 50.0, places=1)
+        self.assertIsNone(m["first_trade_single"])
+        # 9. Long vs Short: Long 8t (-130), Short 1t (+500)
+        self.assertEqual(m["long_trades"], 8)
+        self.assertAlmostEqual(m["long_pnl"], -130.0, places=2)
+        self.assertEqual(m["short_trades"], 1)
+        self.assertAlmostEqual(m["short_pnl"], 500.0, places=2)
+        # 10. Pre / RTH / AH: Pre=T1(+100,1t), RTH=T2..T8(+270,7t), AH=T9($0,1t scratch -> WR=0.0!)
+        self.assertAlmostEqual(m["premarket_pnl"], 100.0, places=2)
+        self.assertEqual(m["premarket_trades"], 1)
+        self.assertAlmostEqual(m["rth_pnl"], 270.0, places=2)
+        self.assertEqual(m["rth_trades"], 7)
+        self.assertAlmostEqual(m["afterhours_pnl"], 0.0, places=2)
+        self.assertEqual(m["afterhours_trades"], 1)
+        self.assertEqual(m["afterhours_win_rate"], 0.0)
+        # 11. Opening Hr vs Rest RTH: OpenHr=T2..T7(-230,6t), RestRTH=T8(+500,1t)
+        self.assertAlmostEqual(m["opening_hour_pnl"], -230.0, places=2)
+        self.assertEqual(m["opening_hour_trades"], 6)
+        self.assertAlmostEqual(m["rest_of_rth_pnl"], 500.0, places=2)
+        self.assertEqual(m["rest_of_rth_trades"], 1)
+        # 12. Best & Worst Ticker: Best AMD (+500), Worst NVDA (-450)
+        self.assertEqual(m["best_ticker"]["symbol"], "AMD")
+        self.assertAlmostEqual(m["best_ticker"]["pnl"], 500.0, places=2)
+        self.assertEqual(m["worst_ticker"]["symbol"], "NVDA")
+        self.assertAlmostEqual(m["worst_ticker"]["pnl"], -450.0, places=2)
+        # 13. Position sizing & oversized (>1.5x median equity notional): 8 equity trades -> oversized_ready=True
+        self.assertEqual(m["equity_trades_count"], 8)
+        self.assertAlmostEqual(m["max_peak_equity_shares"], 500.0, places=2)
+        self.assertEqual(m["option_trades_count"], 1)
+        self.assertAlmostEqual(m["max_peak_option_contracts"], 2.0, places=2)
+        self.assertTrue(m["oversized_ready"])
+        self.assertEqual(m["oversized_trades_count"], 2)  # TSLA ($2k) & AMD ($10k) > 1.5 * $1k median
+        self.assertAlmostEqual(m["oversized_trades_pnl"], 700.0, places=2)
+        # 14. Scale In/Out vs 1-Shot: only T7 has 3 clusters (+20); T1's same-second fills collapse to 2 clusters (1-Shot)
+        self.assertEqual(m["scaled_trades_count"], 1)
+        self.assertAlmostEqual(m["scaled_trades_pnl"], 20.0, places=2)
+        self.assertEqual(m["oneshot_trades_count"], 8)
+        self.assertAlmostEqual(m["oneshot_trades_pnl"], 350.0, places=2)
+        # 15. Median Hold & Ratio
+        self.assertIsNotNone(m["median_hold_win_seconds"])
+        self.assertIsNotNone(m["median_hold_loss_seconds"])
+        self.assertIsNotNone(m["hold_loss_to_win_ratio"])
+        # 16. Peak Giveback & Bounce: cum goes +100 -> +60 -> +260 -> +210 -> +150 -> -150 (trough!) -> -130 -> +370 (peak!) -> +370
+        self.assertAlmostEqual(m["cum_peak_pnl"], 370.0, places=2)
+        self.assertAlmostEqual(m["peak_giveback_pnl"], 0.0, places=2)
+        self.assertAlmostEqual(m["cum_trough_pnl"], -150.0, places=2)
+        self.assertAlmostEqual(m["trough_bounce_pnl"], 520.0, places=2)
+        # 17. Multi-day Green Days & Recovery: 1W/1L of 2d = 50.0%, max_dd=-410 (+260 -> -150), RF = 370/410 = 0.90
+        self.assertAlmostEqual(m["winning_days_pct"], 50.0, places=1)
+        self.assertAlmostEqual(m["recovery_factor"], 0.90, places=2)
+        self.assertIsNone(m["trades_per_active_hour"])
+
+        # 3. Single-day filter checks: 1st Trade single + Trade Cadence + negative-trough-only bounce
+        d2_stats = self.db.get_detailed_stats(date_from="2026-06-02", date_to="2026-06-02")
+        m2 = d2_stats["metrics"]
+        self.assertIsNotNone(m2["first_trade_single"])
+        self.assertEqual(m2["first_trade_single"]["symbol"], "AMD")
+        self.assertIsNone(m2["trough_bounce_pnl"])  # Never went negative on Day 2!
+        self.assertTrue(m2["recovery_factor_infinite"])
+        self.assertIsNotNone(m2["trades_per_active_hour"])  # 2 trades over 5h35m >= 30m -> ~0.4/hr
+        self.assertFalse(m2["tail_loss_ready"])  # 0 losses < 3
+
+        # 4. Lazy drill-down exact parity with KPI tiles for all 5 subsets
+        for sub_name, exp_cnt, exp_pnl in (
+            ("tail_losses", m["tail_loss_count"], m["tail_loss_pnl"]),
+            ("rapid_reentry", m["rapid_reentry_count"], m["rapid_reentry_pnl"]),
+            ("tilt_streak", m["tilt_streak_count"], m["tilt_streak_pnl"]),
+            ("ticker_churn", m["ticker_churn_count"], m["ticker_churn_pnl"]),
+        ):
+            dd = self.db.get_stats_drilldown(sub_name)
+            self.assertEqual(dd["total_count"], exp_cnt, f"Count mismatch for {sub_name}")
+            self.assertAlmostEqual(dd["total_pnl"], exp_pnl, places=2, msg=f"P&L mismatch for {sub_name}")
+        dd_bw = self.db.get_stats_drilldown("best_worst_ticker")
+        self.assertEqual(dd_bw["best_symbol"], "AMD")
+        self.assertEqual(dd_bw["worst_symbol"], "NVDA")
+        self.assertEqual(dd_bw["total_count"], 5)  # 1 AMD + 4 NVDA equity trades
+        # M3 audit regression: balanced cap guarantees both best & worst tickers appear under small limit
+        dd_bw_cap = self.db.get_stats_drilldown("best_worst_ticker", limit=2)
+        self.assertTrue(dd_bw_cap["truncated"])
+        self.assertEqual(dd_bw_cap["total_count"], 5)
+        self.assertEqual({t["symbol"] for t in dd_bw_cap["trades"]}, {"AMD", "NVDA"})
+
+        with self.assertRaises(ValueError):
+            self.db.get_stats_drilldown("bogus_subset")
+
+    def test_calendar_overlays_multilot_open_partial_close_fade_tilt_and_day_detail_parity(self) -> None:
+        # Day 1 (2026-07-06): Single multi-lot losing trade (4 entry lots -> 1 exit) MUST NOT double-count as 4 losing tries/streak/re-entries!
+        # Plus an OPEN partially closed trade (`exit_time_utc IS NULL`) closing 100 of 200 shares on 2026-07-06!
+        # Day 2 (2026-07-07): Intraday Fade (peak +$300, closes +$140 <= 50% of $300 -> is_fade=True) + Option driver short_symbol + scratch win_rate parity
+        # Day 3 (2026-07-08): Tilt alert via 5 consecutive intraday losses + 4 losing tries on one ticker
+        execs = [
+            # Day 1: 4 separate entry fills on MLOT -> 1 single exit fill = 4 lot_matches for ONE trade_id (-$40 total)
+            self._mk_exec(exec_id="c1a", dt_et="2026-07-06 09:35:00", symbol="MLOT", side="BUY", pos_effect="TO OPEN", qty="10", price="10.00"),
+            self._mk_exec(exec_id="c1b", dt_et="2026-07-06 09:36:00", symbol="MLOT", side="BUY", pos_effect="TO OPEN", qty="10", price="10.00"),
+            self._mk_exec(exec_id="c1c", dt_et="2026-07-06 09:37:00", symbol="MLOT", side="BUY", pos_effect="TO OPEN", qty="10", price="10.00"),
+            self._mk_exec(exec_id="c1d", dt_et="2026-07-06 09:38:00", symbol="MLOT", side="BUY", pos_effect="TO OPEN", qty="10", price="10.00"),
+            self._mk_exec(exec_id="c1e", dt_et="2026-07-06 09:40:00", symbol="MLOT", side="SELL", pos_effect="TO CLOSE", qty="40", price="9.00"),
+            # Day 1: OPEN partially closed trade (buy 200, sell 100 -> status='OPEN', exit_time_utc IS NULL, realized +$100)
+            self._mk_exec(exec_id="c1p1", dt_et="2026-07-06 10:00:00", symbol="PART", side="BUY", pos_effect="TO OPEN", qty="200", price="5.00"),
+            self._mk_exec(exec_id="c1p2", dt_et="2026-07-06 10:05:00", symbol="PART", side="SELL", pos_effect="TO CLOSE", qty="100", price="6.00"),
+            # Day 2: Intraday Fade: Option SPY call +$300, then XYZ -$160 -> peak +$300, close +$140 (<=150 -> Fade!), plus $1.00 scratch when tol=2.0
+            self._mk_exec(exec_id="c2a1", dt_et="2026-07-07 09:35:00", symbol="SPY 260717C550", underlying="SPY", asset_type="OPTION", multiplier="100", side="BUY", pos_effect="TO OPEN", qty="3", price="2.00"),
+            self._mk_exec(exec_id="c2a2", dt_et="2026-07-07 09:45:00", symbol="SPY 260717C550", underlying="SPY", asset_type="OPTION", multiplier="100", side="SELL", pos_effect="TO CLOSE", qty="3", price="3.00"),
+            self._mk_exec(exec_id="c2b1", dt_et="2026-07-07 10:00:00", symbol="XYZ", side="BUY", pos_effect="TO OPEN", qty="100", price="10.00"),
+            self._mk_exec(exec_id="c2b2", dt_et="2026-07-07 10:10:00", symbol="XYZ", side="SELL", pos_effect="TO CLOSE", qty="100", price="8.40"),
+            self._mk_exec(exec_id="c2c1", dt_et="2026-07-07 11:00:00", symbol="SCR", side="BUY", pos_effect="TO OPEN", qty="100", price="5.00"),
+            self._mk_exec(exec_id="c2c2", dt_et="2026-07-07 11:05:00", symbol="SCR", side="SELL", pos_effect="TO CLOSE", qty="100", price="5.01"),
+            # Day 3: 5 consecutive rapid losses on CHRN -> triggers 5L streak, >=3x <2m rapid re-entries, AND >=4 losing tries on CHRN
+            self._mk_exec(exec_id="c3_1a", dt_et="2026-07-08 09:31:00", symbol="CHRN", side="BUY", pos_effect="TO OPEN", qty="100", price="5.00"),
+            self._mk_exec(exec_id="c3_1b", dt_et="2026-07-08 09:32:00", symbol="CHRN", side="SELL", pos_effect="TO CLOSE", qty="100", price="4.80"),
+            self._mk_exec(exec_id="c3_2a", dt_et="2026-07-08 09:33:00", symbol="CHRN", side="BUY", pos_effect="TO OPEN", qty="100", price="5.00"),
+            self._mk_exec(exec_id="c3_2b", dt_et="2026-07-08 09:34:00", symbol="CHRN", side="SELL", pos_effect="TO CLOSE", qty="100", price="4.80"),
+            self._mk_exec(exec_id="c3_3a", dt_et="2026-07-08 09:35:00", symbol="CHRN", side="BUY", pos_effect="TO OPEN", qty="100", price="5.00"),
+            self._mk_exec(exec_id="c3_3b", dt_et="2026-07-08 09:36:00", symbol="CHRN", side="SELL", pos_effect="TO CLOSE", qty="100", price="4.80"),
+            self._mk_exec(exec_id="c3_4a", dt_et="2026-07-08 09:37:00", symbol="CHRN", side="BUY", pos_effect="TO OPEN", qty="100", price="5.00"),
+            self._mk_exec(exec_id="c3_4b", dt_et="2026-07-08 09:38:00", symbol="CHRN", side="SELL", pos_effect="TO CLOSE", qty="100", price="4.80"),
+            self._mk_exec(exec_id="c3_5a", dt_et="2026-07-08 09:39:00", symbol="CHRN", side="BUY", pos_effect="TO OPEN", qty="100", price="5.00"),
+            self._mk_exec(exec_id="c3_5b", dt_et="2026-07-08 09:40:00", symbol="CHRN", side="SELL", pos_effect="TO CLOSE", qty="100", price="4.80"),
+        ]
+        self.db.ingest_executions(execs)
+        self.db.rebuild_trades()
+
+        cal = self.db.get_calendar_month(2026, 7, scratch_threshold=2.0)
+        by_date = {d["date"]: d for wk in cal["weeks"] for d in wk["days"] if d["in_month"]}
+
+        # Day 1: 1 losing trade (MLOT across 4 lots!) + 1 winning OPEN partial trade (PART) -> 1W/1L, 50% WR, ZERO tilt alert!
+        d1 = by_date["2026-07-06"]
+        dd1 = self.db.get_day_detail("2026-07-06", scratch_threshold=2.0)
+        self.assertEqual(d1["wins"], dd1["summary"]["wins"])
+        self.assertEqual(d1["losses"], dd1["summary"]["losses"])
+        self.assertEqual(d1["win_rate"], dd1["summary"]["win_rate"])
+        self.assertEqual(d1["profit_factor"], dd1["summary"]["profit_factor"])
+        self.assertFalse(d1["tilt_alert"])
+        self.assertFalse(d1["is_fade"])
+
+        # Day 2: Fade detected, option driver short_symbol == "SPY", scratch_threshold=2.0 gives 1W/1L/1S -> 50.0% ex-scratch WR
+        d2 = by_date["2026-07-07"]
+        dd2 = self.db.get_day_detail("2026-07-07", scratch_threshold=2.0)
+        self.assertEqual(d2["wins"], 1)
+        self.assertEqual(d2["losses"], 1)
+        self.assertEqual(d2["scratches"], 1)
+        self.assertEqual(d2["win_rate"], 50.0)
+        self.assertEqual(d2["win_rate"], dd2["summary"]["win_rate"])
+        self.assertAlmostEqual(d2["intraday_peak"], 300.0, places=2)
+        self.assertTrue(d2["is_fade"])
+        self.assertEqual(d2["driver_top"]["short_symbol"], "SPY")
+        self.assertEqual(d2["driver_worst"]["short_symbol"], "XYZ")
+
+        # Day 3: Tilt alert fires with all 3 reasons
+        d3 = by_date["2026-07-08"]
+        self.assertTrue(d3["tilt_alert"])
+        self.assertEqual(len(d3["tilt_reasons"]), 3)
+
+        # Weekly summary reconciles with that week's days
+        wk2 = next(wk for wk in cal["weeks"] if any(d["date"] == "2026-07-06" for d in wk["days"]))
+        self.assertEqual(wk2["winning_days"], 2)
+        self.assertEqual(wk2["losing_days"], 1)
+        self.assertEqual(wk2["wins"], 2)
+        self.assertEqual(wk2["losses"], 7)
+        self.assertAlmostEqual(wk2["win_rate"], round(100.0 * 2 / 9, 1), places=1)
+
+    def test_frontend_price_url_sync_42_tiles_drilldown_and_calendar_overlays_js(self) -> None:
+        sandbox_cfg = str(self.tmp_path / "sandbox_enforcer_config.json")
+        sandbox_tok = str(self.tmp_path / "sandbox_schwab_token.json")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path, port=0, max_port_tries=1, config_path=sandbox_cfg, token_path=sandbox_tok
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{ctx.bound_port}/", timeout=3.0) as resp:
+                html_txt = resp.read().decode("utf-8")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+        m_script = re.search(r"<script>(.*)</script>", html_txt, re.DOTALL)
+        assert m_script is not None
+        js_code = m_script.group(1)
+
+        # Static checks: zero external URLs, all getElementById IDs exist in HTML, zero innerHTML inside #calGrid block
+        self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_txt), [])
+        html_ids = set(re.findall(r'\bid="([^"]+)"', html_txt))
+        js_ids = set(re.findall(r'document\.getElementById\("([^"]+)"\)', js_code))
+        self.assertEqual(js_ids - html_ids, set())
+
+        fn_cal_start = js_code.index("function buildCalendarTileElement(")
+        fn_cal_end = js_code.index('const legEl = document.getElementById("calFeeLegendStrip");', fn_cal_start)
+        cal_block = js_code[fn_cal_start:fn_cal_end]
+        self.assertNotIn("innerHTML", cal_block)
+        self.assertIn("function renderCalendarGrid(", cal_block)
+
+        # Responsive 42-tile grid divisors (7, 6, 3, 2, 1)
+        for grid_rule in ("repeat(7, minmax(0, 1fr))", "repeat(6, minmax(0, 1fr))", "repeat(3, minmax(0, 1fr))", "repeat(2, minmax(0, 1fr))"):
+            self.assertIn(grid_rule, html_txt)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        # 1. Syntax check entire embedded JS
+        js_path = self.tmp_path / "v280_syntax.js"
+        js_path.write_text(js_code, encoding="utf-8")
+        syn = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(syn.returncode, 0, msg=f"JS syntax error:\n{syn.stderr}")
+
+        # 2. Extract and exercise URL price filter sync, clickable bar containment, and default-OFF Calendar overlays + XSS
+        def _extract_fn(src: str, sig: str) -> str:
+            idx = src.index(sig)
+            brace = src.index("{", idx)
+            depth = 0
+            in_str = None
+            esc_ch = False
+            in_sl = False
+            in_ml = False
+            i = brace
+            while i < len(src):
+                ch = src[i]
+                nxt = src[i + 1] if i + 1 < len(src) else ""
+                if in_sl:
+                    if ch == "\n":
+                        in_sl = False
+                elif in_ml:
+                    if ch == "*" and nxt == "/":
+                        in_ml = False
+                        i += 1
+                elif in_str:
+                    if esc_ch:
+                        esc_ch = False
+                    elif ch == "\\":
+                        esc_ch = True
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch == "/" and nxt == "/":
+                        in_sl = True
+                        i += 1
+                    elif ch == "/" and nxt == "*":
+                        in_ml = True
+                        i += 1
+                    elif ch in ("'", '"', "`"):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return src[idx : i + 1]
+                i += 1
+            raise AssertionError(f"Could not extract {sig}")
+
+        fns_js = "\n\n".join(
+            _extract_fn(js_code, sig)
+            for sig in (
+                "function defaultCalSquarePrefs(",
+                "function parsePriceBoundStrict(",
+                "function fmtCanonPriceNum(",
+                "function emptyPriceFilter(",
+                "function normalizePriceFilterObj(",
+                "function hasActivePriceFilter(",
+                "function priceFilterToKey(",
+                "function parsePriceFilterFromSearch(",
+                "function buildNavSearchWithPrice(",
+                "function navEntryRouteKey(",
+                "function isPriceRowExactMatch(",
+                "function isPriceRowActiveInFilter(",
+                "function buildCalendarTileElement(",
+                "function syncCalendarTileForDate(",
+                "function renderCalendarGrid(",
+            )
+        )
+        harness = (
+            "const assert = require('assert');\n"
+            "class FakeEl {\n"
+            "  constructor(tag) { this.tagName = tag.toUpperCase(); this.className = ''; this.textContent = ''; this.title = ''; this.style = {}; this.attrs = {}; this.children = []; this.parentNode = null; }\n"
+            "  setAttribute(k, v) { this.attrs[k] = String(v); }\n"
+            "  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }\n"
+            "  appendChild(c) { if (c.isFrag) { for (const x of c.children) this.appendChild(x); c.children = []; return c; } c.parentNode = this; this.children.push(c); return c; }\n"
+            "  replaceChild(n, o) { const i = this.children.indexOf(o); if (i >= 0) { n.parentNode = this; o.parentNode = null; this.children[i] = n; } return o; }\n"
+            "  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) { c.parentNode = null; this.children.splice(i, 1); } return c; }\n"
+            "  get firstChild() { return this.children[0] || null; }\n"
+            "  querySelectorAll(sel) {\n"
+            "    const cls = sel.startsWith('.') ? sel.slice(1) : '';\n"
+            "    const out = [];\n"
+            "    const walk = (n) => { for (const ch of n.children || []) { if (!cls || (ch.className || '').split(/\\s+/).includes(cls)) out.push(ch); walk(ch); } };\n"
+            "    walk(this); return out;\n"
+            "  }\n"
+            "}\n"
+            "const gridEl = new FakeEl('div');\n"
+            "const document = {\n"
+            "  getElementById: (id) => (id === 'calGrid' ? gridEl : null),\n"
+            "  createElement: (tag) => new FakeEl(tag),\n"
+            "  createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),\n"
+            "  createDocumentFragment: () => ({ isFrag: true, children: [], appendChild(c) { this.children.push(c); return c; } })\n"
+            "};\n"
+            "function fmtMoney(v, sp) { const n = Number(v || 0); return (n < 0 ? '-$' : (n > 0 && sp ? '+$' : '$')) + Math.abs(n).toFixed(2); }\n"
+            "function pnlClass(v) { return Number(v) > 0 ? 'pos' : (Number(v) < 0 ? 'neg' : 'flat'); }\n"
+            "const state = { calWeekMode: 'workweek', calSquareView: 'clean', calSquarePrefs: null, calendarDaysByDate: new Map(), calendarMonthCache: null, priceFilter: { min: null, max: null, max_lt: null } };\n"
+            + fns_js
+            + "\n"
+            "state.calSquarePrefs = defaultCalSquarePrefs();\n"
+            "// 1. Default-OFF contract: every checkbox false, clean view renders zero overlay nodes\n"
+            "assert.strictEqual(Object.values(state.calSquarePrefs).every(v => v === false), true);\n"
+            "const sampleDay = {\n"
+            "  date: '2026-07-07', day: 7, in_month: true, is_weekend: false, pnl: 140, trade_count: 3, volume: 12500,\n"
+            "  wins: 2, losses: 1, scratches: 0, win_rate: 66.7, profit_factor: 1.88, profit_factor_infinite: false,\n"
+            "  driver_top: { symbol: '<img onerror=alert(1)>', short_symbol: '<img onerror=alert(1)>', pnl: 300 },\n"
+            "  driver_worst: { symbol: 'XYZ', short_symbol: 'XYZ', pnl: -160 },\n"
+            "  intraday_peak: 300, intraday_trough: -20, is_fade: true, tilt_alert: true, tilt_reasons: ['5-trade loss streak'],\n"
+            "  has_note: false, has_body_note: false, tile_label: '', tile_headline: '', nyse_holiday: null\n"
+            "};\n"
+            "const calData = { weeks: [{ label: 'Week 1', has_in_month_weekdays: true, total_pnl: 140, trade_count: 3, weekend_trade_count: 0, winning_days: 1, losing_days: 0, win_rate: 66.7, days: [sampleDay] }] };\n"
+            "state.calendarDaysByDate.set('2026-07-07', Object.assign({}, sampleDay));\n"
+            "state.calendarMonthCache = calData;\n"
+            "renderCalendarGrid(calData);\n"
+            "assert.strictEqual(gridEl.querySelectorAll('.cal-sq-micro').length, 0);\n"
+            "assert.strictEqual(gridEl.querySelectorAll('.cal-sq-pill').length, 0);\n"
+            "// 2. Live note edit patched into cache, then switching to Details shows overlays + preserves note badge + textContent XSS safe\n"
+            "syncCalendarTileForDate('2026-07-07', { has_note: true, has_body_note: true });\n"
+            "state.calSquareView = 'details';\n"
+            "Object.keys(state.calSquarePrefs).forEach(k => { state.calSquarePrefs[k] = true; });\n"
+            "renderCalendarGrid(state.calendarMonthCache);\n"
+            "assert.ok(gridEl.querySelectorAll('.cal-sq-pill').length === 2);\n"
+            "assert.strictEqual(gridEl.querySelectorAll('.cal-note-badge').length, 1);\n"
+            "assert.ok(gridEl.querySelectorAll('.cal-sq-micro').length >= 3); // 2 day micro-rows + 1 weekly extra\n"
+            "const drvNode = gridEl.querySelectorAll('.driver')[0];\n"
+            "assert.strictEqual(drvNode.children[0].textContent, '+<img onerror=alert(1)>');\n"
+            "// 3. Switching back to Clean hides overlays in 0ms while keeping calSquarePrefs intact & note badge alive\n"
+            "state.calSquareView = 'clean';\n"
+            "renderCalendarGrid(state.calendarMonthCache);\n"
+            "assert.strictEqual(gridEl.querySelectorAll('.cal-sq-micro').length, 0);\n"
+            "assert.strictEqual(gridEl.querySelectorAll('.cal-sq-pill').length, 0);\n"
+            "assert.strictEqual(gridEl.querySelectorAll('.cal-note-badge').length, 1);\n"
+            "assert.strictEqual(state.calSquarePrefs.win_rate, true);\n"
+            "// 4. URL price filter parse/serialize & malformed fail-closed + clickable bar containment\n"
+            "assert.deepStrictEqual(parsePriceFilterFromSearch('?min_price=0.5&max_price_lt=1'), { min: 0.5, max: null, max_lt: 1 });\n"
+            "assert.deepStrictEqual(parsePriceFilterFromSearch('?min_price=-5'), { min: null, max: null, max_lt: null });\n"
+            "assert.deepStrictEqual(parsePriceFilterFromSearch('?max_price=1&max_price_lt=1'), { min: null, max: null, max_lt: null });\n"
+            "assert.strictEqual(buildNavSearchWithPrice('?min_price=0.5&max_price_lt=1', { min: null, max: null, max_lt: null }), '');\n"
+            "assert.strictEqual(navEntryRouteKey({ view: 'stats', priceFilter: { min: 0.5, max: null, max_lt: 1 } }), 'stats|prc:ge0.5_lt1');\n"
+            "assert.strictEqual(navEntryRouteKey({ view: 'stats', priceFilter: { min: null, max: null, max_lt: null } }), 'stats');\n"
+            "const allUnder1 = { min: null, max: null, max_lt: 1 };\n"
+            "assert.strictEqual(isPriceRowActiveInFilter({ lo: 0, hi: 0.5 }, allUnder1), true);\n"
+            "assert.strictEqual(isPriceRowActiveInFilter({ lo: 0.5, hi: 1 }, allUnder1), true);\n"
+            "assert.strictEqual(isPriceRowActiveInFilter({ lo: 1, hi: 1.5 }, allUnder1), false);\n"
+            "assert.strictEqual(isPriceRowExactMatch({ lo: 0.5, hi: 1 }, allUnder1), false);\n"
+            "assert.strictEqual(isPriceRowExactMatch({ lo: 0.5, hi: 1 }, { min: 0.5, max: null, max_lt: 1 }), true);\n"
+            "console.log('V280_JS_HARNESS_OK');\n"
+        )
+        run_js = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(run_js.returncode, 0, msg=f"V280 JS harness failed:\nSTDOUT: {run_js.stdout}\nSTDERR: {run_js.stderr}")
+        self.assertIn("V280_JS_HARNESS_OK", run_js.stdout)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):
