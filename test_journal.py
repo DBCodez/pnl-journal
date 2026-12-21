@@ -5158,6 +5158,164 @@ class TestPnLJournalV210StandaloneSettingsAndReleaseHygiene(SandboxedJournalTest
                 self.assertEqual(p_offpath.returncode, 0, f"stdout={p_offpath.stdout} stderr={p_offpath.stderr}")
                 self.assertIn('STUB_LAUNCH_OK:["--detach", "--port", "8799"]', p_offpath.stdout)
 
+    def test_chart_prefs_strict_lenient_validation_first_launch_zero_write_and_fastpath(self) -> None:
+        import journal_db as jdb
+
+        # 1. Strict & lenient `normalize_chart_prefs` matrix
+        self.assertIsNone(jdb.normalize_chart_prefs("not-a-dict", strict=False))
+        self.assertIsNone(jdb.normalize_chart_prefs([1, 2, 3], strict=False))
+        with self.assertRaises(ValueError):
+            jdb.normalize_chart_prefs("not-a-dict", strict=True)
+
+        valid_cp = copy.deepcopy(jdb.DEFAULT_CHART_PREFS)
+        valid_cp["timeframe"] = 5
+        valid_cp["height_px"] = 520
+        valid_cp["vwap_mode"] = "rth"
+        valid_cp["vwap_color"] = "#AABBCC"
+        valid_cp["slots"][5] = {"type": "BB", "period": 20, "color": "#2DD4BF", "enabled": True, "mult": 2.25}
+        valid_cp["slots"][6] = {"type": "NONE", "period": 14, "color": "#C084FC", "enabled": True}  # omitted mult -> 2.0, NONE forces enabled=False
+        norm_strict = jdb.normalize_chart_prefs(valid_cp, strict=True)
+        assert norm_strict is not None
+        self.assertEqual(norm_strict["vwap_color"], "#aabbcc")
+        self.assertEqual(norm_strict["slots"][5]["color"], "#2dd4bf")
+        self.assertEqual(norm_strict["slots"][5]["mult"], 2.2)  # rounded to 1 decimal
+        self.assertFalse(norm_strict["slots"][6]["enabled"])
+        self.assertEqual(norm_strict["slots"][6]["mult"], 2.0)
+
+        # Strict rejections: unknown top/slot keys, bool/out-of-range fields, BB period=1, bad hex, bad mult
+        bad_cases = [
+            dict(valid_cp, extra_key=1),
+            dict(valid_cp, timeframe=True),
+            dict(valid_cp, timeframe=3),
+            dict(valid_cp, height_px=319),
+            dict(valid_cp, height_px=761),
+            dict(valid_cp, vwap_mode="bogus"),
+            dict(valid_cp, vwap_color="#123"),
+            dict(valid_cp, slots=valid_cp["slots"][:7]),
+        ]
+        for bc in bad_cases:
+            with self.assertRaises(ValueError):
+                jdb.normalize_chart_prefs(bc, strict=True)
+
+        for bad_slot in (
+            {"type": "EMA", "period": 20, "color": "#38bdf8", "enabled": True, "unknown": 1},
+            {"type": "BAD", "period": 20, "color": "#38bdf8", "enabled": True},
+            {"type": "BB", "period": 1, "color": "#38bdf8", "enabled": True, "mult": 2.0},
+            {"type": "EMA", "period": True, "color": "#38bdf8", "enabled": True},
+            {"type": "EMA", "period": 501, "color": "#38bdf8", "enabled": True},
+            {"type": "EMA", "period": 20, "color": "blue", "enabled": True},
+            {"type": "EMA", "period": 20, "color": "#38bdf8", "enabled": 1},
+            {"type": "BB", "period": 20, "color": "#38bdf8", "enabled": True, "mult": True},
+            {"type": "BB", "period": 20, "color": "#38bdf8", "enabled": True, "mult": float("nan")},
+            {"type": "BB", "period": 20, "color": "#38bdf8", "enabled": True, "mult": 0.4},
+            {"type": "BB", "period": 20, "color": "#38bdf8", "enabled": True, "mult": 5.1},
+        ):
+            cp_bad_sl = copy.deepcopy(valid_cp)
+            cp_bad_sl["slots"][0] = bad_slot
+            with self.assertRaises(ValueError):
+                jdb.normalize_chart_prefs(cp_bad_sl, strict=True)
+
+        # Lenient repair: clamps BB period < 2 to 2, pads/truncates slots to 8, repairs invalid fields
+        messy = {
+            "timeframe": 99,
+            "height_px": "tall",
+            "vwap_mode": "invalid",
+            "vwap_color": "#FFF000",
+            "slots": [
+                {"type": "bb", "period": 1, "color": "#ABCDEF", "enabled": True, "mult": 1.75},
+                {"type": "NONE", "period": 999, "color": "bad", "enabled": True, "mult": 9.9},
+            ],
+        }
+        repaired = jdb.normalize_chart_prefs(messy, strict=False)
+        assert repaired is not None
+        self.assertEqual(repaired["timeframe"], 1)
+        self.assertEqual(repaired["height_px"], 440)
+        self.assertEqual(repaired["vwap_mode"], "ext")
+        self.assertEqual(repaired["vwap_color"], "#fff000")
+        self.assertEqual(len(repaired["slots"]), 8)
+        self.assertEqual(repaired["slots"][0], {"type": "BB", "period": 2, "color": "#abcdef", "enabled": True, "mult": 1.8})
+        self.assertEqual(repaired["slots"][1]["type"], "NONE")
+        self.assertFalse(repaired["slots"][1]["enabled"])
+        self.assertEqual(repaired["slots"][1]["period"], jdb.DEFAULT_CHART_INDICATOR_SLOTS[1]["period"])
+        self.assertEqual(repaired["slots"][1]["mult"], 2.0)
+
+        # 2. First-launch zero-disk-write invariant + POST /api/settings/preferences fast-path & 400 validation
+        j_cfg = self.tmp_path / "fresh_chart_prefs_cfg.json"
+        j_tok = self.tmp_path / "fresh_chart_prefs_tok.json"
+        e_cfg = self.tmp_path / "missing_enforcer_cfg.json"
+        e_tok = self.tmp_path / "missing_enforcer_tok.json"
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(e_cfg),
+            token_path=str(e_tok),
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(j_tok),
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base_url = f"http://127.0.0.1:{ctx.bound_port}"
+
+            def _get_json(path_s: str) -> Dict[str, Any]:
+                req = urllib.request.Request(
+                    f"{base_url}{path_s}",
+                    method="GET",
+                    headers={"X-Journal-Token": ctx.csrf_token},
+                )
+                with opener.open(req, timeout=5.0) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            boot0 = _get_json("/api/bootstrap")
+            self.assertIsNone(boot0["chart_prefs"])
+            self.assertFalse(j_cfg.exists(), "First-launch /api/bootstrap must not create config file on disk")
+
+            def _post_pref(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+                req = urllib.request.Request(
+                    f"{base_url}/api/settings/preferences",
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json", "X-Journal-Token": ctx.csrf_token},
+                )
+                try:
+                    with opener.open(req, timeout=5.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as he:
+                    return he.code, json.loads(he.read().decode("utf-8"))
+
+            # Reject invalid chart_prefs with 400 and still zero disk writes
+            st_bad, _ = _post_pref({"chart_prefs": {"timeframe": 7}})
+            self.assertEqual(st_bad, 400)
+            self.assertFalse(j_cfg.exists())
+
+            # Fast-path skips `build_accounts_catalog()` when body keys == {"chart_prefs"}
+            cat_calls = []
+            orig_cat = ctx.build_accounts_catalog
+
+            def _spy_cat(*a, **kw):
+                cat_calls.append(1)
+                return orig_cat(*a, **kw)
+
+            ctx.build_accounts_catalog = _spy_cat  # type: ignore[assignment]
+            st_ok, pay_ok = _post_pref({"chart_prefs": valid_cp})
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(pay_ok["ok"])
+            self.assertEqual(cat_calls, [], "chart_prefs-only POST must skip build_accounts_catalog()")
+            self.assertNotIn("accounts", pay_ok)
+            self.assertEqual(pay_ok["preferences"]["chart_prefs"], norm_strict)
+            self.assertTrue(j_cfg.exists())
+
+            # Subsequent /api/bootstrap returns persisted canonical chart_prefs
+            boot1 = _get_json("/api/bootstrap")
+            self.assertEqual(boot1["chart_prefs"], norm_strict)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3.0)
+
 
 class TestV220Beta1HybridAIReviewPass1(SandboxedJournalTestCase):
     def test_semver_prerelease_sort_key_launcher_handoff_and_release_bundle_rules(self) -> None:
@@ -15476,6 +15634,736 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         self.assertTrue(sp_15m["ambiguous"])
         self.assertEqual(sp_15m["label"], "15m split-adjusted (estimated on 15m bars)") if False else self.assertIn("estimated on 15m bars", sp_15m["label"])
 
+    def test_pnlbar01_codec_v29_additive_migration_and_staged_zblob_storage(self):
+        """Verifies lossless PNLBAR01 codec (1e-4 int delta + float64 fallback + corrupt/zip-bomb
+        rejection), additive pre-v2_9.bak WITHOUT ROWID migration, and staged mutual exclusion
+        between traded `ohlcv_bars` rows and untraded `ohlcv_days.bars_zblob`."""
+        import journal_db as jdb
+
+        d_target = "2026-12-09"
+        d_prev1 = "2026-12-08"
+        d_prev2 = "2026-12-07"
+        s0, e0, _ = jdb.et_date_utc_bounds(d_prev2)
+        t_930 = s0 + 570 * 60
+
+        # 1. Bit-exact integer delta fast-path (~8 B/bar on 390 bars)
+        int_bars = [
+            (t_930 + i * 60, round(10.0 + (i % 17) * 0.0125, 4), round(10.25 + (i % 17) * 0.0125, 4),
+             round(9.95 + (i % 17) * 0.0125, 4), round(10.10 + (i % 17) * 0.0125, 4), float(1000 + i * 25))
+            for i in range(390)
+        ]
+        z_int = jdb.encode_ohlcv_day_zblob(int_bars)
+        self.assertLess(len(z_int), 390 * 14, f"Expected compact PNLBAR01 blob, got {len(z_int)} bytes")
+        dec_int = jdb.decode_ohlcv_day_zblob(z_int, start_utc=s0, end_utc_excl=e0, expected_count=390)
+        self.assertEqual(dec_int, int_bars)
+
+        # 2. Float64 fallback for >200k prices (BRK.A), 5-decimal sub-penny prices, & fractional/huge volume
+        flt_bars = [
+            (t_930, 250_000.12345, 250_500.54321, 249_900.00001, 250_100.11111, 123.5),
+            (t_930 + 60, 1.23456, 1.25001, 1.20009, 1.24444, 5_000_000_000.0),
+        ]
+        z_flt = jdb.encode_ohlcv_day_zblob(flt_bars)
+        dec_flt = jdb.decode_ohlcv_day_zblob(z_flt, start_utc=s0, end_utc_excl=e0, expected_count=2)
+        self.assertEqual(dec_flt, flt_bars)
+
+        # 3. Encoder guard rejections
+        with self.assertRaises(ValueError):
+            jdb.encode_ohlcv_day_zblob([])
+        with self.assertRaises(ValueError):
+            jdb.encode_ohlcv_day_zblob([(t_930 + 13, 1.0, 1.1, 0.9, 1.05, 10.0)])  # non-minute-aligned
+        with self.assertRaises(ValueError):
+            jdb.encode_ohlcv_day_zblob([(t_930, 0.0, 1.0, 0.0, 1.0, 10.0)])  # non-positive price
+        with self.assertRaises(ValueError):
+            jdb.encode_ohlcv_day_zblob([(t_930 + 60, 1.0, 1.1, 0.9, 1.0, 10.0), (t_930, 1.0, 1.1, 0.9, 1.0, 10.0)])
+
+        # 4. Decoder corruption, truncation, trailing bytes, zip-bomb, count/range mismatch -> None
+        self.assertIsNone(jdb.decode_ohlcv_day_zblob(b"not-zlib", start_utc=s0, end_utc_excl=e0, expected_count=2))
+        self.assertIsNone(jdb.decode_ohlcv_day_zblob(z_int[:-4], start_utc=s0, end_utc_excl=e0, expected_count=390))
+        self.assertIsNone(jdb.decode_ohlcv_day_zblob(z_int + b"\x00", start_utc=s0, end_utc_excl=e0, expected_count=390))
+        zip_bomb = zlib.compress(b"\x00" * (300 * 1024), level=9)
+        self.assertIsNone(jdb.decode_ohlcv_day_zblob(zip_bomb, start_utc=s0, end_utc_excl=e0, expected_count=1))
+        # Verify H1 zip-bomb bounded decode: 10 MB bomb must reject BEFORE flush() allocates >256 KB
+        big_bomb = zlib.compress(b"\x00" * (10 * 1024 * 1024), level=9)
+        self.assertLessEqual(len(big_bomb), jdb.PNLBAR_MAX_COMPRESSED_BYTES)
+        self.assertIsNone(jdb.decode_ohlcv_day_zblob(big_bomb, start_utc=s0, end_utc_excl=e0, expected_count=1))
+        self.assertIsNone(jdb.decode_ohlcv_day_zblob(z_int, start_utc=s0, end_utc_excl=e0, expected_count=389))
+        self.assertIsNone(jdb.decode_ohlcv_day_zblob(z_int, start_utc=e0, end_utc_excl=e0 + 86400, expected_count=390))
+
+        # 5. Additive pre-v2_9.bak migration from legacy 7-column `ohlcv_days` (WITHOUT ROWID)
+        leg_dir = self.tmp_path / "leg_v28_db"
+        leg_dir.mkdir()
+        leg_db_path = leg_dir / "pnl_journal.db"
+        conn_l = sqlite3.connect(str(leg_db_path))
+        try:
+            for ddl in jdb.JournalDB._CORE_SCHEMA_DDL:
+                conn_l.execute(ddl)
+            conn_l.execute("ALTER TABLE trades ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0")
+            conn_l.execute("ALTER TABLE trades ADD COLUMN exclude_reason TEXT NOT NULL DEFAULT ''")
+            conn_l.execute("ALTER TABLE trades ADD COLUMN is_flip_origin INTEGER NOT NULL DEFAULT 0")
+            conn_l.execute("ALTER TABLE lot_matches ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0")
+            conn_l.execute("ALTER TABLE daily_notes ADD COLUMN tile_label TEXT NOT NULL DEFAULT ''")
+            conn_l.execute("PRAGMA user_version = 2;")
+            conn_l.commit()
+        finally:
+            conn_l.close()
+
+        db_upg = jdb.JournalDB(str(leg_db_path))
+        bak_files = list((leg_dir / "backups").glob("*.pre-v2_9.bak"))
+        self.assertEqual(len(bak_files), 1, f"Expected pre-v2_9.bak backup, found {bak_files}")
+        conn_c = sqlite3.connect(str(leg_db_path))
+        try:
+            cols = [r[1] for r in conn_c.execute("PRAGMA table_info(ohlcv_days)").fetchall()]
+            self.assertEqual(cols[-2:], ["lookback_attempted", "bars_zblob"])
+            # Simulate OTA `.prev` v2.8.0 7-column INSERT compatibility
+            conn_c.execute(
+                """
+                INSERT INTO ohlcv_days (symbol, trade_date_et, source, bar_count, has_volume, fetched_at_utc, is_complete)
+                VALUES ('PREV', '2026-12-09', 'schwab_api', 1, 1, '2026-12-10T01:00:00Z', 1)
+                """
+            )
+            conn_c.commit()
+        finally:
+            conn_c.close()
+
+        # 6. Staged storage: traded days -> ohlcv_bars (zblob NULL); untraded lookback day -> bars_zblob (0 ohlcv_bars)
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="e_t1", account="SCHWAB_1111", symbol="STG", exec_time_et="2026-12-09 09:35:00", side="BUY", qty="100", price="10.00"),
+                self._mk_exec(exec_id="e_t2", account="SCHWAB_1111", symbol="STG", exec_time_et="2026-12-09 09:40:00", side="SELL", qty="100", price="10.50"),
+                self._mk_exec(exec_id="e_p1", account="SCHWAB_1111", symbol="STG", exec_time_et="2026-12-08 10:00:00", side="BUY", qty="50", price="9.80"),
+                self._mk_exec(exec_id="e_p2", account="SCHWAB_1111", symbol="STG", exec_time_et="2026-12-08 10:05:00", side="SELL", qty="50", price="9.90"),
+            ]
+        )
+        self.db.rebuild_trades()
+
+        def _mk_day_bars(d_s: str, px: float) -> List[Dict[str, Any]]:
+            su, _, _ = jdb.et_date_utc_bounds(d_s)
+            return [
+                {"bar_ts_utc": su + (570 + i) * 60, "open": px, "high": px + 0.2, "low": px - 0.1, "close": px + 0.1, "volume": 500.0}
+                for i in range(10)
+            ]
+
+        batch_res = self.db.upsert_ohlcv_lookback_batch(
+            "STG",
+            d_target,
+            {
+                d_prev2: _mk_day_bars(d_prev2, 9.5),
+                d_prev1: _mk_day_bars(d_prev1, 9.8),
+                d_target: _mk_day_bars(d_target, 10.0),
+            },
+            source="schwab_api",
+            bar_interval_min=1,
+            target_is_complete=True,
+            mark_lookback_attempted=True,
+            update_target=True,
+        )
+        self.assertEqual(batch_res["saved"], 10)
+        self.assertEqual(batch_res["prior_days_saved"], 2)
+
+        conn_v = sqlite3.connect(self.db_path)
+        conn_v.row_factory = sqlite3.Row
+        try:
+            for d_chk, expect_zblob in ((d_target, False), (d_prev1, False), (d_prev2, True)):
+                su, eu, _ = jdb.et_date_utc_bounds(d_chk)
+                row_cnt = conn_v.execute(
+                    "SELECT COUNT(*) FROM ohlcv_bars WHERE symbol='STG' AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                    (su, eu),
+                ).fetchone()[0]
+                d_row = conn_v.execute(
+                    "SELECT bar_count, lookback_attempted, bars_zblob FROM ohlcv_days WHERE symbol='STG' AND trade_date_et=?",
+                    (d_chk,),
+                ).fetchone()
+                if expect_zblob:
+                    self.assertEqual(row_cnt, 0)
+                    self.assertIsNotNone(d_row["bars_zblob"])
+                else:
+                    self.assertEqual(row_cnt, 10)
+                    self.assertIsNone(d_row["bars_zblob"])
+                if d_chk == d_target:
+                    self.assertEqual(d_row["lookback_attempted"], 1)
+
+            # Corrupt blob fallback returns empty bars gracefully
+            conn_v.execute("UPDATE ohlcv_days SET bars_zblob = ? WHERE symbol='STG' AND trade_date_et=?", (b"corrupt!", d_prev2))
+            conn_v.commit()
+        finally:
+            conn_v.close()
+
+        self.assertEqual(self.db.get_ohlcv_day_bars("STG", d_prev2)["bars"], [])
+
+        # Subsequent single-day upsert preserves `lookback_attempted = 1` (M2) and enforces XOR when overwriting zblob day
+        self.db.upsert_ohlcv_day_bars("STG", d_target, _mk_day_bars(d_target, 10.1), source="schwab_api", is_complete=True)
+        self.assertTrue(self.db.get_ohlcv_day_bars("STG", d_target)["day_meta"]["lookback_attempted"])
+        self.db.upsert_ohlcv_day_bars("STG", d_prev2, _mk_day_bars(d_prev2, 9.55), source="csv_1m", is_complete=True, protect_csv=False)
+        conn_v2 = sqlite3.connect(self.db_path)
+        try:
+            zb_after = conn_v2.execute("SELECT bars_zblob FROM ohlcv_days WHERE symbol='STG' AND trade_date_et=?", (d_prev2,)).fetchone()[0]
+            self.assertIsNone(zb_after, "CSV overwrite must clear bars_zblob for strict XOR mutual exclusion")
+        finally:
+            conn_v2.close()
+
+        # 7. Pass-1 Audit M2/L2 guards: empty target early-return (no prior writes), oldest_prior_date == eff_win_start
+        #    afternoon-only bars stay is_complete=0, and incomplete prior cache never shrinks
+        d_edge_target = "2026-12-20"
+        d_edge_win = "2026-12-04"  # exact 16d lookback boundary (oldest_prior_date == eff_win_start)
+        su_et, _, _ = jdb.et_date_utc_bounds(d_edge_target)
+        su_ew, _, _ = jdb.et_date_utc_bounds(d_edge_win)
+        empty_t = self.db.upsert_ohlcv_lookback_batch(
+            "EDGE",
+            d_edge_target,
+            {
+                d_edge_win: [{"bar_ts_utc": su_ew + 780 * 60, "open": 5.0, "high": 5.1, "low": 4.9, "close": 5.05, "volume": 100}],
+                d_edge_target: [{"bar_ts_utc": su_et + 570 * 60, "open": 0.0, "high": 0.0, "low": 0.0, "close": 0.0, "volume": 0}],
+            },
+            source="schwab_api",
+            update_target=True,
+        )
+        self.assertEqual(empty_t["saved"], 0)
+        self.assertEqual(empty_t["prior_days_saved"], 0)
+        self.assertEqual(self.db.get_ohlcv_day_bars("EDGE", d_edge_win)["bars"], [])
+
+        # Seed 8 incomplete bars on d_edge_win; afternoon-only 2-bar batch at exact eff_win_start must not mark complete nor shrink
+        self.db.upsert_ohlcv_day_bars(
+            "EDGE",
+            d_edge_win,
+            [{"bar_ts_utc": su_ew + (570 + i) * 60, "open": 5.0, "high": 5.1, "low": 4.9, "close": 5.05, "volume": 100} for i in range(8)],
+            source="schwab_api",
+            is_complete=False,
+        )
+        self.db.upsert_ohlcv_lookback_batch(
+            "EDGE",
+            d_edge_target,
+            {
+                d_edge_win: [{"bar_ts_utc": su_ew + (780 + i) * 60, "open": 5.0, "high": 5.1, "low": 4.9, "close": 5.05, "volume": 100} for i in range(2)],
+                d_edge_target: [{"bar_ts_utc": su_et + (570 + i) * 60, "open": 5.2, "high": 5.3, "low": 5.1, "close": 5.25, "volume": 100} for i in range(5)],
+            },
+            source="schwab_api",
+            target_is_complete=True,
+            update_target=True,
+            win_start_date_et=d_edge_win,
+        )
+        edge_win_after = self.db.get_ohlcv_day_bars("EDGE", d_edge_win)
+        self.assertEqual(len(edge_win_after["bars"]), 8)
+        self.assertFalse(edge_win_after["day_meta"]["is_complete"])
+        # Fresh symbol with afternoon-only bars on exact eff_win_start also stays is_complete=False
+        self.db.upsert_ohlcv_lookback_batch(
+            "EDG2",
+            d_edge_target,
+            {
+                d_edge_win: [{"bar_ts_utc": su_ew + (780 + i) * 60, "open": 5.0, "high": 5.1, "low": 4.9, "close": 5.05, "volume": 100} for i in range(3)],
+                d_edge_target: [{"bar_ts_utc": su_et + (570 + i) * 60, "open": 5.2, "high": 5.3, "low": 5.1, "close": 5.25, "volume": 100} for i in range(5)],
+            },
+            source="schwab_api",
+            target_is_complete=True,
+            update_target=True,
+            win_start_date_et=d_edge_win,
+        )
+        self.assertFalse(self.db.get_ohlcv_day_bars("EDG2", d_edge_win)["day_meta"]["is_complete"])
+
+    def test_schwab_16d_lookback_ladder_backfill_split_seams_and_cooldown(self):
+        """Verifies Schwab 16-day lookback fetch, single-day Refresh 1m after lookback_attempted=1,
+        target_bars-driven 1m->5m ladder descent (H2), single-day fallback on range error (M5),
+        legacy 1-day backfill + 120s cooldown + Day-1 IPO zero-repoll, same-batch split scaling
+        (H3), [0.40, 2.50] seam drop (H4), uncached trading-day break (M6), and NYSE holiday bridge."""
+        import journal_db as jdb
+        import journal_server as jsrv
+        from journal_server import JournalAppContext
+
+        # Pin "today" to 2026-01-25 so 2026-01-20 (Tue after Mon 2026-01-19 MLK Day holiday) is 5d old (<48d 1m window)
+        with mock.patch.object(jdb, "now_et_date_str", return_value="2026-01-25"), mock.patch.object(
+            jsrv, "now_et_date_str", return_value="2026-01-25"
+        ):
+            self._run_schwab_16d_lookback_assertions(jdb, JournalAppContext)
+
+    def _run_schwab_16d_lookback_assertions(self, jdb, JournalAppContext):
+        # Use 2026-01-20 (Tue right after Mon 2026-01-19 MLK Day holiday + Sat/Sun!)
+        d_tue = "2026-01-20"
+        d_fri = "2026-01-16"
+        d_thu = "2026-01-15"
+        d_wed = "2026-01-14"
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="sc_lk_1", account="SCHWAB_1111", symbol="MLKX", exec_time_et=f"{d_tue} 09:35:00", side="BUY", qty="100", price="10.00"),
+                self._mk_exec(exec_id="sc_lk_2", account="SCHWAB_1111", symbol="MLKX", exec_time_et=f"{d_tue} 09:40:00", side="SELL", qty="100", price="10.20"),
+                self._mk_exec(exec_id="sc_lk_3", account="SCHWAB_1111", symbol="LADX", exec_time_et=f"{d_tue} 09:35:00", side="BUY", qty="100", price="10.00"),
+                self._mk_exec(exec_id="sc_lk_4", account="SCHWAB_1111", symbol="LADX", exec_time_et=f"{d_tue} 09:40:00", side="SELL", qty="100", price="10.20"),
+                self._mk_exec(exec_id="sc_lk_5", account="SCHWAB_1111", symbol="FLBX", exec_time_et=f"{d_tue} 09:35:00", side="BUY", qty="100", price="10.00"),
+                self._mk_exec(exec_id="sc_lk_6", account="SCHWAB_1111", symbol="FLBX", exec_time_et=f"{d_tue} 09:40:00", side="SELL", qty="100", price="10.20"),
+                self._mk_exec(exec_id="sc_lk_7", account="SCHWAB_1111", symbol="LEGX", exec_time_et=f"{d_tue} 09:35:00", side="BUY", qty="100", price="10.00"),
+                self._mk_exec(exec_id="sc_lk_8", account="SCHWAB_1111", symbol="LEGX", exec_time_et=f"{d_tue} 09:40:00", side="SELL", qty="100", price="10.20"),
+                self._mk_exec(exec_id="sc_lk_9", account="SCHWAB_1111", symbol="IPOX", exec_time_et=f"{d_tue} 09:35:00", side="BUY", qty="100", price="10.00"),
+                self._mk_exec(exec_id="sc_lk_10", account="SCHWAB_1111", symbol="IPOX", exec_time_et=f"{d_tue} 09:40:00", side="SELL", qty="100", price="10.20"),
+                self._mk_exec(exec_id="sc_lk_11", account="SCHWAB_1111", symbol="SPLX", exec_time_et=f"{d_tue} 09:35:00", side="BUY", qty="100", price="10.00"),
+                self._mk_exec(exec_id="sc_lk_12", account="SCHWAB_1111", symbol="SPLX", exec_time_et=f"{d_tue} 09:40:00", side="SELL", qty="100", price="10.20"),
+            ]
+        )
+        self.db.rebuild_trades()
+
+        j_cfg = self.tmp_path / "lk_j_cfg.json"
+        j_tok = self.tmp_path / "lk_j_tok.json"
+        e_cfg = self.tmp_path / "lk_e_cfg.json"
+        e_tok = self.tmp_path / "lk_e_tok.json"
+        j_cfg.write_text(
+            json.dumps(
+                {
+                    "auto_fetch_chart_bars": True,
+                    "brokers": {"SCHWAB": {"app_key": "k_lk", "app_secret": "s_lk"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        j_tok.write_text(
+            json.dumps(
+                {
+                    "creation_timestamp": int(time.time()),
+                    "token": {"access_token": "tok_lk", "refresh_token": "ref_lk", "expires_in": 1800, "expires_at": int(time.time()) + 1800},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def _candles(d_s: str, px: float, step_min: int = 1, count: int = 10) -> List[Dict[str, Any]]:
+            su, _, _ = jdb.et_date_utc_bounds(d_s)
+            return [
+                {
+                    "datetime": (su + (570 + i * step_min) * 60) * 1000,
+                    "open": px,
+                    "high": px + 0.3,
+                    "low": px - 0.1,
+                    "close": px + 0.15,
+                    "volume": 2000,
+                }
+                for i in range(count)
+            ]
+
+        req_log: List[Dict[str, Any]] = []
+        mock_mode = {"legx_fail": False}
+
+        def _mock_sc_http(url: str, _tok: str):
+            parsed = urllib.parse.urlparse(url)
+            q = urllib.parse.parse_qs(parsed.query)
+            sym = q["symbol"][0]
+            freq = int(q["frequency"][0])
+            s_ms = int(q["startDate"][0])
+            e_ms = int(q["endDate"][0])
+            span_days = round((e_ms - s_ms) / 86_400_000)
+            req_log.append({"sym": sym, "freq": freq, "span_days": span_days})
+
+            if sym == "MLKX":
+                if span_days > 2:
+                    return 200, {"candles": _candles(d_thu, 9.6) + _candles(d_fri, 9.8) + _candles(d_tue, 10.0)}
+                return 200, {"candles": _candles(d_tue, 10.05)}
+            if sym == "LADX":
+                # H2: 1m returns ONLY prior day bars (target_bars empty!) -> must descend to 5m!
+                if freq == 1:
+                    return 200, {"candles": _candles(d_fri, 9.8, step_min=1)}
+                return 200, {"candles": _candles(d_fri, 9.8, step_min=5) + _candles(d_tue, 10.0, step_min=5)}
+            if sym == "FLBX":
+                # M5: Multi-day range returns HTTP 500 -> single-day fallback succeeds
+                if span_days > 2:
+                    return 500, {"error": "range_err"}
+                return 200, {"candles": _candles(d_tue, 10.0)}
+            if sym == "LEGX":
+                if mock_mode["legx_fail"]:
+                    return 503, {"error": "temp_down"}
+                return 200, {"candles": _candles(d_fri, 9.8) + _candles(d_tue, 10.0)}
+            if sym == "IPOX":
+                # Day-1 IPO: HTTP 200 with ONLY target day bars (0 prior bars)
+                return 200, {"candles": _candles(d_tue, 10.0)}
+            if sym == "OLD5":
+                return 200, {"candles": _candles("2025-11-17", 9.8, step_min=5) + _candles("2025-11-18", 10.0, step_min=5)}
+            return 200, {"candles": []}
+
+        ctx = JournalAppContext(
+            db=self.db,
+            config_path=str(e_cfg),
+            token_path=str(e_tok),
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(j_tok),
+            schwab_http_get_fn=_mock_sc_http,
+            enforcer_running_fn=lambda: False,
+            sync_cooldown_sec=0.0,
+        )
+
+        # 1. Initial 16-day lookback fetch + holiday/weekend bridge (Thu + Fri + Tue across MLK Mon holiday)
+        st1, res1 = ctx.fetch_chart_bars_coordinated("MLKX", d_tue, manual=False)
+        self.assertEqual(st1, 200)
+        self.assertTrue(res1["fetched"])
+        self.assertTrue(res1["lookback_complete"])
+        self.assertFalse(res1["should_backfill_lookback"])
+        self.assertEqual([s["date"] for s in res1["prior_sessions"]], [d_thu, d_fri])
+        self.assertEqual([s["day_offset"] for s in res1["prior_sessions"]], [-5, -4])
+        self.assertGreater(req_log[-1]["span_days"], 15)
+
+        # Subsequent manual refresh when lookback_attempted==1 sends single-day range ONLY
+        req_log.clear()
+        st1b, _ = ctx.fetch_chart_bars_coordinated("MLKX", d_tue, manual=True)
+        self.assertEqual(st1b, 200)
+        self.assertEqual(len(req_log), 1)
+        self.assertLessEqual(req_log[0]["span_days"], 1)
+
+        # 2. H2: target_bars empty on 1m (despite prior bars returned) descends cleanly to 5m
+        req_log.clear()
+        st2, res2 = ctx.fetch_chart_bars_coordinated("LADX", d_tue, manual=True)
+        self.assertEqual(st2, 200)
+        self.assertTrue(res2["fetched"])
+        self.assertEqual(res2["bar_interval_min"], 5)
+        self.assertEqual([r["freq"] for r in req_log], [1, 5])
+        self.assertEqual([s["date"] for s in res2["prior_sessions"]], [d_fri])
+
+        # 3. M5: multi-day 500 falls back to single-day fetch cleanly
+        req_log.clear()
+        st3, res3 = ctx.fetch_chart_bars_coordinated("FLBX", d_tue, manual=True)
+        self.assertEqual(st3, 200)
+        self.assertTrue(res3["fetched"])
+        self.assertEqual(len(req_log), 2)
+        self.assertGreater(req_log[0]["span_days"], 15)
+        self.assertLessEqual(req_log[1]["span_days"], 1)
+
+        # 4. Legacy complete 1-day cache -> should_backfill_lookback=True -> transient error sets 120s cooldown -> clear -> backfills
+        su_t, _, _ = jdb.et_date_utc_bounds(d_tue)
+        self.db.upsert_ohlcv_day_bars(
+            "LEGX",
+            d_tue,
+            [{"bar_ts_utc": su_t + (570 + i) * 60, "open": 10.0, "high": 10.3, "low": 9.9, "close": 10.15, "volume": 2000} for i in range(10)],
+            source="schwab_api",
+            is_complete=True,
+        )
+        snap_leg0 = ctx.get_chart_bars_snapshot("LEGX", d_tue)
+        self.assertTrue(snap_leg0["should_backfill_lookback"])
+        self.assertFalse(snap_leg0["lookback_complete"])
+
+        mock_mode["legx_fail"] = True
+        req_log.clear()
+        st4a, res4a = ctx.fetch_chart_bars_coordinated("LEGX", d_tue, manual=False)
+        self.assertEqual(st4a, 200)
+        self.assertFalse(res4a["fetched"])
+        self.assertFalse(res4a["should_backfill_lookback"])  # 120s cooldown active!
+        calls_after_fail = len(req_log)
+        self.assertGreaterEqual(calls_after_fail, 1)
+        # Immediate repeat auto-fetch makes ZERO network calls while cooling down
+        st4b, _ = ctx.fetch_chart_bars_coordinated("LEGX", d_tue, manual=False)
+        self.assertEqual(st4b, 200)
+        self.assertEqual(len(req_log), calls_after_fail)
+
+        # Expire cooldown -> backfill succeeds & stamps lookback_attempted=1 + same-batch fetched_at_utc
+        ctx._lookback_backfill_cooldown.clear()
+        mock_mode["legx_fail"] = False
+        st4c, res4c = ctx.fetch_chart_bars_coordinated("LEGX", d_tue, manual=False)
+        self.assertEqual(st4c, 200)
+        self.assertTrue(res4c["fetched"])
+        self.assertTrue(res4c["lookback_complete"])
+        self.assertEqual([s["date"] for s in res4c["prior_sessions"]], [d_fri])
+
+        # 5. Day-1 IPO (0 prior bars on HTTP 200) stamps lookback_attempted=1 -> zero repoll
+        self.db.upsert_ohlcv_day_bars(
+            "IPOX",
+            d_tue,
+            [{"bar_ts_utc": su_t + (570 + i) * 60, "open": 10.0, "high": 10.3, "low": 9.9, "close": 10.15, "volume": 2000} for i in range(10)],
+            source="schwab_api",
+            is_complete=True,
+        )
+        req_log.clear()
+        st5a, res5a = ctx.fetch_chart_bars_coordinated("IPOX", d_tue, manual=False)
+        self.assertEqual(st5a, 200)
+        self.assertTrue(res5a["lookback_complete"])
+        self.assertFalse(res5a["should_backfill_lookback"])
+        self.assertEqual(len(req_log), 1)
+        st5b, _ = ctx.fetch_chart_bars_coordinated("IPOX", d_tue, manual=False)
+        self.assertEqual(st5b, 200)
+        self.assertEqual(len(req_log), 1)
+
+        # 6. Same-batch split scaling (H3) + mismatched-batch seam drop (H4) + uncached trading-day break (M6)
+        su_f, _, _ = jdb.et_date_utc_bounds(d_fri)
+        su_th, _, _ = jdb.et_date_utc_bounds(d_thu)
+        su_w, _, _ = jdb.et_date_utc_bounds(d_wed)
+        # Seed target + Fri in ONE batch at 10x post-reverse-split prices ($100 vs $10 trade fill!)
+        self.db.upsert_ohlcv_lookback_batch(
+            "SPLX",
+            d_tue,
+            {
+                d_fri: [{"bar_ts_utc": su_f + (570 + i) * 60, "open": 98.0, "high": 101.0, "low": 97.0, "close": 99.0, "volume": 1000} for i in range(6)],
+                d_tue: [{"bar_ts_utc": su_t + (570 + i) * 60, "open": 100.0, "high": 103.0, "low": 99.0, "close": 102.0, "volume": 1000} for i in range(6)],
+            },
+            source="schwab_api",
+            target_is_complete=True,
+        )
+        # Seed Thu in a DIFFERENT batch still at 10x ($95 vs Fri's normalized $9.8 -> seam ratio ~0.10 -> H4 drop!)
+        self.db.upsert_ohlcv_day_bars(
+            "SPLX",
+            d_thu,
+            [{"bar_ts_utc": su_th + (570 + i) * 60, "open": 95.0, "high": 96.0, "low": 94.0, "close": 95.0, "volume": 1000} for i in range(6)],
+            source="schwab_api",
+            is_complete=True,
+            store_as_zblob=True,
+        )
+        # Force distinct fetched_at_utc on Thu so it is NOT same-batch
+        conn_sp = sqlite3.connect(self.db_path)
+        try:
+            conn_sp.execute("UPDATE ohlcv_days SET fetched_at_utc='2026-01-16T01:00:00Z' WHERE symbol='SPLX' AND trade_date_et=?", (d_thu,))
+            conn_sp.commit()
+        finally:
+            conn_sp.close()
+
+        snap_sp = ctx.get_chart_bars_snapshot("SPLX", d_tue)
+        self.assertIsNotNone(snap_sp["split_adjustment"])
+        self.assertAlmostEqual(snap_sp["split_adjustment"]["factor"], 10.0, places=3)
+        self.assertEqual([s["date"] for s in snap_sp["prior_sessions"]], [d_fri])
+        self.assertAlmostEqual(snap_sp["prior_sessions"][0]["bars"][0][2], 9.8, places=3)  # scaled by 1/10!
+
+        # M6: Uncached trading day gap (MLKX has Tue & Fri & Thu; delete Thu and add Wed -> must stop at Fri, never jump to Wed!)
+        self.db.upsert_ohlcv_day_bars(
+            "MLKX",
+            d_wed,
+            [{"bar_ts_utc": su_w + (570 + i) * 60, "open": 9.5, "high": 9.7, "low": 9.4, "close": 9.6, "volume": 1000} for i in range(5)],
+            source="schwab_api",
+            is_complete=True,
+            store_as_zblob=True,
+        )
+        conn_gap = sqlite3.connect(self.db_path)
+        try:
+            conn_gap.execute("DELETE FROM ohlcv_days WHERE symbol='MLKX' AND trade_date_et=?", (d_thu,))
+            conn_gap.commit()
+        finally:
+            conn_gap.close()
+        snap_gap = ctx.get_chart_bars_snapshot("MLKX", d_tue)
+        self.assertEqual([s["date"] for s in snap_gap["prior_sessions"]], [d_fri])
+
+        # 7. Pass-1 Audit M1: non-complete coarse 5m cache aged >=60d (empty raw_ladder) still auto-backfills cleanly without looping
+        d_old_5m = "2025-11-18"  # ~68d before pinned today 2026-01-25
+        d_old_prev = "2025-11-17"
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="sc_old5_1", account="SCHWAB_1111", symbol="OLD5", exec_time_et=f"{d_old_5m} 09:35:00", side="BUY", qty="100", price="10.00"),
+                self._mk_exec(exec_id="sc_old5_2", account="SCHWAB_1111", symbol="OLD5", exec_time_et=f"{d_old_5m} 09:45:00", side="SELL", qty="100", price="10.20"),
+            ]
+        )
+        self.db.rebuild_trades()
+        su_o5, _, _ = jdb.et_date_utc_bounds(d_old_5m)
+        self.db.upsert_ohlcv_day_bars(
+            "OLD5",
+            d_old_5m,
+            [{"bar_ts_utc": su_o5 + (570 + i * 5) * 60, "open": 10.0, "high": 10.3, "low": 9.9, "close": 10.15, "volume": 2000} for i in range(6)],
+            source="schwab_api_5m",
+            bar_interval_min=5,
+            is_complete=False,
+        )
+        snap_o5_0 = ctx.get_chart_bars_snapshot("OLD5", d_old_5m)
+        self.assertTrue(snap_o5_0["should_backfill_lookback"])
+        st_o5, res_o5 = ctx.fetch_chart_bars_coordinated("OLD5", d_old_5m, manual=False)
+        self.assertEqual(st_o5, 200)
+        self.assertTrue(res_o5["fetched"])
+        self.assertTrue(res_o5["lookback_complete"])
+        self.assertFalse(res_o5["should_backfill_lookback"])
+        self.assertEqual([s["date"] for s in res_o5["prior_sessions"]], [d_old_prev])
+
+    def test_chart_indicators_multiday_js_harness(self):
+        """Node.js execution harness verifying legacy v2 chart_prefs upgrade, O(N) EMA/RMA/SMA/WMA/BB
+        golden vectors, multi-day EMA200 warmup vs session-reset VWAP, 1D/3D bounds, and
+        context_prepended viewport + hover/drag preservation."""
+        from journal_server import DASHBOARD_HTML_TEMPLATE
+
+        m_script = re.search(r"<script>([\s\S]*?)</script>", DASHBOARD_HTML_TEMPLATE)
+        self.assertIsNotNone(m_script)
+        assert m_script is not None
+        js_code = m_script.group(1)
+
+        # Static contract assertions
+        for tok in (
+            "DAY_CHART_PREFS_DIRTY_KEY",
+            "normalizeClientDayChartPrefs",
+            "serializeChartPrefsForServer",
+            "hydrateChartPrefsFromBootstrap",
+            "computeIndicatorsOnComputed",
+            "tk-ind-tray",
+            "toggle_ind_cfg",
+            "ind_reset_defaults",
+            "context_prepended",
+            "should_backfill_lookback",
+            "computeThreeDayBounds",
+            'closest("button, input, select, a")',
+            "flushChartPrefsBackendSync(true)",
+            "state.dayChartPrefs = cloneDefaultDayChartPrefs();",
+        ):
+            self.assertIn(tok, DASHBOARD_HTML_TEMPLATE)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        # 1. Syntax check entire embedded JS
+        js_path = self.tmp_path / "v290_chart_syntax.js"
+        js_path.write_text(js_code, encoding="utf-8")
+        syn = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(syn.returncode, 0, msg=f"JS syntax error:\n{syn.stderr}")
+
+        # 2. Extract target functions & execute deterministic golden vectors in Node.js
+        def _extract_fn(src: str, sig: str) -> str:
+            idx = src.index(sig)
+            brace = src.index("{", idx)
+            depth = 0
+            in_str = None
+            esc_ch = False
+            in_sl = False
+            in_ml = False
+            i = brace
+            while i < len(src):
+                ch = src[i]
+                nxt = src[i + 1] if i + 1 < len(src) else ""
+                if in_sl:
+                    if ch == "\n":
+                        in_sl = False
+                elif in_ml:
+                    if ch == "*" and nxt == "/":
+                        in_ml = False
+                        i += 1
+                elif in_str:
+                    if esc_ch:
+                        esc_ch = False
+                    elif ch == "\\":
+                        esc_ch = True
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch == "/" and nxt == "/":
+                        in_sl = True
+                        i += 1
+                    elif ch == "/" and nxt == "*":
+                        in_ml = True
+                        i += 1
+                    elif ch in ("'", '"', "`"):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return src[idx : i + 1]
+                i += 1
+            raise AssertionError(f"Could not extract {sig}")
+
+        consts_start = js_code.index("const CHART_IND_TYPES =")
+        consts_end = js_code.index("function cloneDefaultDayChartPrefs()")
+        consts_js = js_code[consts_start:consts_end]
+        fns_js = "\n\n".join(
+            _extract_fn(js_code, sig)
+            for sig in (
+                "function cloneDefaultDayChartPrefs(",
+                "function normalizeClientDayChartPrefs(",
+                "function serializeChartPrefsForServer(",
+                "function formatIsoMmDd(",
+                "function computeIndicatorsOnComputed(",
+                "function shiftWindowIntoBounds(",
+                "function minEtAtSlotPos(",
+                "function slotPosForMinEt(",
+                "function computeThreeDayBounds(",
+                "function computeRthOrFullBounds(",
+                "function computeSeries(",
+                "function applyViewport(",
+            )
+        )
+        harness = (
+            "const assert = require('assert');\n"
+            + consts_js + "\n"
+            "const state = { dayChartPrefs: null, dayChartViewports: new Map() };\n"
+            "let savedVp = null;\n"
+            "const vpKey = '2026-12-09|TEST';\n"
+            "const ctrl = { date: '2026-12-09', sym: 'TEST', data: null, computed: null, scopePreset: 'trades', clusterIdx: 0, viewStart: 0, viewEnd: 1, yView: null, preSpotlightVp: null, dragMode: null, dragStartViewStart: 0, dragStartViewEnd: 1, hoverIdx: null };\n"
+            "function formatMinEtLabel(m) { const hh = Math.floor(m / 60); const mm = m % 60; return (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm; }\n"
+            "function buildAggregatedMarkersForFills(f) { return f.map(x => ({ tradeIds: [x.trade_id || 't1'], price: x.price })); }\n"
+            "function computeClustersFromFills(f) { return { clusters: f.length ? [{ minMinEt: f[0].min_et, maxMinEt: f[0].min_et, minSec: f[0].min_et * 60, maxSec: f[0].min_et * 60, fillCount: f.length, tradeIds: ['t1'] }] : [], defaultClusterIdx: 0 }; }\n"
+            "function getBaseIntervalMin() { return Number((ctrl.data && ctrl.data.bar_interval_min) || 1); }\n"
+            "function getEffectiveTimeframe() { return Math.max(getBaseIntervalMin(), Number(state.dayChartPrefs.timeframe || 1)); }\n"
+            "function getSpotlightState() { return null; }\n"
+            "function cancelActiveDrag() { ctrl.dragMode = null; }\n"
+            "function saveViewport() {}\n"
+            "function computePlotWidthEstimate() { return 900; }\n"
+            "function computeTradesClusterBounds(comp) { return [comp.targetDayStartIdx, comp.targetDayEndIdx]; }\n"
+            "function computeTradeZoomBounds() { return null; }\n"
+            + fns_js + "\n"
+            "state.dayChartPrefs = cloneDefaultDayChartPrefs();\n"
+            "// 1. Legacy v2 upgrade (ema9/ema20 booleans -> slots[0]/slots[1])\n"
+            "const upg = normalizeClientDayChartPrefs({ timeframe: 5, vwapMode: 'rth', ema9: true, ema20: false, heightPx: 500 });\n"
+            "assert.strictEqual(upg.timeframe, 5);\n"
+            "assert.strictEqual(upg.vwapMode, 'rth');\n"
+            "assert.strictEqual(upg.heightPx, 500);\n"
+            "assert.strictEqual(upg.slots.length, 8);\n"
+            "assert.strictEqual(upg.slots[0].enabled, true);\n"
+            "assert.strictEqual(upg.slots[1].enabled, false);\n"
+            "const badBb = normalizeClientDayChartPrefs({ slots: [{ type: 'bb', period: 1, color: '#AABBCC', enabled: true, mult: 2.0 }, { type: 'NONE', enabled: true }] });\n"
+            "assert.strictEqual(badBb.slots[0].period, 2);\n"
+            "assert.strictEqual(badBb.slots[0].color, '#aabbcc');\n"
+            "assert.strictEqual(badBb.slots[1].enabled, false);\n"
+            "// 2. Golden vectors for EMA(3), RMA(3), SMA(3), WMA(3), BB(3, 2.0) on [10, 12, 14, 16, 18]\n"
+            "const closes = [10, 12, 14, 16, 18];\n"
+            "const ohlc = closes.map((c) => ({ c, hasOhlc: true, ind: null }));\n"
+            "const comp = { mode: 'candles', ohlcSlots: ohlc };\n"
+            "const pGold = cloneDefaultDayChartPrefs();\n"
+            "pGold.slots[0] = { type: 'EMA', period: 3, color: '#a78bfa', enabled: true, mult: 2.0 };\n"
+            "pGold.slots[1] = { type: 'RMA', period: 3, color: '#38bdf8', enabled: true, mult: 2.0 };\n"
+            "pGold.slots[2] = { type: 'SMA', period: 3, color: '#fb923c', enabled: true, mult: 2.0 };\n"
+            "pGold.slots[3] = { type: 'WMA', period: 3, color: '#f472b6', enabled: true, mult: 2.0 };\n"
+            "pGold.slots[4] = { type: 'BB',  period: 3, color: '#e2e8f0', enabled: true, mult: 2.0 };\n"
+            "computeIndicatorsOnComputed(comp, pGold);\n"
+            "const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `expected ${b}, got ${a}`);\n"
+            "near(ohlc[0].ind[0].val, 10.0); assert.strictEqual(ohlc[0].ind[0].warm, false);\n"
+            "near(ohlc[1].ind[0].val, 34/3); assert.strictEqual(ohlc[1].ind[0].warm, false);\n"
+            "near(ohlc[2].ind[0].val, 22.5/1.75); assert.strictEqual(ohlc[2].ind[0].warm, true);\n"
+            "near(ohlc[0].ind[1].val, 10.0);\n"
+            "near(ohlc[1].ind[1].val, 11.2);\n"
+            "near(ohlc[2].ind[1].val, (14 + (2/3)*(12 + 20/3)) / (1 + (2/3)*(5/3)));\n"
+            "near(ohlc[0].ind[2].val, 10); near(ohlc[1].ind[2].val, 11); near(ohlc[2].ind[2].val, 12); near(ohlc[3].ind[2].val, 14); near(ohlc[4].ind[2].val, 16);\n"
+            "assert.strictEqual(ohlc[1].ind[2].warm, false); assert.strictEqual(ohlc[2].ind[2].warm, true);\n"
+            "near(ohlc[0].ind[3].val, 10); near(ohlc[1].ind[3].val, 34/3); near(ohlc[2].ind[3].val, 76/6); near(ohlc[3].ind[3].val, 88/6); near(ohlc[4].ind[3].val, 100/6);\n"
+            "assert.strictEqual(ohlc[0].ind[4], null); assert.strictEqual(ohlc[1].ind[4], null);\n"
+            "near(ohlc[2].ind[4].mid, 12.0);\n"
+            "const sd2 = Math.sqrt(8/3);\n"
+            "near(ohlc[2].ind[4].upper, 12.0 + 2 * sd2);\n"
+            "near(ohlc[2].ind[4].lower, 12.0 - 2 * sd2);\n"
+            "// 3. Full computeSeries: session-reset VWAP vs continuous multi-day EMA200 warmup + context_prepended viewport preservation\n"
+            "state.dayChartPrefs.slots[4].enabled = true; // EMA 200\n"
+            "const targetBars = [];\n"
+            "for (let i = 0; i < 30; i += 1) targetBars.push({ ts: 1765290600 + i * 60, min_et: 570 + i, o: 20, h: 20, l: 20, c: 20, v: 100 });\n"
+            "ctrl.data = { date: '2026-12-09', bar_interval_min: 1, has_volume: true, bars: targetBars, prior_sessions: [], fills: [], trade_bridges: [] };\n"
+            "computeSeries('init');\n"
+            "assert.strictEqual(ctrl.computed.targetDayStartIdx, 0);\n"
+            "assert.strictEqual(ctrl.computed.slots[0].ind[4].warm, false); // only 30 bars -> EMA200 not warm yet\n"
+            "ctrl.viewStart = 5; ctrl.viewEnd = 25; ctrl.scopePreset = 'custom'; ctrl.yView = { min: 18, max: 22 };\n"
+            "ctrl.dragMode = 'pan'; ctrl.dragStartViewStart = 5; ctrl.dragStartViewEnd = 25; ctrl.hoverIdx = 12;\n"
+            "const prevRange = { startMinEt: minEtAtSlotPos(ctrl.computed.slots, ctrl.viewStart, 1), endMinEt: minEtAtSlotPos(ctrl.computed.slots, ctrl.viewEnd, 1) };\n"
+            "const prevStartIdx = ctrl.computed.targetDayStartIdx;\n"
+            "// Async lookback arrives with 210 prior bars at price 10.0 on prior day\n"
+            "const priorBars = [];\n"
+            "for (let i = 0; i < 210; i += 1) priorBars.push([1765204200 + i * 60, 570 + i, 10, 10, 10, 10, 500]);\n"
+            "ctrl.data = { date: '2026-12-09', bar_interval_min: 1, has_volume: true, bars: targetBars, prior_sessions: [{ date: '2026-12-08', day_offset: -1, bar_interval_min: 1, has_volume: true, bars: priorBars }], fills: [], trade_bridges: [] };\n"
+            "computeSeries('context_prepended', { prevTimeRange: prevRange, prevYView: ctrl.yView, prevTargetDayStartIdx: prevStartIdx });\n"
+            "assert.strictEqual(ctrl.computed.targetDayStartIdx, 210);\n"
+            "assert.strictEqual(ctrl.computed.slots[210].vwapExt, 20.0); // VWAP reset cleanly to target day price 20!\n"
+            "assert.strictEqual(ctrl.computed.slots[209].vwapExt, 10.0); // Prior day VWAP was 10!\n"
+            "assert.strictEqual(ctrl.computed.slots[210].ind[4].warm, true); // EMA200 warmed across prior 210 bars!\n"
+            "assert.ok(ctrl.computed.slots[210].ind[4].val < 15.0); // Continuous EMA200 carries prior day weight\n"
+            "near(ctrl.viewStart, 215); near(ctrl.viewEnd, 235); // Zero viewport jump!\n"
+            "assert.deepStrictEqual(ctrl.yView, { min: 18, max: 22 }); // Manual yView preserved!\n"
+            "assert.strictEqual(ctrl.dragStartViewStart, 215); assert.strictEqual(ctrl.dragStartViewEnd, 235); // Pan anchor shifted!\n"
+            "assert.strictEqual(ctrl.hoverIdx, 222); // Hover index shifted!\n"
+            "// 4. 1D RTH/Full vs 3D multi-day bounds & 1-day fallback\n"
+            "const slots4 = [];\n"
+            "const ranges4 = [];\n"
+            "[-3, -2, -1, 0].forEach((off, di) => {\n"
+            "  const st = slots4.length;\n"
+            "  [540, 570, 600, 960].forEach(m => slots4.push({ dayOffset: off, minOfDay: m, bMin: off * 1440 + m }));\n"
+            "  ranges4.push({ dateEt: '2026-12-0' + (6 + di), mmdd: '12/0' + (6 + di), dayOffset: off, startIdx: st, endIdx: slots4.length });\n"
+            "});\n"
+            "const comp4 = { mode: 'candles', slots: slots4, sessionRanges: ranges4, targetDayStartIdx: 12, targetDayEndIdx: 16 };\n"
+            "assert.deepStrictEqual(computeRthOrFullBounds(comp4), [13, 15]);\n"
+            "assert.deepStrictEqual(computeThreeDayBounds(comp4), [4, 16]);\n"
+            "const comp1 = { mode: 'candles', slots: slots4.slice(12), sessionRanges: [ranges4[3]], targetDayStartIdx: 0, targetDayEndIdx: 4 };\n"
+            "assert.deepStrictEqual(computeThreeDayBounds(comp1), [0, 4]);\n"
+            "console.log('V290_CHART_JS_HARNESS_OK');\n"
+        )
+        run_js = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(run_js.returncode, 0, msg=f"V290 JS harness failed:\nSTDOUT: {run_js.stdout}\nSTDERR: {run_js.stderr}")
+        self.assertIn("V290_CHART_JS_HARNESS_OK", run_js.stdout)
+
 
 class TestDiagnosticsSupportBundleAndOpenLogsFolder(SandboxedJournalTestCase):
     def test_tier1_recursive_json_traceback_tail_and_redact_sensitive_extensions(self) -> None:
@@ -18518,6 +19406,128 @@ class TestDataBackupAndRestorePnlbak(SandboxedJournalTestCase):
                 except Exception:
                     pass
             self._stop_test_server(srv, t_srv)
+
+    def test_pnlbak_chart_prefs_roundtrip_legacy_carryover_and_zblob_bar_counts(self) -> None:
+        """Verifies `.pnlbak` export/stage counts sum `ohlcv_bars` rows + `bars_zblob` bars
+        without double-counting, round-trips `chart_prefs`, carries over local `chart_prefs` on
+        legacy backups, pops corrupt `chart_prefs`, and stages pre-v2.9 7-col `ohlcv_days` DBs."""
+        import journal_db as jdb
+
+        src_dir = self.tmp_path / "bak_v29_src"
+        src_dir.mkdir()
+        db_p = str(src_dir / "pnl_journal.db")
+        cfg_p = src_dir / "pnl_journal_config.json"
+        db = jdb.JournalDB(db_p)
+        self._seed_rich_source_db(db)
+        conn_seed = sqlite3.connect(db_p)
+        try:
+            pre_bars = int(conn_seed.execute("SELECT COUNT(*) FROM ohlcv_bars").fetchone()[0])
+        finally:
+            conn_seed.close()
+
+        # Add 7 traded bars (`ohlcv_bars`) + 11 untraded lookback bars (`bars_zblob`) = pre_bars + 18 total
+        d_trd = "2026-08-12"
+        d_ctx = "2026-08-11"
+        su_t, _, _ = jdb.et_date_utc_bounds(d_trd)
+        su_c, _, _ = jdb.et_date_utc_bounds(d_ctx)
+        db.upsert_ohlcv_day_bars(
+            "AAPL",
+            d_trd,
+            [{"bar_ts_utc": su_t + (570 + i) * 60, "open": 200.0, "high": 201.0, "low": 199.5, "close": 200.5, "volume": 1000} for i in range(7)],
+            source="schwab_api",
+            is_complete=True,
+        )
+        db.upsert_ohlcv_day_bars(
+            "AAPL",
+            d_ctx,
+            [{"bar_ts_utc": su_c + (570 + i) * 60, "open": 198.0, "high": 199.0, "low": 197.5, "close": 198.5, "volume": 1000} for i in range(11)],
+            source="schwab_api",
+            is_complete=True,
+            store_as_zblob=True,
+        )
+
+        custom_cp = copy.deepcopy(jdb.DEFAULT_CHART_PREFS)
+        custom_cp["timeframe"] = 15
+        custom_cp["vwap_color"] = "#2dd4bf"
+        custom_cp["slots"][5] = {"type": "BB", "period": 20, "color": "#818cf8", "enabled": True, "mult": 2.5}
+        cfg_p.write_text(json.dumps({"schema_version": 1, "chart_prefs": custom_cp}), encoding="utf-8")
+
+        bak_file = self.tmp_path / "v29_zblob.pnlbak"
+        exp_meta = jdb.write_journal_backup_file(
+            db,
+            str(bak_file),
+            journal_config_path=str(cfg_p),
+            app_version="2.8.0",
+            include_secrets=False,
+        )
+        self.assertEqual(exp_meta["counts"]["ohlcv_bars"], pre_bars + 18)
+
+        stage_dir = self.tmp_path / "bak_v29_stage"
+        stage_dir.mkdir()
+        staged = jdb.stage_journal_backup_restore(
+            str(bak_file),
+            str(stage_dir),
+            target_page_size=4096,
+        )
+        self.assertEqual(staged["counts"]["ohlcv_bars"], pre_bars + 18)
+        merged_ok, _ = jdb.sanitize_and_merge_restored_config(
+            staged["staged_config_doc"],
+            config_present=staged["config_present"],
+            includes_secrets=False,
+            existing_local_doc={},
+        )
+        assert merged_ok is not None
+        self.assertEqual(merged_ok["chart_prefs"], custom_cp)
+
+        # Legacy backup without chart_prefs carries over normalized local chart_prefs
+        merged_carry, _ = jdb.sanitize_and_merge_restored_config(
+            {"schema_version": 1, "auto_check_updates": False},
+            config_present=True,
+            includes_secrets=False,
+            existing_local_doc={"schema_version": 1, "chart_prefs": custom_cp},
+        )
+        assert merged_carry is not None
+        self.assertEqual(merged_carry["chart_prefs"], custom_cp)
+
+        # Corrupt chart_prefs in backup is popped cleanly
+        merged_corrupt, _ = jdb.sanitize_and_merge_restored_config(
+            {"schema_version": 1, "chart_prefs": "corrupt_string"},
+            config_present=True,
+            includes_secrets=False,
+            existing_local_doc={"schema_version": 1, "chart_prefs": custom_cp},
+        )
+        assert merged_corrupt is not None
+        self.assertNotIn("chart_prefs", merged_corrupt)
+
+        # Pre-v2.9 SQLite DB (7-col ohlcv_days without bars_zblob) stages cleanly
+        leg_db = self.tmp_path / "pre_v29_backup_src.db"
+        c_leg = sqlite3.connect(str(leg_db))
+        try:
+            for ddl in jdb.JournalDB._CORE_SCHEMA_DDL:
+                c_leg.execute(ddl)
+            c_leg.execute("ALTER TABLE trades ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0")
+            c_leg.execute("ALTER TABLE trades ADD COLUMN exclude_reason TEXT NOT NULL DEFAULT ''")
+            c_leg.execute("ALTER TABLE trades ADD COLUMN is_flip_origin INTEGER NOT NULL DEFAULT 0")
+            c_leg.execute("ALTER TABLE lot_matches ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0")
+            c_leg.execute("ALTER TABLE daily_notes ADD COLUMN tile_label TEXT NOT NULL DEFAULT ''")
+            c_leg.execute(
+                "INSERT INTO ohlcv_bars (symbol, bar_ts_utc, open, high, low, close, volume, source) VALUES ('SPY', ?, 500, 501, 499, 500.5, 100, 'schwab_api')",
+                (su_t + 570 * 60,),
+            )
+            c_leg.execute("PRAGMA user_version = 2;")
+            c_leg.commit()
+        finally:
+            c_leg.close()
+        leg_bak = self.tmp_path / "pre_v29_legacy.pnlbak"
+        self._pack_raw_sqlite_into_pnlbak(str(leg_db), str(leg_bak))
+        leg_stage_dir = self.tmp_path / "bak_pre_v29_stage"
+        leg_stage_dir.mkdir()
+        leg_staged = jdb.stage_journal_backup_restore(
+            str(leg_bak),
+            str(leg_stage_dir),
+            target_page_size=4096,
+        )
+        self.assertEqual(leg_staged["counts"]["ohlcv_bars"], 1)
 
 
 class TestIntradayCurveWebullTier1AManualExpiryAndFeeResume(SandboxedJournalTestCase):

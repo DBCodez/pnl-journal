@@ -2846,6 +2846,194 @@ STATS_DRILLDOWN_SUBSETS = frozenset(
 )
 
 
+CHART_INDICATOR_SLOT_COUNT = 8
+CHART_LOOKBACK_CAL_DAYS = 16
+ALLOWED_CHART_TIMEFRAMES = frozenset({1, 5, 15})
+ALLOWED_CHART_VWAP_MODES = frozenset({"ext", "rth", "off"})
+ALLOWED_CHART_IND_TYPES = frozenset({"NONE", "EMA", "SMA", "WMA", "RMA", "BB"})
+_CHART_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_CHART_PREFS_TOP_KEYS = frozenset({"timeframe", "height_px", "vwap_mode", "vwap_color", "slots"})
+_CHART_PREFS_SLOT_KEYS = frozenset({"type", "period", "color", "enabled", "mult"})
+
+DEFAULT_CHART_INDICATOR_SLOTS: Tuple[Dict[str, Any], ...] = (
+    {"type": "EMA",  "period": 9,   "color": "#a78bfa", "enabled": False, "mult": 2.0},
+    {"type": "EMA",  "period": 20,  "color": "#38bdf8", "enabled": True,  "mult": 2.0},
+    {"type": "EMA",  "period": 50,  "color": "#fb923c", "enabled": False, "mult": 2.0},
+    {"type": "EMA",  "period": 100, "color": "#f472b6", "enabled": False, "mult": 2.0},
+    {"type": "EMA",  "period": 200, "color": "#e2e8f0", "enabled": False, "mult": 2.0},
+    {"type": "NONE", "period": 200, "color": "#2dd4bf", "enabled": False, "mult": 2.0},
+    {"type": "NONE", "period": 21,  "color": "#c084fc", "enabled": False, "mult": 2.0},
+    {"type": "NONE", "period": 20,  "color": "#818cf8", "enabled": False, "mult": 2.0},
+)
+
+DEFAULT_CHART_PREFS: Dict[str, Any] = {
+    "timeframe": 1,
+    "height_px": 440,
+    "vwap_mode": "ext",
+    "vwap_color": "#fbbf24",
+    "slots": [dict(s) for s in DEFAULT_CHART_INDICATOR_SLOTS],
+}
+
+
+def normalize_chart_prefs(raw: Any, *, strict: bool = False) -> Optional[Dict[str, Any]]:
+    """Validates and normalizes `chart_prefs` (`timeframe`, `height_px`, `vwap_mode`,
+    `vwap_color`, and 8 configurable indicator `slots`).
+    - `strict=True`: rejects non-dicts, unknown top-level/slot keys, missing required fields,
+      or out-of-range/wrong-type values with `ValueError` (used by `POST /api/settings/preferences`).
+    - `strict=False`: returns `None` if `not isinstance(raw, dict)`; otherwise repairs invalid
+      individual fields to defaults, lowercases hex colors, pads/truncates `slots` to 8,
+      clamps `BB` `period < 2` to `2`, and forces `enabled = False` when `type == 'NONE'`."""
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("Expected JSON object for 'chart_prefs'.")
+        return None
+
+    if strict:
+        unknown_top = set(raw.keys()) - _CHART_PREFS_TOP_KEYS
+        if unknown_top:
+            raise ValueError(f"Unsupported chart_prefs key(s): {', '.join(sorted(unknown_top))}.")
+
+        tf_v = raw.get("timeframe")
+        if type(tf_v) is not int or tf_v not in ALLOWED_CHART_TIMEFRAMES:
+            raise ValueError("Expected 'timeframe' in {1, 5, 15}.")
+
+        hp_v = raw.get("height_px")
+        if type(hp_v) is not int or not (320 <= hp_v <= 760):
+            raise ValueError("Expected integer 'height_px' between 320 and 760.")
+
+        vm_v = raw.get("vwap_mode")
+        if not isinstance(vm_v, str) or vm_v not in ALLOWED_CHART_VWAP_MODES:
+            raise ValueError("Expected 'vwap_mode' in {'ext', 'rth', 'off'}.")
+
+        vc_v = raw.get("vwap_color")
+        if not isinstance(vc_v, str) or not _CHART_HEX_COLOR_RE.fullmatch(vc_v):
+            raise ValueError("Expected 6-digit hex color for 'vwap_color'.")
+        vc_norm = vc_v.lower()
+
+        raw_slots = raw.get("slots")
+        if not isinstance(raw_slots, list) or len(raw_slots) != CHART_INDICATOR_SLOT_COUNT:
+            raise ValueError(f"Expected 'slots' list of exactly {CHART_INDICATOR_SLOT_COUNT} items.")
+
+        norm_slots: List[Dict[str, Any]] = []
+        for idx, sl in enumerate(raw_slots):
+            if not isinstance(sl, dict):
+                raise ValueError(f"Expected JSON object for chart_prefs.slots[{idx}].")
+            unknown_sl = set(sl.keys()) - _CHART_PREFS_SLOT_KEYS
+            if unknown_sl:
+                raise ValueError(
+                    f"Unsupported key(s) in chart_prefs.slots[{idx}]: {', '.join(sorted(unknown_sl))}."
+                )
+            t_v = sl.get("type")
+            if not isinstance(t_v, str) or t_v not in ALLOWED_CHART_IND_TYPES:
+                raise ValueError(f"Invalid indicator type in chart_prefs.slots[{idx}].")
+            p_v = sl.get("period")
+            min_p = 2 if t_v == "BB" else 1
+            if type(p_v) is not int or not (min_p <= p_v <= 500):
+                raise ValueError(
+                    f"Expected integer 'period' in [{min_p}, 500] for chart_prefs.slots[{idx}]."
+                )
+            c_v = sl.get("color")
+            if not isinstance(c_v, str) or not _CHART_HEX_COLOR_RE.fullmatch(c_v):
+                raise ValueError(f"Expected 6-digit hex color for chart_prefs.slots[{idx}].color.")
+            en_v = sl.get("enabled")
+            if type(en_v) is not bool:
+                raise ValueError(f"Expected strict boolean for chart_prefs.slots[{idx}].enabled.")
+            eff_en = False if t_v == "NONE" else en_v
+            if "mult" in sl:
+                m_v = sl["mult"]
+                if type(m_v) not in (int, float) or not math.isfinite(float(m_v)):
+                    raise ValueError(f"Expected finite numeric 'mult' for chart_prefs.slots[{idx}].")
+                m_f = float(m_v)
+                if not (0.5 <= m_f <= 5.0):
+                    raise ValueError(f"Expected 'mult' in [0.5, 5.0] for chart_prefs.slots[{idx}].")
+                eff_mult = round(m_f, 1)
+            else:
+                eff_mult = 2.0
+            norm_slots.append(
+                {
+                    "type": t_v,
+                    "period": p_v,
+                    "color": c_v.lower(),
+                    "enabled": eff_en,
+                    "mult": eff_mult,
+                }
+            )
+
+        return {
+            "timeframe": tf_v,
+            "height_px": hp_v,
+            "vwap_mode": vm_v,
+            "vwap_color": vc_norm,
+            "slots": norm_slots,
+        }
+
+    # Lenient normalization (config reads & `.pnlbak` restore)
+    tf_raw = raw.get("timeframe")
+    tf_out = tf_raw if (type(tf_raw) is int and tf_raw in ALLOWED_CHART_TIMEFRAMES) else DEFAULT_CHART_PREFS["timeframe"]
+
+    hp_raw = raw.get("height_px")
+    hp_out = hp_raw if (type(hp_raw) is int and 320 <= hp_raw <= 760) else DEFAULT_CHART_PREFS["height_px"]
+
+    vm_raw = raw.get("vwap_mode")
+    vm_out = vm_raw if (isinstance(vm_raw, str) and vm_raw in ALLOWED_CHART_VWAP_MODES) else DEFAULT_CHART_PREFS["vwap_mode"]
+
+    vc_raw = raw.get("vwap_color")
+    vc_out = (
+        vc_raw.lower()
+        if (isinstance(vc_raw, str) and _CHART_HEX_COLOR_RE.fullmatch(vc_raw))
+        else DEFAULT_CHART_PREFS["vwap_color"]
+    )
+
+    raw_slots_l = raw.get("slots") if isinstance(raw.get("slots"), list) else []
+    slots_out: List[Dict[str, Any]] = []
+    for idx in range(CHART_INDICATOR_SLOT_COUNT):
+        def_sl = DEFAULT_CHART_INDICATOR_SLOTS[idx]
+        sl_in = raw_slots_l[idx] if (idx < len(raw_slots_l) and isinstance(raw_slots_l[idx], dict)) else None
+        if sl_in is None:
+            slots_out.append(dict(def_sl))
+            continue
+        t_raw = sl_in.get("type")
+        t_cand = t_raw.strip().upper() if isinstance(t_raw, str) else ""
+        t_out = t_cand if t_cand in ALLOWED_CHART_IND_TYPES else def_sl["type"]
+
+        p_raw = sl_in.get("period")
+        p_out = p_raw if (type(p_raw) is int and 1 <= p_raw <= 500) else def_sl["period"]
+        if t_out == "BB" and p_out < 2:
+            p_out = 2
+
+        c_raw = sl_in.get("color")
+        c_out = c_raw.lower() if (isinstance(c_raw, str) and _CHART_HEX_COLOR_RE.fullmatch(c_raw)) else def_sl["color"]
+
+        en_raw = sl_in.get("enabled")
+        en_out = en_raw if type(en_raw) is bool else def_sl["enabled"]
+        if t_out == "NONE":
+            en_out = False
+
+        m_raw = sl_in.get("mult")
+        if type(m_raw) in (int, float) and math.isfinite(float(m_raw)) and 0.5 <= float(m_raw) <= 5.0:
+            m_out = round(float(m_raw), 1)
+        else:
+            m_out = def_sl["mult"]
+
+        slots_out.append(
+            {
+                "type": t_out,
+                "period": p_out,
+                "color": c_out,
+                "enabled": en_out,
+                "mult": m_out,
+            }
+        )
+
+    return {
+        "timeframe": tf_out,
+        "height_px": hp_out,
+        "vwap_mode": vm_out,
+        "vwap_color": vc_out,
+        "slots": slots_out,
+    }
+
+
 def normalize_price_filter_bounds(
     min_price: Any = None,
     max_price: Any = None,
@@ -4422,6 +4610,55 @@ def _count_covered_fill_buckets(
     return covered, len(fill_1m_buckets)
 
 
+def _scale_ohlcv_bars_for_split(bars: Sequence[Any], factor: float) -> List[Any]:
+    """Scales `O/H/L/C` prices by `1 / factor` while leaving `volume` untouched.
+    Accepts either OHLCV dicts (`o/h/l/c` or `open/high/low/close`) or 6-tuples
+    `(ts, o, h, l, c, v)`, returning matching element types."""
+    if not isinstance(factor, (int, float)) or isinstance(factor, bool) or not math.isfinite(float(factor)) or float(factor) <= 0.0:
+        raise ValueError("Invalid split scaling factor")
+    f_val = float(factor)
+    raw_list = list(bars or ())
+    if not raw_list:
+        return []
+    first = raw_list[0]
+    if isinstance(first, dict):
+        short_keys = ("o" in first) and ("h" in first) and ("l" in first) and ("c" in first)
+        k_o = "o" if short_keys else "open"
+        k_h = "h" if short_keys else "high"
+        k_l = "l" if short_keys else "low"
+        k_c = "c" if short_keys else "close"
+        scaled_dicts: List[Dict[str, Any]] = []
+        for b in raw_list:
+            nb = dict(b)
+            try:
+                o_s = round(float(b[k_o]) / f_val, 6)
+                h_s = round(float(b[k_h]) / f_val, 6)
+                l_s = round(float(b[k_l]) / f_val, 6)
+                c_s = round(float(b[k_c]) / f_val, 6)
+                h_s = max(h_s, o_s, c_s, l_s)
+                l_s = min(l_s, o_s, c_s, h_s)
+                nb[k_o] = o_s
+                nb[k_h] = h_s
+                nb[k_l] = l_s
+                nb[k_c] = c_s
+            except (KeyError, TypeError, ValueError):
+                pass
+            scaled_dicts.append(nb)
+        return scaled_dicts
+
+    scaled_tuples: List[Tuple[int, float, float, float, float, float]] = []
+    for item in raw_list:
+        ts_i, o_v, h_v, l_v, c_v, vol_v = item
+        o_s = round(float(o_v) / f_val, 6)
+        h_s = round(float(h_v) / f_val, 6)
+        l_s = round(float(l_v) / f_val, 6)
+        c_s = round(float(c_v) / f_val, 6)
+        h_s = max(h_s, o_s, c_s, l_s)
+        l_s = min(l_s, o_s, c_s, h_s)
+        scaled_tuples.append((int(ts_i), o_s, h_s, l_s, c_s, float(vol_v)))
+    return scaled_tuples
+
+
 def normalize_bars_for_post_trade_split(
     bars: Sequence[Dict[str, Any]],
     fills: Sequence[Dict[str, Any]],
@@ -4647,23 +4884,7 @@ def normalize_bars_for_post_trade_split(
                     ambiguous = True
                     break
 
-    scaled_bars: List[Dict[str, Any]] = []
-    for b in raw_bars:
-        nb = dict(b)
-        try:
-            o_s = round(float(b[k_o]) / factor, 6)
-            h_s = round(float(b[k_h]) / factor, 6)
-            l_s = round(float(b[k_l]) / factor, 6)
-            c_s = round(float(b[k_c]) / factor, 6)
-            h_s = max(h_s, o_s, c_s, l_s)
-            l_s = min(l_s, o_s, c_s, h_s)
-            nb[k_o] = o_s
-            nb[k_h] = h_s
-            nb[k_l] = l_s
-            nb[k_c] = c_s
-        except (KeyError, TypeError, ValueError):
-            pass
-        scaled_bars.append(nb)
+    scaled_bars = _scale_ohlcv_bars_for_split(raw_bars, factor)
 
     if is_reverse:
         if b_den == 1:
@@ -5010,6 +5231,295 @@ def parse_ohlcv_1m_csv_bytes(
         "skipped_rows": skipped_bad_rows,
         "alignment_note": alignment_note,
     }
+
+
+PNLBAR_MAGIC = b"PNLBAR01"
+PNLBAR_MAX_BARS = 2000
+PNLBAR_MAX_COMPRESSED_BYTES = 128 * 1024
+PNLBAR_MAX_RAW_BYTES = 256 * 1024
+
+
+def _sanitize_ohlcv_day_bars(
+    bars: Sequence[Any],
+    start_utc: int,
+    end_utc_excl: int,
+    bar_interval_min: int,
+) -> Tuple[Dict[int, Tuple[float, float, float, float, float]], bool]:
+    """Sanitizes raw OHLCV bar dicts/tuples for a single ET session `[start_utc, end_utc_excl)`.
+    Enforces strict minute/interval grid alignment on `5m`/`15m` without floor-snapping.
+    Returns `(valid_by_ts, misaligned)`."""
+    step_sec = int(bar_interval_min) * 60
+    valid_by_ts: Dict[int, Tuple[float, float, float, float, float]] = {}
+    for raw_b in (bars or ()):
+        if isinstance(raw_b, dict):
+            raw_ts = raw_b.get("bar_ts_utc")
+            if raw_ts is None:
+                raw_ts = raw_b.get("ts")
+            if raw_ts is None:
+                continue
+            try:
+                raw_ts_i = int(raw_ts)
+                o_f = float(raw_b.get("open") if "open" in raw_b else raw_b.get("o"))
+                h_f = float(raw_b.get("high") if "high" in raw_b else raw_b.get("h"))
+                l_f = float(raw_b.get("low") if "low" in raw_b else raw_b.get("l"))
+                c_f = float(raw_b.get("close") if "close" in raw_b else raw_b.get("c"))
+                v_raw = raw_b.get("volume") if "volume" in raw_b else raw_b.get("v", 0.0)
+                v_f = float(v_raw if v_raw is not None else 0.0)
+            except (TypeError, ValueError):
+                continue
+        elif isinstance(raw_b, (tuple, list)) and len(raw_b) >= 6:
+            try:
+                raw_ts_i = int(raw_b[0])
+                o_f = float(raw_b[1])
+                h_f = float(raw_b[2])
+                l_f = float(raw_b[3])
+                c_f = float(raw_b[4])
+                v_f = float(raw_b[5] if raw_b[5] is not None else 0.0)
+            except (TypeError, ValueError):
+                continue
+        else:
+            continue
+        ts_m = (raw_ts_i // 60) * 60
+        if ts_m < start_utc or ts_m >= end_utc_excl:
+            continue
+        if bar_interval_min > 1:
+            if (raw_ts_i % 60) != 0 or (ts_m % step_sec) != 0:
+                return {}, True
+        if not (math.isfinite(o_f) and math.isfinite(h_f) and math.isfinite(l_f) and math.isfinite(c_f)):
+            continue
+        if o_f <= 0.0 or h_f <= 0.0 or l_f <= 0.0 or c_f <= 0.0:
+            continue
+        if not math.isfinite(v_f) or v_f < 0.0:
+            v_f = 0.0
+        h_f = max(h_f, o_f, c_f, l_f)
+        l_f = min(l_f, o_f, c_f, h_f)
+        valid_by_ts[ts_m] = (o_f, h_f, l_f, c_f, v_f)
+    return valid_by_ts, False
+
+
+def encode_ohlcv_day_zblob(sorted_bars: Sequence[Any]) -> bytes:
+    """Losslessly encodes a sorted single-session sequence of OHLCV bars into a zlib-compressed
+    `PNLBAR01` binary blob (~8 B/bar). Uses exact 1e-4 signed int32 delta streams (`flags & 0x01`)
+    when all OHLC values satisfy `0.0 < x <= 200_000.0` and `int(round(x * 10_000)) / 10_000.0 == x`,
+    otherwise falls back to IEEE-754 float64 streams. Uses uint32 volume (`flags & 0x02`) when all
+    volumes are exact integers in `[0, 2^32 - 1]`, else float64."""
+    n = len(sorted_bars)
+    if n < 1 or n > PNLBAR_MAX_BARS:
+        raise ValueError(f"PNLBAR01 bar count out of range: {n} (expected 1..{PNLBAR_MAX_BARS}).")
+
+    ts_list: List[int] = []
+    o_list: List[float] = []
+    h_list: List[float] = []
+    l_list: List[float] = []
+    c_list: List[float] = []
+    v_list: List[float] = []
+
+    use_int_prices = True
+    use_uint_vol = True
+
+    for item in sorted_bars:
+        if isinstance(item, dict):
+            raw_t = item.get("bar_ts_utc")
+            if raw_t is None:
+                raw_t = item.get("ts")
+            ts_i = int(raw_t)
+            o_f = float(item.get("open") if "open" in item else item.get("o"))
+            h_f = float(item.get("high") if "high" in item else item.get("h"))
+            l_f = float(item.get("low") if "low" in item else item.get("l"))
+            c_f = float(item.get("close") if "close" in item else item.get("c"))
+            v_raw = item.get("volume") if "volume" in item else item.get("v", 0.0)
+            v_f = float(v_raw if v_raw is not None else 0.0)
+        else:
+            ts_i = int(item[0])
+            o_f = float(item[1])
+            h_f = float(item[2])
+            l_f = float(item[3])
+            c_f = float(item[4])
+            v_f = float(item[5])
+
+        if (ts_i % 60) != 0:
+            raise ValueError("PNLBAR01 requires minute-aligned UTC timestamps.")
+        if not (math.isfinite(o_f) and math.isfinite(h_f) and math.isfinite(l_f) and math.isfinite(c_f)):
+            raise ValueError("PNLBAR01 requires finite OHLC values.")
+        if o_f <= 0.0 or h_f <= 0.0 or l_f <= 0.0 or c_f <= 0.0:
+            raise ValueError("PNLBAR01 requires strictly positive OHLC values.")
+        if not (h_f >= o_f and h_f >= c_f and h_f >= l_f and l_f <= o_f and l_f <= c_f):
+            raise ValueError("PNLBAR01 requires consistent high/low OHLC bounds.")
+        if not math.isfinite(v_f) or v_f < 0.0:
+            raise ValueError("PNLBAR01 requires finite non-negative volumes.")
+
+        if use_int_prices:
+            for x in (o_f, h_f, l_f, c_f):
+                if not (0.0 < x <= 200_000.0) or (int(round(x * 10_000)) / 10_000.0) != x:
+                    use_int_prices = False
+                    break
+        if use_uint_vol:
+            if not (0.0 <= v_f <= 4_294_967_295.0) or float(int(v_f)) != v_f:
+                use_uint_vol = False
+
+        ts_list.append(ts_i)
+        o_list.append(o_f)
+        h_list.append(h_f)
+        l_list.append(l_f)
+        c_list.append(c_f)
+        v_list.append(v_f)
+
+    deltas: List[int] = []
+    for i in range(1, n):
+        diff_s = ts_list[i] - ts_list[i - 1]
+        if diff_s <= 0 or (diff_s % 60) != 0:
+            raise ValueError("PNLBAR01 requires strictly increasing minute-aligned timestamps.")
+        d_min = diff_s // 60
+        if d_min > 65535:
+            raise ValueError("PNLBAR01 timestamp minute delta exceeds uint16 range.")
+        deltas.append(d_min)
+
+    flags = (0x01 if use_int_prices else 0) | (0x02 if use_uint_vol else 0)
+    parts: List[bytes] = [
+        PNLBAR_MAGIC,
+        struct.pack("<HB", n, flags),
+        struct.pack("<q", ts_list[0]),
+    ]
+    if deltas:
+        parts.append(struct.pack(f"<{len(deltas)}H", *deltas))
+
+    if use_int_prices:
+        for stream in (o_list, h_list, l_list, c_list):
+            iv_deltas: List[int] = []
+            prev_iv = 0
+            for idx_s, x in enumerate(stream):
+                cur_iv = int(round(x * 10_000))
+                if idx_s == 0:
+                    iv_deltas.append(cur_iv)
+                else:
+                    iv_deltas.append(cur_iv - prev_iv)
+                prev_iv = cur_iv
+            parts.append(struct.pack(f"<{n}i", *iv_deltas))
+    else:
+        for stream in (o_list, h_list, l_list, c_list):
+            parts.append(struct.pack(f"<{n}d", *stream))
+
+    if use_uint_vol:
+        parts.append(struct.pack(f"<{n}I", *(int(v) for v in v_list)))
+    else:
+        parts.append(struct.pack(f"<{n}d", *v_list))
+
+    zblob = zlib.compress(b"".join(parts), level=6)
+    if len(zblob) > PNLBAR_MAX_COMPRESSED_BYTES:
+        raise ValueError("Encoded PNLBAR01 blob exceeds maximum compressed size limit.")
+    return zblob
+
+
+def decode_ohlcv_day_zblob(
+    blob: Any,
+    *,
+    start_utc: int,
+    end_utc_excl: int,
+    expected_count: int,
+) -> Optional[List[Tuple[int, float, float, float, float, float]]]:
+    """Safely inflates and validates a `PNLBAR01` blob. Returns a list of `(ts, o, h, l, c, v)`
+    tuples on exact validation, or `None` on any corruption, truncation, trailing bytes, zip-bomb,
+    count mismatch, or out-of-session timestamp (graceful cache-miss fallback)."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        return None
+    raw_b = bytes(blob)
+    if not raw_b or len(raw_b) > PNLBAR_MAX_COMPRESSED_BYTES:
+        return None
+    if type(expected_count) is not int or expected_count < 1 or expected_count > PNLBAR_MAX_BARS:
+        return None
+
+    try:
+        decomp = zlib.decompressobj()
+        plain = decomp.decompress(raw_b, PNLBAR_MAX_RAW_BYTES)
+        if not decomp.eof or decomp.unused_data or decomp.unconsumed_tail:
+            return None
+        tail = decomp.flush()
+    except zlib.error:
+        return None
+    if tail or decomp.unused_data or decomp.unconsumed_tail:
+        return None
+
+    if len(plain) < 19 or plain[:8] != PNLBAR_MAGIC:
+        return None
+    n, flags = struct.unpack_from("<HB", plain, 8)
+    if n != expected_count or n < 1 or n > PNLBAR_MAX_BARS or (flags & ~0x03) != 0:
+        return None
+
+    use_int_prices = bool(flags & 0x01)
+    use_uint_vol = bool(flags & 0x02)
+    ts_len = 8 + 2 * (n - 1)
+    price_len = (16 * n) if use_int_prices else (32 * n)
+    vol_len = (4 * n) if use_uint_vol else (8 * n)
+    if len(plain) != 11 + ts_len + price_len + vol_len:
+        return None
+
+    offset = 11
+    ts0 = struct.unpack_from("<q", plain, offset)[0]
+    offset += 8
+    if (ts0 % 60) != 0 or ts0 < start_utc or ts0 >= end_utc_excl:
+        return None
+
+    ts_list: List[int] = [ts0]
+    if n > 1:
+        deltas = struct.unpack_from(f"<{n - 1}H", plain, offset)
+        offset += 2 * (n - 1)
+        cur_ts = ts0
+        for d_min in deltas:
+            if d_min < 1:
+                return None
+            cur_ts += d_min * 60
+            if cur_ts >= end_utc_excl:
+                return None
+            ts_list.append(cur_ts)
+
+    price_streams: List[List[float]] = []
+    if use_int_prices:
+        step_bytes = 4 * n
+        for _ in range(4):
+            raw_ivs = struct.unpack_from(f"<{n}i", plain, offset)
+            offset += step_bytes
+            acc = 0
+            vals: List[float] = []
+            for d_iv in raw_ivs:
+                acc += d_iv
+                if acc <= 0:
+                    return None
+                vals.append(acc / 10_000.0)
+            price_streams.append(vals)
+    else:
+        step_bytes = 8 * n
+        for _ in range(4):
+            raw_fs = struct.unpack_from(f"<{n}d", plain, offset)
+            offset += step_bytes
+            vals = []
+            for fv in raw_fs:
+                if not math.isfinite(fv) or fv <= 0.0:
+                    return None
+                vals.append(fv)
+            price_streams.append(vals)
+
+    o_list, h_list, l_list, c_list = price_streams
+    if use_uint_vol:
+        v_raw = struct.unpack_from(f"<{n}I", plain, offset)
+        v_list = [float(x) for x in v_raw]
+    else:
+        v_raw_f = struct.unpack_from(f"<{n}d", plain, offset)
+        v_list = []
+        for vf in v_raw_f:
+            if not math.isfinite(vf) or vf < 0.0:
+                return None
+            v_list.append(vf)
+
+    out: List[Tuple[int, float, float, float, float, float]] = []
+    for i in range(n):
+        o_v = o_list[i]
+        h_v = h_list[i]
+        l_v = l_list[i]
+        c_v = c_list[i]
+        if not (h_v >= o_v and h_v >= c_v and h_v >= l_v and l_v <= o_v and l_v <= c_v):
+            return None
+        out.append((ts_list[i], o_v, h_v, l_v, c_v, v_list[i]))
+    return out
 
 
 # ==============================================================================
@@ -5504,6 +6014,17 @@ class JournalDB:
                     if has_daily_notes_table
                     else set()
                 )
+                has_ohlcv_days_table = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ohlcv_days'"
+                    ).fetchone()
+                    is not None
+                )
+                existing_ohlcv_days_cols = (
+                    {str(r["name"]) for r in conn.execute("PRAGMA table_info(ohlcv_days)").fetchall()}
+                    if has_ohlcv_days_table
+                    else set()
+                )
 
                 # Universal pre-migration SQLite backup gate (runs inside BEGIN IMMEDIATE BEFORE any DDL)
                 if has_exec_table and cur_version < target_version:
@@ -5517,6 +6038,9 @@ class JournalDB:
                 elif has_exec_table and "tile_label" not in existing_daily_note_cols:
                     # One-time verified backup before adding additive v2-compatible daily_notes.tile_label
                     self._create_verified_backup(conn, "pre-v2_7.bak")
+                elif has_exec_table and has_ohlcv_days_table and "bars_zblob" not in existing_ohlcv_days_cols:
+                    # One-time verified backup before adding additive v2-compatible ohlcv_days lookback/zblob columns
+                    self._create_verified_backup(conn, "pre-v2_9.bak")
 
                 for ddl_stmt in self._CORE_SCHEMA_DDL:
                     conn.execute(ddl_stmt)
@@ -5542,6 +6066,16 @@ class JournalDB:
                 }
                 if "tile_label" not in daily_note_cols_now:
                     conn.execute("ALTER TABLE daily_notes ADD COLUMN tile_label TEXT NOT NULL DEFAULT ''")
+
+                # Add `lookback_attempted` before `bars_zblob` strictly via ALTER TABLE in WITHOUT ROWID
+                # overflow-safe trailing order (preserving v2.8.0 `.prev` 7-column INSERT compatibility)
+                ohlcv_days_cols_now = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(ohlcv_days)").fetchall()
+                }
+                if "lookback_attempted" not in ohlcv_days_cols_now:
+                    conn.execute("ALTER TABLE ohlcv_days ADD COLUMN lookback_attempted INTEGER NOT NULL DEFAULT 0")
+                if "bars_zblob" not in ohlcv_days_cols_now:
+                    conn.execute("ALTER TABLE ohlcv_days ADD COLUMN bars_zblob BLOB DEFAULT NULL")
 
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_trades_excl_date ON trades(is_excluded, trade_date_et, status)"
@@ -13691,6 +14225,48 @@ class JournalDB:
         accounts using the exact same predicate as `get_chart_session_context`."""
         return self.get_chart_session_context(symbol=symbol, trade_date_et=trade_date_et, account=None)
 
+    @staticmethod
+    def _read_day_bars_in_tx(
+        conn: sqlite3.Connection,
+        sym: str,
+        start_utc: int,
+        end_utc_excl: int,
+        existing_row: Optional[sqlite3.Row],
+    ) -> List[Tuple[int, float, float, float, float, float]]:
+        """Reads existing cached bars for `(sym, [start_utc, end_utc_excl))` inside an open
+        transaction, preferring `ohlcv_bars` rows and falling back to `ohlcv_days.bars_zblob`."""
+        bar_rows = conn.execute(
+            """
+            SELECT bar_ts_utc, open, high, low, close, volume
+              FROM ohlcv_bars
+             WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?
+             ORDER BY bar_ts_utc ASC
+            """,
+            (sym, start_utc, end_utc_excl),
+        ).fetchall()
+        if bar_rows:
+            return [
+                (
+                    int(r["bar_ts_utc"]),
+                    float(r["open"]),
+                    float(r["high"]),
+                    float(r["low"]),
+                    float(r["close"]),
+                    float(r["volume"] or 0.0),
+                )
+                for r in bar_rows
+            ]
+        if existing_row is not None and existing_row["bars_zblob"] is not None:
+            decoded = decode_ohlcv_day_zblob(
+                existing_row["bars_zblob"],
+                start_utc=start_utc,
+                end_utc_excl=end_utc_excl,
+                expected_count=int(existing_row["bar_count"] or 0),
+            )
+            if decoded:
+                return decoded
+        return []
+
     def upsert_ohlcv_day_bars(
         self,
         symbol: str,
@@ -13704,64 +14280,36 @@ class JournalDB:
         bar_interval_min: Optional[int] = None,
         session_fills: Optional[Sequence[Dict[str, Any]]] = None,
         allow_stale_partial_replace: bool = False,
+        store_as_zblob: bool = False,
+        lookback_attempted: int = 0,
         lock_timeout_sec: float = 1.5,
     ) -> Dict[str, Any]:
         """Permanently caches valid `1m`, `5m`, or `15m` OHLCV bars for `(symbol, trade_date_et)`
         inside `ohlcv_bars` / `ohlcv_days` (`WITHOUT ROWID`). Enforces strict grid alignment on
         `5m`/`15m` (zero floor-snapping), never writes empty/negative tombstones, protects CSV and
-        finer-resolution caches against unintended API overwrites/downgrades, and runs a clean-slate
-        day-range `DELETE` whenever interval or source family changes so bar intervals never mix."""
+        finer-resolution caches against unintended API overwrites/downgrades, preserves
+        `lookback_attempted` monotonically, and maintains strict mutual exclusion between
+        `ohlcv_bars` rows and `ohlcv_days.bars_zblob`."""
         sym = normalize_chart_symbol(symbol)
         start_utc, end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
         src_clean = re.sub(r"[^a-z0-9_.-]", "_", str(source or "unknown").strip().lower())[:24] or "unknown"
         new_iv = int(bar_interval_min) if bar_interval_min is not None else infer_ohlcv_interval_min(src_clean)
         if new_iv not in VALID_OHLCV_INTERVALS:
             raise ValueError(f"Unsupported OHLCV bar interval: {new_iv}m (expected 1, 5, or 15).")
-        step_sec = new_iv * 60
         new_is_csv = is_csv_ohlcv_source(src_clean)
+        eff_store_zblob = bool(store_as_zblob and not new_is_csv)
+        lb_flag = 1 if int(lookback_attempted or 0) else 0
 
-        valid_by_ts: Dict[int, Tuple[float, float, float, float, float]] = {}
-        for raw_b in (bars or ()):
-            if not isinstance(raw_b, dict):
-                continue
-            raw_ts = raw_b.get("bar_ts_utc")
-            if raw_ts is None:
-                raw_ts = raw_b.get("ts")
-            if raw_ts is None:
-                continue
-            try:
-                raw_ts_i = int(raw_ts)
-                o_f = float(raw_b.get("open") if "open" in raw_b else raw_b.get("o"))
-                h_f = float(raw_b.get("high") if "high" in raw_b else raw_b.get("h"))
-                l_f = float(raw_b.get("low") if "low" in raw_b else raw_b.get("l"))
-                c_f = float(raw_b.get("close") if "close" in raw_b else raw_b.get("c"))
-                v_raw = raw_b.get("volume") if "volume" in raw_b else raw_b.get("v", 0.0)
-                v_f = float(v_raw if v_raw is not None else 0.0)
-            except (TypeError, ValueError):
-                continue
-            ts_m = (raw_ts_i // 60) * 60
-            if ts_m < start_utc or ts_m >= end_utc_excl:
-                continue
-            if new_iv > 1:
-                if (raw_ts_i % 60) != 0 or (ts_m % step_sec) != 0:
-                    return {
-                        "saved": 0,
-                        "bar_count": 0,
-                        "skipped_csv_protected": False,
-                        "skipped_finer_resolution": False,
-                        "skipped_misaligned": True,
-                        "bar_interval_min": new_iv,
-                    }
-            ts_i = ts_m
-            if not (math.isfinite(o_f) and math.isfinite(h_f) and math.isfinite(l_f) and math.isfinite(c_f)):
-                continue
-            if o_f <= 0.0 or h_f <= 0.0 or l_f <= 0.0 or c_f <= 0.0:
-                continue
-            if not math.isfinite(v_f) or v_f < 0.0:
-                v_f = 0.0
-            h_f = max(h_f, o_f, c_f, l_f)
-            l_f = min(l_f, o_f, c_f, h_f)
-            valid_by_ts[ts_i] = (o_f, h_f, l_f, c_f, v_f)
+        valid_by_ts, misaligned = _sanitize_ohlcv_day_bars(bars, start_utc, end_utc_excl, new_iv)
+        if misaligned:
+            return {
+                "saved": 0,
+                "bar_count": 0,
+                "skipped_csv_protected": False,
+                "skipped_finer_resolution": False,
+                "skipped_misaligned": True,
+                "bar_interval_min": new_iv,
+            }
 
         # Strict zero-tombstone guarantee: never write ohlcv_bars or ohlcv_days when 0 valid bars
         if not valid_by_ts:
@@ -13793,7 +14341,11 @@ class JournalDB:
                     raise
 
                 existing = conn.execute(
-                    "SELECT source, bar_count, has_volume, is_complete FROM ohlcv_days WHERE symbol = ? AND trade_date_et = ?",
+                    """
+                    SELECT source, bar_count, has_volume, is_complete, lookback_attempted, bars_zblob
+                      FROM ohlcv_days
+                     WHERE symbol = ? AND trade_date_et = ?
+                    """,
                     (sym, trade_date_et),
                 ).fetchone()
                 orphan_row = None
@@ -13831,11 +14383,8 @@ class JournalDB:
                 if not new_is_csv and existing_src and not existing_is_csv and new_iv > existing_iv:
                     allow_downgrade = False
                     if allow_stale_partial_replace and not existing_complete and session_fills:
-                        old_ts_rows = conn.execute(
-                            "SELECT bar_ts_utc FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
-                            (sym, start_utc, end_utc_excl),
-                        ).fetchall()
-                        old_ts_list = [int(r[0]) for r in old_ts_rows]
+                        old_bars = self._read_day_bars_in_tx(conn, sym, start_utc, end_utc_excl, existing)
+                        old_ts_list = [b[0] for b in old_bars]
                         old_cov, old_tot = _count_covered_fill_buckets(old_ts_list, session_fills, existing_iv)
                         new_cov, new_tot = _count_covered_fill_buckets(valid_by_ts.keys(), session_fills, new_iv)
                         if old_tot > 0 and old_cov < old_tot and new_tot > 0 and new_cov > old_cov:
@@ -13853,11 +14402,8 @@ class JournalDB:
 
                 # L4: When API upgrades coarser -> finer, ensure incoming bars cover at least as many traded fill buckets
                 if not new_is_csv and existing_src and new_iv < existing_iv and session_fills:
-                    old_ts_rows = conn.execute(
-                        "SELECT bar_ts_utc FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
-                        (sym, start_utc, end_utc_excl),
-                    ).fetchall()
-                    old_ts_list = [int(r[0]) for r in old_ts_rows]
+                    old_bars = self._read_day_bars_in_tx(conn, sym, start_utc, end_utc_excl, existing)
+                    old_ts_list = [b[0] for b in old_bars]
                     old_cov, old_tot = _count_covered_fill_buckets(old_ts_list, session_fills, existing_iv)
                     new_cov, _ = _count_covered_fill_buckets(valid_by_ts.keys(), session_fills, new_iv)
                     if old_tot > 0 and new_cov < old_cov:
@@ -13877,61 +14423,113 @@ class JournalDB:
                     new_is_csv
                     or (existing_src and (existing_iv != new_iv or existing_is_csv != new_is_csv))
                 )
-                if did_clean_delete:
+                merged_by_ts: Dict[int, Tuple[float, float, float, float, float]] = {}
+                if not did_clean_delete and existing is not None and (existing["bars_zblob"] is not None or eff_store_zblob):
+                    for old_b in self._read_day_bars_in_tx(conn, sym, start_utc, end_utc_excl, existing):
+                        merged_by_ts[old_b[0]] = (old_b[1], old_b[2], old_b[3], old_b[4], old_b[5])
+                merged_by_ts.update(valid_by_ts)
+
+                if eff_store_zblob:
+                    sorted_tuples = [
+                        (ts_i, vals[0], vals[1], vals[2], vals[3], vals[4])
+                        for ts_i, vals in sorted(merged_by_ts.items())
+                    ]
+                    zblob = encode_ohlcv_day_zblob(sorted_tuples)
                     conn.execute(
                         "DELETE FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
                         (sym, start_utc, end_utc_excl),
                     )
+                    bar_cnt = len(sorted_tuples)
+                    max_v = max((t[5] for t in sorted_tuples), default=0.0)
+                    eff_has_vol = 1 if (has_volume and max_v > 0.0) else (
+                        1 if (has_volume and not new_is_csv) else 0
+                    )
+                    eff_complete = 1 if (
+                        bool(is_complete)
+                        or (not did_clean_delete and not new_is_csv and existing_complete)
+                    ) else 0
+                    conn.execute(
+                        """
+                        INSERT INTO ohlcv_days (
+                            symbol, trade_date_et, source, bar_count, has_volume,
+                            fetched_at_utc, is_complete, lookback_attempted, bars_zblob
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(symbol, trade_date_et) DO UPDATE SET
+                            source = excluded.source,
+                            bar_count = excluded.bar_count,
+                            has_volume = excluded.has_volume,
+                            fetched_at_utc = excluded.fetched_at_utc,
+                            is_complete = excluded.is_complete,
+                            lookback_attempted = MAX(ohlcv_days.lookback_attempted, excluded.lookback_attempted),
+                            bars_zblob = excluded.bars_zblob
+                        """,
+                        (sym, trade_date_et, src_clean, bar_cnt, eff_has_vol, fetched_at, eff_complete, lb_flag, zblob),
+                    )
+                    saved_n = len(valid_by_ts)
+                else:
+                    if did_clean_delete:
+                        conn.execute(
+                            "DELETE FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                            (sym, start_utc, end_utc_excl),
+                        )
 
-                rows_to_insert = [
-                    (sym, ts_i, vals[0], vals[1], vals[2], vals[3], vals[4], src_clean)
-                    for ts_i, vals in sorted(valid_by_ts.items())
-                ]
-                conn.executemany(
-                    """
-                    INSERT INTO ohlcv_bars (symbol, bar_ts_utc, open, high, low, close, volume, source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(symbol, bar_ts_utc) DO UPDATE SET
-                        open = excluded.open,
-                        high = excluded.high,
-                        low = excluded.low,
-                        close = excluded.close,
-                        volume = excluded.volume,
-                        source = excluded.source
-                    """,
-                    rows_to_insert,
-                )
+                    rows_to_insert = [
+                        (sym, ts_i, vals[0], vals[1], vals[2], vals[3], vals[4], src_clean)
+                        for ts_i, vals in sorted(merged_by_ts.items())
+                    ]
+                    conn.executemany(
+                        """
+                        INSERT INTO ohlcv_bars (symbol, bar_ts_utc, open, high, low, close, volume, source)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(symbol, bar_ts_utc) DO UPDATE SET
+                            open = excluded.open,
+                            high = excluded.high,
+                            low = excluded.low,
+                            close = excluded.close,
+                            volume = excluded.volume,
+                            source = excluded.source
+                        """,
+                        rows_to_insert,
+                    )
 
-                cnt_row = conn.execute(
-                    "SELECT COUNT(*) AS c, MAX(volume) AS max_v FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
-                    (sym, start_utc, end_utc_excl),
-                ).fetchone()
-                bar_cnt = int(cnt_row["c"] if cnt_row else len(rows_to_insert))
-                eff_has_vol = 1 if (has_volume and float((cnt_row["max_v"] if cnt_row else 0.0) or 0.0) > 0.0) else (
-                    1 if (has_volume and not new_is_csv) else 0
-                )
-                # H2: Never inherit `is_complete` across a clean-slate DELETE!
-                eff_complete = 1 if (
-                    bool(is_complete)
-                    or (not did_clean_delete and not new_is_csv and existing_complete)
-                ) else 0
+                    cnt_row = conn.execute(
+                        "SELECT COUNT(*) AS c, MAX(volume) AS max_v FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                        (sym, start_utc, end_utc_excl),
+                    ).fetchone()
+                    bar_cnt = int(cnt_row["c"] if cnt_row else len(rows_to_insert))
+                    eff_has_vol = 1 if (has_volume and float((cnt_row["max_v"] if cnt_row else 0.0) or 0.0) > 0.0) else (
+                        1 if (has_volume and not new_is_csv) else 0
+                    )
+                    # H2: Never inherit `is_complete` across a clean-slate DELETE!
+                    eff_complete = 1 if (
+                        bool(is_complete)
+                        or (not did_clean_delete and not new_is_csv and existing_complete)
+                    ) else 0
 
-                conn.execute(
-                    """
-                    INSERT INTO ohlcv_days (symbol, trade_date_et, source, bar_count, has_volume, fetched_at_utc, is_complete)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(symbol, trade_date_et) DO UPDATE SET
-                        source = excluded.source,
-                        bar_count = excluded.bar_count,
-                        has_volume = excluded.has_volume,
-                        fetched_at_utc = excluded.fetched_at_utc,
-                        is_complete = excluded.is_complete
-                    """,
-                    (sym, trade_date_et, src_clean, bar_cnt, eff_has_vol, fetched_at, eff_complete),
-                )
+                    conn.execute(
+                        """
+                        INSERT INTO ohlcv_days (
+                            symbol, trade_date_et, source, bar_count, has_volume,
+                            fetched_at_utc, is_complete, lookback_attempted, bars_zblob
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                        ON CONFLICT(symbol, trade_date_et) DO UPDATE SET
+                            source = excluded.source,
+                            bar_count = excluded.bar_count,
+                            has_volume = excluded.has_volume,
+                            fetched_at_utc = excluded.fetched_at_utc,
+                            is_complete = excluded.is_complete,
+                            lookback_attempted = MAX(ohlcv_days.lookback_attempted, excluded.lookback_attempted),
+                            bars_zblob = NULL
+                        """,
+                        (sym, trade_date_et, src_clean, bar_cnt, eff_has_vol, fetched_at, eff_complete, lb_flag),
+                    )
+                    saved_n = len(valid_by_ts)
+
                 conn.execute("COMMIT;")
                 return {
-                    "saved": len(rows_to_insert),
+                    "saved": saved_n,
                     "bar_count": bar_cnt,
                     "has_volume": bool(eff_has_vol),
                     "is_complete": bool(eff_complete),
@@ -13947,6 +14545,497 @@ class JournalDB:
                 except Exception:
                     pass
                 raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+    def upsert_ohlcv_lookback_batch(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        bars_by_date: Dict[str, Sequence[Dict[str, Any]]],
+        source: str,
+        *,
+        has_volume: bool = True,
+        bar_interval_min: Optional[int] = None,
+        target_is_complete: bool = False,
+        target_protect_csv: bool = True,
+        session_fills: Optional[Sequence[Dict[str, Any]]] = None,
+        allow_stale_partial_replace: bool = False,
+        mark_lookback_attempted: bool = True,
+        update_target: bool = True,
+        restamp_target_fetched_at: bool = False,
+        win_start_date_et: Optional[str] = None,
+        lock_timeout_sec: float = 1.5,
+    ) -> Dict[str, Any]:
+        """Atomically upserts a multi-day Schwab lookback batch in ONE `BEGIN IMMEDIATE` transaction
+        sharing a single `batch_fetched_at` timestamp across every written day (`H3`/`M3`).
+        - Traded days (having rows in `executions` for `(symbol, d_str)`, plus `trade_date_et`
+          when `update_target=True`) store bars in `ohlcv_bars` with `bars_zblob = NULL`.
+        - Untraded prior lookback-context days store ONLY `ohlcv_days.bars_zblob` (0 `ohlcv_bars`
+          rows), preserving `.prev` rollback compatibility on traded days and exact `.pnlbak` counts.
+        - Never overwrites CSV-protected days or strictly finer cached resolutions, never writes
+          empty tombstones, and applies the `M5` earliest-bar truncation & interval age gates."""
+        sym = normalize_chart_symbol(symbol)
+        t_start_utc, t_end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
+        src_clean = re.sub(r"[^a-z0-9_.-]", "_", str(source or "unknown").strip().lower())[:24] or "unknown"
+        new_iv = int(bar_interval_min) if bar_interval_min is not None else infer_ohlcv_interval_min(src_clean)
+        if new_iv not in VALID_OHLCV_INTERVALS:
+            raise ValueError(f"Unsupported OHLCV bar interval: {new_iv}m (expected 1, 5, or 15).")
+        new_is_csv = is_csv_ohlcv_source(src_clean)
+        d_target_obj = dt.date.fromisoformat(trade_date_et)
+        eff_win_start = (
+            win_start_date_et
+            if (isinstance(win_start_date_et, str) and len(win_start_date_et) == 10)
+            else (d_target_obj - dt.timedelta(days=CHART_LOOKBACK_CAL_DAYS)).isoformat()
+        )
+
+        target_valid_by_ts: Dict[int, Tuple[float, float, float, float, float]] = {}
+        if update_target:
+            target_valid_by_ts, t_misaligned = _sanitize_ohlcv_day_bars(
+                bars_by_date.get(trade_date_et, ()), t_start_utc, t_end_utc_excl, new_iv
+            )
+            if t_misaligned:
+                return {
+                    "saved": 0,
+                    "bar_count": 0,
+                    "prior_days_saved": 0,
+                    "prior_bars_saved": 0,
+                    "skipped_csv_protected": False,
+                    "skipped_finer_resolution": False,
+                    "skipped_misaligned": True,
+                    "bar_interval_min": new_iv,
+                }
+            if not target_valid_by_ts:
+                return {
+                    "saved": 0,
+                    "bar_count": 0,
+                    "prior_days_saved": 0,
+                    "prior_bars_saved": 0,
+                    "skipped_csv_protected": False,
+                    "skipped_finer_resolution": False,
+                    "skipped_misaligned": False,
+                    "bar_interval_min": new_iv,
+                }
+
+        prior_sanitized: List[Tuple[str, int, int, int, List[Tuple[int, float, float, float, float, float]]]] = []
+        for d_str in sorted(k for k in (bars_by_date or {}).keys() if isinstance(k, str) and k < trade_date_et):
+            try:
+                d_start, d_end, d_2005 = et_date_utc_bounds(d_str)
+            except ValueError:
+                continue
+            d_valid, d_mis = _sanitize_ohlcv_day_bars(bars_by_date.get(d_str, ()), d_start, d_end, new_iv)
+            if d_mis or not d_valid:
+                continue
+            sorted_t = [
+                (ts_i, vals[0], vals[1], vals[2], vals[3], vals[4])
+                for ts_i, vals in sorted(d_valid.items())
+            ]
+            prior_sanitized.append((d_str, d_start, d_end, d_2005, sorted_t))
+
+        oldest_prior_date = prior_sanitized[0][0] if prior_sanitized else ""
+        today_obj = dt.date.fromisoformat(now_et_date_str())
+        now_ts = int(time.time())
+        lb_flag = 1 if mark_lookback_attempted else 0
+
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError(
+                "Database is busy importing or syncing trades — wait a moment and try again."
+            )
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError(
+                            "Database is busy importing or syncing trades — wait a moment and try again."
+                        ) from oe
+                    raise
+
+                batch_fetched_at = now_utc_iso()
+                target_saved = 0
+                target_bar_cnt = 0
+                target_eff_has_vol = 0
+                target_eff_complete = 0
+
+                if update_target and target_valid_by_ts:
+                    existing_t = conn.execute(
+                        """
+                        SELECT source, bar_count, has_volume, is_complete, lookback_attempted, bars_zblob
+                          FROM ohlcv_days
+                         WHERE symbol = ? AND trade_date_et = ?
+                        """,
+                        (sym, trade_date_et),
+                    ).fetchone()
+                    orphan_t = None
+                    if existing_t is None:
+                        orphan_t = conn.execute(
+                            "SELECT source FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ? LIMIT 1",
+                            (sym, t_start_utc, t_end_utc_excl),
+                        ).fetchone()
+
+                    ex_t_src = (
+                        str(existing_t["source"])
+                        if existing_t is not None
+                        else (str(orphan_t["source"]) if orphan_t is not None else "")
+                    )
+                    ex_t_is_csv = is_csv_ohlcv_source(ex_t_src)
+                    ex_t_iv = infer_ohlcv_interval_min(ex_t_src) if ex_t_src else 0
+                    ex_t_complete = bool(existing_t is not None and int(existing_t["is_complete"] or 0) == 1)
+                    ex_t_cnt = int(existing_t["bar_count"] or 0) if existing_t is not None else 0
+
+                    if not new_is_csv and ex_t_is_csv and (target_protect_csv or new_iv >= ex_t_iv):
+                        conn.execute("ROLLBACK;")
+                        return {
+                            "saved": 0,
+                            "bar_count": ex_t_cnt,
+                            "prior_days_saved": 0,
+                            "prior_bars_saved": 0,
+                            "skipped_csv_protected": True,
+                            "skipped_finer_resolution": False,
+                            "skipped_misaligned": False,
+                            "bar_interval_min": ex_t_iv or 1,
+                        }
+
+                    if not new_is_csv and ex_t_src and not ex_t_is_csv and new_iv > ex_t_iv:
+                        allow_dg = False
+                        if allow_stale_partial_replace and not ex_t_complete and session_fills:
+                            old_t_bars = self._read_day_bars_in_tx(conn, sym, t_start_utc, t_end_utc_excl, existing_t)
+                            old_cov, old_tot = _count_covered_fill_buckets([b[0] for b in old_t_bars], session_fills, ex_t_iv)
+                            new_cov, new_tot = _count_covered_fill_buckets(target_valid_by_ts.keys(), session_fills, new_iv)
+                            if old_tot > 0 and old_cov < old_tot and new_tot > 0 and new_cov > old_cov:
+                                allow_dg = True
+                        if not allow_dg:
+                            conn.execute("ROLLBACK;")
+                            return {
+                                "saved": 0,
+                                "bar_count": ex_t_cnt,
+                                "prior_days_saved": 0,
+                                "prior_bars_saved": 0,
+                                "skipped_csv_protected": False,
+                                "skipped_finer_resolution": True,
+                                "skipped_misaligned": False,
+                                "bar_interval_min": ex_t_iv or 1,
+                            }
+
+                    if not new_is_csv and ex_t_src and new_iv < ex_t_iv and session_fills:
+                        old_t_bars = self._read_day_bars_in_tx(conn, sym, t_start_utc, t_end_utc_excl, existing_t)
+                        old_cov, old_tot = _count_covered_fill_buckets([b[0] for b in old_t_bars], session_fills, ex_t_iv)
+                        new_cov, _ = _count_covered_fill_buckets(target_valid_by_ts.keys(), session_fills, new_iv)
+                        if old_tot > 0 and new_cov < old_cov:
+                            conn.execute("ROLLBACK;")
+                            return {
+                                "saved": 0,
+                                "bar_count": ex_t_cnt or len(old_t_bars),
+                                "prior_days_saved": 0,
+                                "prior_bars_saved": 0,
+                                "skipped_csv_protected": False,
+                                "skipped_finer_resolution": False,
+                                "skipped_incomplete_upgrade": True,
+                                "skipped_misaligned": False,
+                                "bar_interval_min": ex_t_iv or 1,
+                            }
+
+                    t_clean_del = bool(
+                        new_is_csv
+                        or (ex_t_src and (ex_t_iv != new_iv or ex_t_is_csv != new_is_csv))
+                    )
+                    t_merged: Dict[int, Tuple[float, float, float, float, float]] = {}
+                    if not t_clean_del and existing_t is not None and existing_t["bars_zblob"] is not None:
+                        for old_b in self._read_day_bars_in_tx(conn, sym, t_start_utc, t_end_utc_excl, existing_t):
+                            t_merged[old_b[0]] = (old_b[1], old_b[2], old_b[3], old_b[4], old_b[5])
+                    t_merged.update(target_valid_by_ts)
+
+                    if t_clean_del:
+                        conn.execute(
+                            "DELETE FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                            (sym, t_start_utc, t_end_utc_excl),
+                        )
+                    t_rows = [
+                        (sym, ts_i, vals[0], vals[1], vals[2], vals[3], vals[4], src_clean)
+                        for ts_i, vals in sorted(t_merged.items())
+                    ]
+                    conn.executemany(
+                        """
+                        INSERT INTO ohlcv_bars (symbol, bar_ts_utc, open, high, low, close, volume, source)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(symbol, bar_ts_utc) DO UPDATE SET
+                            open = excluded.open,
+                            high = excluded.high,
+                            low = excluded.low,
+                            close = excluded.close,
+                            volume = excluded.volume,
+                            source = excluded.source
+                        """,
+                        t_rows,
+                    )
+                    cnt_r = conn.execute(
+                        "SELECT COUNT(*) AS c, MAX(volume) AS max_v FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                        (sym, t_start_utc, t_end_utc_excl),
+                    ).fetchone()
+                    target_bar_cnt = int(cnt_r["c"] if cnt_r else len(t_rows))
+                    target_eff_has_vol = 1 if (has_volume and float((cnt_r["max_v"] if cnt_r else 0.0) or 0.0) > 0.0) else (
+                        1 if (has_volume and not new_is_csv) else 0
+                    )
+                    target_eff_complete = 1 if (
+                        bool(target_is_complete)
+                        or (not t_clean_del and not new_is_csv and ex_t_complete)
+                    ) else 0
+                    conn.execute(
+                        """
+                        INSERT INTO ohlcv_days (
+                            symbol, trade_date_et, source, bar_count, has_volume,
+                            fetched_at_utc, is_complete, lookback_attempted, bars_zblob
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                        ON CONFLICT(symbol, trade_date_et) DO UPDATE SET
+                            source = excluded.source,
+                            bar_count = excluded.bar_count,
+                            has_volume = excluded.has_volume,
+                            fetched_at_utc = excluded.fetched_at_utc,
+                            is_complete = excluded.is_complete,
+                            lookback_attempted = MAX(ohlcv_days.lookback_attempted, excluded.lookback_attempted),
+                            bars_zblob = NULL
+                        """,
+                        (
+                            sym,
+                            trade_date_et,
+                            src_clean,
+                            target_bar_cnt,
+                            target_eff_has_vol,
+                            batch_fetched_at,
+                            target_eff_complete,
+                            lb_flag,
+                        ),
+                    )
+                    target_saved = len(target_valid_by_ts)
+
+                prior_days_saved = 0
+                prior_bars_saved = 0
+                if prior_sanitized:
+                    min_p_date = prior_sanitized[0][0]
+                    traded_prior_dates = {
+                        str(r[0])
+                        for r in conn.execute(
+                            """
+                            SELECT DISTINCT trade_date_et
+                              FROM executions
+                             WHERE symbol = ?
+                               AND trade_date_et >= ?
+                               AND trade_date_et < ?
+                            """,
+                            (sym, min_p_date, trade_date_et),
+                        ).fetchall()
+                    }
+                    for d_str, d_start, d_end, d_2005, sorted_d in prior_sanitized:
+                        ex_d = conn.execute(
+                            """
+                            SELECT source, bar_count, has_volume, is_complete, lookback_attempted, bars_zblob
+                              FROM ohlcv_days
+                             WHERE symbol = ? AND trade_date_et = ?
+                            """,
+                            (sym, d_str),
+                        ).fetchone()
+                        orph_d = None
+                        if ex_d is None:
+                            orph_d = conn.execute(
+                                "SELECT source FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ? LIMIT 1",
+                                (sym, d_start, d_end),
+                            ).fetchone()
+                        ex_d_src = (
+                            str(ex_d["source"])
+                            if ex_d is not None
+                            else (str(orph_d["source"]) if orph_d is not None else "")
+                        )
+                        ex_d_is_csv = is_csv_ohlcv_source(ex_d_src)
+                        ex_d_iv = infer_ohlcv_interval_min(ex_d_src) if ex_d_src else 0
+                        ex_d_complete = bool(ex_d is not None and int(ex_d["is_complete"] or 0) == 1)
+                        ex_d_cnt = int(ex_d["bar_count"] or 0) if ex_d is not None else 0
+
+                        if ex_d_is_csv:
+                            continue
+                        if ex_d_src and new_iv > ex_d_iv:
+                            continue
+
+                        d_base_complete = bool(now_ts >= d_2005)
+                        first_ts = sorted_d[0][0]
+                        if (d_end - d_start) == 86400:
+                            earliest_min_et = (first_ts - d_start) // 60
+                        else:
+                            f_et = utc_naive_to_et(
+                                dt.datetime.fromtimestamp(first_ts, tz=dt.timezone.utc).replace(tzinfo=None)
+                            )
+                            earliest_min_et = f_et.hour * 60 + f_et.minute
+                        if d_str == oldest_prior_date and earliest_min_et > 570:
+                            d_base_complete = False
+
+                        d_age_days = max(0, (today_obj - dt.date.fromisoformat(d_str)).days)
+                        if new_iv == 1:
+                            d_eff_complete = d_base_complete
+                        elif new_iv == 5:
+                            d_eff_complete = bool(d_base_complete and d_age_days >= 50)
+                        else:
+                            d_eff_complete = bool(d_base_complete and d_age_days >= 205)
+
+                        # Never downgrade a complete same-interval cache with incomplete/truncated bars,
+                        # and never shrink an existing incomplete same-interval cache with fewer incomplete bars
+                        if ex_d is not None and ex_d_iv == new_iv:
+                            if ex_d_complete and (not d_eff_complete or len(sorted_d) < int(ex_d_cnt * 0.9)):
+                                continue
+                            if not d_eff_complete and len(sorted_d) < ex_d_cnt:
+                                continue
+
+                        d_max_v = max((t[5] for t in sorted_d), default=0.0)
+                        d_eff_has_vol = 1 if (has_volume and d_max_v > 0.0) else (
+                            1 if (has_volume and not new_is_csv) else 0
+                        )
+                        d_bar_cnt = len(sorted_d)
+                        is_traded_d = d_str in traded_prior_dates
+
+                        conn.execute(
+                            "DELETE FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                            (sym, d_start, d_end),
+                        )
+                        if is_traded_d:
+                            conn.executemany(
+                                """
+                                INSERT INTO ohlcv_bars (symbol, bar_ts_utc, open, high, low, close, volume, source)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                [
+                                    (sym, t[0], t[1], t[2], t[3], t[4], t[5], src_clean)
+                                    for t in sorted_d
+                                ],
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO ohlcv_days (
+                                    symbol, trade_date_et, source, bar_count, has_volume,
+                                    fetched_at_utc, is_complete, lookback_attempted, bars_zblob
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)
+                                ON CONFLICT(symbol, trade_date_et) DO UPDATE SET
+                                    source = excluded.source,
+                                    bar_count = excluded.bar_count,
+                                    has_volume = excluded.has_volume,
+                                    fetched_at_utc = excluded.fetched_at_utc,
+                                    is_complete = excluded.is_complete,
+                                    lookback_attempted = MAX(ohlcv_days.lookback_attempted, excluded.lookback_attempted),
+                                    bars_zblob = NULL
+                                """,
+                                (sym, d_str, src_clean, d_bar_cnt, d_eff_has_vol, batch_fetched_at, int(d_eff_complete)),
+                            )
+                        else:
+                            zblob = encode_ohlcv_day_zblob(sorted_d)
+                            conn.execute(
+                                """
+                                INSERT INTO ohlcv_days (
+                                    symbol, trade_date_et, source, bar_count, has_volume,
+                                    fetched_at_utc, is_complete, lookback_attempted, bars_zblob
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                                ON CONFLICT(symbol, trade_date_et) DO UPDATE SET
+                                    source = excluded.source,
+                                    bar_count = excluded.bar_count,
+                                    has_volume = excluded.has_volume,
+                                    fetched_at_utc = excluded.fetched_at_utc,
+                                    is_complete = excluded.is_complete,
+                                    lookback_attempted = MAX(ohlcv_days.lookback_attempted, excluded.lookback_attempted),
+                                    bars_zblob = excluded.bars_zblob
+                                """,
+                                (sym, d_str, src_clean, d_bar_cnt, d_eff_has_vol, batch_fetched_at, int(d_eff_complete), zblob),
+                            )
+                        prior_days_saved += 1
+                        prior_bars_saved += d_bar_cnt
+
+                # Stamp target row `lookback_attempted = 1` (and optional `fetched_at_utc = batch_fetched_at`)
+                # ONLY if `(sym, trade_date_et)` already exists in `ohlcv_days` (zero tombstones).
+                if mark_lookback_attempted and not (update_target and target_saved > 0):
+                    if restamp_target_fetched_at:
+                        conn.execute(
+                            """
+                            UPDATE ohlcv_days
+                               SET lookback_attempted = 1,
+                                   fetched_at_utc = ?
+                             WHERE symbol = ? AND trade_date_et = ?
+                            """,
+                            (batch_fetched_at, sym, trade_date_et),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE ohlcv_days
+                               SET lookback_attempted = 1
+                             WHERE symbol = ? AND trade_date_et = ?
+                            """,
+                            (sym, trade_date_et),
+                        )
+
+                conn.execute("COMMIT;")
+                return {
+                    "saved": target_saved,
+                    "bar_count": target_bar_cnt,
+                    "has_volume": bool(target_eff_has_vol),
+                    "is_complete": bool(target_eff_complete),
+                    "prior_days_saved": prior_days_saved,
+                    "prior_bars_saved": prior_bars_saved,
+                    "batch_fetched_at": batch_fetched_at,
+                    "bar_interval_min": new_iv,
+                    "skipped_csv_protected": False,
+                    "skipped_finer_resolution": False,
+                    "skipped_misaligned": False,
+                }
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+    def mark_ohlcv_lookback_attempted(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        *,
+        lock_timeout_sec: float = 1.0,
+    ) -> bool:
+        """Stamps `lookback_attempted = 1` on an existing `(symbol, trade_date_et)` row in
+        `ohlcv_days` (preserving zero tombstones when no row exists)."""
+        sym = normalize_chart_symbol(symbol)
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            return False
+        try:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cur = conn.execute(
+                    """
+                    UPDATE ohlcv_days
+                       SET lookback_attempted = 1
+                     WHERE symbol = ? AND trade_date_et = ? AND lookback_attempted = 0
+                    """,
+                    (sym, trade_date_et),
+                )
+                changed = cur.rowcount > 0
+                conn.execute("COMMIT;")
+                return changed
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                return False
             finally:
                 conn.close()
         finally:
@@ -13990,10 +15079,11 @@ class JournalDB:
 
     def get_ohlcv_day_bars(self, symbol: str, trade_date_et: str) -> Dict[str, Any]:
         """Reads cached intraday OHLCV bars (`1m`, `5m`, or `15m`) for `(symbol, trade_date_et)`
-        via a primary-key range scan on `ohlcv_bars` (`WITHOUT ROWID`), computing canonical US
-        Eastern `min_et` and `t_et` (`HH:MM`) server-side via `utc_naive_to_et`."""
+        preferring `ohlcv_bars` rows (`WITHOUT ROWID` PK scan) and falling back to compressed
+        `ohlcv_days.bars_zblob` (`PNLBAR01`), computing canonical US Eastern `min_et` and `t_et`."""
         sym = normalize_chart_symbol(symbol)
         start_utc, end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
+        is_std_day = (end_utc_excl - start_utc) == 86400
 
         conn = self._connect()
         try:
@@ -14010,7 +15100,7 @@ class JournalDB:
             ).fetchall()
             day_row = conn.execute(
                 """
-                SELECT source, bar_count, has_volume, fetched_at_utc, is_complete
+                SELECT source, bar_count, has_volume, fetched_at_utc, is_complete, lookback_attempted, bars_zblob
                   FROM ohlcv_days
                  WHERE symbol = ? AND trade_date_et = ?
                 """,
@@ -14019,26 +15109,53 @@ class JournalDB:
         finally:
             conn.close()
 
+        raw_tuples: List[Tuple[int, float, float, float, float, float]] = []
+        first_src = ""
+        if bar_rows:
+            for r in bar_rows:
+                if not first_src:
+                    first_src = str(r["source"] or "")
+                raw_tuples.append(
+                    (
+                        int(r["bar_ts_utc"]),
+                        float(r["open"]),
+                        float(r["high"]),
+                        float(r["low"]),
+                        float(r["close"]),
+                        float(r["volume"] or 0.0),
+                    )
+                )
+        elif day_row is not None and day_row["bars_zblob"] is not None:
+            decoded = decode_ohlcv_day_zblob(
+                day_row["bars_zblob"],
+                start_utc=start_utc,
+                end_utc_excl=end_utc_excl,
+                expected_count=int(day_row["bar_count"] or 0),
+            )
+            if decoded is not None:
+                raw_tuples = decoded
+
         bars_out: List[Dict[str, Any]] = []
         any_pos_vol = False
-        first_src = ""
-        for r in bar_rows:
-            ts_i = int(r["bar_ts_utc"])
-            et_dt = utc_naive_to_et(dt.datetime.fromtimestamp(ts_i, tz=dt.timezone.utc).replace(tzinfo=None))
-            vol_f = float(r["volume"] or 0.0)
+        for ts_i, o_f, h_f, l_f, c_f, vol_f in raw_tuples:
+            if is_std_day:
+                min_et = (ts_i - start_utc) // 60
+                hh, mm = divmod(min_et, 60)
+            else:
+                et_dt = utc_naive_to_et(dt.datetime.fromtimestamp(ts_i, tz=dt.timezone.utc).replace(tzinfo=None))
+                hh, mm = et_dt.hour, et_dt.minute
+                min_et = hh * 60 + mm
             if vol_f > 0.0:
                 any_pos_vol = True
-            if not first_src:
-                first_src = str(r["source"] or "")
             bars_out.append(
                 {
                     "ts": ts_i,
-                    "t_et": f"{et_dt.hour:02d}:{et_dt.minute:02d}",
-                    "min_et": et_dt.hour * 60 + et_dt.minute,
-                    "o": float(r["open"]),
-                    "h": float(r["high"]),
-                    "l": float(r["low"]),
-                    "c": float(r["close"]),
+                    "t_et": f"{hh:02d}:{mm:02d}",
+                    "min_et": min_et,
+                    "o": o_f,
+                    "h": h_f,
+                    "l": l_f,
+                    "c": c_f,
                     "v": vol_f,
                 }
             )
@@ -14055,6 +15172,7 @@ class JournalDB:
                 "has_volume": bool(int(day_row["has_volume"] or 0) and any_pos_vol) if is_csv_ohlcv_source(src_s) else bool(int(day_row["has_volume"] or 0)),
                 "fetched_at_utc": str(day_row["fetched_at_utc"]),
                 "is_complete": bool(int(day_row["is_complete"] or 0)),
+                "lookback_attempted": bool(int(day_row["lookback_attempted"] or 0)),
             }
         elif bars_out:
             src_s = first_src or "cached"
@@ -14066,6 +15184,7 @@ class JournalDB:
                 "has_volume": any_pos_vol,
                 "fetched_at_utc": "",
                 "is_complete": False,
+                "lookback_attempted": False,
             }
 
         return {
@@ -14075,6 +15194,135 @@ class JournalDB:
             "bars": bars_out,
             "day_meta": day_meta,
         }
+
+    def get_ohlcv_prior_sessions_raw(
+        self,
+        symbol: str,
+        start_date_et: str,
+        end_date_et_excl: str,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Reads all cached OHLCV sessions for `symbol` in `[start_date_et, end_date_et_excl)`
+        via one `ohlcv_days` range query plus one `ohlcv_bars` PK range scan, seamlessly combining
+        traded `ohlcv_bars` rows and untraded `ohlcv_days.bars_zblob` blobs."""
+        sym = normalize_chart_symbol(symbol)
+        d_cur = dt.date.fromisoformat(start_date_et)
+        d_end_excl = dt.date.fromisoformat(end_date_et_excl)
+        if d_cur >= d_end_excl:
+            return {}
+
+        date_bounds: List[Tuple[str, int, int]] = []
+        while d_cur < d_end_excl:
+            ds = d_cur.isoformat()
+            s_u, e_u, _ = et_date_utc_bounds(ds)
+            date_bounds.append((ds, s_u, e_u))
+            d_cur += dt.timedelta(days=1)
+
+        win_start_utc = date_bounds[0][1]
+        win_end_utc_excl = date_bounds[-1][2]
+
+        conn = self._connect()
+        try:
+            day_rows = conn.execute(
+                """
+                SELECT trade_date_et, source, bar_count, has_volume, fetched_at_utc,
+                       is_complete, lookback_attempted, bars_zblob
+                  FROM ohlcv_days
+                 WHERE symbol = ?
+                   AND trade_date_et >= ?
+                   AND trade_date_et < ?
+                 ORDER BY trade_date_et ASC
+                """,
+                (sym, start_date_et, end_date_et_excl),
+            ).fetchall()
+            bar_rows = conn.execute(
+                """
+                SELECT bar_ts_utc, open, high, low, close, volume, source
+                  FROM ohlcv_bars
+                 WHERE symbol = ?
+                   AND bar_ts_utc >= ?
+                   AND bar_ts_utc < ?
+                 ORDER BY bar_ts_utc ASC
+                """,
+                (sym, win_start_utc, win_end_utc_excl),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        day_meta_by_date: Dict[str, sqlite3.Row] = {str(r["trade_date_et"]): r for r in day_rows}
+        bars_by_date: Dict[str, List[Tuple[int, float, float, float, float, float]]] = {}
+        first_src_by_date: Dict[str, str] = {}
+
+        b_idx = 0
+        n_bounds = len(date_bounds)
+        for r in bar_rows:
+            ts_i = int(r["bar_ts_utc"])
+            while b_idx < n_bounds and ts_i >= date_bounds[b_idx][2]:
+                b_idx += 1
+            if b_idx >= n_bounds:
+                break
+            ds, s_u, e_u = date_bounds[b_idx]
+            if ts_i < s_u:
+                continue
+            lst = bars_by_date.setdefault(ds, [])
+            if ds not in first_src_by_date:
+                first_src_by_date[ds] = str(r["source"] or "")
+            lst.append(
+                (
+                    ts_i,
+                    float(r["open"]),
+                    float(r["high"]),
+                    float(r["low"]),
+                    float(r["close"]),
+                    float(r["volume"] or 0.0),
+                )
+            )
+
+        out: Dict[str, Dict[str, Any]] = {}
+        for ds, s_u, e_u in date_bounds:
+            day_row = day_meta_by_date.get(ds)
+            tuples = bars_by_date.get(ds)
+            if not tuples and day_row is not None and day_row["bars_zblob"] is not None:
+                decoded = decode_ohlcv_day_zblob(
+                    day_row["bars_zblob"],
+                    start_utc=s_u,
+                    end_utc_excl=e_u,
+                    expected_count=int(day_row["bar_count"] or 0),
+                )
+                if decoded:
+                    tuples = decoded
+            if not tuples:
+                continue
+
+            src_s = str(day_row["source"]) if day_row is not None else (first_src_by_date.get(ds) or "cached")
+            iv_min = infer_ohlcv_interval_min(src_s)
+            if iv_min == 1 and not src_s.endswith("_1m") and "_api" not in src_s and not is_csv_ohlcv_source(src_s):
+                iv_min = infer_ohlcv_interval_min(src_s, [{"ts": t[0]} for t in tuples[:12]])
+            any_pos_vol = any(t[5] > 0.0 for t in tuples)
+            if day_row is not None:
+                has_vol = (
+                    bool(int(day_row["has_volume"] or 0) and any_pos_vol)
+                    if is_csv_ohlcv_source(src_s)
+                    else bool(int(day_row["has_volume"] or 0))
+                )
+                fetched_at = str(day_row["fetched_at_utc"] or "")
+                is_comp = bool(int(day_row["is_complete"] or 0))
+            else:
+                has_vol = any_pos_vol
+                fetched_at = ""
+                is_comp = False
+
+            out[ds] = {
+                "date": ds,
+                "source": src_s,
+                "bar_interval_min": iv_min,
+                "has_volume": has_vol,
+                "fetched_at_utc": fetched_at,
+                "is_complete": is_comp,
+                "start_utc": s_u,
+                "end_utc_excl": e_u,
+                "bars": tuples,
+            }
+        return out
 
     # --------------------------------------------------------------------------
     # --------------------------------------------------------------------------
@@ -18407,6 +19655,7 @@ _PNLBAK_ALLOWED_CONFIG_TOP_KEYS = frozenset(
         "discovered_accounts_cache",
         "bug_report_url",
         "use_enforcer_credentials",
+        "chart_prefs",
     }
 )
 
@@ -18965,6 +20214,14 @@ def write_journal_backup_file(
                     raise
                 ver_row = snap_conn.execute("PRAGMA user_version;").fetchone()
                 snap_schema_ver = int(ver_row[0] if ver_row else SCHEMA_VERSION)
+                snap_ohlcv_cols = {
+                    str(r[1]) for r in snap_conn.execute("PRAGMA table_info(ohlcv_days)").fetchall()
+                }
+                ohlcv_count_sql = (
+                    "SELECT COALESCE((SELECT SUM(bar_count) FROM ohlcv_days WHERE bars_zblob IS NOT NULL), 0) + (SELECT COUNT(*) FROM ohlcv_bars)"
+                    if "bars_zblob" in snap_ohlcv_cols
+                    else "SELECT COUNT(*) FROM ohlcv_bars"
+                )
                 counts: Dict[str, int] = {}
                 for tbl_k, sql_c in (
                     ("executions", "SELECT COUNT(*) FROM executions"),
@@ -18972,7 +20229,7 @@ def write_journal_backup_file(
                     ("excluded_trades", "SELECT COUNT(*) FROM trades WHERE is_excluded = 1"),
                     ("daily_notes", "SELECT COUNT(*) FROM daily_notes"),
                     ("ai_reviews", "SELECT COUNT(*) FROM ai_reviews"),
-                    ("ohlcv_bars", "SELECT COUNT(*) FROM ohlcv_bars"),
+                    ("ohlcv_bars", ohlcv_count_sql),
                 ):
                     try:
                         r_c = snap_conn.execute(sql_c).fetchone()
@@ -19653,6 +20910,14 @@ def stage_journal_backup_restore(
             norm_conn.execute(f"PRAGMA page_size = {eff_target_ps};")
             norm_conn.execute("VACUUM;")
             norm_conn.execute("PRAGMA journal_mode = DELETE;")
+        norm_ohlcv_cols = {
+            str(r[1]) for r in norm_conn.execute("PRAGMA table_info(ohlcv_days)").fetchall()
+        }
+        norm_ohlcv_count_sql = (
+            "SELECT COALESCE((SELECT SUM(bar_count) FROM ohlcv_days WHERE bars_zblob IS NOT NULL), 0) + (SELECT COUNT(*) FROM ohlcv_bars)"
+            if "bars_zblob" in norm_ohlcv_cols
+            else "SELECT COUNT(*) FROM ohlcv_bars"
+        )
         counts: Dict[str, int] = {}
         for tbl_k, sql_c in (
             ("executions", "SELECT COUNT(*) FROM executions"),
@@ -19660,7 +20925,7 @@ def stage_journal_backup_restore(
             ("excluded_trades", "SELECT COUNT(*) FROM trades WHERE is_excluded = 1"),
             ("daily_notes", "SELECT COUNT(*) FROM daily_notes"),
             ("ai_reviews", "SELECT COUNT(*) FROM ai_reviews"),
-            ("ohlcv_bars", "SELECT COUNT(*) FROM ohlcv_bars"),
+            ("ohlcv_bars", norm_ohlcv_count_sql),
         ):
             r_c = norm_conn.execute(sql_c).fetchone()
             counts[tbl_k] = int(r_c[0] or 0) if r_c else 0
@@ -19744,6 +21009,12 @@ def sanitize_and_merge_restored_config(
         cleaned.pop("disabled_sync_accounts", None)
     if "auto_stop_on_tab_close" in cleaned and type(cleaned["auto_stop_on_tab_close"]) is not bool:
         cleaned.pop("auto_stop_on_tab_close", None)
+    if "chart_prefs" in cleaned:
+        norm_cp = normalize_chart_prefs(cleaned["chart_prefs"], strict=False)
+        if norm_cp is not None:
+            cleaned["chart_prefs"] = norm_cp
+        else:
+            cleaned.pop("chart_prefs", None)
 
     # 1. Cross-machine `default_tos_folder` check
     raw_tos = cleaned.get("default_tos_folder")
@@ -19768,6 +21039,10 @@ def sanitize_and_merge_restored_config(
     # 2. `use_enforcer_credentials` cross-machine safety (never flip False -> True from an import)
     backup_had_enforcer = cleaned.get("use_enforcer_credentials") is True
     local_doc = existing_local_doc if isinstance(existing_local_doc, dict) else {}
+    if "chart_prefs" not in staged_config_doc and "chart_prefs" not in cleaned and "chart_prefs" in local_doc:
+        local_cp = normalize_chart_prefs(local_doc.get("chart_prefs"), strict=False)
+        if local_cp is not None:
+            cleaned["chart_prefs"] = local_cp
     local_toggle = (
         local_doc["use_enforcer_credentials"]
         if type(local_doc.get("use_enforcer_credentials")) is bool

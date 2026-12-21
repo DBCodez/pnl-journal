@@ -4890,9 +4890,12 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         disabled_accounts: Optional[Iterable[str]] = None,
         known_accounts: Optional[Iterable[str]] = None,
         interval_min: int = 1,
+        start_date_et: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Fetches intraday (`1m`, `5m`, or `15m`) equity/ETF OHLCV bars from Schwab
-        `/marketdata/v1/pricehistory`.
+        `/marketdata/v1/pricehistory`. When optional `start_date_et < trade_date_et` is given,
+        fetches the contiguous multi-day range `[start_date_et 00:00 ET .. trade_date_et 24:00 ET)`
+        in a single call for multi-day indicator warmup & scrollable context.
         Safety guarantees:
           - NEVER calls `_refresh_access_token_on_401` (`force_refresh=True`) on market-data 401/403.
           - Auto-fetch (`manual=False`) serves cache-only while live PnL Enforcer runs in shared mode,
@@ -4922,6 +4925,12 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             }
 
         start_utc, end_utc_excl, et_20_05_utc = et_date_utc_bounds(trade_date_et)
+        eff_start_utc = start_utc
+        if start_date_et is not None and str(start_date_et).strip():
+            sd_clean = str(start_date_et).strip()
+            win_start_utc, _, _ = et_date_utc_bounds(sd_clean)
+            if sd_clean < trade_date_et:
+                eff_start_utc = win_start_utc
         disabled_set = set(normalize_disabled_sync_accounts(disabled_accounts))
         if known_accounts is not None:
             known_pub = [str(k).strip().upper() for k in known_accounts if str(k or "").strip()]
@@ -5015,7 +5024,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 ("periodType", "day"),
                 ("frequencyType", "minute"),
                 ("frequency", str(iv_min)),
-                ("startDate", str(start_utc * 1000)),
+                ("startDate", str(eff_start_utc * 1000)),
                 ("endDate", str(end_utc_excl * 1000 - 1)),
                 ("needExtendedHoursData", "true"),
             ],
@@ -5033,7 +5042,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 retry_429=False,
                 retry_transient=True,
                 timeout_sec=12.0,
-                max_bytes=4 * 1024 * 1024,
+                max_bytes=6 * 1024 * 1024,
                 meta_out=req_meta,
             )
             total_trans_retries += int(req_meta.get("transient_retries") or 0)
@@ -5058,7 +5067,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                         retry_429=False,
                         retry_transient=True,
                         timeout_sec=12.0,
-                        max_bytes=4 * 1024 * 1024,
+                        max_bytes=6 * 1024 * 1024,
                         meta_out=req_meta,
                     )
                     total_trans_retries += int(req_meta.get("transient_retries") or 0)
@@ -5161,7 +5170,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                     v_f = float(c.get("volume") or 0.0)
                 except (KeyError, TypeError, ValueError):
                     continue
-                if ts_sec < start_utc or ts_sec >= end_utc_excl:
+                if ts_sec < eff_start_utc or ts_sec >= end_utc_excl:
                     continue
                 if iv_min > 1 and ((raw_sec % 60) != 0 or (ts_sec % step_sec) != 0):
                     return {
