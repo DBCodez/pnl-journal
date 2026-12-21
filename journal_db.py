@@ -20069,6 +20069,8 @@ def sanitize_config_for_backup_export(
     if not isinstance(doc, dict):
         return {}
     cleaned = copy.deepcopy(doc)
+    # Host-local Tailscale Serve opt-in must never be exported across machines in `.pnlbak`
+    cleaned.pop("allow_tailscale_serve", None)
 
     # Always scrub OS home directory username from remembered folder path before packing
     raw_tos_dir = cleaned.get("default_tos_folder")
@@ -21043,6 +21045,9 @@ def sanitize_and_merge_restored_config(
         local_cp = normalize_chart_prefs(local_doc.get("chart_prefs"), strict=False)
         if local_cp is not None:
             cleaned["chart_prefs"] = local_cp
+    # Preserve host-local Tailscale Serve opt-in without ever importing it from a `.pnlbak` archive
+    if local_doc.get("allow_tailscale_serve") is True:
+        cleaned["allow_tailscale_serve"] = True
     local_toggle = (
         local_doc["use_enforcer_credentials"]
         if type(local_doc.get("use_enforcer_credentials")) is bool

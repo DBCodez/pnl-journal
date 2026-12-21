@@ -29645,6 +29645,1059 @@ class TestV280AnalyticsPriceFilterAndCalendarOverlays(SandboxedJournalTestCase):
         self.assertIn("V280_JS_HARNESS_OK", run_js.stdout)
 
 
+class TestTailscaleServeRemoteAccessPhase1(SandboxedJournalTestCase):
+    """Phase 1 Tailscale Serve (`https://*.ts.net` -> `127.0.0.1`) security, routing, lifecycle & redaction suite."""
+
+    @staticmethod
+    def _raw_http_request(
+        port: int,
+        method: str,
+        path: str,
+        headers: list[tuple[str, str]],
+        body: bytes = b"",
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Sends an exact raw HTTP/1.1 request over loopback so duplicate/comma-folded headers
+        and wire `Host` overrides are transmitted verbatim without client normalization."""
+        hdr_lines = [f"{method} {path} HTTP/1.1"]
+        has_cl = any(k.lower() == "content-length" for k, _ in headers)
+        has_conn = any(k.lower() == "connection" for k, _ in headers)
+        for k, v in headers:
+            hdr_lines.append(f"{k}: {v}")
+        if body and not has_cl:
+            hdr_lines.append(f"Content-Length: {len(body)}")
+        if not has_conn:
+            hdr_lines.append("Connection: close")
+        raw_req = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin-1") + body
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            sock.settimeout(5.0)
+            sock.sendall(raw_req)
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        raw_resp = b"".join(chunks)
+        head, _, payload = raw_resp.partition(b"\r\n\r\n")
+        head_lines = head.decode("latin-1").split("\r\n")
+        status_code = int(head_lines[0].split(" ", 2)[1])
+        resp_hdrs: dict[str, str] = {}
+        for ln in head_lines[1:]:
+            if ":" in ln:
+                rk, rv = ln.split(":", 1)
+                resp_hdrs[rk.strip().lower()] = rv.strip()
+        return status_code, resp_hdrs, payload
+
+    @staticmethod
+    def _http_conn_req(
+        conn: http.client.HTTPConnection,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes = b"",
+    ) -> tuple[int, bytes]:
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        if body and not any(k.lower() == "content-length" for k in headers):
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body if body else None)
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, data
+
+    def test_authority_parser_proxy_markers_forged_host_both_wire_modes_and_keepalive_reset(self) -> None:
+        parse_ts = journal_server._parse_tailscale_serve_authority
+
+        # 1. Strict 4-label MagicDNS authority parser
+        self.assertEqual(parse_ts("desk.tail123.ts.net"), "desk.tail123.ts.net")
+        self.assertEqual(parse_ts("  DESK-01.TAIL123.TS.NET:443  "), "desk-01.tail123.ts.net")
+        self.assertEqual(parse_ts("desk.tail123.ts.net:8443"), "desk.tail123.ts.net:8443")
+        self.assertEqual(parse_ts("a.b.ts.net"), "a.b.ts.net")
+        for bad_host in (
+            "",
+            "tail123.ts.net",               # 3-label
+            "sub.desk.tail123.ts.net",      # 5-label
+            "desk.tail123.ts.net.evil.com", # suffix bypass
+            "example.com",
+            "-bad.tail123.ts.net",
+            "bad-.tail123.ts.net",
+            "desk.tail123.ts.net:0",
+            "desk.tail123.ts.net:0443",
+            "desk.tail123.ts.net:０４４３",
+            "desk.tail123.ts.net:65536",
+            "desk.tail123.ts.net,other.tail123.ts.net",
+            "desk.tail123.ts.net/path",
+            "user@desk.tail123.ts.net",
+            "127.0.0.1:8765",
+        ):
+            self.assertIsNone(parse_ts(bad_host), f"Expected None for {bad_host!r}")
+
+        j_cfg = self.tmp_path / "ts_auth_cfg.json"
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            config_path=str(self.tmp_path / "enf_cfg.json"),
+            token_path=str(self.tmp_path / "enf_tok.json"),
+        )
+        port = ctx.bound_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 2. First launch: zero config file created, allow_tailscale_serve=False,
+            #    and unmarked loopback requests NEVER call `is_tailscale_serve_allowed()` (zero os.stat overhead)
+            self.assertFalse(j_cfg.exists())
+            with mock.patch.object(ctx, "is_tailscale_serve_allowed", wraps=ctx.is_tailscale_serve_allowed) as spy_ts_allow:
+                st, _, raw_root = self._raw_http_request(port, "GET", "/", [("Host", f"127.0.0.1:{port}")])
+                self.assertEqual(st, 200)
+                html_local = raw_root.decode("utf-8")
+                self.assertIn("const IS_REMOTE_SESSION = false;", html_local)
+                self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_local), [])
+
+                st_b, _, raw_b = self._raw_http_request(
+                    port,
+                    "GET",
+                    "/api/bootstrap",
+                    [("Host", f"127.0.0.1:{port}"), ("X-Journal-Token", ctx.csrf_token)],
+                )
+                self.assertEqual(st_b, 200)
+                doc_b = json.loads(raw_b.decode("utf-8"))
+                self.assertFalse(doc_b["is_remote_session"])
+                self.assertFalse(doc_b["allow_tailscale_serve"])
+                self.assertFalse(j_cfg.exists())
+                self.assertEqual(spy_ts_allow.call_count, 0)
+
+            # 3. Proxy-marker-first: forged Host: 127.0.0.1:<port> WITH any proxy marker -> 403 while disabled
+            for marker_hdr in (
+                ("X-Forwarded-For", "100.64.0.9"),
+                ("X-Forwarded-Host", "desk.tail123.ts.net"),
+                ("X-Forwarded-Proto", "https"),
+                ("Tailscale-User-Login", "trader@example.com"),
+                ("Forwarded", "for=100.64.0.9;proto=https"),
+            ):
+                st_m, _, _ = self._raw_http_request(
+                    port,
+                    "GET",
+                    "/api/ping",
+                    [("Host", f"127.0.0.1:{port}"), marker_hdr],
+                )
+                self.assertEqual(st_m, 403, f"Expected 403 for forged loopback + {marker_hdr}")
+
+            # 4. Enable allow_tailscale_serve=True on host PC
+            st_en, _, raw_en = self._raw_http_request(
+                port,
+                "POST",
+                "/api/settings/preferences",
+                [
+                    ("Host", f"127.0.0.1:{port}"),
+                    ("Origin", f"http://127.0.0.1:{port}"),
+                    ("X-Journal-Token", ctx.csrf_token),
+                    ("Content-Type", "application/json"),
+                ],
+                json.dumps({"allow_tailscale_serve": True}).encode("utf-8"),
+            )
+            self.assertEqual(st_en, 200)
+            self.assertTrue(json.loads(raw_en.decode("utf-8"))["preferences"]["allow_tailscale_serve"])
+
+            # 5. Wire Mode A (Go SetURL: Host=127.0.0.1:<port> + X-Forwarded-Host=desk.tail123.ts.net)
+            ts_seturl_hdrs = [
+                ("Host", f"127.0.0.1:{port}"),
+                ("X-Forwarded-Host", "desk.tail123.ts.net"),
+                ("X-Forwarded-Proto", "https"),
+            ]
+            st_r1, _, raw_r1 = self._raw_http_request(port, "GET", "/", ts_seturl_hdrs)
+            self.assertEqual(st_r1, 200)
+            html_remote = raw_r1.decode("utf-8")
+            self.assertIn("const IS_REMOTE_SESSION = true;", html_remote)
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_remote), [])
+
+            st_rb1, _, raw_rb1 = self._raw_http_request(
+                port,
+                "GET",
+                "/api/bootstrap",
+                ts_seturl_hdrs + [("X-Journal-Token", ctx.csrf_token), ("Sec-Fetch-Site", "same-origin")],
+            )
+            self.assertEqual(st_rb1, 200)
+            self.assertTrue(json.loads(raw_rb1.decode("utf-8"))["is_remote_session"])
+
+            st_rs1, _, raw_rs1 = self._raw_http_request(
+                port,
+                "GET",
+                "/api/settings",
+                ts_seturl_hdrs + [("X-Journal-Token", ctx.csrf_token)],
+            )
+            self.assertEqual(st_rs1, 200)
+            doc_rs1 = json.loads(raw_rs1.decode("utf-8"))
+            self.assertTrue(doc_rs1["is_remote_session"])
+            self.assertTrue(doc_rs1["settings"]["preferences"]["allow_tailscale_serve"])
+
+            # Forged loopback Host + valid SetURL markers MUST still be classified as remote -> /api/shutdown blocked!
+            st_sh, _, raw_sh = self._raw_http_request(
+                port,
+                "POST",
+                "/api/shutdown",
+                ts_seturl_hdrs
+                + [
+                    ("Origin", "https://desk.tail123.ts.net"),
+                    ("X-Journal-Token", ctx.csrf_token),
+                    ("Content-Type", "application/json"),
+                ],
+                b"{}",
+            )
+            self.assertEqual(st_sh, 403)
+            self.assertEqual(json.loads(raw_sh.decode("utf-8")).get("code"), "host_only_action")
+            self.assertFalse(ctx.jobs.is_closing())
+
+            # Forged loopback Host + X-Forwarded-For ONLY (missing X-Forwarded-Host/Proto) -> 403 (never fallback!)
+            st_forged, _, _ = self._raw_http_request(
+                port,
+                "GET",
+                "/api/ping",
+                [("Host", f"127.0.0.1:{port}"), ("X-Forwarded-For", "100.64.0.5")],
+            )
+            self.assertEqual(st_forged, 403)
+
+            # 6. Wire Mode B (Preserved Host=desk.tail123.ts.net + X-Forwarded-Host=desk.tail123.ts.net),
+            #    explicit `:443` canonicalization, and non-443 port `:8443`
+            for host_v, xfh_v, orig_v in (
+                ("desk.tail123.ts.net", "desk.tail123.ts.net", "https://desk.tail123.ts.net"),
+                ("desk.tail123.ts.net:443", "desk.tail123.ts.net:443", "https://desk.tail123.ts.net"),
+                ("desk.tail123.ts.net:8443", "desk.tail123.ts.net:8443", "https://desk.tail123.ts.net:8443"),
+                (f"localhost:{port}", "desk.tail123.ts.net", "https://desk.tail123.ts.net"),
+            ):
+                st_m2, _, raw_m2 = self._raw_http_request(
+                    port,
+                    "GET",
+                    "/api/bootstrap",
+                    [
+                        ("Host", host_v),
+                        ("X-Forwarded-Host", xfh_v),
+                        ("X-Forwarded-Proto", "https"),
+                        ("Origin", orig_v),
+                        ("X-Journal-Token", ctx.csrf_token),
+                    ],
+                )
+                self.assertEqual(st_m2, 200, f"Failed preserved/port mode {(host_v, xfh_v, orig_v)}")
+                self.assertTrue(json.loads(raw_m2.decode("utf-8"))["is_remote_session"])
+
+            # 7. Hard-block matrix: Funnel, HTTP scheme, bad XFH, mismatched wire Host, duplicate/comma headers,
+            #    missing/wrong Origin on POST, bad Sec-Fetch-Site on /api/*
+            bad_cases: list[tuple[str, str, str, list[tuple[str, str]], bytes]] = [
+                (
+                    "funnel_val",
+                    "GET",
+                    "/api/ping",
+                    ts_seturl_hdrs + [("Tailscale-Funnel-Request", "?1")],
+                    b"",
+                ),
+                (
+                    "funnel_empty_val",
+                    "GET",
+                    "/api/ping",
+                    ts_seturl_hdrs + [("Tailscale-Funnel-Request", "")],
+                    b"",
+                ),
+                (
+                    "http_proto",
+                    "GET",
+                    "/api/ping",
+                    [("Host", f"127.0.0.1:{port}"), ("X-Forwarded-Host", "desk.tail123.ts.net"), ("X-Forwarded-Proto", "http")],
+                    b"",
+                ),
+                (
+                    "missing_proto",
+                    "GET",
+                    "/api/ping",
+                    [("Host", f"127.0.0.1:{port}"), ("X-Forwarded-Host", "desk.tail123.ts.net")],
+                    b"",
+                ),
+                (
+                    "xfh_3label",
+                    "GET",
+                    "/api/ping",
+                    [("Host", f"127.0.0.1:{port}"), ("X-Forwarded-Host", "tail123.ts.net"), ("X-Forwarded-Proto", "https")],
+                    b"",
+                ),
+                (
+                    "xfh_5label",
+                    "GET",
+                    "/api/ping",
+                    [("Host", f"127.0.0.1:{port}"), ("X-Forwarded-Host", "a.b.tail123.ts.net"), ("X-Forwarded-Proto", "https")],
+                    b"",
+                ),
+                (
+                    "xfh_non_tsnet",
+                    "GET",
+                    "/api/ping",
+                    [("Host", f"127.0.0.1:{port}"), ("X-Forwarded-Host", "evil.example.com"), ("X-Forwarded-Proto", "https")],
+                    b"",
+                ),
+                (
+                    "wire_host_mismatch",
+                    "GET",
+                    "/api/ping",
+                    [("Host", "other.tail123.ts.net"), ("X-Forwarded-Host", "desk.tail123.ts.net"), ("X-Forwarded-Proto", "https")],
+                    b"",
+                ),
+                (
+                    "comma_folded_xfh",
+                    "GET",
+                    "/api/ping",
+                    [("Host", f"127.0.0.1:{port}"), ("X-Forwarded-Host", "desk.tail123.ts.net, evil.com"), ("X-Forwarded-Proto", "https")],
+                    b"",
+                ),
+                (
+                    "dup_xfh_header",
+                    "GET",
+                    "/api/ping",
+                    [
+                        ("Host", f"127.0.0.1:{port}"),
+                        ("X-Forwarded-Host", "desk.tail123.ts.net"),
+                        ("X-Forwarded-Host", "other.tail123.ts.net"),
+                        ("X-Forwarded-Proto", "https"),
+                    ],
+                    b"",
+                ),
+                (
+                    "comma_folded_host",
+                    "GET",
+                    "/api/ping",
+                    [
+                        ("Host", f"127.0.0.1:{port}, desk.tail123.ts.net"),
+                        ("X-Forwarded-Host", "desk.tail123.ts.net"),
+                        ("X-Forwarded-Proto", "https"),
+                    ],
+                    b"",
+                ),
+                (
+                    "dup_origin_header",
+                    "POST",
+                    "/api/tab-lease",
+                    ts_seturl_hdrs
+                    + [
+                        ("Origin", "https://desk.tail123.ts.net"),
+                        ("Origin", "https://other.tail123.ts.net"),
+                        ("X-Journal-Token", ctx.csrf_token),
+                        ("Content-Type", "application/json"),
+                    ],
+                    b"{}",
+                ),
+                (
+                    "dup_sfs_header",
+                    "GET",
+                    "/api/bootstrap",
+                    ts_seturl_hdrs
+                    + [
+                        ("Sec-Fetch-Site", "same-origin"),
+                        ("Sec-Fetch-Site", "cross-site"),
+                        ("X-Journal-Token", ctx.csrf_token),
+                    ],
+                    b"",
+                ),
+                (
+                    "remote_post_missing_origin",
+                    "POST",
+                    "/api/tab-lease",
+                    ts_seturl_hdrs + [("X-Journal-Token", ctx.csrf_token), ("Content-Type", "application/json")],
+                    b"{}",
+                ),
+                (
+                    "remote_post_sibling_origin",
+                    "POST",
+                    "/api/tab-lease",
+                    ts_seturl_hdrs
+                    + [
+                        ("Origin", "https://other.tail123.ts.net"),
+                        ("X-Journal-Token", ctx.csrf_token),
+                        ("Content-Type", "application/json"),
+                    ],
+                    b"{}",
+                ),
+                (
+                    "remote_get_sibling_origin",
+                    "GET",
+                    "/api/ping",
+                    ts_seturl_hdrs + [("Origin", "https://other.tail123.ts.net")],
+                    b"",
+                ),
+                (
+                    "remote_api_sfs_same_site",
+                    "GET",
+                    "/api/bootstrap",
+                    ts_seturl_hdrs + [("X-Journal-Token", ctx.csrf_token), ("Sec-Fetch-Site", "same-site")],
+                    b"",
+                ),
+                (
+                    "remote_api_sfs_cross_site",
+                    "GET",
+                    "/api/bootstrap",
+                    ts_seturl_hdrs + [("X-Journal-Token", ctx.csrf_token), ("Sec-Fetch-Site", "cross-site")],
+                    b"",
+                ),
+                (
+                    "remote_api_sfs_empty",
+                    "GET",
+                    "/api/bootstrap",
+                    ts_seturl_hdrs + [("X-Journal-Token", ctx.csrf_token), ("Sec-Fetch-Site", "")],
+                    b"",
+                ),
+            ]
+            for label, meth, pth, hdrs, body_b in bad_cases:
+                st_bad, _, _ = self._raw_http_request(port, meth, pth, hdrs, body_b)
+                self.assertEqual(st_bad, 403, f"Expected 403 for case {label!r}, got {st_bad}")
+
+            # Top-level GET / navigation with Sec-Fetch-Site: cross-site IS allowed (bookmarks/links)
+            st_nav, _, _ = self._raw_http_request(
+                port,
+                "GET",
+                "/",
+                ts_seturl_hdrs + [("Sec-Fetch-Site", "cross-site")],
+            )
+            self.assertEqual(st_nav, 200)
+
+            # Direct in-process check for Step A (non-127.0.0.1 peer IP) and duplicate wire Host headers
+            # (immune to host OS/WFP TCP filters that may normalize duplicate Host lines in transit)
+            handler_cls = srv.RequestHandlerClass
+            for direct_label, peer_addr, raw_hdr_bytes in (
+                (
+                    "non_loopback_peer",
+                    ("100.64.0.9", 54321),
+                    f"Host: 127.0.0.1:{port}\r\n\r\n".encode("latin-1"),
+                ),
+                (
+                    "dup_host_in_message",
+                    ("127.0.0.1", 54321),
+                    f"Host: 127.0.0.1:{port}\r\nHost: desk.tail123.ts.net\r\nX-Forwarded-Host: desk.tail123.ts.net\r\nX-Forwarded-Proto: https\r\n\r\n".encode("latin-1"),
+                ),
+            ):
+                h_inst = handler_cls.__new__(handler_cls)
+                h_inst.client_address = peer_addr
+                h_inst.command = "GET"
+                h_inst.path = "/api/ping"
+                h_inst.headers = http.client.parse_headers(io.BytesIO(raw_hdr_bytes))
+                captured_statuses: list[int] = []
+                h_inst._send_json = lambda st_c, pay, **kw: captured_statuses.append(st_c)  # type: ignore[assignment]
+                self.assertFalse(h_inst._verify_host_and_origin(), f"Expected False for {direct_label}")
+                self.assertEqual(captured_statuses, [403], f"Expected 403 for {direct_label}")
+
+            # Direct in-process check for HTTP/0.9 (`self.headers = {}`) clean 403 (zero AttributeError)
+            h_09 = handler_cls.__new__(handler_cls)
+            h_09.client_address = ("127.0.0.1", 54321)
+            h_09.command = "GET"
+            h_09.path = "/"
+            h_09.headers = {}
+            st_09: list[int] = []
+            h_09._send_json = lambda st_c, pay, **kw: st_09.append(st_c)  # type: ignore[assignment]
+            self.assertFalse(h_09._verify_host_and_origin())
+            self.assertEqual(st_09, [403])
+
+            # Direct single-instance keep-alive reset check (`remote -> local -> remote -> local` on ONE handler instance)
+            h_ka = handler_cls.__new__(handler_cls)
+            h_ka.client_address = ("127.0.0.1", 54321)
+            h_ka.command = "GET"
+            h_ka.path = "/api/bootstrap"
+            h_ka._send_json = lambda st_c, pay, **kw: None  # type: ignore[assignment]
+            self.assertTrue(h_ka._is_remote_tailscale)  # fail-closed class default
+            h_ka.headers = http.client.parse_headers(
+                io.BytesIO(
+                    f"Host: 127.0.0.1:{port}\r\nX-Forwarded-Host: desk.tail123.ts.net\r\nX-Forwarded-Proto: https\r\n\r\n".encode("latin-1")
+                )
+            )
+            self.assertTrue(h_ka._verify_host_and_origin())
+            self.assertTrue(h_ka._is_remote_tailscale)
+            h_ka.headers = http.client.parse_headers(io.BytesIO(f"Host: 127.0.0.1:{port}\r\n\r\n".encode("latin-1")))
+            self.assertTrue(h_ka._verify_host_and_origin())
+            self.assertFalse(h_ka._is_remote_tailscale)
+            h_ka.headers = http.client.parse_headers(
+                io.BytesIO(
+                    f"Host: 127.0.0.1:{port}\r\nX-Forwarded-Host: desk.tail123.ts.net\r\nX-Forwarded-Proto: https\r\n\r\n".encode("latin-1")
+                )
+            )
+            self.assertTrue(h_ka._verify_host_and_origin())
+            self.assertTrue(h_ka._is_remote_tailscale)
+            h_ka.headers = http.client.parse_headers(io.BytesIO(f"Host: 127.0.0.1:{port}\r\n\r\n".encode("latin-1")))
+            self.assertTrue(h_ka._verify_host_and_origin())
+            self.assertFalse(h_ka._is_remote_tailscale)
+
+            # 8. Keep-Alive socket reuse: remote -> local -> remote -> local cleanly resets `_is_remote_tailscale`
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                st1, b1 = self._http_conn_req(
+                    conn,
+                    "GET",
+                    "/api/bootstrap",
+                    {
+                        "Host": f"127.0.0.1:{port}",
+                        "X-Forwarded-Host": "desk.tail123.ts.net",
+                        "X-Forwarded-Proto": "https",
+                        "X-Journal-Token": ctx.csrf_token,
+                        "Connection": "keep-alive",
+                    },
+                )
+                self.assertEqual(st1, 200)
+                self.assertTrue(json.loads(b1.decode("utf-8"))["is_remote_session"])
+
+                st2, b2 = self._http_conn_req(
+                    conn,
+                    "GET",
+                    "/api/bootstrap",
+                    {
+                        "Host": f"127.0.0.1:{port}",
+                        "X-Journal-Token": ctx.csrf_token,
+                        "Connection": "keep-alive",
+                    },
+                )
+                self.assertEqual(st2, 200)
+                self.assertFalse(json.loads(b2.decode("utf-8"))["is_remote_session"])
+
+                st3, b3 = self._http_conn_req(
+                    conn,
+                    "POST",
+                    "/api/shutdown",
+                    {
+                        "Host": f"127.0.0.1:{port}",
+                        "X-Forwarded-Host": "desk.tail123.ts.net",
+                        "X-Forwarded-Proto": "https",
+                        "Origin": "https://desk.tail123.ts.net",
+                        "X-Journal-Token": ctx.csrf_token,
+                        "Content-Type": "application/json",
+                        "Connection": "keep-alive",
+                    },
+                    b"{}",
+                )
+                self.assertEqual(st3, 403)
+                self.assertEqual(json.loads(b3.decode("utf-8")).get("code"), "host_only_action")
+
+                st4, b4 = self._http_conn_req(
+                    conn,
+                    "POST",
+                    "/api/settings/preferences",
+                    {
+                        "Host": f"127.0.0.1:{port}",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "X-Journal-Token": ctx.csrf_token,
+                        "Content-Type": "application/json",
+                        "Connection": "keep-alive",
+                    },
+                    json.dumps({"allow_tailscale_serve": False}).encode("utf-8"),
+                )
+                self.assertEqual(st4, 200)
+                self.assertFalse(json.loads(b4.decode("utf-8"))["preferences"]["allow_tailscale_serve"])
+            finally:
+                conn.close()
+        finally:
+            srv.shutdown()
+            t.join(timeout=3.0)
+            srv.server_close()
+
+    def test_post_route_census_host_only_blocking_and_remote_workflows(self) -> None:
+        # 1. Automated POST Route Census (H1): every POST /api/... route in journal_server.py
+        #    MUST be explicitly classified in `_REMOTE_ALLOWED_POST_ROUTES` XOR `_HOST_ONLY_POST_ROUTES`.
+        remote_set = journal_server._REMOTE_ALLOWED_POST_ROUTES
+        host_set = journal_server._HOST_ONLY_POST_ROUTES
+        self.assertEqual(remote_set & host_set, frozenset())
+        # Pass-1 Audit High #1: local/cloud model discovery probes are strictly host-only (zero loopback SSRF)
+        self.assertIn("/api/ai-review/local-models", host_set)
+        self.assertIn("/api/ai-review/cloud-models", host_set)
+        self.assertNotIn("/api/ai-review/local-models", remote_set)
+        self.assertNotIn("/api/ai-review/cloud-models", remote_set)
+
+        src_path = pathlib.Path(__file__).resolve().parent / "journal_server.py"
+        src_text = src_path.read_text(encoding="utf-8")
+        idx_post = src_text.index("        def do_POST(self) -> None:")
+        idx_bootstrap = src_text.index("        def _handle_bootstrap(", idx_post)
+        post_section = src_text[idx_post:idx_bootstrap]
+
+        discovered_routes: set[str] = set()
+        for m in re.finditer(r'path\s*==\s*"(/api/[a-zA-Z0-9_/-]+)"', post_section):
+            discovered_routes.add(m.group(1))
+        for m in re.finditer(r'path\s+in\s*\(([^)]+)\)', post_section, flags=re.DOTALL):
+            for sm in re.finditer(r'"(/api/[a-zA-Z0-9_/-]+)"', m.group(1)):
+                discovered_routes.add(sm.group(1))
+
+        self.assertGreaterEqual(len(discovered_routes), 35)
+        unclassified = sorted(discovered_routes - (remote_set | host_set))
+        self.assertEqual(
+            unclassified,
+            [],
+            f"Unclassified POST /api/... routes found in journal_server.py: {unclassified}",
+        )
+
+        # 2. Spin up server with allow_tailscale_serve=True, AI review enabled, and a seeded trade
+        j_cfg = self.tmp_path / "ts_routes_cfg.json"
+        j_cfg.write_text(
+            json.dumps(
+                {
+                    "allow_tailscale_serve": True,
+                    "ai_review": {
+                        "enabled": True,
+                        "active_provider": "handoff",
+                        "mask_dollars": False,
+                        "preview_before_send": True,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.db.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_1234",
+                    "symbol": "AAPL",
+                    "underlying": "AAPL",
+                    "asset_type": "EQUITY",
+                    "multiplier": "1",
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("10"),
+                    "price": Decimal("150.00"),
+                    "commission": Decimal("0.00"),
+                    "fees": Decimal("0.00"),
+                    "fees_status": "final",
+                    "exec_time_utc": "2026-11-20T14:35:00Z",
+                    "exec_time_et": "2026-11-20 09:35:00",
+                    "trade_date_et": "2026-11-20",
+                    "source": "tos_csv",
+                    "source_key": "tos_csv|SCHWAB_1234|AAPL|BUY|2026-11-20T14:35:00Z|10|150.00",
+                    "raw_ref": "seed_ts_buy",
+                },
+                {
+                    "account": "SCHWAB_1234",
+                    "symbol": "AAPL",
+                    "underlying": "AAPL",
+                    "asset_type": "EQUITY",
+                    "multiplier": "1",
+                    "side": "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": Decimal("10"),
+                    "price": Decimal("152.00"),
+                    "commission": Decimal("0.00"),
+                    "fees": Decimal("0.00"),
+                    "fees_status": "final",
+                    "exec_time_utc": "2026-11-20T14:40:00Z",
+                    "exec_time_et": "2026-11-20 09:40:00",
+                    "trade_date_et": "2026-11-20",
+                    "source": "tos_csv",
+                    "source_key": "tos_csv|SCHWAB_1234|AAPL|SELL|2026-11-20T14:40:00Z|10|152.00",
+                    "raw_ref": "seed_ts_sell",
+                },
+            ]
+        )
+        self.db.rebuild_trades()
+
+        picker_called: list[str] = []
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            config_path=str(self.tmp_path / "enf_cfg.json"),
+            token_path=str(self.tmp_path / "enf_tok.json"),
+        )
+        ctx.folder_picker_fn = lambda d: picker_called.append(d) or d
+        port = ctx.bound_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            remote_post_hdrs = [
+                ("Host", f"127.0.0.1:{port}"),
+                ("X-Forwarded-Host", "desk.tail123.ts.net"),
+                ("X-Forwarded-Proto", "https"),
+                ("Origin", "https://desk.tail123.ts.net"),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-Journal-Token", ctx.csrf_token),
+                ("Content-Type", "application/json"),
+            ]
+
+            # 3. Every single host-only POST route MUST return 403 host_only_action
+            for h_route in sorted(host_set):
+                body_b = b"not-even-json" if h_route == "/api/settings/backup/import" else b"{}"
+                st_h, _, raw_h = self._raw_http_request(port, "POST", h_route, remote_post_hdrs, body_b)
+                self.assertEqual(st_h, 403, f"Expected 403 for host-only route {h_route}, got {st_h}")
+                doc_h = json.loads(raw_h.decode("utf-8"))
+                self.assertEqual(doc_h.get("code"), "host_only_action", f"Route {h_route}: {doc_h}")
+                self.assertEqual(doc_h.get("status"), "host_only_action", f"Route {h_route}: {doc_h}")
+            self.assertEqual(picker_called, [])
+            self.assertFalse(ctx.jobs.is_closing())
+
+            # 4. Unknown POST route fails closed -> 404
+            st_unk, _, _ = self._raw_http_request(port, "POST", "/api/unknown-remote-route", remote_post_hdrs, b"{}")
+            self.assertEqual(st_unk, 404)
+
+            # 5. Non-allowlisted preference keys MUST return 403 host_only_action on remote requests
+            for blocked_pref in (
+                {"allow_tailscale_serve": False},
+                {"auto_stop_on_tab_close": False},
+                {"auto_check_updates": True},
+                {"auto_send_daily_bug_report": True},
+                {"auto_fetch_chart_bars": True, "allow_tailscale_serve": False},
+            ):
+                st_bp, _, raw_bp = self._raw_http_request(
+                    port,
+                    "POST",
+                    "/api/settings/preferences",
+                    remote_post_hdrs,
+                    json.dumps(blocked_pref).encode("utf-8"),
+                )
+                self.assertEqual(st_bp, 403, f"Expected 403 for remote pref {blocked_pref}")
+                self.assertEqual(json.loads(raw_bp.decode("utf-8")).get("code"), "host_only_action")
+
+            # 6. Allowed Chromebook remote workflows succeed cleanly
+            # 6a. Tab-lease endpoints are 200 no-ops
+            for lease_path in ("/api/tab-lease", "/api/tab-lease/expect-open"):
+                st_l, _, raw_l = self._raw_http_request(
+                    port,
+                    "POST",
+                    lease_path,
+                    remote_post_hdrs,
+                    json.dumps({"tab_id": "a" * 32, "instance_id": "1234abcd", "seq": 1, "event": "open"}).encode("utf-8"),
+                )
+                self.assertEqual(st_l, 200)
+                doc_l = json.loads(raw_l.decode("utf-8"))
+                self.assertTrue(doc_l.get("ok"))
+                self.assertTrue(doc_l.get("remote_noop"))
+
+            # 6b. Daily notes & notes/flush
+            st_dn, _, raw_dn = self._raw_http_request(
+                port,
+                "POST",
+                "/api/day/2026-11-20/notes",
+                remote_post_hdrs,
+                json.dumps({"notes": "Reviewed from Chromebook", "tags": ["A+"], "mood_discipline": "Calm"}).encode("utf-8"),
+            )
+            self.assertEqual(st_dn, 200, raw_dn)
+            st_fl, _, raw_fl = self._raw_http_request(
+                port,
+                "POST",
+                "/api/notes/flush",
+                remote_post_hdrs + [("X-Journal-Data-Epoch", ctx.data_epoch)],
+                json.dumps({"daily_note": {"date": "2026-11-20", "notes": "Flushed remotely", "tags": ["A+"], "rev": 1}}).encode("utf-8"),
+            )
+            self.assertEqual(st_fl, 200, raw_fl)
+
+            # 6c. Allowed remote preference updates (`chart_prefs`, `auto_fetch_chart_bars`)
+            st_cp, _, raw_cp = self._raw_http_request(
+                port,
+                "POST",
+                "/api/settings/preferences",
+                remote_post_hdrs,
+                json.dumps({"auto_fetch_chart_bars": True}).encode("utf-8"),
+            )
+            self.assertEqual(st_cp, 200, raw_cp)
+            self.assertTrue(json.loads(raw_cp.decode("utf-8"))["preferences"]["auto_fetch_chart_bars"])
+
+            st_chp, _, raw_chp = self._raw_http_request(
+                port,
+                "POST",
+                "/api/settings/preferences",
+                remote_post_hdrs,
+                json.dumps({"chart_prefs": copy.deepcopy(journal_db.DEFAULT_CHART_PREFS)}).encode("utf-8"),
+            )
+            self.assertEqual(st_chp, 200, raw_chp)
+
+            # 6d. Remote CSV file upload (`import-csv-files`)
+            csv_bytes = _build_tos_csv(
+                "*****1234SCHW",
+                "since 11/21/26 through 11/21/26",
+                cb_rows=[
+                    '11/21/26,09:35:00,TRD,="3001",BOT +10 MSFT @400.00,,,-4000.00,10000.00',
+                    '11/21/26,09:40:00,TRD,="3002",SOLD -10 MSFT @405.00,-0.02,,4050.00,14049.98',
+                ],
+                ath_rows_newest_first=[
+                    ",11/21/26 09:40:00,STOCK,SELL,-10,TO CLOSE,MSFT,405.00,,,STOCK,405.00,MKT",
+                    ",11/21/26 09:35:00,STOCK,BUY,+10,TO OPEN,MSFT,400.00,,,STOCK,400.00,MKT",
+                ],
+            ).encode("utf-8")
+            st_up, _, raw_up = self._raw_http_request(
+                port,
+                "POST",
+                "/api/import-csv-files",
+                remote_post_hdrs,
+                json.dumps(
+                    {
+                        "files": [{"name": "remote_upload.csv", "content_b64": base64.b64encode(csv_bytes).decode("ascii")}],
+                        "force_rescan": False,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertIn(st_up, (200, 202), raw_up)
+            # Wait briefly for single-flight upload job to settle before next sync/post checks
+            for _ in range(40):
+                if not ctx.jobs.get_state()["running"]:
+                    break
+                time.sleep(0.05)
+
+            # 6e. Remote sync-brokers, chart-bars/fetch, ai-review/prompt & ai-review/generate pass the remote gate
+            st_sb, _, raw_sb = self._raw_http_request(
+                port,
+                "POST",
+                "/api/sync-brokers",
+                remote_post_hdrs,
+                json.dumps({"broker": "ALL", "lookback_days": 1}).encode("utf-8"),
+            )
+            self.assertNotEqual(st_sb, 403, f"/api/sync-brokers unexpectedly rejected as 403: {raw_sb}")
+
+            st_cb, _, raw_cb = self._raw_http_request(
+                port,
+                "POST",
+                "/api/chart-bars/fetch",
+                remote_post_hdrs,
+                json.dumps({"date": "2026-11-20", "symbol": "AAPL", "manual": True}).encode("utf-8"),
+            )
+            self.assertEqual(st_cb, 200, raw_cb)
+
+            st_ap, _, raw_ap = self._raw_http_request(
+                port,
+                "POST",
+                "/api/ai-review/prompt",
+                remote_post_hdrs,
+                json.dumps({"scope_type": "session", "date": "2026-11-20"}).encode("utf-8"),
+            )
+            self.assertEqual(st_ap, 200, raw_ap)
+
+            st_ag, _, raw_ag = self._raw_http_request(
+                port,
+                "POST",
+                "/api/ai-review/generate",
+                remote_post_hdrs,
+                json.dumps({"scope_type": "session", "date": "2026-11-20"}).encode("utf-8"),
+            )
+            self.assertNotEqual(st_ag, 403, f"/api/ai-review/generate unexpectedly rejected as 403: {raw_ag}")
+        finally:
+            srv.shutdown()
+            t.join(timeout=3.0)
+            srv.server_close()
+
+    def test_lifecycle_autostop_pause_rearm_pnlbak_isolation_redaction_and_ui_contract(self) -> None:
+        # 1. Auto-stop pause when allow_tailscale_serve=True and re-arm when toggled back OFF
+        j_cfg = self.tmp_path / "ts_life_cfg.json"
+        diag_path = str(self.tmp_path / "ts_diag.jsonl")
+        log_path = str(self.tmp_path / "ts_journal.log")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            config_path=str(self.tmp_path / "enf_cfg.json"),
+            token_path=str(self.tmp_path / "enf_tok.json"),
+            diagnostics_path=diag_path,
+            log_path=log_path,
+            auto_shutdown_on_tab_close=True,
+            tab_close_grace_sec=30.0,
+            expect_first_tab_timeout_sec=30.0,
+        )
+        port = ctx.bound_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            local_post_hdrs = [
+                ("Host", f"127.0.0.1:{port}"),
+                ("Origin", f"http://127.0.0.1:{port}"),
+                ("X-Journal-Token", ctx.csrf_token),
+                ("Content-Type", "application/json"),
+            ]
+            # Open + close local tab lease -> zero_tabs_deadline_mono becomes armed
+            self.assertEqual(
+                self._raw_http_request(
+                    port,
+                    "POST",
+                    "/api/tab-lease",
+                    local_post_hdrs,
+                    json.dumps({"tab_id": "a" * 32, "instance_id": "1111aaaa", "seq": 1, "event": "open", "visibility": "visible"}).encode("utf-8"),
+                )[0],
+                200,
+            )
+            self.assertEqual(
+                self._raw_http_request(
+                    port,
+                    "POST",
+                    "/api/tab-lease",
+                    local_post_hdrs,
+                    json.dumps({"tab_id": "a" * 32, "instance_id": "1111aaaa", "seq": 2, "event": "close", "visibility": "visible"}).encode("utf-8"),
+                )[0],
+                200,
+            )
+            self.assertIsNotNone(ctx.tab_leases.zero_tabs_deadline_mono)
+
+            # Toggle allow_tailscale_serve ON -> pauses TabLeaseManager & clears pending deadline
+            st_on, _, raw_on = self._raw_http_request(
+                port,
+                "POST",
+                "/api/settings/preferences",
+                local_post_hdrs,
+                json.dumps({"allow_tailscale_serve": True}).encode("utf-8"),
+            )
+            self.assertEqual(st_on, 200, raw_on)
+            self.assertFalse(ctx.tab_leases.auto_stop_pref_cached)
+            self.assertIsNone(ctx.tab_leases.zero_tabs_deadline_mono)
+            # Underlying auto_stop_on_tab_close preference remains True
+            self.assertTrue(ctx.read_user_preferences_and_relay()["preferences"]["auto_stop_on_tab_close"])
+
+            # Remote GET / and POST /api/tab-lease never mutate TabLeaseManager state
+            prev_doc_hold = ctx.tab_leases.hold_until_mono
+            st_rget, _, raw_rget = self._raw_http_request(
+                port,
+                "GET",
+                "/",
+                [
+                    ("Host", f"127.0.0.1:{port}"),
+                    ("X-Forwarded-Host", "desk-pc.tail9a8b7c.ts.net"),
+                    ("X-Forwarded-Proto", "https"),
+                ],
+            )
+            self.assertEqual(st_rget, 200)
+            self.assertEqual(ctx.tab_leases.hold_until_mono, prev_doc_hold)
+            self.assertEqual(len(ctx.tab_leases.leases), 0)
+
+            # Toggle allow_tailscale_serve OFF -> re-arms TabLeaseManager cleanly
+            st_off, _, _ = self._raw_http_request(
+                port,
+                "POST",
+                "/api/settings/preferences",
+                local_post_hdrs,
+                json.dumps({"allow_tailscale_serve": False}).encode("utf-8"),
+            )
+            self.assertEqual(st_off, 200)
+            self.assertTrue(ctx.tab_leases.auto_stop_pref_cached)
+            self.assertIsNotNone(ctx.tab_leases.zero_tabs_deadline_mono)
+
+            # 2. Zero-leak `.ts.net` redaction across `_redact_sensitive`, `_sanitize_ai_free_text`,
+            #    `record_client_error`, and `build_sanitized_support_bundle`
+            ts_host = "desk-pc.tail9a8b7c.ts.net"
+            red_txt = _redact_sensitive(
+                f"Failed request via https://{ts_host}:8443/api and sub.{ts_host} and foo_{ts_host}_log"
+            )
+            self.assertNotIn("ts.net", red_txt.lower())
+            self.assertNotIn("tail9a8b7c", red_txt.lower())
+            self.assertNotIn("desk-pc", red_txt.lower())
+            self.assertIn("[TS_HOST_REDACTED]", red_txt)
+
+            ai_txt, ai_red = _sanitize_ai_free_text(f"Reviewed on {ts_host} and foo_{ts_host}_note before open")
+            self.assertGreaterEqual(ai_red, 2)
+            self.assertNotIn("ts.net", ai_txt.lower())
+            self.assertNotIn("tail9a8b7c", ai_txt.lower())
+            self.assertNotIn("desk-pc", ai_txt.lower())
+            self.assertIn("[TS_HOST_REDACTED]", ai_txt)
+
+            for raw_fname in (
+                f"https://{ts_host}/",
+                f"https://{ts_host}",
+                f"https://{ts_host}:8443",
+                ts_host,
+                "desk-pc.tail9a8b7c%2Ets%2Enet",
+            ):
+                self.assertTrue(ctx.record_client_error(raw_fname, 42, 7, "TypeError"))
+            recent_evts, _, _ = ctx.diagnostics.read_recent_events()
+            js_evts = [e for e in recent_evts if e.get("event") == "js_runtime_error"]
+            self.assertEqual(len(js_evts), 5)
+            for je in js_evts:
+                self.assertEqual(je["detail"]["file"], "dashboard")
+            diag_raw = pathlib.Path(diag_path).read_text(encoding="utf-8")
+            self.assertNotIn("ts.net", diag_raw.lower())
+            self.assertNotIn("tail9a8b7c", diag_raw.lower())
+
+            bundle_res = ctx.build_sanitized_support_bundle(
+                raw_user_note=f"Chart stalled while viewing https://{ts_host}/day and {ts_host}"
+            )
+            bundle_json = json.dumps(bundle_res["bundle"], ensure_ascii=False)
+            self.assertNotIn("ts.net", bundle_json.lower())
+            self.assertNotIn("tail9a8b7c", bundle_json.lower())
+
+            # 3. Phase 1 Dashboard UI DOM & JS syntax contract
+            html_remote = raw_rget.decode("utf-8")
+            for dom_id in ("allowTailscaleServeChk", "genTailscaleStatusBadge", "genTailscalePortWarnBox", "settingsRemoteReadOnlyBanner"):
+                self.assertIn(f'id="{dom_id}"', html_remote)
+            for js_sym in (
+                "const IS_REMOTE_SESSION = true;",
+                "function applyRemoteSessionUiRestrictions(",
+                "function syncTailscaleSettingsUi(",
+                "function syncAutoStopStatusCaption(autoStopEnabled, tailscaleEnabled)",
+                "Paused while Tailscale Remote Access is enabled",
+            ):
+                self.assertIn(js_sym, html_remote)
+            self.assertNotIn("Stop Server", html_remote)
+            self.assertIsNone(re.search(r"__[A-Z0-9_]+__", html_remote))
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_remote), [])
+
+            node_bin = shutil.which("node")
+            if node_bin:
+                m_sc = re.search(r"<script>([\s\S]*?)</script>", html_remote)
+                self.assertIsNotNone(m_sc)
+                assert m_sc is not None
+                js_tmp = self.tmp_path / "ts_remote_check.js"
+                js_tmp.write_text(m_sc.group(1), encoding="utf-8")
+                chk = subprocess.run([node_bin, "--check", str(js_tmp)], capture_output=True, text=True, timeout=10.0)
+                self.assertEqual(chk.returncode, 0, msg=f"Remote dashboard JS syntax error:\n{chk.stderr}")
+        finally:
+            srv.shutdown()
+            t.join(timeout=3.0)
+            srv.server_close()
+
+        # 4. `.pnlbak` Backup/Restore Isolation:
+        #    - Never exported in `.pnlbak`
+        #    - Restoring into False/absent target never enables `allow_tailscale_serve`
+        #    - Restoring into an active `allow_tailscale_serve: True` host preserves `True`
+        self.assertNotIn("allow_tailscale_serve", journal_db._PNLBAK_ALLOWED_CONFIG_TOP_KEYS)
+        exported_cfg = sanitize_config_for_backup_export(
+            {"allow_tailscale_serve": True, "auto_stop_on_tab_close": True},
+            include_secrets=False,
+        )
+        self.assertNotIn("allow_tailscale_serve", exported_cfg)
+        exported_cfg_sec = sanitize_config_for_backup_export(
+            {"allow_tailscale_serve": True, "auto_stop_on_tab_close": True},
+            include_secrets=True,
+        )
+        self.assertNotIn("allow_tailscale_serve", exported_cfg_sec)
+
+        merged_false, _ = sanitize_and_merge_restored_config(
+            staged_config_doc={"allow_tailscale_serve": True, "auto_stop_on_tab_close": True},
+            config_present=True,
+            existing_local_doc={"allow_tailscale_serve": False},
+            includes_secrets=False,
+            preserve_local_secrets=True,
+            enforcer_detected=False,
+            extra_forbidden=(),
+        )
+        self.assertNotIn("allow_tailscale_serve", merged_false)
+
+        merged_absent, _ = sanitize_and_merge_restored_config(
+            staged_config_doc={"allow_tailscale_serve": True, "auto_stop_on_tab_close": True},
+            config_present=True,
+            existing_local_doc={},
+            includes_secrets=False,
+            preserve_local_secrets=True,
+            enforcer_detected=False,
+            extra_forbidden=(),
+        )
+        self.assertNotIn("allow_tailscale_serve", merged_absent)
+
+        merged_active_host, _ = sanitize_and_merge_restored_config(
+            staged_config_doc={"auto_stop_on_tab_close": True},
+            config_present=True,
+            existing_local_doc={"allow_tailscale_serve": True},
+            includes_secrets=False,
+            preserve_local_secrets=True,
+            enforcer_detected=False,
+            extra_forbidden=(),
+        )
+        self.assertTrue(merged_active_host.get("allow_tailscale_serve") is True)
+
+        # Backup without config file (`config_present=False`) must return None (preserving host config untouched)
+        merged_no_cfg, notices_no_cfg = sanitize_and_merge_restored_config(
+            staged_config_doc=None,
+            config_present=False,
+            existing_local_doc={"allow_tailscale_serve": True},
+            includes_secrets=False,
+            preserve_local_secrets=True,
+            enforcer_detected=False,
+            extra_forbidden=(),
+        )
+        self.assertIsNone(merged_no_cfg)
+        self.assertEqual(notices_no_cfg, [])
+
+
 def _iter_suite_tests(suite: unittest.TestSuite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):

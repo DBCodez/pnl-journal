@@ -269,6 +269,7 @@ try:
         SchwabSyncAdapter,
         WebullSyncAdapter,
         _CONFIG_LOCK,
+        _TS_MAGICDNS_HOST_RE,
         _assert_never_enforcer_path,
         _get_token_lock,
         _mask_account_label,
@@ -389,6 +390,120 @@ AI_CLOUD_PROVIDER_HOSTS: Dict[str, str] = {
     "anthropic": "api.anthropic.com",
     "openai": "api.openai.com",
 }
+
+# ==============================================================================
+# Opt-In Private Tailscale Serve (`https://*.ts.net`) Guard & Route Policy
+# ==============================================================================
+# Socket binding stays strictly 127.0.0.1 (never 0.0.0.0). Public Tailscale Funnel
+# is unconditionally rejected. Remote POST routing is fail-closed via explicit sets.
+_TS_SERVE_HOST_RE = re.compile(
+    r"^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net)(?::([0-9]{1,5}))?$"
+)
+
+
+def _parse_tailscale_serve_authority(raw_host: str) -> Optional[str]:
+    """Parses and canonicalizes a strict 4-label Tailscale MagicDNS authority
+    (`<machine>.<tailnet>.ts.net[:port]`), collapsing default HTTPS `:443` to `fqdn`
+    and returning `None` on any invalid label, 3/5-label host, delimiter, or port."""
+    if not isinstance(raw_host, str):
+        return None
+    s = raw_host.strip().lower()
+    if not s or len(s) > 260 or any(ch in s for ch in (",", "/", "@")):
+        return None
+    m = _TS_SERVE_HOST_RE.fullmatch(s)
+    if not m:
+        return None
+    fqdn, port_s = m.group(1), m.group(2)
+    if len(fqdn) > 253:
+        return None
+    if port_s is not None:
+        if port_s.startswith("0"):
+            return None
+        port_i = int(port_s)
+        if not (1 <= port_i <= 65535):
+            return None
+        if port_i == 443:
+            return fqdn
+        return f"{fqdn}:{port_i}"
+    return fqdn
+
+
+_REMOTE_ALLOWED_POST_ROUTES = frozenset(
+    {
+        "/api/tab-lease",
+        "/api/tab-lease/expect-open",
+        "/api/notes/flush",
+        "/api/sniff-csv-heads",
+        "/api/import-csv-files",
+        "/api/sync-schwab",
+        "/api/sync-brokers",
+        "/api/trades/expire-worthless",
+        "/api/trades/undo-expiry",
+        "/api/swing-rules",
+        "/api/update/check",
+        "/api/bug-report/preview",
+        "/api/bug-report/send",
+        "/api/bug-report/clear",
+        "/api/diagnostics/bundle",
+        "/api/support/send-bundle",
+        "/api/diagnostics/client-error",
+        "/api/chart-bars/fetch",
+        "/api/chart-bars/import-csv",
+        "/api/ai-review/prompt",
+        "/api/ai-review/generate",
+        "/api/ai-reviews/save",
+        "/api/ai-reviews/delete",
+        "/api/settings/preferences",
+    }
+)
+
+_REMOTE_ALLOWED_POST_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/api/day/[^/]+/notes$"),
+    re.compile(r"^/api/trades/[^/]+/(?:notes|override)$"),
+)
+
+_HOST_ONLY_POST_ROUTES = frozenset(
+    {
+        "/api/shutdown",
+        "/api/pick-folder",
+        "/api/inspect-csv-folder",
+        "/api/import-csv-folder",
+        "/api/import-tos",
+        "/api/update/apply",
+        "/api/diagnostics/open-logs-folder",
+        "/api/settings/backup/export",
+        "/api/settings/backup/preflight",
+        "/api/settings/backup/import",
+        "/api/settings/mode",
+        "/api/settings/schwab/save",
+        "/api/settings/schwab/auth-url",
+        "/api/settings/schwab/exchange",
+        "/api/settings/schwab/disconnect",
+        "/api/settings/webull/save",
+        "/api/settings/webull/disconnect",
+        "/api/settings/ai-review",
+        "/api/ai-review/local-models",
+        "/api/ai-review/cloud-models",
+    }
+)
+
+_REMOTE_ALLOWED_PREFERENCE_KEYS = frozenset(
+    {
+        "chart_prefs",
+        "auto_fetch_chart_bars",
+        "disabled_sync_accounts",
+        "toggle_sync_account",
+        "hide_support_prompt",
+        "dismissed_update_optin_hint",
+        "skipped_release_version",
+    }
+)
+
+
+def _is_remote_allowed_post_path(path: str) -> bool:
+    if path in _REMOTE_ALLOWED_POST_ROUTES:
+        return True
+    return any(pat.fullmatch(path) is not None for pat in _REMOTE_ALLOWED_POST_PATTERNS)
 _ALLOWED_AI_CLOUD_HOSTS = frozenset(AI_CLOUD_PROVIDER_HOSTS.values())
 AI_CLOUD_TIMEOUT_SEC = 180.0
 AI_CLOUD_MODELS_TIMEOUT_SEC = 12.0
@@ -3594,6 +3709,7 @@ def _sanitize_ai_free_text(
     s = _sub_count(_AI_PROSE_SECRET_KV_RE, r"\1[SECRET_REDACTED]", s)
     s = _sub_count(_NOTE_QUERY_URL_RE, "[URL_REDACTED]", s)
     s = _sub_count(_NOTE_EMAIL_RE, "[EMAIL_REDACTED]", s)
+    s = _sub_count(_TS_MAGICDNS_HOST_RE, "[TS_HOST_REDACTED]", s)
     s = _sub_count(_AI_PROSE_ACCT_NUMBER_RE, "[ID_REDACTED]", s)
 
     # 6. Dollar masking in free text when `mask_dollars=True`
@@ -5794,6 +5910,9 @@ def _build_tripwire_patterns(
         if hname.lower() not in _SUPPORT_HARD_PII_RESERVED_WORDS:
             _add(hard_pats, seen_hard, pat, re.IGNORECASE)
 
+    _add(free_pats, seen_free, _TS_MAGICDNS_HOST_RE.pattern, re.IGNORECASE)
+    _add(hard_pats, seen_hard, _TS_MAGICDNS_HOST_RE.pattern, re.IGNORECASE)
+
     for acct in db_accounts:
         ac_s = str(acct or "").strip()
         if not ac_s:
@@ -7372,17 +7491,62 @@ class JournalAppContext:
         self._shutdown_exec_started: bool = False
         self._note_rev_lock = threading.Lock()
         self.note_rev_tracker: OrderedDict[str, int] = OrderedDict()
+        self._ts_pref_lock = threading.Lock()
+        self._ts_pref_cache: Optional[Tuple[int, int, int, bool]] = None
         self.auto_shutdown_on_tab_close: bool = bool(auto_shutdown_on_tab_close)
         init_pref_b = self.read_user_preferences_and_relay()
         self.tab_leases = TabLeaseManager(
             auto_shutdown_enabled=self.auto_shutdown_on_tab_close,
-            auto_stop_pref_initial=bool(init_pref_b["preferences"].get("auto_stop_on_tab_close", True)),
+            auto_stop_pref_initial=self._effective_auto_stop_pref(init_pref_b["preferences"]),
             tab_close_grace_sec=tab_close_grace_sec,
             visible_tab_lease_ttl_sec=visible_tab_lease_ttl_sec,
             expect_first_tab_timeout_sec=expect_first_tab_timeout_sec,
             on_error_log=(lambda msg: _append_journal_log(msg, log_path=self.log_path)) if self.log_path else None,
         )
         self.jobs.set_on_idle_wake_fn(self.tab_leases.wake)
+
+    @staticmethod
+    def _effective_auto_stop_pref(prefs: Dict[str, Any]) -> bool:
+        return bool(prefs.get("auto_stop_on_tab_close", True)) and not bool(prefs.get("allow_tailscale_serve", False))
+
+    def invalidate_tailscale_pref_cache(self) -> None:
+        with self._ts_pref_lock:
+            self._ts_pref_cache = None
+
+    def is_tailscale_serve_allowed(self) -> bool:
+        """Mtime/size-cached check for opt-in `allow_tailscale_serve`. Called ONLY on requests
+        carrying proxy marker headers so normal loopback traffic pays zero `os.stat` overhead.
+        Fails closed (`False`) on missing config, parse error, or non-boolean values."""
+        cfg_p = self.journal_config_path
+        try:
+            st = os.stat(cfg_p)
+            sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+        except OSError:
+            with self._ts_pref_lock:
+                self._ts_pref_cache = None
+            return False
+        with self._ts_pref_lock:
+            cached = self._ts_pref_cache
+            if cached is not None and cached[0] == sig[0] and cached[1] == sig[1] and cached[2] == sig[2]:
+                return bool(cached[3])
+        try:
+            doc = _read_json_one_shot(cfg_p)
+            allowed = isinstance(doc, dict) and (doc.get("allow_tailscale_serve") is True)
+        except Exception:
+            allowed = False
+        try:
+            st_after = os.stat(cfg_p)
+            sig_after: Optional[Tuple[int, int, int]] = (
+                int(st_after.st_mtime_ns),
+                int(st_after.st_size),
+                int(st_after.st_ino),
+            )
+        except OSError:
+            sig_after = None
+        if sig_after == sig:
+            with self._ts_pref_lock:
+                self._ts_pref_cache = (sig[0], sig[1], sig[2], allowed)
+        return allowed
 
     def _set_note_rev_locked(self, key: str, rev: int) -> None:
         self.note_rev_tracker[key] = int(rev)
@@ -7614,9 +7778,10 @@ class JournalAppContext:
             with self._note_rev_lock:
                 self.note_rev_tracker.clear()
             self.reload_adapters()
+            self.invalidate_tailscale_pref_cache()
             pref_post = self.read_user_preferences_and_relay()
             self.tab_leases.set_auto_stop_pref(
-                bool(pref_post["preferences"].get("auto_stop_on_tab_close", True))
+                self._effective_auto_stop_pref(pref_post["preferences"])
             )
 
     def resolve_effective_webull_accounts_info(self) -> Dict[str, Any]:
@@ -7920,6 +8085,7 @@ class JournalAppContext:
         auto_upd = doc.get("auto_check_updates") is True
         auto_fetch_bars = doc.get("auto_fetch_chart_bars") is True
         auto_stop_tab = doc.get("auto_stop_on_tab_close") is not False
+        allow_ts_serve = doc.get("allow_tailscale_serve") is True
         dismissed_optin = doc.get("dismissed_update_optin_hint") is True
         hide_support = doc.get("hide_support_prompt") is True
         skipped_ver = str(doc.get("skipped_release_version") or "").strip()
@@ -7950,6 +8116,7 @@ class JournalAppContext:
                 "auto_check_updates": auto_upd,
                 "auto_fetch_chart_bars": auto_fetch_bars,
                 "auto_stop_on_tab_close": auto_stop_tab,
+                "allow_tailscale_serve": allow_ts_serve,
                 "skipped_release_version": skipped_ver,
                 "dismissed_update_optin_hint": dismissed_optin,
                 "hide_support_prompt": hide_support,
@@ -8965,8 +9132,19 @@ class JournalAppContext:
                 return False
             self._client_err_ts.append(now_m)
 
-        raw_f = os.path.basename(str(file_name or "dashboard").split("?", 1)[0].split("#", 1)[0].replace("\\", "/"))
+        raw_str = str(file_name or "dashboard").strip()
+        if "://" in raw_str or raw_str.startswith("//"):
+            try:
+                raw_str = urllib.parse.urlsplit(raw_str).path or ""
+            except Exception:
+                raw_str = ""
+        raw_f = os.path.basename(raw_str.split("?", 1)[0].split("#", 1)[0].replace("\\", "/")).strip()
+        unq_f = urllib.parse.unquote(raw_f).lower()
+        if not raw_f or ".ts.net" in raw_f.lower() or ".ts.net" in unq_f:
+            raw_f = "dashboard"
         safe_f = re.sub(r"[^a-z0-9_.-]", "_", raw_f.lower())[:48] or "dashboard"
+        if ".ts.net" in safe_f or _TS_MAGICDNS_HOST_RE.search(unq_f):
+            safe_f = "dashboard"
         raw_e = str(err_name or "Error").strip()
         safe_e = raw_e if _SUPPORT_CLASS_RE.fullmatch(raw_e) else "Error"
         try:
@@ -11295,6 +11473,7 @@ class JournalAppContext:
 def make_request_handler(ctx: JournalAppContext):
     class JournalRequestHandler(http.server.BaseHTTPRequestHandler):
         server_version = "PnLJournal/2.1"
+        _is_remote_tailscale: bool = True
 
         def log_message(self, fmt: str, *args: Any) -> None:
             # Quiet low-noise localhost logging; suppress normal 200 poll chatter
@@ -11355,19 +11534,143 @@ def make_request_handler(ctx: JournalAppContext):
             elif length > max_drain:
                 self.close_connection = True
 
+        def _get_single_header(self, name: str) -> Tuple[bool, str]:
+            get_all = getattr(self.headers, "get_all", None)
+            vals = (get_all(name) if callable(get_all) else None) or []
+            if len(vals) == 0:
+                return True, ""
+            if len(vals) > 1 or "," in vals[0]:
+                return False, ""
+            return True, vals[0].strip()
+
         def _verify_host_and_origin(self) -> bool:
-            host_hdr = (self.headers.get("Host") or "").strip().lower()
-            allowed_hosts = {f"127.0.0.1:{ctx.bound_port}", "127.0.0.1"}
-            if host_hdr not in allowed_hosts:
+            self._is_remote_tailscale = True
+
+            # Step A: Peer IP assertion (strictly 127.0.0.1 loopback socket)
+            peer_ip = self.client_address[0] if isinstance(self.client_address, tuple) and self.client_address else ""
+            if peer_ip != "127.0.0.1":
                 self._drain_small_request_body_on_reject()
-                self._send_json(403, {"ok": False, "error": "Forbidden Host header (strictly 127.0.0.1 only)"})
+                self._send_json(403, {"ok": False, "error": "Forbidden peer address (strictly 127.0.0.1 only)"})
                 return False
 
-            origin_hdr = (self.headers.get("Origin") or "").strip().lower()
-            if origin_hdr and origin_hdr != f"http://127.0.0.1:{ctx.bound_port}":
+            # Step B: Unconditional Tailscale Funnel block (regardless of opt-in preference)
+            header_keys_lower = [k.lower() for k in self.headers.keys()]
+            if "tailscale-funnel-request" in header_keys_lower:
                 self._drain_small_request_body_on_reject()
-                self._send_json(403, {"ok": False, "error": "Forbidden Origin header"})
+                self._send_json(
+                    403,
+                    {"ok": False, "error": "Public Tailscale Funnel is blocked; use private Tailscale Serve only"},
+                )
                 return False
+
+            # Step C: Single-header integrity for Host and Origin (reject duplicate/comma-folded headers)
+            ok_host, host_hdr = self._get_single_header("Host")
+            ok_origin, origin_hdr = self._get_single_header("Origin")
+            if not ok_host or not ok_origin:
+                self._drain_small_request_body_on_reject()
+                self._send_json(403, {"ok": False, "error": "Forbidden duplicate or malformed Host/Origin header"})
+                return False
+
+            has_proxy_markers = any(
+                k == "forwarded" or k.startswith(("x-forwarded-", "tailscale-"))
+                for k in header_keys_lower
+            )
+
+            # Step D: Unmarked branch -> direct local loopback (unchanged strict 127.0.0.1 rules)
+            if not has_proxy_markers:
+                self._is_remote_tailscale = False
+                allowed_hosts = {f"127.0.0.1:{ctx.bound_port}", "127.0.0.1"}
+                if host_hdr.lower() not in allowed_hosts:
+                    self._drain_small_request_body_on_reject()
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "Forbidden Host header (loopback 127.0.0.1 required; enable Tailscale Remote Access in Settings for *.ts.net)",
+                        },
+                    )
+                    return False
+
+                if origin_hdr and origin_hdr.lower() != f"http://127.0.0.1:{ctx.bound_port}":
+                    self._drain_small_request_body_on_reject()
+                    self._send_json(403, {"ok": False, "error": "Forbidden Origin header"})
+                    return False
+                return True
+
+            # Step E: Marked branch -> remote Tailscale Serve or 403 (NEVER falls back to loopback)
+            self._is_remote_tailscale = True
+            if not ctx.is_tailscale_serve_allowed():
+                self._drain_small_request_body_on_reject()
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "Tailscale Remote Access is disabled — enable it on the host PC in Settings > General",
+                    },
+                )
+                return False
+
+            ok_xfp, xfp_hdr = self._get_single_header("X-Forwarded-Proto")
+            if not ok_xfp or xfp_hdr.lower() != "https":
+                self._drain_small_request_body_on_reject()
+                self._send_json(
+                    403,
+                    {"ok": False, "error": "Forbidden forwarded protocol (HTTPS via Tailscale Serve required)"},
+                )
+                return False
+
+            ok_xfh, xfh_hdr = self._get_single_header("X-Forwarded-Host")
+            ts_authority = _parse_tailscale_serve_authority(xfh_hdr) if ok_xfh else None
+            if not ts_authority:
+                self._drain_small_request_body_on_reject()
+                self._send_json(
+                    403,
+                    {"ok": False, "error": "Forbidden X-Forwarded-Host header (valid *.ts.net Tailscale Serve host required)"},
+                )
+                return False
+
+            wire_host_low = host_hdr.lower()
+            wire_host_ts = _parse_tailscale_serve_authority(wire_host_low)
+            allowed_proxy_wire_hosts = {
+                f"127.0.0.1:{ctx.bound_port}",
+                "127.0.0.1",
+                f"localhost:{ctx.bound_port}",
+                "localhost",
+            }
+            if wire_host_ts != ts_authority and wire_host_low not in allowed_proxy_wire_hosts:
+                self._drain_small_request_body_on_reject()
+                self._send_json(
+                    403,
+                    {"ok": False, "error": "Forbidden Host header mismatch for Tailscale Serve request"},
+                )
+                return False
+
+            expected_origin = f"https://{ts_authority}"
+            if self.command != "GET":
+                if not origin_hdr or origin_hdr.lower() != expected_origin:
+                    self._drain_small_request_body_on_reject()
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "Forbidden or missing Origin header for remote request"},
+                    )
+                    return False
+            else:
+                if origin_hdr and origin_hdr.lower() != expected_origin:
+                    self._drain_small_request_body_on_reject()
+                    self._send_json(403, {"ok": False, "error": "Forbidden Origin header for remote request"})
+                    return False
+
+            req_path = urllib.parse.urlparse(self.path).path
+            if req_path.startswith("/api/") and "sec-fetch-site" in header_keys_lower:
+                ok_sfs, sfs_hdr = self._get_single_header("Sec-Fetch-Site")
+                if not ok_sfs or sfs_hdr.lower() not in {"same-origin", "none"}:
+                    self._drain_small_request_body_on_reject()
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "Forbidden Sec-Fetch-Site header for remote API request"},
+                    )
+                    return False
+
             return True
 
         def _verify_api_token(self) -> bool:
@@ -11430,7 +11733,8 @@ def make_request_handler(ctx: JournalAppContext):
                 return vals[0].strip() if vals else default
 
             if path in ("/", "/index.html"):
-                ctx.tab_leases.note_document_get(hold_sec=20.0)
+                if not self._is_remote_tailscale:
+                    ctx.tab_leases.note_document_get(hold_sec=20.0)
                 html_out = (
                     DASHBOARD_HTML_TEMPLATE
                     .replace("__CSRF_TOKEN_HTML__", html.escape(ctx.csrf_token, quote=True))
@@ -11438,6 +11742,7 @@ def make_request_handler(ctx: JournalAppContext):
                     .replace("__APP_SIGNATURE_JSON__", json.dumps(APP_SIGNATURE))
                     .replace("__APP_VERSION_JSON__", json.dumps(APP_VERSION))
                     .replace("__DB_ID_JSON__", json.dumps(ctx.db_id))
+                    .replace("__IS_REMOTE_SESSION_JSON__", json.dumps(bool(self._is_remote_tailscale)))
                 )
                 self._send_html(200, html_out)
                 return
@@ -11479,6 +11784,7 @@ def make_request_handler(ctx: JournalAppContext):
                         {
                             "ok": True,
                             "data_epoch": ctx.data_epoch,
+                            "is_remote_session": bool(self._is_remote_tailscale),
                             "settings": ctx.build_settings_snapshot(),
                         },
                     )
@@ -11707,6 +12013,22 @@ def make_request_handler(ctx: JournalAppContext):
             if not self._verify_api_token():
                 return
 
+            if self._is_remote_tailscale and not _is_remote_allowed_post_path(path):
+                self._drain_small_request_body_on_reject()
+                if path in _HOST_ONLY_POST_ROUTES:
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "code": "host_only_action",
+                            "status": "host_only_action",
+                            "error": "This action is restricted to the host PC (127.0.0.1) for safety.",
+                        },
+                    )
+                else:
+                    self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+
             mutation_gate_exempt = (
                 "/api/shutdown",
                 "/api/tab-lease",
@@ -11846,6 +12168,9 @@ def make_request_handler(ctx: JournalAppContext):
                     return
 
                 elif path == "/api/tab-lease":
+                    if self._is_remote_tailscale:
+                        self._send_json(200, {"ok": True, "remote_noop": True, "closing": ctx.jobs.is_closing()})
+                        return
                     lease_res = ctx.tab_leases.handle_event(
                         tab_id=body.get("tab_id"),
                         instance_id=body.get("instance_id"),
@@ -11864,6 +12189,9 @@ def make_request_handler(ctx: JournalAppContext):
                     return
 
                 elif path == "/api/tab-lease/expect-open":
+                    if self._is_remote_tailscale:
+                        self._send_json(200, {"ok": True, "remote_noop": True, "closing": ctx.jobs.is_closing()})
+                        return
                     ok_exp = ctx.tab_leases.handle_expect_open(jobs=ctx.jobs)
                     if not ok_exp:
                         self._send_json(
@@ -13493,6 +13821,7 @@ def make_request_handler(ctx: JournalAppContext):
                 "auto_check_updates",
                 "auto_fetch_chart_bars",
                 "auto_stop_on_tab_close",
+                "allow_tailscale_serve",
                 "skipped_release_version",
                 "dismissed_update_optin_hint",
                 "hide_support_prompt",
@@ -13505,6 +13834,17 @@ def make_request_handler(ctx: JournalAppContext):
                 unknown = sorted(set(body.keys()) - allowed_keys)
                 self._send_json(400, {"ok": False, "error": f"Unsupported preference key(s): {', '.join(unknown) or 'empty'}"})
                 return
+            if self._is_remote_tailscale and not set(body.keys()).issubset(_REMOTE_ALLOWED_PREFERENCE_KEYS):
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "code": "host_only_action",
+                        "status": "host_only_action",
+                        "error": "This action is restricted to the host PC (127.0.0.1) for safety.",
+                    },
+                )
+                return
             if "disabled_sync_accounts" in body and "toggle_sync_account" in body:
                 self._send_json(400, {"ok": False, "error": "Specify either 'disabled_sync_accounts' or 'toggle_sync_account', not both."})
                 return
@@ -13513,6 +13853,7 @@ def make_request_handler(ctx: JournalAppContext):
                 "auto_check_updates",
                 "auto_fetch_chart_bars",
                 "auto_stop_on_tab_close",
+                "allow_tailscale_serve",
                 "dismissed_update_optin_hint",
                 "hide_support_prompt",
                 "auto_send_daily_bug_report",
@@ -13619,9 +13960,10 @@ def make_request_handler(ctx: JournalAppContext):
                 _pref_mutator,
                 extra_forbidden=ctx.forbidden_enforcer_paths,
             )
+            ctx.invalidate_tailscale_pref_cache()
             pref_after = ctx.read_user_preferences_and_relay()
             ctx.tab_leases.set_auto_stop_pref(
-                bool(pref_after["preferences"].get("auto_stop_on_tab_close", True))
+                ctx._effective_auto_stop_pref(pref_after["preferences"])
             )
             if changed_disabled_keys:
                 if any(k.startswith("SCHWAB_") for k in changed_disabled_keys):
@@ -16017,6 +16359,7 @@ def make_request_handler(ctx: JournalAppContext):
                 {
                     "ok": True,
                     "data_epoch": ctx.data_epoch,
+                    "is_remote_session": bool(self._is_remote_tailscale),
                     "today_et": today_et,
                     "latest_trade_date": latest_d,
                     "has_trades": bool(
@@ -16042,6 +16385,7 @@ def make_request_handler(ctx: JournalAppContext):
                     "auto_check_updates": pref_b["preferences"]["auto_check_updates"],
                     "auto_fetch_chart_bars": pref_b["preferences"]["auto_fetch_chart_bars"],
                     "auto_stop_on_tab_close": pref_b["preferences"]["auto_stop_on_tab_close"],
+                    "allow_tailscale_serve": pref_b["preferences"]["allow_tailscale_serve"],
                     "hide_support_prompt": pref_b["preferences"]["hide_support_prompt"],
                     "chart_prefs": pref_b["preferences"]["chart_prefs"],
                     "ai_review": {
@@ -19154,6 +19498,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       PnL Journal runs 100% locally off Thinkorswim &amp; Webull CSV exports with zero API setup. Pick a local CSV folder below, or optionally connect Schwab / Webull API sync (stored locally in <code>~/.pnl_journal/pnl_journal_config.json</code>).
     </p>
 
+    <div id="settingsRemoteReadOnlyBanner" style="display:none;font-size:12px;color:var(--amber-fg);background:var(--amber-bg);border:1px solid rgba(251,191,36,0.38);border-radius:8px;padding:8px 11px;margin-bottom:10px;line-height:1.45;">
+      Host settings, broker keys, backups, and updates are read-only over Tailscale &mdash; manage them directly on your host PC (<code>127.0.0.1</code>).
+    </div>
+
     <!-- Conditional PnL Enforcer Link Card (rendered ONLY when PnL Enforcer config is auto-detected) -->
     <div class="enforcer-link-card" id="enforcerLinkCard" style="display:none;">
       <label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer;">
@@ -19340,6 +19688,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div id="genAutoStopStatusText" style="font-size:11.5px;color:var(--text-muted);line-height:1.45;margin-top:6px;">
           Enabled by default &mdash; waits 12s on tab close for page refreshes, protects sleeping/background tabs, and autosaves dirty notes (with localStorage crash safety). Auto-Sync runs while the dashboard tab is open; if a broker sync, CSV import, or AI review is running when you close the tab, PnL Journal finishes and saves it cleanly before stopping the background server.
         </div>
+      </div>
+
+      <!-- Opt-In Private Tailscale Serve Remote Access Card (Strictly OFF by default) -->
+      <div style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 14px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+          <span style="font-size:12.5px;font-weight:700;color:var(--text-primary);">Tailscale Remote Access (<code>*.ts.net</code>)</span>
+          <span class="settings-badge" id="genTailscaleStatusBadge">Local Only</span>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;color:var(--text-primary);font-weight:600;">
+          <input type="checkbox" id="allowTailscaleServeChk" style="margin:0;cursor:pointer;">
+          <span>Allow Tailscale Remote Access (<code>*.ts.net</code> HTTPS via Tailscale Serve)</span>
+        </label>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45;margin-top:6px;">
+          Off by default &mdash; socket stays strictly bound to <code>127.0.0.1:8765</code> (never <code>0.0.0.0</code>), and public <code>tailscale funnel</code> is hard-blocked. One-time host setup: run <code>tailscale serve --bg 8765</code> (optional headless boot: <code>Launch_Journal.bat --no-browser</code>). <strong>Tailnet ACLs control who on your tailnet can open the dashboard.</strong>
+        </div>
+        <div id="genTailscalePortWarnBox" style="display:none;font-size:11.5px;color:var(--amber-fg);background:var(--amber-bg);border:1px solid rgba(251,191,36,0.38);border-radius:6px;padding:7px 9px;margin-top:8px;line-height:1.45;"></div>
       </div>
 
       <!-- Swing Trades, Ignored Tickers (e.g. VOO) & Sync-Proof Ignored/Deleted Trades Card -->
@@ -19932,6 +20296,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   const APP_SIGNATURE = __APP_SIGNATURE_JSON__;
   const APP_VERSION = __APP_VERSION_JSON__;
   const SERVER_DB_ID = __DB_ID_JSON__;
+  const IS_REMOTE_SESSION = __IS_REMOTE_SESSION_JSON__;
 
   function safeStorageGet(k, fallback) {
     try {
@@ -20437,6 +20802,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     openIndConfigChartKey: null,
     autoFetchChartBars: false,
     autoStopOnTabClose: true,
+    allowTailscaleServe: false,
+    isRemoteSession: Boolean(IS_REMOTE_SESSION),
     openDayFillsByDate: new Map(),
     currentDayExpandableSymbols: [],
     currentDayTradesBySymbol: new Map(),
@@ -21205,10 +21572,134 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   function syncQuitServerBtnState() {
     const btn = document.getElementById("quitServerBtn");
     if (!btn) return;
+    if (state.isRemoteSession) {
+      if (state.quitArmMode) disarmQuitServerBtn();
+      btn.style.display = "none";
+      btn.disabled = true;
+      return;
+    }
+    btn.style.display = "";
     if (state.updatingToVersion && state.quitArmMode) {
       disarmQuitServerBtn();
     }
     btn.disabled = Boolean(state.updatingToVersion || state.quitBusy || state.shuttingDown || state.serverStopped);
+  }
+
+  function applyRemoteSessionUiRestrictions() {
+    const isRemote = Boolean(state.isRemoteSession);
+    const hostOnlyTip = "Host PC only (127.0.0.1)";
+
+    const banner = document.getElementById("settingsRemoteReadOnlyBanner");
+    if (banner) banner.style.display = isRemote ? "block" : "none";
+
+    syncQuitServerBtnState();
+
+    const impFolderBtn = document.getElementById("impModeFolderBtn");
+    if (impFolderBtn) {
+      impFolderBtn.style.display = isRemote ? "none" : "";
+      impFolderBtn.disabled = isRemote;
+      if (isRemote) impFolderBtn.title = hostOnlyTip;
+      else impFolderBtn.removeAttribute("title");
+    }
+    const emptyFolderBtn = document.getElementById("emptyPickFolderBtn");
+    if (emptyFolderBtn) {
+      emptyFolderBtn.style.display = isRemote ? "none" : "";
+      emptyFolderBtn.disabled = isRemote;
+      if (isRemote) emptyFolderBtn.title = hostOnlyTip;
+      else emptyFolderBtn.removeAttribute("title");
+    }
+    if (isRemote && state.importMode !== "files") {
+      setImportModalMode("files");
+    }
+
+    const hostOnlyIds = [
+      "browseFolderBtn",
+      "csvFolderInput",
+      "settingsPickCsvFolderBtn",
+      "settingsToggleManualFolderBtn",
+      "settingsManualFolderInput",
+      "settingsSaveManualFolderBtn",
+      "clearRememberedFolderBtn",
+      "openLocalDataFolderBtn",
+      "allowTailscaleServeChk",
+      "autoStopServerChk",
+      "autoCheckUpdatesChk",
+      "autoDailyBugChk",
+      "useEnforcerCredsChk",
+      "scAppKeyInput",
+      "scAppSecretInput",
+      "scCallbackUrlInput",
+      "scOpenAuthBtn",
+      "scSaveKeysBtn",
+      "scRedirectInput",
+      "scExchangeCodeBtn",
+      "scDisconnectBtn",
+      "wbAppKeyInput",
+      "wbAppSecretInput",
+      "wbSaveDiscoverBtn",
+      "wbDisconnectBtn",
+      "aiReviewEnabledChk",
+      "aiMaskDollarsChk",
+      "aiTradingRulesInput",
+      "saveAiRulesBtn",
+      "discardAiRulesBtn",
+      "aiProviderModeSel",
+      "aiPreviewBeforeSendChk",
+      "aiLocalBaseUrlInput",
+      "aiLocalModelInput",
+      "aiFetchLocalModelsBtn",
+      "aiLocalModelsSel",
+      "aiSaveLocalProviderBtn",
+      "aiCloudModelInput",
+      "aiCloudApiKeyInput",
+      "aiFetchCloudModelsBtn",
+      "aiCloudModelsSel",
+      "aiClearCloudKeyBtn",
+      "aiSaveCloudProviderBtn",
+      "backupExportPassInput",
+      "backupExportPassConfirmInput",
+      "backupExportIncludeSecretsChk",
+      "backupExportBtn",
+      "backupImportChooseBtn",
+      "backupImportPassInput",
+      "backupImportPreserveSecretsChk",
+      "backupImportBtn",
+      "acceptUpdateBtn"
+    ];
+    let restoredAny = false;
+    hostOnlyIds.forEach(function(id) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      if (isRemote) {
+        el.disabled = true;
+        el.title = hostOnlyTip;
+        el.dataset.remoteDisabled = "1";
+      } else if (el.dataset.remoteDisabled === "1") {
+        delete el.dataset.remoteDisabled;
+        el.disabled = false;
+        el.removeAttribute("title");
+        restoredAny = true;
+      }
+    });
+    const chipHost = document.getElementById("aiCloudPresetChips");
+    if (chipHost) {
+      chipHost.querySelectorAll(".ai-model-chip").forEach(function(chip) {
+        if (isRemote) {
+          chip.disabled = true;
+          chip.title = hostOnlyTip;
+          chip.dataset.remoteDisabled = "1";
+        } else if (chip.dataset.remoteDisabled === "1") {
+          delete chip.dataset.remoteDisabled;
+          chip.disabled = false;
+          chip.removeAttribute("title");
+        }
+      });
+    }
+    if (!isRemote && restoredAny) {
+      renderRememberedFolderInSettings();
+      updateBackupExportUiState();
+      disarmBackupImport();
+    }
   }
 
   function disarmQuitServerBtn() {
@@ -21221,6 +21712,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const btn = document.getElementById("quitServerBtn");
     if (!btn) return;
     btn.classList.remove("armed", "force-armed");
+    if (state.isRemoteSession) {
+      btn.style.display = "none";
+      btn.disabled = true;
+      return;
+    }
     if (!state.shuttingDown && !state.quitBusy) {
       btn.textContent = "Quit Server";
       btn.title = "Stop the local PnL Journal background server";
@@ -29633,13 +30129,18 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (boot && boot.data_epoch && syncDataEpochOrReload(boot.data_epoch)) {
       return boot;
     }
+    if (typeof boot.is_remote_session === "boolean") {
+      state.isRemoteSession = boot.is_remote_session;
+    }
     state.todayEt = boot.today_et;
     state.latestTradeDate = boot.latest_trade_date;
     state.activeDates = boot.active_dates || [];
     state.hasTrades = Boolean(boot.has_trades);
     state.autoFetchChartBars = Boolean(boot.auto_fetch_chart_bars);
     state.autoStopOnTabClose = boot.auto_stop_on_tab_close !== false;
+    state.allowTailscaleServe = Boolean(boot.allow_tailscale_serve);
     hydrateChartPrefsFromBootstrap(boot.chart_prefs);
+    applyRemoteSessionUiRestrictions();
     state.defaultTosFolder = boot.default_tos_folder || "";
     const emptyCard = document.getElementById("emptyCsvOnboardingCard");
     if (emptyCard) {
@@ -31159,6 +31660,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function sendTabLeaseEvent(evName, useKeepalive, checkOfflineOnErr, isRekeyRetry) {
+    if (state.isRemoteSession) return;
     if (!state.tabLeaseId || !state.tabLeaseInstanceId) return;
     state.tabLeaseSeq += 1;
     const vis = (document.visibilityState === "hidden") ? "hidden" : "visible";
@@ -31219,6 +31721,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function startTabLeaseLifecycle() {
+    if (state.isRemoteSession) return;
     if (state.tabLeaseStarted) return;
     state.tabLeaseStarted = true;
     state.tabLeaseClosedInPagehide = false;
@@ -31364,6 +31867,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function setImportModalMode(mode) {
+    if (state.isRemoteSession) mode = "files";
     state.importMode = mode;
     setImportModalHint("");
     document.getElementById("impModeFilesBtn").classList.toggle("active", mode === "files");
@@ -31371,7 +31875,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("impFilesPane").style.display = mode === "files" ? "block" : "none";
     document.getElementById("impFolderPane").style.display = mode === "folder" ? "block" : "none";
     updateWbSelectorVisibility();
-    if (mode === "folder") {
+    if (mode === "folder" && !state.isRemoteSession) {
       const fVal = document.getElementById("csvFolderInput").value.trim();
       if (fVal) inspectFolderForModal(fVal);
     }
@@ -31497,9 +32001,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function launchImportModalWithMode(preferredMode, returnFocusEl) {
+    if (state.isRemoteSession) {
+      preferredMode = "files";
+    }
     const inp = document.getElementById("csvFolderInput");
     const rememberedFolder = safeStorageGet(LAST_FOLDER_STORAGE_KEY, "");
-    if (!inp.value && (rememberedFolder || state.defaultTosFolder)) {
+    if (!state.isRemoteSession && !inp.value && (rememberedFolder || state.defaultTosFolder)) {
       inp.value = rememberedFolder || state.defaultTosFolder;
     }
     const wbSel = document.getElementById("impWebullAccountSel");
@@ -31512,10 +32019,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       setImportModalMode(preferredMode);
     } else {
       updateWbSelectorVisibility();
-      if (state.importMode === "folder" && inp.value.trim()) {
+      if (!state.isRemoteSession && state.importMode === "folder" && inp.value.trim()) {
         inspectFolderForModal(inp.value.trim());
       }
     }
+    applyRemoteSessionUiRestrictions();
     openImportModal(returnFocusEl);
   }
 
@@ -31565,6 +32073,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   document.getElementById("browseFolderBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const btn = document.getElementById("browseFolderBtn");
     const origLabel = btn.textContent;
     const pickSeq = ++state.folderPickSeq;
@@ -31601,7 +32110,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     } finally {
       btn.textContent = origLabel;
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
       btn.removeAttribute("aria-busy");
     }
   });
@@ -32103,7 +32612,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       txtEl.removeAttribute("title");
     }
     if (clrBtn) {
-      clrBtn.disabled = !rem;
+      clrBtn.disabled = Boolean(state.isRemoteSession || !rem);
     }
   }
 
@@ -32237,7 +32746,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const dbMeta = snap.database || {};
     const verEl = document.getElementById("genAppVersionText");
     if (verEl) {
-      verEl.textContent = "PnL Journal v" + (snap.app_version || APP_VERSION) + " · 127.0.0.1:" + (snap.bound_port || "8765");
+      verEl.textContent =
+        "PnL Journal v" +
+        (snap.app_version || APP_VERSION) +
+        " · 127.0.0.1:" +
+        (snap.bound_port || "8765") +
+        (state.isRemoteSession ? " · Tailscale Remote" : "");
     }
     const modeEl = document.getElementById("genSyncModeText");
     if (modeEl) {
@@ -32302,9 +32816,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const autoBarsChk = document.getElementById("autoFetchChartBarsChk");
     if (autoBarsChk) autoBarsChk.checked = state.autoFetchChartBars;
     state.autoStopOnTabClose = prefs.auto_stop_on_tab_close !== false;
+    state.allowTailscaleServe = Boolean(prefs.allow_tailscale_serve);
     const autoStopChk = document.getElementById("autoStopServerChk");
     if (autoStopChk) autoStopChk.checked = state.autoStopOnTabClose;
-    syncAutoStopStatusCaption(state.autoStopOnTabClose);
+    syncTailscaleSettingsUi(state.allowTailscaleServe, snap.bound_port);
     syncQuitServerBtnState();
     const optInHint = document.getElementById("genUpdateOptInHint");
     if (optInHint) {
@@ -32388,6 +32903,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (provSel) provSel.value = state.aiReview.active_provider || "handoff";
     renderAiProviderSettingsPanel(state.aiReview.active_provider || "handoff");
     syncAiReviewVisibility();
+    applyRemoteSessionUiRestrictions();
 
     if (snap.journal_config_error) {
       setSettingsModalMsg("Config warning: " + snap.journal_config_error, "err");
@@ -32441,7 +32957,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const capEl = document.getElementById("backupExportPrivacyCaption");
     const hasPw = Boolean(pwIn && pwIn.value.length > 0);
     if (incChk) {
-      if (!hasPw) {
+      if (!hasPw || state.isRemoteSession) {
         incChk.checked = false;
         incChk.disabled = true;
       } else {
@@ -32477,7 +32993,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (cancelBtn) cancelBtn.style.display = "none";
     if (btn) {
       btn.textContent = "Restore Backup...";
-      btn.disabled = Boolean(state.backupImportBusy || !state.backupImportValid || !state.backupImportFile);
+      btn.disabled = Boolean(state.isRemoteSession || state.backupImportBusy || !state.backupImportValid || !state.backupImportFile);
     }
   }
 
@@ -32659,7 +33175,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   document.getElementById("backupExportIncludeSecretsChk").addEventListener("change", updateBackupExportUiState);
 
   document.getElementById("backupExportBtn").addEventListener("click", async function() {
-    if (state.backupExportBusy || state.backupImportBusy) return;
+    if (state.isRemoteSession || state.backupExportBusy || state.backupImportBusy) return;
     const pw1 = document.getElementById("backupExportPassInput").value;
     const pw2 = document.getElementById("backupExportPassConfirmInput").value;
     const incSec = Boolean(document.getElementById("backupExportIncludeSecretsChk").checked);
@@ -32736,14 +33252,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       setSettingsModalMsg((e && e.message) || "Backup export failed.", "err");
     } finally {
       state.backupExportBusy = false;
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
       btn.textContent = "Create & Download Backup (.pnlbak)";
       updateBackupExportUiState();
     }
   });
 
   document.getElementById("backupImportChooseBtn").addEventListener("click", function() {
-    if (state.backupImportBusy) return;
+    if (state.isRemoteSession || state.backupImportBusy) return;
     document.getElementById("backupImportFileInput").click();
   });
 
@@ -32900,10 +33416,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const targetTab = preferredTab || state.brokerAlertTab || "general";
     switchSettingsTab(targetTab);
     renderRememberedFolderInSettings();
+    applyRemoteSessionUiRestrictions();
     settingsModal.classList.add("open");
     syncAppInertState();
     try {
       const res = await apiCall("/api/settings", "GET");
+      if (res && typeof res.is_remote_session === "boolean") {
+        state.isRemoteSession = res.is_remote_session;
+      }
       if (res && res.settings) {
         document.getElementById("scCallbackUrlInput").value = (res.settings.schwab && res.settings.schwab.callback_url) || "";
         applySettingsSnapshotToModal(res.settings);
@@ -32920,7 +33440,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (state.closingSettingsInFlight) return;
     state.closingSettingsInFlight = true;
     try {
-      if (state.aiRulesDirty && !state.serverStopped && !state.aiReview.config_error) {
+      if (state.aiRulesDirty && !state.serverStopped && !state.aiReview.config_error && !state.isRemoteSession) {
         const savedOk = await saveAiTradingRulesFromModal(true);
         if (!savedOk) {
           switchSettingsTab("ai_review");
@@ -32971,6 +33491,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   document.getElementById("useEnforcerCredsChk").addEventListener("change", async function(ev) {
     const chk = ev.target;
+    if (state.isRemoteSession) {
+      chk.checked = !chk.checked;
+      return;
+    }
     const desired = Boolean(chk.checked);
     chk.disabled = true;
     setSettingsModalMsg("Updating credential source...", "");
@@ -32984,11 +33508,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       chk.checked = !desired;
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      chk.disabled = false;
+      chk.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("scSaveKeysBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const btn = document.getElementById("scSaveKeysBtn");
     btn.disabled = true;
     setSettingsModalMsg("Saving Schwab credentials...", "");
@@ -33006,11 +33531,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("scOpenAuthBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const btn = document.getElementById("scOpenAuthBtn");
     btn.disabled = true;
     setSettingsModalMsg("Generating Schwab OAuth authorization session...", "");
@@ -33030,11 +33556,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("scExchangeCodeBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const btn = document.getElementById("scExchangeCodeBtn");
     const redIn = document.getElementById("scRedirectInput");
     const pasted = redIn.value.trim();
@@ -33056,11 +33583,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       redIn.value = "";
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("scDisconnectBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const btn = document.getElementById("scDisconnectBtn");
     btn.disabled = true;
     try {
@@ -33072,11 +33600,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("wbSaveDiscoverBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const btn = document.getElementById("wbSaveDiscoverBtn");
     btn.disabled = true;
     setSettingsModalMsg("Verifying Webull HMAC-SHA256 signature & discovering accounts...", "");
@@ -33094,11 +33623,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("wbDisconnectBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const btn = document.getElementById("wbDisconnectBtn");
     btn.disabled = true;
     try {
@@ -33110,7 +33640,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
@@ -33124,6 +33654,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   document.getElementById("settingsPickCsvFolderBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const btn = document.getElementById("settingsPickCsvFolderBtn");
     const origLabel = btn.textContent;
     const pickSeq = ++state.folderPickSeq;
@@ -33172,12 +33703,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     } finally {
       btn.textContent = origLabel;
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
       btn.removeAttribute("aria-busy");
     }
   });
 
   document.getElementById("settingsToggleManualFolderBtn").addEventListener("click", function() {
+    if (state.isRemoteSession) return;
     const wrap = document.getElementById("settingsManualFolderWrap");
     const inp = document.getElementById("settingsManualFolderInput");
     const tog = document.getElementById("settingsToggleManualFolderBtn");
@@ -33198,6 +33730,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   async function saveManualFolderFromSettings() {
+    if (state.isRemoteSession) return;
     const inp = document.getElementById("settingsManualFolderInput");
     const saveBtn = document.getElementById("settingsSaveManualFolderBtn");
     const rawVal = String((inp && inp.value) || "").trim();
@@ -33240,7 +33773,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      if (saveBtn) saveBtn.disabled = false;
+      if (saveBtn) saveBtn.disabled = Boolean(state.isRemoteSession);
     }
   }
 
@@ -33269,7 +33802,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (savedFolder && inp) {
       inp.value = savedFolder;
     }
-    const targetMode = savedFolder ? "folder" : "files";
+    const targetMode = (savedFolder && !state.isRemoteSession) ? "folder" : "files";
     closeSettingsModal(false);
     launchImportModalWithMode(targetMode, document.getElementById("openSettingsModalBtn"));
   });
@@ -33553,7 +34086,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     if (disBox) {
-      const reason = isUpdate ? String((info && info.install_disabled_reason) || "") : "";
+      let reason = isUpdate ? String((info && info.install_disabled_reason) || "") : "";
+      if (isUpdate && state.isRemoteSession && !reason) {
+        reason = "Host PC only (127.0.0.1) — install updates directly on your host PC.";
+      }
       disBox.style.display = reason ? "block" : "none";
       disBox.textContent = reason;
     }
@@ -33561,7 +34097,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     if (acceptBtn) {
       acceptBtn.style.display = isUpdate ? "inline-flex" : "none";
-      acceptBtn.disabled = !(isUpdate && info && info.can_auto_install);
+      acceptBtn.disabled = Boolean(state.isRemoteSession || !(isUpdate && info && info.can_auto_install));
+      if (state.isRemoteSession) acceptBtn.title = "Host PC only (127.0.0.1)";
+      else acceptBtn.removeAttribute("title");
     }
     if (skipBtn) {
       skipBtn.style.display = isUpdate ? "inline-flex" : "none";
@@ -33631,6 +34169,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   document.getElementById("autoCheckUpdatesChk").addEventListener("change", async function(ev) {
     const chk = ev.target;
+    if (state.isRemoteSession) {
+      chk.checked = !chk.checked;
+      return;
+    }
     const desired = Boolean(chk.checked);
     chk.disabled = true;
     try {
@@ -33651,26 +34193,62 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       chk.checked = !desired;
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      chk.disabled = false;
+      chk.disabled = Boolean(state.isRemoteSession);
     }
   });
 
-  function syncAutoStopStatusCaption(enabled) {
+  function syncAutoStopStatusCaption(autoStopEnabled, tailscaleEnabled) {
     const cap = document.getElementById("genAutoStopStatusText");
     if (!cap) return;
-    cap.textContent = enabled
+    if (Boolean(tailscaleEnabled)) {
+      cap.textContent = "Paused while Tailscale Remote Access is enabled so closing a browser tab does not shut down the host server (your preference is preserved when Tailscale access is turned off).";
+      return;
+    }
+    cap.textContent = autoStopEnabled
       ? "Enabled by default — waits 12s on tab close for page refreshes, protects sleeping/background tabs, and autosaves dirty notes (with localStorage crash safety). Auto-Sync runs while the dashboard tab is open; if a broker sync, CSV import, or AI review is running when you close the tab, PnL Journal finishes and saves it cleanly before stopping the background server."
       : "Disabled — the background server stays running after you close all dashboard tabs until you click Quit Server above or run Launch_Journal.bat --stop. Dirty notes still autosave quietly and stay crash-safe in localStorage. Auto-Sync runs while the dashboard tab is open; if a broker sync, CSV import, or AI review is running when you close the tab, PnL Journal finishes and saves it cleanly.";
   }
 
+  function syncTailscaleSettingsUi(allowEnabled, boundPort) {
+    const enabled = Boolean(allowEnabled);
+    const tsChk = document.getElementById("allowTailscaleServeChk");
+    if (tsChk) tsChk.checked = enabled;
+    const badge = document.getElementById("genTailscaleStatusBadge");
+    if (badge) {
+      badge.className = enabled ? "settings-badge ok" : "settings-badge";
+      badge.textContent = enabled ? "Tailscale Serve Enabled" : "Local Only";
+    }
+    const warnBox = document.getElementById("genTailscalePortWarnBox");
+    if (warnBox) {
+      const bp = Number(boundPort || (state.settingsSnap && state.settingsSnap.bound_port) || 8765);
+      if (enabled && bp !== 8765) {
+        warnBox.style.display = "block";
+        warnBox.textContent =
+          "Port notice: PnL Journal is currently bound to 127.0.0.1:" +
+          bp +
+          " instead of default port 8765. Update your tailscale serve target (tailscale serve --bg " +
+          bp +
+          ") or free port 8765 and restart.";
+      } else {
+        warnBox.style.display = "none";
+        warnBox.textContent = "";
+      }
+    }
+    syncAutoStopStatusCaption(state.autoStopOnTabClose, enabled);
+  }
+
   document.getElementById("autoStopServerChk").addEventListener("change", async function(ev) {
     const chk = ev.target;
+    if (state.isRemoteSession) {
+      chk.checked = state.autoStopOnTabClose;
+      return;
+    }
     const desired = Boolean(chk.checked);
     chk.disabled = true;
     try {
       await apiCall("/api/settings/preferences", "POST", { auto_stop_on_tab_close: desired });
       state.autoStopOnTabClose = desired;
-      syncAutoStopStatusCaption(desired);
+      syncAutoStopStatusCaption(desired, state.allowTailscaleServe);
       setSettingsModalMsg(
         desired
           ? "Enabled automatic background server shutdown when all dashboard tabs close."
@@ -33681,7 +34259,33 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       chk.checked = !desired;
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      chk.disabled = false;
+      chk.disabled = Boolean(state.isRemoteSession);
+    }
+  });
+
+  document.getElementById("allowTailscaleServeChk").addEventListener("change", async function(ev) {
+    const chk = ev.target;
+    if (state.isRemoteSession) {
+      chk.checked = state.allowTailscaleServe;
+      return;
+    }
+    const desired = Boolean(chk.checked);
+    chk.disabled = true;
+    try {
+      await apiCall("/api/settings/preferences", "POST", { allow_tailscale_serve: desired });
+      state.allowTailscaleServe = desired;
+      syncTailscaleSettingsUi(desired, state.settingsSnap && state.settingsSnap.bound_port);
+      setSettingsModalMsg(
+        desired
+          ? "Enabled Tailscale Remote Access (*.ts.net via Tailscale Serve). Tab-close auto-shutdown is paused while enabled."
+          : "Disabled Tailscale Remote Access — dashboard is strictly 127.0.0.1 local-only again.",
+        "ok"
+      );
+    } catch (e) {
+      chk.checked = !desired;
+      if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
+    } finally {
+      chk.disabled = Boolean(state.isRemoteSession);
     }
   });
 
@@ -33836,6 +34440,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   document.getElementById("acceptUpdateBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const info = state.latestUpdateInfo;
     const targetVer = (info && info.latest_version) || "";
     if (!targetVer) return;
@@ -34453,6 +35058,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     openBugReportModal(false);
   });
   document.getElementById("openLocalDataFolderBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const btn = document.getElementById("openLocalDataFolderBtn");
     const hint = document.getElementById("genOpenFolderHint");
     btn.disabled = true;
@@ -34472,7 +35078,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         hint.textContent = e.message || "Could not open local data folder.";
       }
     } finally {
-      setTimeout(function() { btn.disabled = false; }, 1200);
+      setTimeout(function() { btn.disabled = Boolean(state.isRemoteSession); }, 1200);
     }
   });
   document.getElementById("bugTabSupportBtn").addEventListener("click", function() {
@@ -34612,6 +35218,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   document.getElementById("autoDailyBugChk").addEventListener("change", async function(ev) {
     const chk = ev.target;
+    if (state.isRemoteSession) {
+      chk.checked = !chk.checked;
+      return;
+    }
     const desired = Boolean(chk.checked);
     chk.disabled = true;
     try {
@@ -34626,7 +35236,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       chk.checked = !desired;
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      chk.disabled = false;
+      chk.disabled = Boolean(state.isRemoteSession);
     }
   });
 
@@ -34684,7 +35294,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const fetchedDl = document.getElementById("aiModelsFetchedList");
     const modIn = document.getElementById("aiCloudModelInput");
     const provSel = document.getElementById("aiProviderModeSel");
-    if (fetchBtn) fetchBtn.disabled = false;
+    if (fetchBtn) fetchBtn.disabled = Boolean(state.isRemoteSession);
     if (modWrap) modWrap.style.display = "none";
     if (modSel) modSel.textContent = "";
     if (modSt) modSt.textContent = "";
@@ -34731,7 +35341,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       chip.className = "ai-model-chip";
       chip.setAttribute("data-model", mId);
       chip.textContent = mId;
+      if (state.isRemoteSession) {
+        chip.disabled = true;
+        chip.title = "Host PC only (127.0.0.1)";
+        chip.dataset.remoteDisabled = "1";
+      }
       chip.addEventListener("click", function() {
+        if (state.isRemoteSession) return;
         if (modIn) {
           modIn.value = mId;
           modIn.focus();
@@ -36351,6 +36967,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   async function saveAiTradingRulesFromModal(silentSuccess) {
+    if (state.isRemoteSession) return true;
     const inp = document.getElementById("aiTradingRulesInput");
     const btn = document.getElementById("saveAiRulesBtn");
     const hint = document.getElementById("aiRulesDirtyHint");
@@ -36376,7 +36993,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
       return false;
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) btn.disabled = Boolean(state.isRemoteSession);
     }
   }
 
@@ -36401,6 +37018,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   document.getElementById("aiReviewEnabledChk").addEventListener("change", async function(ev) {
     const chk = ev.target;
+    if (state.isRemoteSession) {
+      chk.checked = !chk.checked;
+      return;
+    }
     const desired = Boolean(chk.checked);
     chk.disabled = true;
     try {
@@ -36433,12 +37054,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       chk.checked = !desired;
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      chk.disabled = false;
+      chk.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("aiMaskDollarsChk").addEventListener("change", async function(ev) {
     const chk = ev.target;
+    if (state.isRemoteSession) {
+      chk.checked = !chk.checked;
+      return;
+    }
     const desired = Boolean(chk.checked);
     chk.disabled = true;
     try {
@@ -36464,12 +37089,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       chk.checked = !desired;
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      chk.disabled = false;
+      chk.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("aiPreviewBeforeSendChk").addEventListener("change", async function(ev) {
     const chk = ev.target;
+    if (state.isRemoteSession) {
+      chk.checked = !chk.checked;
+      return;
+    }
     const desired = Boolean(chk.checked);
     chk.disabled = true;
     try {
@@ -36491,12 +37120,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       chk.checked = !desired;
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      chk.disabled = false;
+      chk.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("aiProviderModeSel").addEventListener("change", async function(ev) {
     const sel = ev.target;
+    if (state.isRemoteSession) {
+      sel.value = state.aiReview.active_provider || "handoff";
+      return;
+    }
     const chosen = sel.value || "handoff";
     renderAiProviderSettingsPanel(chosen);
     if (chosen === "handoff") {
@@ -36512,12 +37145,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         renderAiProviderSettingsPanel(sel.value);
         if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
       } finally {
-        sel.disabled = false;
+        sel.disabled = Boolean(state.isRemoteSession);
       }
     }
   });
 
   document.getElementById("aiFetchLocalModelsBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const prov = document.getElementById("aiProviderModeSel").value;
     if (prov !== "ollama" && prov !== "lmstudio") return;
     const btn = document.getElementById("aiFetchLocalModelsBtn");
@@ -36570,7 +37204,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (modSt) modSt.textContent = "Offline / unavailable";
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
@@ -36582,6 +37216,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   document.getElementById("aiSaveLocalProviderBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const prov = document.getElementById("aiProviderModeSel").value;
     if (prov !== "ollama" && prov !== "lmstudio") return;
     const btn = document.getElementById("aiSaveLocalProviderBtn");
@@ -36615,7 +37250,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
@@ -36625,6 +37260,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   document.getElementById("aiFetchCloudModelsBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const prov = document.getElementById("aiProviderModeSel").value;
     if (prov !== "gemini" && prov !== "anthropic" && prov !== "openai") return;
     const btn = document.getElementById("aiFetchCloudModelsBtn");
@@ -36719,7 +37355,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
       if (state.aiCloudModelsFetchSeq === seq) {
-        btn.disabled = false;
+        btn.disabled = Boolean(state.isRemoteSession);
       }
     }
   });
@@ -36733,6 +37369,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   });
 
   document.getElementById("aiSaveCloudProviderBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const prov = document.getElementById("aiProviderModeSel").value;
     if (prov !== "gemini" && prov !== "anthropic" && prov !== "openai") return;
     const btn = document.getElementById("aiSaveCloudProviderBtn");
@@ -36771,11 +37408,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
   document.getElementById("aiClearCloudKeyBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
     const prov = document.getElementById("aiProviderModeSel").value;
     if (prov !== "gemini" && prov !== "anthropic" && prov !== "openai") return;
     const btn = document.getElementById("aiClearCloudKeyBtn");
@@ -36795,7 +37433,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!e || !e.isOffline) setSettingsModalMsg(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = Boolean(state.isRemoteSession);
     }
   });
 
@@ -36827,7 +37465,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   document.getElementById("quitServerBtn").addEventListener("click", async function() {
-    if (state.serverStopped || state.quitBusy || state.shuttingDown || state.updatingToVersion) return;
+    if (state.isRemoteSession || state.serverStopped || state.quitBusy || state.shuttingDown || state.updatingToVersion) return;
     if (!state.quitArmMode) {
       armQuitServerBtn("confirm");
       return;
@@ -37295,6 +37933,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       syncCalSquareControlsUi();
       updateSyncLookbackTooltip();
       initAiCloudStaticDatalists();
+      applyRemoteSessionUiRestrictions();
       const boot = await reloadBootstrapMeta(true);
       syncFilterBarHighlights();
 
@@ -38556,6 +39195,12 @@ def create_journal_server(
                 on_auto_shutdown=lambda rsn: ctx.execute_post_latch_shutdown(bound_srv, reason=rsn),
             )
 
+        if log_path and ctx.bound_port != DEFAULT_PORT and ctx.is_tailscale_serve_allowed():
+            _append_journal_log(
+                f"Tailscale Remote Access port notice: bound to 127.0.0.1:{ctx.bound_port} instead of default port {DEFAULT_PORT}; update 'tailscale serve' target or free port {DEFAULT_PORT}.",
+                log_path=log_path,
+            )
+
         return bound_srv, ctx
     except Exception:
         try:
@@ -38981,6 +39626,11 @@ def main(
     url = f"http://127.0.0.1:{ctx.bound_port}/"
     print(f"[PnL Journal] Database : {ctx.db.db_path}")
     print(f"[PnL Journal] Listening: {url} (strictly 127.0.0.1 loopback)")
+    if ctx.bound_port != DEFAULT_PORT and ctx.is_tailscale_serve_allowed():
+        print(
+            f"[PnL Journal] [WARN] Tailscale Remote Access is enabled, but port {DEFAULT_PORT} was busy "
+            f"(bound to {ctx.bound_port}). Update 'tailscale serve --bg {ctx.bound_port}' or free port {DEFAULT_PORT}."
+        )
     print("[PnL Journal] Press Ctrl+C in this window (or run 'python journal_server.py --stop') to stop the server.")
 
     if not args.no_browser:

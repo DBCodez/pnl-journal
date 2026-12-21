@@ -425,6 +425,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "Redirects refused for security", headers, fp)
 
 
+_TS_MAGICDNS_HOST_RE = re.compile(
+    r"(?<![a-z0-9-])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.ts\.net(?![a-z0-9-])",
+    re.IGNORECASE,
+)
+
+
 def _redact_sensitive(text: str, extra_secrets: Iterable[str] = ()) -> str:
     s = str(text or "")
     for sec in extra_secrets:
@@ -464,6 +470,7 @@ def _redact_sensitive(text: str, extra_secrets: Iterable[str] = ()) -> str:
     )
     s = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "[API_KEY_REDACTED]", s)
     s = re.sub(r"\bAIza[A-Za-z0-9_-]{20,}\b", "[API_KEY_REDACTED]", s)
+    s = _TS_MAGICDNS_HOST_RE.sub("[TS_HOST_REDACTED]", s)
     s = re.sub(r"\b[A-Fa-f0-9]{32,128}\b", "[HASH_REDACTED]", s)
     return s
 
