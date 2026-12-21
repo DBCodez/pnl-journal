@@ -89,6 +89,8 @@ python journal_server.py --db demo.db
 - **Hardened `127.0.0.1` Loopback Server:**
   - Binds exclusively to `127.0.0.1` with `SO_EXCLUSIVEADDRUSE` on Windows (never exposed on LAN/`0.0.0.0`).
   - Enforces strict `Host`, `Origin`, per-launch `X-Journal-Token` CSRF validation, and `Content-Security-Policy` headers (`default-src 'self'`, zero external fonts/scripts/images/CDNs).
+- **Optional Private Remote Access (`allow_tailscale_serve`, Strictly OFF by Default):**
+  - Even when you opt in to **Allow Tailscale Remote Access** (`Settings > General`) to reach the dashboard privately over `https://*.ts.net` via `tailscale serve --bg 8765`, PnL Journal still binds strictly to `127.0.0.1`, hard-blocks public `Tailscale Funnel` requests (`403`), and keeps host-only actions — backups (`.pnlbak`), broker API keys/credentials, OS folder browsing, OTA updates, and server shutdown — gated to `127.0.0.1`. Personal `.ts.net` hostnames are automatically redacted from logs, AI prompts, and Support Bundles.
 - **Privacy-First Opt-In Auto-Updater (`Settings > General`):**
   - **Strictly OFF by default (`"auto_check_updates": false`):** PnL Journal makes **zero** outbound calls to GitHub unless you explicitly enable update checks or click **Check for Updates Now**.
   - **Trust & Rollback Model:** Update checks run server-side over HTTPS against `DBCodez/pnl-journal` GitHub Releases (never relaxing browser CSP). Installing an update verifies `SHA256SUMS.txt` digests against an explicit runtime file allowlist (never touching `*.db`, configs, or tokens), runs an isolated `--self-check` boot test before swapping, saves `.prev` backups with automatic startup rollback, and is automatically disabled inside `.git` developer checkouts so `git pull` workflows stay clean.

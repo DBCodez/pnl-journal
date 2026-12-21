@@ -11,6 +11,8 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
 
 ## [Unreleased]
 
+## [2.8.1] - 2026-12-21
+
 ### Friendly Summary
 - **8 Configurable Chart Indicators (`EMA`, `SMA`, `WMA`, `RMA`, `BB`) + Custom Colors:** Intraday execution charts now expand beyond fixed EMA 9/20 to **8 configurable indicator slots** (supporting `EMA`, `SMA`, `WMA`, `RMA`, and `Bollinger Bands`, custom periods `1–500` and `0.5–5.0σ` band multipliers, plus custom VWAP & indicator colors via 10 dark-mode swatches or a live color picker) inside a non-destructive inline `[⚙]` configurator tray that persists cleanly across reloads, tabs, and `.pnlbak` backups.
 - **10-Trading-Day Compressed Multi-Day Context (`1D` Default + `[3D]` Pill):** Schwab intraday chart loads now automatically cache up to ~10 prior trading sessions (16 calendar days) alongside your traded day using a lossless `PNLBAR01` compressed store (~8 B/bar) so slow indicators like **EMA 200** warm up seamlessly before the opening bell while Session VWAP resets cleanly at each day's open. Charts still open framed cleanly to your trade day (`1D` `Trades` / `RTH` / `Full`) with a new `[3D]` quick-view pill and smooth scroll/zoom left across all cached prior days, complete with dashed `MM/DD` day dividers and a hover-stable 2-row HUD.
