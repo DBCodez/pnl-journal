@@ -9,6 +9,18 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.8.3] - 2026-12-22
+
+### Friendly Summary
+- **Verified Release Bundle (`v2.8.2` Features):** Publishes the full `v2.8.2` mobile responsive layout, compact calendar P&L badges, touch-enabled intraday charts (`1D` + `10D` context), standalone dark-mode PWA manifest & candlestick icons, and bold What's New release-note formatting.
+- **Cross-Platform Test Harness Reliability:** Updated the Node.js verification harnesses in `test_journal.py` to execute from temporary files rather than inline `-e` arguments, ensuring clean compatibility with Node.js v24 and OS argv limits on Windows and Linux.
+- **Release Hygiene & Parity:** Keeps strict Node.js v24 setter syntax and touch crosshair pin reset assertions aligned with the shipped `v2.8.3` bundle.
+
+### Detailed Summary
+- **Cross-Platform Node.js v24 Temp-File Test Harness Fixes (`test_journal.py`):**
+  - Added `_run_node_harness()` helper writing JS harnesses to `tmp_path` before executing `node <file>`, eliminating OS `argv` length limits (32 KB on Windows `CreateProcess`, 128 KB `MAX_ARG_STRLEN` on Linux `execve`) across `TestIntradayExecutionCharts`, `TestLocalUnreleasedChangelogAndWhatsNewModal`, `TestEmptyDayCalendarBannersAndNyseHolidays`, `TestV280AnalyticsPriceFilterAndCalendarOverlays`, and `TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2`.
+  - Added `clearTouchCrosshairPin()` stub in the `v2.9.0` chart harness, tightened the touch crosshair pin reset assertion in `TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2`, and updated `set innerHTML(_v)` for strict Node.js v24 setter parameter syntax.
+
 ## [2.8.2] - 2026-12-22
 
 ### Friendly Summary

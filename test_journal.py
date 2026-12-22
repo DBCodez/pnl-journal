@@ -348,6 +348,27 @@ def _build_tos_csv(
     return "\n".join(parts)
 
 
+def _run_node_harness(
+    node_bin: str,
+    tmp_path: pathlib.Path,
+    script_name: str,
+    harness_js: str,
+    timeout: float = 10.0,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a JS harness from a temp file in `tmp_path` to avoid OS argv limits
+    (32 KB on Windows CreateProcess, 128 KB MAX_ARG_STRLEN on Linux execve)."""
+    harness_path = tmp_path / script_name
+    harness_path.write_text(harness_js, encoding="utf-8")
+    return subprocess.run(
+        [node_bin, str(harness_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
 class SandboxedJournalTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="pnl_journal_test_")
@@ -6489,7 +6510,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.8.2")
+        self.assertEqual(APP_VERSION, "2.8.3")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -16275,6 +16296,7 @@ class TestIntradayExecutionCharts(unittest.TestCase):
             "function getEffectiveTimeframe() { return Math.max(getBaseIntervalMin(), Number(state.dayChartPrefs.timeframe || 1)); }\n"
             "function getSpotlightState() { return null; }\n"
             "function cancelActiveDrag() { ctrl.dragMode = null; }\n"
+            "function clearTouchCrosshairPin() { ctrl.touchCrosshairPinned = false; }\n"
             "function saveViewport() {}\n"
             "function computePlotWidthEstimate() { return 900; }\n"
             "function computeTradesClusterBounds(comp) { return [comp.targetDayStartIdx, comp.targetDayEndIdx]; }\n"
@@ -16360,7 +16382,7 @@ class TestIntradayExecutionCharts(unittest.TestCase):
             "assert.deepStrictEqual(computeThreeDayBounds(comp1), [0, 4]);\n"
             "console.log('V290_CHART_JS_HARNESS_OK');\n"
         )
-        run_js = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        run_js = _run_node_harness(node_bin, self.tmp_path, "v290_chart_harness.js", harness)
         self.assertEqual(run_js.returncode, 0, msg=f"V290 JS harness failed:\nSTDOUT: {run_js.stdout}\nSTDERR: {run_js.stderr}")
         self.assertIn("V290_CHART_JS_HARNESS_OK", run_js.stdout)
 
@@ -27964,12 +27986,7 @@ class TestLocalUnreleasedChangelogAndWhatsNewModal(SandboxedJournalTestCase):
             "assert.strictEqual(els.updateModalTitle.textContent, \"What's New in PnL Journal v2.6.8\");\n"
             "console.log('MODAL_JS_OK');\n"
         )
-        res = subprocess.run(
-            [node_bin, "-e", harness_js],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-        )
+        res = _run_node_harness(node_bin, self.tmp_path, "whats_new_modal_harness.js", harness_js)
         self.assertEqual(res.returncode, 0, f"Node harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("MODAL_JS_OK", res.stdout)
 
@@ -28920,12 +28937,7 @@ class TestEmptyDayCalendarBannersAndNyseHolidays(SandboxedJournalTestCase):
             "  console.log('CAL_BANNER_JS_OK');\n"
             "})().catch(err => { console.error(err); process.exit(1); });\n"
         )
-        res = subprocess.run(
-            [node_bin, "-e", harness_js],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-        )
+        res = _run_node_harness(node_bin, self.tmp_path, "cal_banner_harness.js", harness_js)
         self.assertEqual(res.returncode, 0, f"Node calendar banner harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("CAL_BANNER_JS_OK", res.stdout)
 
@@ -29640,7 +29652,7 @@ class TestV280AnalyticsPriceFilterAndCalendarOverlays(SandboxedJournalTestCase):
             "assert.strictEqual(isPriceRowExactMatch({ lo: 0.5, hi: 1 }, { min: 0.5, max: null, max_lt: 1 }), true);\n"
             "console.log('V280_JS_HARNESS_OK');\n"
         )
-        run_js = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        run_js = _run_node_harness(node_bin, self.tmp_path, "v280_frontend_harness.js", harness)
         self.assertEqual(run_js.returncode, 0, msg=f"V280 JS harness failed:\nSTDOUT: {run_js.stdout}\nSTDERR: {run_js.stderr}")
         self.assertIn("V280_JS_HARNESS_OK", run_js.stdout)
 
@@ -31060,7 +31072,7 @@ class TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2(SandboxedJournalTestC
             "}\n"
             "console.log('PHASE2_CAL_OK');\n"
         )
-        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        res = _run_node_harness(node_bin, self.tmp_path, "phase2_cal_harness.js", harness)
         self.assertEqual(res.returncode, 0, msg=f"Calendar JS harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("PHASE2_CAL_OK", res.stdout)
 
@@ -31202,7 +31214,7 @@ class TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2(SandboxedJournalTestC
             "assert.strictEqual(els.mobileQuickSyncBtn.disabled, true);\n"
             "console.log('PHASE2_TOPBAR_OK');\n"
         )
-        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        res = _run_node_harness(node_bin, self.tmp_path, "phase2_topbar_harness.js", harness)
         self.assertEqual(res.returncode, 0, msg=f"Topbar JS harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("PHASE2_TOPBAR_OK", res.stdout)
 
@@ -31420,6 +31432,7 @@ class TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2(SandboxedJournalTestC
             "  winNode.dispatch('pointerup', pe(41, 355, 244, 'mouse', 0));\n"
             "  assert.ok(ctrl.yView !== null);\n"
             "  assert.ok(subHint.textContent.includes('Wheel to zoom'));\n"
+            "  ctrl.touchCrosshairPinned = true; ctrl.hoverX = 70; ctrl.hoverY = 100;\n"
             "  cvs.dispatch('pointerdown', pe(42, 355, 244, 'touch'));\n"
             "  assert.strictEqual(ctrl.yView, null);\n"
             "  assert.strictEqual(ctrl.touchCrosshairPinned, false);\n"
@@ -31468,7 +31481,7 @@ class TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2(SandboxedJournalTestC
             "  console.log('PHASE2_TOUCH_CHART_OK');\n"
             "})().catch(err => { console.error(err); process.exit(1); });\n"
         )
-        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        res = _run_node_harness(node_bin, self.tmp_path, "phase2_touch_chart_harness.js", harness)
         self.assertEqual(res.returncode, 0, msg=f"Touch chart JS harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("PHASE2_TOUCH_CHART_OK", res.stdout)
 
@@ -31540,7 +31553,7 @@ class TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2(SandboxedJournalTestC
             "    tagName: tag.toUpperCase(), children: [], _text: '',\n"
             "    get textContent() { return this.children.length ? this.children.map(c => c.textContent).join('') : this._text; },\n"
             "    set textContent(v) { this.children = []; this._text = String(v == null ? '' : v); },\n"
-            "    set innerHTML() { throw new Error('innerHTML forbidden'); },\n"
+            "    set innerHTML(_v) { throw new Error('innerHTML forbidden'); },\n"
             "    appendChild(c) { this.children.push(c); return c; }\n"
             "  };\n"
             "}\n"
@@ -31593,7 +31606,7 @@ class TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2(SandboxedJournalTestC
             "assert.strictEqual(b6.children[b6.children.length - 1].textContent, '...');\n"
             "console.log('PHASE2_BOLD_NOTES_OK');\n"
         )
-        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        res = _run_node_harness(node_bin, self.tmp_path, "phase2_bold_notes_harness.js", harness)
         self.assertEqual(res.returncode, 0, msg=f"Bold notes JS harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
         self.assertIn("PHASE2_BOLD_NOTES_OK", res.stdout)
 
