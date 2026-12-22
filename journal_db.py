@@ -2065,6 +2065,120 @@ def is_equity_chart_symbol(sym: str) -> bool:
     return bool(re.fullmatch(r"[A-Z0-9./_-]{1,16}", s))
 
 
+CASH_INDEX_ROOT_MAP: Dict[str, Tuple[str, str]] = {
+    "SPX": ("$SPX", "SPX"),
+    "SPXW": ("$SPX", "SPX"),
+    "NDX": ("$NDX", "NDX"),
+    "NDXP": ("$NDX", "NDX"),
+    "RUT": ("$RUT", "RUT"),
+    "RUTW": ("$RUT", "RUT"),
+    "VIX": ("$VIX", "VIX"),
+    "VIXW": ("$VIX", "VIX"),
+    "XSP": ("$XSP", "XSP"),
+    "DJX": ("$DJX", "DJX"),
+    "OEX": ("$OEX", "OEX"),
+    "XEO": ("$OEX", "OEX"),
+}
+
+_ALLOWED_INDEX_CACHE_SYMBOLS: frozenset[str] = frozenset({
+    "$SPX", "$NDX", "$RUT", "$VIX", "$XSP", "$DJX", "$OEX",
+})
+
+_INDEX_CSV_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "$SPX": ("$SPX", "SPX", "^SPX", "^GSPC", "CBOE:SPX", "SP:SPX", "SPXW"),
+    "$NDX": ("$NDX", "NDX", "^NDX", "NASDAQ:NDX", "NDXP"),
+    "$RUT": ("$RUT", "RUT", "^RUT", "TVC:RUT", "CBOE:RUT", "RUTW"),
+    "$VIX": ("$VIX", "VIX", "^VIX", "TVC:VIX", "CBOE:VIX", "VIXW"),
+    "$XSP": ("$XSP", "XSP", "^XSP", "CBOE:XSP"),
+    "$DJX": ("$DJX", "DJX", "^DJX", "CBOE:DJX"),
+    "$OEX": ("$OEX", "OEX", "^OEX", "CBOE:OEX", "XEO"),
+}
+
+_INDEX_REVERSE_ROOTS: Dict[str, Tuple[str, ...]] = {
+    "$SPX": ("SPX", "SPXW"),
+    "$NDX": ("NDX", "NDXP"),
+    "$RUT": ("RUT", "RUTW"),
+    "$VIX": ("VIX", "VIXW"),
+    "$XSP": ("XSP",),
+    "$DJX": ("DJX",),
+    "$OEX": ("OEX", "XEO"),
+}
+
+_OCC_SHARE_CLASS_ROOT_MAP: Dict[str, Tuple[str, str]] = {
+    "BRKB": ("BRK", "B"),
+    "BRKA": ("BRK", "A"),
+    "BFB": ("BF", "B"),
+    "BFA": ("BF", "A"),
+}
+
+
+def is_bar_cache_symbol(sym: str) -> bool:
+    """Returns True for valid equity/ETF symbols or allowlisted cash-index bar-cache symbols."""
+    s = str(sym or "").strip().upper()
+    return bool(s in _ALLOWED_INDEX_CACHE_SYMBOLS or is_equity_chart_symbol(s))
+
+
+def normalize_bar_cache_symbol(raw_sym: Any) -> str:
+    """Normalizes an internal OHLCV storage/query symbol. Allows standard chart symbols
+    (equities and legacy contract-keyed CSV symbols) plus allowlisted `$`-prefixed cash-index
+    symbols (`$SPX`, `$NDX`, `$RUT`, `$VIX`, `$XSP`, `$DJX`, `$OEX`)."""
+    if not isinstance(raw_sym, str):
+        raise ValueError("Symbol must be a string.")
+    collapsed = " ".join(raw_sym.strip().upper().split())
+    if not collapsed or len(collapsed) > 32:
+        raise ValueError("Invalid symbol.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
+        raise ValueError("Invalid symbol.")
+    if collapsed in _ALLOWED_INDEX_CACHE_SYMBOLS:
+        return collapsed
+    return normalize_chart_symbol(collapsed)
+
+
+def _normalize_share_class_pair(root_str: str) -> Optional[Tuple[str, str]]:
+    """Detects share-class ticker roots like `BRK.B`, `BRK/B`, `BRK-B`, `BRKB`, `BF.B`, `BFB`."""
+    r = str(root_str or "").strip().upper()
+    if r in _OCC_SHARE_CLASS_ROOT_MAP:
+        return _OCC_SHARE_CLASS_ROOT_MAP[r]
+    m = re.fullmatch(r"([A-Z]{1,4})[./-]([A-Z])", r)
+    if m:
+        return m.group(1), m.group(2)
+    return None
+
+
+def bar_symbol_reverse_aliases(bar_symbol: str) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Returns `(equity_symbol_aliases, option_root_aliases)` for an internal OHLCV cache symbol
+    so SQL queries can match both equity share fills and option executions (including share-class
+    and weekly cash-index roots)."""
+    sym = normalize_bar_cache_symbol(bar_symbol)
+    if sym in _ALLOWED_INDEX_CACHE_SYMBOLS:
+        return (), _INDEX_REVERSE_ROOTS.get(sym, ())
+    if not is_equity_chart_symbol(sym):
+        return (sym,), ()
+    sc_pair = _normalize_share_class_pair(sym)
+    if sc_pair is not None:
+        pfx, cls = sc_pair
+        eq_aliases = (f"{pfx}.{cls}", f"{pfx}/{cls}", f"{pfx}-{cls}")
+        rev_aliases = (f"{pfx}.{cls}", f"{pfx}/{cls}", f"{pfx}-{cls}", f"{pfx}{cls}")
+        return eq_aliases, rev_aliases
+    return (sym,), (sym,)
+
+
+def _sql_option_root_expr(underlying_col: str, symbol_col: str) -> str:
+    """SQL expression normalizing an option row's root ticker: prefers the prefix before the first
+    space in canonical `symbol` (avoiding Schwab `underlying='SPX.X'`/`'NDX.X'` mismatches and
+    handling blank-`underlying` CSV imports), falling back to `$`-stripped `underlying` for
+    space-less compact OCC rows, then strips trailing corporate-action digits (`TSLA1` -> `TSLA`)."""
+    return (
+        "RTRIM("
+        "CASE "
+        f"WHEN INSTR(TRIM({symbol_col}), ' ') > 0 THEN UPPER(SUBSTR(TRIM({symbol_col}), 1, INSTR(TRIM({symbol_col}), ' ') - 1)) "
+        f"WHEN TRIM(COALESCE({underlying_col}, '')) != '' THEN LTRIM(UPPER(TRIM({underlying_col})), '$') "
+        f"ELSE UPPER(TRIM({symbol_col})) "
+        "END, "
+        "'0123456789')"
+    )
+
+
 # ==============================================================================
 # Decimal, Account, Symbol & Bucket Formatting Helpers
 # ==============================================================================
@@ -2580,6 +2694,270 @@ def extract_canonical_option_expiry_date(symbol: Any, asset_type: Any = "OPTION"
         return dt.date(2000 + yy, mm, dd).isoformat()
     except ValueError:
         return None
+
+
+_CHART_OCC_OPTION_RE = re.compile(
+    r"^([A-Z]{1,5}[0-9]?|[A-Z]{1,4}[./-][A-Z]|[A-Z]{6})\s*(\d{2})(\d{2})(\d{2})([CP])(\d{8})$"
+)
+_CHART_CANON_OPTION_RE = re.compile(
+    r"^([A-Z]{1,5}[0-9]?|[A-Z]{1,4}[./-][A-Z]|[A-Z]{6})\s+(\d{2})(\d{2})(\d{2})([CP])(\d+(?:\.\d+)?)$"
+)
+
+
+def _format_strike_compact(strike_dec: Decimal) -> str:
+    norm = strike_dec.normalize()
+    s = format(norm, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s
+
+
+def resolve_chart_instrument_spec(
+    symbol: Any,
+    underlying_hint: Any = "",
+    asset_type: Any = "",
+) -> Dict[str, Any]:
+    """Read-side chart instrument & underlying resolver.
+    Parses canonical option symbols (`SPY 261120C600`, `SPXW 261204P5950`, `TSLA1 261218C400`,
+    `BRK/B 261218C450`), padded/unpadded 18-21 char OCC strings (`AAPL 261218C00230000`), and
+    standard equity/share-class/index symbols without mutating any stored execution rows."""
+    raw_sym = " ".join(str(symbol or "").strip().upper().split())
+    at_up = str(asset_type or "").strip().upper()
+    _ = str(underlying_hint or "").strip().upper()
+
+    def _unresolvable_option() -> Dict[str, Any]:
+        return {
+            "resolvable": False,
+            "is_option": True,
+            "is_index": False,
+            "is_adjusted_root": False,
+            "symbol": raw_sym,
+            "option_root": "",
+            "display_underlying": "",
+            "cache_symbol": "",
+            "cache_read_aliases": (),
+            "reverse_underlying_aliases": (),
+            "schwab_symbol": "",
+            "webull_symbols": (),
+            "csv_symbol_aliases": (),
+            "expiry_iso": "",
+            "expiry_short": "",
+            "put_call": "",
+            "right": "",
+            "strike": None,
+            "contract_label": "",
+        }
+
+    m_occ = _CHART_OCC_OPTION_RE.fullmatch(raw_sym) if raw_sym else None
+    m_can = _CHART_CANON_OPTION_RE.fullmatch(raw_sym) if (raw_sym and m_occ is None) else None
+    m_opt = m_occ or m_can
+
+    is_option_hint = bool(at_up == "OPTION" or (" " in raw_sym) or m_opt is not None)
+    if is_option_hint:
+        if m_opt is None:
+            return _unresolvable_option()
+        opt_root = m_opt.group(1)
+        yy, mm, dd = int(m_opt.group(2)), int(m_opt.group(3)), int(m_opt.group(4))
+        right = m_opt.group(5)
+        try:
+            exp_d = dt.date(2000 + yy, mm, dd)
+        except ValueError:
+            return _unresolvable_option()
+        try:
+            if m_occ is not None:
+                strike_dec = Decimal(int(m_occ.group(6))) / Decimal("1000")
+            else:
+                strike_dec = Decimal(m_opt.group(6))
+        except (InvalidOperation, ValueError):
+            return _unresolvable_option()
+        if not strike_dec.is_finite() or strike_dec <= DEC_ZERO:
+            return _unresolvable_option()
+
+        is_adjusted_root = False
+        base_root = opt_root
+        if re.fullmatch(r"[A-Z]{1,5}[0-9]", opt_root):
+            stripped = opt_root.rstrip("0123456789")
+            if stripped:
+                base_root = stripped
+                is_adjusted_root = True
+
+        expiry_iso = exp_d.isoformat()
+        expiry_short = f"{mm:02d}/{dd:02d}"
+        put_call = "CALL" if right == "C" else "PUT"
+        strike_f = float(strike_dec)
+        strike_s = _format_strike_compact(strike_dec)
+        contract_label = f"{expiry_short} {strike_s}{right}"
+
+        if base_root in CASH_INDEX_ROOT_MAP:
+            cache_sym, disp_u = CASH_INDEX_ROOT_MAP[base_root]
+            return {
+                "resolvable": True,
+                "is_option": True,
+                "is_index": True,
+                "is_adjusted_root": is_adjusted_root,
+                "symbol": raw_sym,
+                "option_root": opt_root,
+                "display_underlying": disp_u,
+                "cache_symbol": cache_sym,
+                "cache_read_aliases": (cache_sym,),
+                "reverse_underlying_aliases": _INDEX_REVERSE_ROOTS.get(cache_sym, (base_root,)),
+                "schwab_symbol": cache_sym,
+                "webull_symbols": (),
+                "csv_symbol_aliases": _INDEX_CSV_ALIASES.get(cache_sym, (cache_sym, disp_u)),
+                "expiry_iso": expiry_iso,
+                "expiry_short": expiry_short,
+                "put_call": put_call,
+                "right": right,
+                "strike": strike_f,
+                "contract_label": contract_label,
+            }
+
+        sc_pair = _normalize_share_class_pair(base_root)
+        if sc_pair is not None:
+            pfx, cls = sc_pair
+            cache_sym = f"{pfx}.{cls}"
+            return {
+                "resolvable": True,
+                "is_option": True,
+                "is_index": False,
+                "is_adjusted_root": is_adjusted_root,
+                "symbol": raw_sym,
+                "option_root": opt_root,
+                "display_underlying": cache_sym,
+                "cache_symbol": cache_sym,
+                "cache_read_aliases": (cache_sym, f"{pfx}/{cls}", f"{pfx}-{cls}"),
+                "reverse_underlying_aliases": (cache_sym, f"{pfx}/{cls}", f"{pfx}-{cls}", f"{pfx}{cls}"),
+                "schwab_symbol": f"{pfx}/{cls}",
+                "webull_symbols": (f"{pfx}-{cls}", cache_sym),
+                "csv_symbol_aliases": (cache_sym, f"{pfx}/{cls}", f"{pfx}-{cls}", f"{pfx}{cls}"),
+                "expiry_iso": expiry_iso,
+                "expiry_short": expiry_short,
+                "put_call": put_call,
+                "right": right,
+                "strike": strike_f,
+                "contract_label": contract_label,
+            }
+
+        if not is_equity_chart_symbol(base_root):
+            return _unresolvable_option()
+
+        return {
+            "resolvable": True,
+            "is_option": True,
+            "is_index": False,
+            "is_adjusted_root": is_adjusted_root,
+            "symbol": raw_sym,
+            "option_root": opt_root,
+            "display_underlying": base_root,
+            "cache_symbol": base_root,
+            "cache_read_aliases": (base_root,),
+            "reverse_underlying_aliases": (base_root,),
+            "schwab_symbol": base_root,
+            "webull_symbols": (base_root,),
+            "csv_symbol_aliases": (base_root,),
+            "expiry_iso": expiry_iso,
+            "expiry_short": expiry_short,
+            "put_call": put_call,
+            "right": right,
+            "strike": strike_f,
+            "contract_label": contract_label,
+        }
+
+    # Non-option symbol: allowlisted cash-index or equity/ETF/share-class
+    if raw_sym in _ALLOWED_INDEX_CACHE_SYMBOLS:
+        disp_u = raw_sym.lstrip("$")
+        return {
+            "resolvable": True,
+            "is_option": False,
+            "is_index": True,
+            "is_adjusted_root": False,
+            "symbol": raw_sym,
+            "option_root": "",
+            "display_underlying": disp_u,
+            "cache_symbol": raw_sym,
+            "cache_read_aliases": (raw_sym,),
+            "reverse_underlying_aliases": _INDEX_REVERSE_ROOTS.get(raw_sym, (disp_u,)),
+            "schwab_symbol": raw_sym,
+            "webull_symbols": (),
+            "csv_symbol_aliases": _INDEX_CSV_ALIASES.get(raw_sym, (raw_sym, disp_u)),
+            "expiry_iso": "",
+            "expiry_short": "",
+            "put_call": "",
+            "right": "",
+            "strike": None,
+            "contract_label": "",
+        }
+
+    if not is_equity_chart_symbol(raw_sym):
+        return {
+            "resolvable": False,
+            "is_option": False,
+            "is_index": False,
+            "is_adjusted_root": False,
+            "symbol": raw_sym,
+            "option_root": "",
+            "display_underlying": raw_sym,
+            "cache_symbol": "",
+            "cache_read_aliases": (),
+            "reverse_underlying_aliases": (),
+            "schwab_symbol": "",
+            "webull_symbols": (),
+            "csv_symbol_aliases": (),
+            "expiry_iso": "",
+            "expiry_short": "",
+            "put_call": "",
+            "right": "",
+            "strike": None,
+            "contract_label": "",
+        }
+
+    sc_pair = _normalize_share_class_pair(raw_sym)
+    if sc_pair is not None:
+        pfx, cls = sc_pair
+        cache_sym = f"{pfx}.{cls}"
+        return {
+            "resolvable": True,
+            "is_option": False,
+            "is_index": False,
+            "is_adjusted_root": False,
+            "symbol": raw_sym,
+            "option_root": "",
+            "display_underlying": cache_sym,
+            "cache_symbol": cache_sym,
+            "cache_read_aliases": (cache_sym, f"{pfx}/{cls}", f"{pfx}-{cls}"),
+            "reverse_underlying_aliases": (cache_sym, f"{pfx}/{cls}", f"{pfx}-{cls}", f"{pfx}{cls}"),
+            "schwab_symbol": f"{pfx}/{cls}",
+            "webull_symbols": (f"{pfx}-{cls}", cache_sym),
+            "csv_symbol_aliases": (cache_sym, f"{pfx}/{cls}", f"{pfx}-{cls}", f"{pfx}{cls}"),
+            "expiry_iso": "",
+            "expiry_short": "",
+            "put_call": "",
+            "right": "",
+            "strike": None,
+            "contract_label": "",
+        }
+
+    return {
+        "resolvable": True,
+        "is_option": False,
+        "is_index": False,
+        "is_adjusted_root": False,
+        "symbol": raw_sym,
+        "option_root": "",
+        "display_underlying": raw_sym,
+        "cache_symbol": raw_sym,
+        "cache_read_aliases": (raw_sym,),
+        "reverse_underlying_aliases": (raw_sym,),
+        "schwab_symbol": raw_sym,
+        "webull_symbols": (raw_sym,),
+        "csv_symbol_aliases": (raw_sym,),
+        "expiry_iso": "",
+        "expiry_short": "",
+        "put_call": "",
+        "right": "",
+        "strike": None,
+        "contract_label": "",
+    }
 
 
 SESSION_BUCKETS_ORDERED = [
@@ -4602,6 +4980,8 @@ def _count_covered_fill_buckets(
     for f in (fills or ()):
         if not isinstance(f, dict) or f.get("exec_ts_utc") is None:
             continue
+        if str(f.get("source") or "").strip().lower() == "manual_expiry":
+            continue
         try:
             fill_1m_buckets.add((int(f["exec_ts_utc"]) // 60) * 60)
         except (TypeError, ValueError):
@@ -4724,6 +5104,10 @@ def normalize_bars_for_post_trade_split(
     pairs: List[Tuple[float, float, float]] = []
     for f in fills:
         if not isinstance(f, dict):
+            continue
+        if str(f.get("asset_type") or "").strip().upper() == "OPTION":
+            continue
+        if "symbol" in f and f.get("symbol") is not None and not is_equity_chart_symbol(str(f["symbol"])):
             continue
         raw_ft = f.get("exec_ts_utc")
         raw_fp = f.get("price")
@@ -4928,12 +5312,23 @@ def parse_ohlcv_1m_csv_bytes(
     session_fills: Sequence[Dict[str, Any]] = (),
     file_name: str = "bars.csv",
     allow_split_adjusted: bool = False,
+    *,
+    accepted_symbols: Optional[Sequence[str]] = None,
+    option_fills: Sequence[Dict[str, Any]] = (),
+    existing_ref_bars: Sequence[Dict[str, Any]] = (),
+    option_strike: Optional[float] = None,
+    is_adjusted_root: bool = False,
 ) -> Dict[str, Any]:
     """Parses a standard 1-minute OHLCV CSV (TradingView export with arbitrary extra indicator
     columns, thinkorswim `Date,Time,Open,High,Low,Close,Volume`, or generic OHLCV CSV) for
     `(target_symbol, target_date_et)`. Enforces 60-second median intra-session spacing and an
     odd-lot-safe fill-alignment sanity gate (`max($0.05, 3% * price)`)."""
-    sym_target = normalize_chart_symbol(target_symbol)
+    sym_target = normalize_bar_cache_symbol(target_symbol)
+    accepted_sym_set: set[str] = {sym_target}
+    for alias_s in (accepted_symbols or ()):
+        a_clean = str(alias_s or "").strip().upper()
+        if a_clean:
+            accepted_sym_set.add(a_clean)
     start_utc, end_utc_excl, _ = et_date_utc_bounds(target_date_et)
     safe_name = _safe_csv_basename(file_name, "bars.csv")
     text = _decode_csv_bytes_strict(raw_bytes, safe_name)
@@ -5015,7 +5410,7 @@ def parse_ohlcv_1m_csv_bytes(
             row_sym_raw = row[sym_idx].strip().upper()
             if row_sym_raw:
                 observed_symbols.add(row_sym_raw)
-                if row_sym_raw != sym_target:
+                if row_sym_raw not in accepted_sym_set:
                     continue
 
         try:
@@ -5071,7 +5466,7 @@ def parse_ohlcv_1m_csv_bytes(
             }
         )
 
-    if sym_idx is not None and observed_symbols and sym_target not in observed_symbols:
+    if sym_idx is not None and observed_symbols and not (observed_symbols & accepted_sym_set):
         found_syms = ", ".join(sorted(observed_symbols)[:4])
         raise ValueError(
             f"{safe_name}: CSV contains symbol(s) {found_syms}, not {sym_target}."
@@ -5133,12 +5528,16 @@ def parse_ohlcv_1m_csv_bytes(
 
     step_sec = bar_interval_min * 60
 
-    # Odd-lot-safe fill-alignment sanity gate (max($0.05, 3% of fill price))
+    # Odd-lot-safe fill-alignment sanity gate (max($0.05, 3% of fill price)) — equity fills only
     alignment_note = ""
     valid_fills = [
         f
         for f in (session_fills or ())
-        if isinstance(f, dict) and f.get("exec_ts_utc") is not None and f.get("price") is not None
+        if isinstance(f, dict)
+        and f.get("exec_ts_utc") is not None
+        and f.get("price") is not None
+        and str(f.get("asset_type") or "").strip().upper() != "OPTION"
+        and not ("symbol" in f and f.get("symbol") is not None and not is_equity_chart_symbol(str(f["symbol"])))
     ]
     if valid_fills:
         matched_excesses: List[float] = []
@@ -5216,6 +5615,72 @@ def parse_ohlcv_1m_csv_bytes(
                     f"{safe_name}: Imported bars (${bar_lo:.2f}–${bar_hi:.2f}) do not align with your {sym_target} fills "
                     f"(${f_lo:.2f}–${f_hi:.2f}) — verify ticker symbol, unadjusted prices, or CSV timezone.{tz_hint}"
                 )
+    elif option_fills:
+        opt_live_fills = [
+            f
+            for f in option_fills
+            if isinstance(f, dict)
+            and f.get("exec_ts_utc") is not None
+            and f.get("price") is not None
+            and str(f.get("source") or "").strip().lower() != "manual_expiry"
+        ]
+        if opt_live_fills:
+            overlap_cnt = 0
+            tight_match_cnt = 0
+            inferred_strikes: List[float] = []
+            for f in opt_live_fills:
+                try:
+                    f_bucket_ts = (int(f["exec_ts_utc"]) // step_sec) * step_sec
+                    fp = float(f["price"])
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(fp) or fp <= 0.0:
+                    continue
+                if f.get("strike") is not None:
+                    try:
+                        st_v = float(f["strike"])
+                        if math.isfinite(st_v) and st_v > 0.0:
+                            inferred_strikes.append(st_v)
+                    except (TypeError, ValueError):
+                        pass
+                bar_hit = day_map.get(f_bucket_ts)
+                if bar_hit is None:
+                    continue
+                overlap_cnt += 1
+                tol = max(0.05, 0.03 * fp)
+                if (bar_hit["low"] - tol) <= fp <= (bar_hit["high"] + tol):
+                    tight_match_cnt += 1
+
+            if overlap_cnt == 0:
+                alignment_note = "Imported bars do not overlap execution intervals (e.g., RTH-only CSV vs extended-hours fills)."
+            elif (tight_match_cnt / overlap_cnt) >= 0.50:
+                bar_lo = min(b["low"] for b in day_bars)
+                bar_hi = max(b["high"] for b in day_bars)
+                csv_med_close = float(statistics.median(b["close"] for b in day_bars))
+                ref_closes: List[float] = []
+                for rb in (existing_ref_bars or ()):
+                    if not isinstance(rb, dict):
+                        continue
+                    raw_c = rb.get("c") if "c" in rb else rb.get("close")
+                    try:
+                        rc = float(raw_c)
+                        if math.isfinite(rc) and rc > 0.0:
+                            ref_closes.append(rc)
+                    except (TypeError, ValueError):
+                        continue
+                eff_strike = (
+                    float(option_strike)
+                    if (option_strike is not None and math.isfinite(float(option_strike)) and float(option_strike) > 0.0)
+                    else (float(statistics.median(inferred_strikes)) if inferred_strikes else None)
+                )
+                ref_mismatch = bool(ref_closes and csv_med_close > 0.0 and float(statistics.median(ref_closes)) > 3.0 * csv_med_close)
+                index_low = bool(sym_target in _ALLOWED_INDEX_CACHE_SYMBOLS and bar_hi < 500.0)
+                strike_low = bool(eff_strike is not None and not is_adjusted_root and bar_hi < eff_strike * 0.65)
+                if ref_mismatch or index_low or strike_low:
+                    raise ValueError(
+                        f"{safe_name}: Imported bars (${bar_lo:.2f}–${bar_hi:.2f}) match your option contract premiums "
+                        f"rather than underlying {sym_target} prices — export and import {sym_target} underlying candles instead."
+                    )
 
     has_volume = bool(vol_idx is not None and any(b["volume"] > 0.0 for b in day_bars))
     max_min_et = max(b["min_et"] for b in day_bars)
@@ -13978,6 +14443,7 @@ class JournalDB:
             exec_rows = conn.execute(
                 f"""
                 SELECT te.trade_id, te.exec_id, te.leg_role, te.matched_qty, te.price,
+                       e.symbol, e.underlying, e.source,
                        e.exec_time_utc, e.exec_time_et, e.side, e.pos_effect, e.account,
                        e.asset_type, t.status AS trade_status, t.side AS trade_side,
                        t.entry_date_et, t.trade_date_et AS close_date_et,
@@ -14001,7 +14467,7 @@ class JournalDB:
 
             lot_rows = conn.execute(
                 f"""
-                SELECT lm.trade_id, lm.account, lm.asset_type, lm.side,
+                SELECT lm.trade_id, lm.account, lm.symbol, lm.underlying, lm.asset_type, lm.side,
                        lm.matched_qty, lm.entry_price, lm.exit_price,
                        lm.entry_time_et, lm.close_time_et, lm.entry_date_et, lm.close_date_et,
                        lm.gross_pnl, lm.net_pnl,
@@ -14025,11 +14491,31 @@ class JournalDB:
         fills_out: List[Dict[str, Any]] = []
         accounts_set: set[str] = set()
         asset_types_seen: set[str] = set()
+        underlying_hint = ""
         max_exec_ts_utc: Optional[int] = None
 
         trade_meta: Dict[str, Dict[str, Any]] = {}
         day_entries_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
         day_exits_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        earliest_lot_entry_by_tid: Dict[str, Tuple[str, str]] = {}
+
+        def _parse_et_min_sec(et_str_val: str) -> Tuple[int, int, int, int, int]:
+            t_p = et_str_val.split(" ")[1] if " " in et_str_val else et_str_val
+            t_b = t_p.split(":")
+            hh_v = int(t_b[0]) if len(t_b) >= 1 and t_b[0].isdigit() else 9
+            mm_v = int(t_b[1]) if len(t_b) >= 2 and t_b[1].isdigit() else 30
+            ss_v = int(t_b[2]) if len(t_b) >= 3 and t_b[2].isdigit() else 0
+            return hh_v, mm_v, ss_v, max(0, min(1439, hh_v * 60 + mm_v)), max(0, min(59, ss_v))
+
+        row_spec_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+        def _get_row_spec(r_sym: str, r_und: str, r_at: str) -> Dict[str, Any]:
+            ck = (r_sym, r_und, r_at)
+            sp = row_spec_cache.get(ck)
+            if sp is None:
+                sp = resolve_chart_instrument_spec(r_sym, underlying_hint=r_und, asset_type=r_at)
+                row_spec_cache[ck] = sp
+            return sp
 
         for r in exec_rows:
             # Dynamic query-time B4 classification for unclosed overnight swings (only when no non-excluded day lot exists)
@@ -14051,26 +14537,30 @@ class JournalDB:
                 _, _, _, ep_us = parse_iso_to_utc_et_and_us(utc_s)
                 ts_sec = int(ep_us // 1_000_000)
 
-            t_part = et_s.split(" ")[1] if " " in et_s else et_s
-            t_bits = t_part.split(":")
-            hh = int(t_bits[0]) if len(t_bits) >= 1 and t_bits[0].isdigit() else 9
-            mm = int(t_bits[1]) if len(t_bits) >= 2 and t_bits[1].isdigit() else 30
-            ss = int(t_bits[2]) if len(t_bits) >= 3 and t_bits[2].isdigit() else 0
-            min_et = max(0, min(1439, hh * 60 + mm))
-            sec_et = max(0, min(59, ss))
+            hh, mm, ss, min_et, sec_et = _parse_et_min_sec(et_s)
 
             tid = str(r["trade_id"])
             acct_k = str(r["account"])
             atype = str(r["asset_type"] or "").upper()
+            row_sym = str(r["symbol"] or sym).strip().upper()
+            row_und = str(r["underlying"] or "").strip().upper()
+            row_src = str(r["source"] or "").strip()
+            if row_und and not underlying_hint:
+                underlying_hint = row_und
             accounts_set.add(acct_k)
             if atype:
                 asset_types_seen.add(atype)
             if max_exec_ts_utc is None or ts_sec > max_exec_ts_utc:
                 max_exec_ts_utc = ts_sec
 
+            r_spec = _get_row_spec(row_sym, row_und, atype)
             fill_item = {
                 "exec_id": str(r["exec_id"]),
                 "trade_id": tid,
+                "symbol": row_sym,
+                "underlying": row_und or r_spec.get("display_underlying", ""),
+                "asset_type": atype,
+                "source": row_src,
                 "leg_role": str(r["leg_role"]),
                 "side": str(r["side"]),
                 "pos_effect": str(r["pos_effect"] or ""),
@@ -14083,6 +14573,11 @@ class JournalDB:
                 "account": acct_k,
                 "trade_status": str(r["trade_status"]),
                 "trade_side": str(r["trade_side"]),
+                "put_call": r_spec["put_call"] if (r_spec["is_option"] and r_spec["resolvable"]) else "",
+                "right": r_spec["right"] if (r_spec["is_option"] and r_spec["resolvable"]) else "",
+                "strike": r_spec["strike"] if (r_spec["is_option"] and r_spec["resolvable"]) else None,
+                "expiry_short": r_spec["expiry_short"] if (r_spec["is_option"] and r_spec["resolvable"]) else "",
+                "contract_label": r_spec["contract_label"] if (r_spec["is_option"] and r_spec["resolvable"]) else "",
             }
             fills_out.append(fill_item)
             if fill_item["leg_role"] == "ENTRY":
@@ -14093,6 +14588,8 @@ class JournalDB:
             if tid not in trade_meta:
                 trade_meta[tid] = {
                     "trade_id": tid,
+                    "symbol": row_sym,
+                    "asset_type": atype,
                     "account": acct_k,
                     "side": str(r["trade_side"]),
                     "status": str(r["trade_status"]),
@@ -14108,12 +14605,24 @@ class JournalDB:
             tid = str(lr["trade_id"])
             acct_k = str(lr["account"])
             atype = str(lr["asset_type"] or "").upper()
+            lr_sym = str(lr["symbol"] or sym).strip().upper()
+            lr_und = str(lr["underlying"] or "").strip().upper()
+            if lr_und and not underlying_hint:
+                underlying_hint = lr_und
             accounts_set.add(acct_k)
             if atype:
                 asset_types_seen.add(atype)
+            lr_ent_d = str(lr["entry_date_et"] or "").strip()
+            lr_ent_t = str(lr["entry_time_et"] or "").strip()
+            if lr_ent_d and lr_ent_t:
+                prev_e = earliest_lot_entry_by_tid.get(tid)
+                if prev_e is None or (lr_ent_d, lr_ent_t) < prev_e:
+                    earliest_lot_entry_by_tid[tid] = (lr_ent_d, lr_ent_t)
             if tid not in trade_meta:
                 trade_meta[tid] = {
                     "trade_id": tid,
+                    "symbol": lr_sym,
+                    "asset_type": atype,
                     "account": acct_k,
                     "side": str(lr["trade_side"]),
                     "status": str(lr["trade_status"]),
@@ -14166,14 +14675,29 @@ class JournalDB:
                 ext_min_et = None
                 ext_sec_et = None
 
+            carried_entry_date_et: Optional[str] = None
+            carried_entry_min_et: Optional[int] = None
+            if carried_in:
+                lot_ent = earliest_lot_entry_by_tid.get(tid)
+                if lot_ent is not None:
+                    carried_entry_date_et = lot_ent[0]
+                    _, _, _, c_min, _ = _parse_et_min_sec(lot_ent[1])
+                    carried_entry_min_et = c_min
+                else:
+                    carried_entry_date_et = tm["entry_date_et"] or None
+
             trade_bridges.append(
                 {
                     "trade_id": tid,
+                    "symbol": tm["symbol"],
+                    "asset_type": tm["asset_type"],
                     "account": tm["account"],
                     "side": tm["side"],
                     "status": tm["status"],
                     "entry_date_et": tm["entry_date_et"],
                     "carried_in": carried_in,
+                    "carried_entry_date_et": carried_entry_date_et,
+                    "carried_entry_min_et": carried_entry_min_et,
                     "still_open_or_future_exit": still_open_or_future,
                     "has_day_lots": tm["has_day_lots"],
                     "entry_price": round(float(ent_price), 6),
@@ -14209,11 +14733,15 @@ class JournalDB:
         else:
             eff_asset_type = ""
 
+        spec = resolve_chart_instrument_spec(sym, underlying_hint=underlying_hint, asset_type=eff_asset_type)
+
         return {
             "symbol": sym,
             "date": trade_date_et,
             "traded": bool(fills_out or lot_rows),
             "asset_type": eff_asset_type,
+            "underlying": spec["display_underlying"],
+            "instrument_spec": spec,
             "accounts": sorted(accounts_set),
             "max_exec_ts_utc": max_exec_ts_utc,
             "fills": fills_out,
@@ -14224,6 +14752,478 @@ class JournalDB:
         """Verifies `(symbol, trade_date_et)` was traded (non-deleted, non-excluded) across all
         accounts using the exact same predicate as `get_chart_session_context`."""
         return self.get_chart_session_context(symbol=symbol, trade_date_et=trade_date_et, account=None)
+
+    def get_underlying_chart_day_aux(
+        self,
+        spec: Dict[str, Any],
+        primary_symbol: str,
+        trade_date_et: str,
+        *,
+        account: Optional[str] = None,
+        pnl_mode: str = "net",
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
+    ) -> Dict[str, Any]:
+        """Single short-connection helper gathering underlying-wide auxiliary chart context on
+        `trade_date_et`:
+          - `equity_split_fills`: unfiltered non-excluded EQUITY fills across all accounts for split math.
+          - `all_underlying_fills`: unfiltered non-excluded EQUITY+OPTION fills (excluding `manual_expiry`)
+            for `_count_covered_fill_buckets` completeness checks.
+          - `has_legacy_contract_bars`: True iff `spec['is_option']` has cached legacy contract-keyed bars.
+          - `sibling_overlay`: filtered sibling option contracts and/or equity share trades sharing the same
+            underlying `cache_symbol` on `trade_date_et` (for `[This Contract | All <Underlying>]`)."""
+        primary_sym = normalize_chart_symbol(primary_symbol)
+        start_utc, end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
+        pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
+        acct_sql_e, acct_params_e = self._build_exact_account_clause("e.account", account)
+        acct_sql_l, acct_params_l = self._build_exact_account_clause("lm.account", account)
+        price_sql_t, price_params_t = self._build_price_where_clause(
+            "t.avg_entry",
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+        )
+        has_active_filter = bool(acct_sql_e or price_sql_t)
+        today_et_now = now_et_date_str()
+        target_cache_sym = str(spec.get("cache_symbol") or "")
+        is_opt_spec = bool(spec.get("is_option"))
+        is_idx_spec = bool(spec.get("is_index"))
+        eq_aliases = tuple(
+            s for s in (spec.get("cache_read_aliases") or ()) if isinstance(s, str) and is_equity_chart_symbol(s)
+        ) if not is_idx_spec else ()
+        rev_aliases = tuple(
+            s for s in (spec.get("reverse_underlying_aliases") or ()) if isinstance(s, str) and s.strip()
+        )
+
+        empty_overlay: Dict[str, Any] = {
+            "sibling_count": 0,
+            "sibling_symbols": [],
+            "fills": [],
+            "trade_bridges": [],
+            "trade_summaries": {},
+        }
+
+        conn = self._connect()
+        try:
+            has_legacy_contract_bars = False
+            if is_opt_spec:
+                leg_day = conn.execute(
+                    "SELECT 1 FROM ohlcv_days WHERE symbol = ? AND trade_date_et = ? AND bar_count > 0 LIMIT 1",
+                    (primary_sym, trade_date_et),
+                ).fetchone()
+                if leg_day is not None:
+                    has_legacy_contract_bars = True
+                else:
+                    leg_bar = conn.execute(
+                        "SELECT 1 FROM ohlcv_bars WHERE symbol = ? AND bar_ts_utc >= ? AND bar_ts_utc < ? LIMIT 1",
+                        (primary_sym, start_utc, end_utc_excl),
+                    ).fetchone()
+                    has_legacy_contract_bars = leg_bar is not None
+
+            if not spec.get("resolvable") or not target_cache_sym:
+                return {
+                    "equity_split_fills": [],
+                    "all_underlying_fills": [],
+                    "has_legacy_contract_bars": has_legacy_contract_bars,
+                    "sibling_overlay": empty_overlay,
+                }
+
+            ignore_swings_active = bool(
+                (
+                    conn.execute(
+                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'ignore_swing_trades'"
+                    ).fetchone()
+                    or {"meta_value": "0"}
+                )["meta_value"]
+                == "1"
+            )
+
+            def _build_sym_predicate(tbl_alias: str) -> Tuple[str, List[Any]]:
+                clauses: List[str] = []
+                params: List[Any] = []
+                if eq_aliases:
+                    ph = ",".join("?" for _ in eq_aliases)
+                    clauses.append(f"({tbl_alias}.asset_type = 'EQUITY' AND UPPER({tbl_alias}.symbol) IN ({ph}))")
+                    params.extend(eq_aliases)
+                if rev_aliases:
+                    ph = ",".join("?" for _ in rev_aliases)
+                    root_expr = _sql_option_root_expr(f"{tbl_alias}.underlying", f"{tbl_alias}.symbol")
+                    clauses.append(f"({tbl_alias}.asset_type = 'OPTION' AND {root_expr} IN ({ph}))")
+                    params.extend(rev_aliases)
+                if not clauses:
+                    return "0 = 1", []
+                return "(" + " OR ".join(clauses) + ")", params
+
+            e_sym_sql, e_sym_params = _build_sym_predicate("e")
+            l_sym_sql, l_sym_params = _build_sym_predicate("lm")
+
+            def _query_exec_and_lots(
+                a_sql_e: str, a_p_e: Sequence[Any], a_sql_l: str, a_p_l: Sequence[Any], p_sql: str, p_p: Sequence[Any]
+            ) -> Tuple[List[sqlite3.Row], List[sqlite3.Row]]:
+                er = conn.execute(
+                    f"""
+                    SELECT te.trade_id, te.exec_id, te.leg_role, te.matched_qty, te.price,
+                           e.symbol, e.underlying, e.source,
+                           e.exec_time_utc, e.exec_time_et, e.side, e.pos_effect, e.account,
+                           e.asset_type, t.status AS trade_status, t.side AS trade_side,
+                           t.entry_date_et, t.trade_date_et AS close_date_et,
+                           t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
+                           COALESCE(ov.track_state, 'default') AS track_state
+                      FROM trade_executions te
+                      JOIN trades t ON t.trade_id = te.trade_id
+                      JOIN executions e ON e.exec_id = te.exec_id
+                      LEFT JOIN trade_overrides ov ON ov.trade_id = t.trade_id
+                     WHERE e.trade_date_et = ?
+                       AND {e_sym_sql}
+                       AND COALESCE(t.exclude_reason, '') != 'deleted'
+                       AND t.is_excluded = 0
+                       {a_sql_e}
+                       {p_sql}
+                     ORDER BY e.exec_time_utc ASC, e.source_seq ASC, te.leg_role ASC, e.exec_id ASC
+                    """,
+                    [trade_date_et, *e_sym_params, *a_p_e, *p_p],
+                ).fetchall()
+                lr = conn.execute(
+                    f"""
+                    SELECT lm.trade_id, lm.account, lm.symbol, lm.underlying, lm.asset_type, lm.side,
+                           lm.matched_qty, lm.entry_price, lm.exit_price,
+                           lm.entry_time_et, lm.close_time_et, lm.entry_date_et, lm.close_date_et,
+                           lm.gross_pnl, lm.net_pnl,
+                           t.status AS trade_status, t.side AS trade_side,
+                           t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares
+                      FROM lot_matches lm
+                      JOIN trades t ON t.trade_id = lm.trade_id
+                     WHERE lm.is_excluded = 0
+                       AND lm.close_date_et = ?
+                       AND {l_sym_sql}
+                       {a_sql_l}
+                       {p_sql}
+                     ORDER BY lm.close_time_et ASC, lm.match_id ASC
+                    """,
+                    [trade_date_et, *l_sym_params, *a_p_l, *p_p],
+                ).fetchall()
+                return er, lr
+
+            unfilt_execs, unfilt_lots = _query_exec_and_lots("", (), "", (), "", ())
+            if has_active_filter:
+                filt_execs, filt_lots = _query_exec_and_lots(
+                    acct_sql_e, acct_params_e, acct_sql_l, acct_params_l, price_sql_t, price_params_t
+                )
+            else:
+                filt_execs, filt_lots = unfilt_execs, unfilt_lots
+        finally:
+            conn.close()
+
+        row_spec_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+        def _row_matches_target(r_sym: str, r_und: str, r_at: str) -> Optional[Dict[str, Any]]:
+            ck = (r_sym, r_und, r_at)
+            sp = row_spec_cache.get(ck)
+            if sp is None:
+                sp = resolve_chart_instrument_spec(r_sym, underlying_hint=r_und, asset_type=r_at)
+                row_spec_cache[ck] = sp
+            if not sp.get("resolvable") or sp.get("cache_symbol") != target_cache_sym:
+                return None
+            return sp
+
+        def _parse_ts_et(utc_s: str, et_s: str) -> Tuple[int, int, int, int, int, int]:
+            try:
+                utc_dt = dt.datetime.strptime(utc_s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+                ts_sec = int(utc_dt.timestamp())
+            except ValueError:
+                _, _, _, ep_us = parse_iso_to_utc_et_and_us(utc_s)
+                ts_sec = int(ep_us // 1_000_000)
+            t_p = et_s.split(" ")[1] if " " in et_s else et_s
+            t_b = t_p.split(":")
+            hh_v = int(t_b[0]) if len(t_b) >= 1 and t_b[0].isdigit() else 9
+            mm_v = int(t_b[1]) if len(t_b) >= 2 and t_b[1].isdigit() else 30
+            ss_v = int(t_b[2]) if len(t_b) >= 3 and t_b[2].isdigit() else 0
+            return ts_sec, hh_v, mm_v, ss_v, max(0, min(1439, hh_v * 60 + mm_v)), max(0, min(59, ss_v))
+
+        # 1. Unfiltered equity_split_fills & all_underlying_fills (across all accounts)
+        unfilt_lot_tids = {str(lr["trade_id"]) for lr in unfilt_lots}
+        equity_split_fills: List[Dict[str, Any]] = []
+        all_underlying_fills: List[Dict[str, Any]] = []
+        for r in unfilt_execs:
+            if (
+                str(r["trade_id"]) not in unfilt_lot_tids
+                and str(r["trade_status"]) == "OPEN"
+                and str(r["track_state"] or "default") != "track"
+                and ignore_swings_active
+                and str(r["entry_date_et"]) < today_et_now
+            ):
+                continue
+            r_sym = str(r["symbol"] or "").strip().upper()
+            r_und = str(r["underlying"] or "").strip().upper()
+            r_at = str(r["asset_type"] or "").strip().upper()
+            r_src = str(r["source"] or "").strip()
+            r_sp = _row_matches_target(r_sym, r_und, r_at)
+            if r_sp is None:
+                continue
+            ts_sec, _, _, _, _, _ = _parse_ts_et(str(r["exec_time_utc"] or "").strip(), str(r["exec_time_et"] or "").strip())
+            base_f = {
+                "exec_ts_utc": ts_sec,
+                "price": round(float(r["price"]), 10),
+                "asset_type": r_at,
+                "symbol": r_sym,
+                "source": r_src,
+            }
+            if r_at == "EQUITY" and is_equity_chart_symbol(r_sym):
+                equity_split_fills.append(base_f)
+            if r_src.lower() != "manual_expiry":
+                all_underlying_fills.append(base_f)
+
+        # 2. Filtered sibling_overlay (respects account, price filter, and B4 swing rules)
+        filt_lot_tids = {str(lr["trade_id"]) for lr in filt_lots}
+        sib_fills: List[Dict[str, Any]] = []
+        sib_trade_meta: Dict[str, Dict[str, Any]] = {}
+        sib_entries_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        sib_exits_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        sib_earliest_lot: Dict[str, Tuple[str, str]] = {}
+        sib_symbols_set: set[str] = set()
+
+        for r in filt_execs:
+            if (
+                str(r["trade_id"]) not in filt_lot_tids
+                and str(r["trade_status"]) == "OPEN"
+                and str(r["track_state"] or "default") != "track"
+                and ignore_swings_active
+                and str(r["entry_date_et"]) < today_et_now
+            ):
+                continue
+            r_sym = str(r["symbol"] or "").strip().upper()
+            r_und = str(r["underlying"] or "").strip().upper()
+            r_at = str(r["asset_type"] or "").strip().upper()
+            r_src = str(r["source"] or "").strip()
+            r_sp = _row_matches_target(r_sym, r_und, r_at)
+            if r_sp is None:
+                continue
+            ts_sec, hh, mm, ss, min_et, sec_et = _parse_ts_et(
+                str(r["exec_time_utc"] or "").strip(), str(r["exec_time_et"] or "").strip()
+            )
+            tid = str(r["trade_id"])
+            is_prim = (r_sym == primary_sym)
+            sib_symbols_set.add(r_sym)
+            f_item = {
+                "exec_id": str(r["exec_id"]),
+                "trade_id": tid,
+                "symbol": r_sym,
+                "underlying": r_und or r_sp.get("display_underlying", ""),
+                "asset_type": r_at,
+                "source": r_src,
+                "leg_role": str(r["leg_role"]),
+                "side": str(r["side"]),
+                "pos_effect": str(r["pos_effect"] or ""),
+                "matched_qty": round(float(r["matched_qty"]), 4),
+                "price": round(float(r["price"]), 10),
+                "exec_ts_utc": ts_sec,
+                "time_et": f"{hh:02d}:{mm:02d}:{sec_et:02d}",
+                "min_et": min_et,
+                "sec_et": sec_et,
+                "account": str(r["account"]),
+                "trade_status": str(r["trade_status"]),
+                "trade_side": str(r["trade_side"]),
+                "put_call": r_sp["put_call"] if r_sp["is_option"] else "",
+                "right": r_sp["right"] if r_sp["is_option"] else "",
+                "strike": r_sp["strike"] if r_sp["is_option"] else None,
+                "expiry_short": r_sp["expiry_short"] if r_sp["is_option"] else "",
+                "contract_label": r_sp["contract_label"] if r_sp["is_option"] else "",
+                "is_primary_symbol": is_prim,
+            }
+            sib_fills.append(f_item)
+            if f_item["leg_role"] == "ENTRY":
+                sib_entries_by_tid[tid].append(f_item)
+            else:
+                sib_exits_by_tid[tid].append(f_item)
+            if tid not in sib_trade_meta:
+                sib_trade_meta[tid] = {
+                    "trade_id": tid,
+                    "symbol": r_sym,
+                    "asset_type": r_at,
+                    "contract_label": r_sp["contract_label"] if r_sp["is_option"] else "",
+                    "account": str(r["account"]),
+                    "side": str(r["trade_side"]),
+                    "status": str(r["trade_status"]),
+                    "entry_date_et": str(r["entry_date_et"]),
+                    "avg_entry": float(r["avg_entry"]),
+                    "hold_seconds": r["hold_seconds"],
+                    "day_pnl": DEC_ZERO,
+                    "day_closed_shares": DEC_ZERO,
+                    "has_day_lots": False,
+                    "is_primary_symbol": is_prim,
+                }
+
+        for lr in filt_lots:
+            r_sym = str(lr["symbol"] or "").strip().upper()
+            r_und = str(lr["underlying"] or "").strip().upper()
+            r_at = str(lr["asset_type"] or "").strip().upper()
+            r_sp = _row_matches_target(r_sym, r_und, r_at)
+            if r_sp is None:
+                continue
+            tid = str(lr["trade_id"])
+            is_prim = (r_sym == primary_sym)
+            sib_symbols_set.add(r_sym)
+            lr_ed = str(lr["entry_date_et"] or "").strip()
+            lr_et = str(lr["entry_time_et"] or "").strip()
+            if lr_ed and lr_et:
+                prev_le = sib_earliest_lot.get(tid)
+                if prev_le is None or (lr_ed, lr_et) < prev_le:
+                    sib_earliest_lot[tid] = (lr_ed, lr_et)
+            if tid not in sib_trade_meta:
+                sib_trade_meta[tid] = {
+                    "trade_id": tid,
+                    "symbol": r_sym,
+                    "asset_type": r_at,
+                    "contract_label": r_sp["contract_label"] if r_sp["is_option"] else "",
+                    "account": str(lr["account"]),
+                    "side": str(lr["trade_side"]),
+                    "status": str(lr["trade_status"]),
+                    "entry_date_et": str(lr["entry_date_et"]),
+                    "avg_entry": float(lr["avg_entry"]),
+                    "hold_seconds": lr["hold_seconds"],
+                    "day_pnl": DEC_ZERO,
+                    "day_closed_shares": DEC_ZERO,
+                    "has_day_lots": False,
+                    "is_primary_symbol": is_prim,
+                }
+            tm = sib_trade_meta[tid]
+            tm["has_day_lots"] = True
+            tm["day_pnl"] += Decimal(str(lr[pnl_col]))
+            tm["day_closed_shares"] += Decimal(str(lr["matched_qty"]))
+
+        sib_symbols_sorted = sorted(
+            sib_symbols_set,
+            key=lambda s: (0 if s == primary_sym else 1, 0 if is_equity_chart_symbol(s) else 1, s),
+        )
+        if len(sib_symbols_sorted) <= 1:
+            sib_overlay: Dict[str, Any] = {
+                "sibling_count": len(sib_symbols_sorted),
+                "sibling_symbols": sib_symbols_sorted,
+                "fills": [],
+                "trade_bridges": [],
+                "trade_summaries": {},
+            }
+        else:
+            def _vwap_p(fl: Sequence[Dict[str, Any]], fb: float) -> float:
+                tq = sum(float(x["matched_qty"]) for x in fl)
+                if tq <= 0.0:
+                    return fb
+                return sum(float(x["matched_qty"]) * float(x["price"]) for x in fl) / tq
+
+            sib_bridges: List[Dict[str, Any]] = []
+            for tid, tm in sib_trade_meta.items():
+                ent_f = sib_entries_by_tid.get(tid, [])
+                ext_f = sib_exits_by_tid.get(tid, [])
+                c_in = bool(tm["entry_date_et"] < trade_date_et and not ent_f)
+                still_op = bool(not ext_f)
+                if ent_f:
+                    fe = ent_f[0]
+                    ep = _vwap_p(ent_f, tm["avg_entry"])
+                    e_ts: Optional[int] = fe["exec_ts_utc"]
+                    e_min: Optional[int] = fe["min_et"]
+                    e_sec: Optional[int] = fe["sec_et"]
+                else:
+                    ep = tm["avg_entry"]
+                    e_ts = None
+                    e_min = None
+                    e_sec = None
+                if ext_f:
+                    lx = ext_f[-1]
+                    xp: Optional[float] = round(_vwap_p(ext_f, float(lx["price"])), 6)
+                    x_ts: Optional[int] = lx["exec_ts_utc"]
+                    x_min: Optional[int] = lx["min_et"]
+                    x_sec: Optional[int] = lx["sec_et"]
+                else:
+                    xp = None
+                    x_ts = None
+                    x_min = None
+                    x_sec = None
+
+                c_ed: Optional[str] = None
+                c_emin: Optional[int] = None
+                if c_in:
+                    le = sib_earliest_lot.get(tid)
+                    if le is not None:
+                        c_ed = le[0]
+                        t_p = le[1].split(" ")[1] if " " in le[1] else le[1]
+                        t_b = t_p.split(":")
+                        hh_v = int(t_b[0]) if len(t_b) >= 1 and t_b[0].isdigit() else 9
+                        mm_v = int(t_b[1]) if len(t_b) >= 2 and t_b[1].isdigit() else 30
+                        c_emin = max(0, min(1439, hh_v * 60 + mm_v))
+                    else:
+                        c_ed = tm["entry_date_et"] or None
+
+                sib_bridges.append(
+                    {
+                        "trade_id": tid,
+                        "symbol": tm["symbol"],
+                        "asset_type": tm["asset_type"],
+                        "contract_label": tm["contract_label"],
+                        "account": tm["account"],
+                        "side": tm["side"],
+                        "status": tm["status"],
+                        "entry_date_et": tm["entry_date_et"],
+                        "carried_in": c_in,
+                        "carried_entry_date_et": c_ed,
+                        "carried_entry_min_et": c_emin,
+                        "still_open_or_future_exit": still_op,
+                        "has_day_lots": tm["has_day_lots"],
+                        "entry_price": round(float(ep), 6),
+                        "exit_price": xp,
+                        "entry_ts_utc": e_ts,
+                        "entry_min_et": e_min,
+                        "entry_sec_et": e_sec,
+                        "exit_ts_utc": x_ts,
+                        "exit_min_et": x_min,
+                        "exit_sec_et": x_sec,
+                        "entry_exec_ids": [str(f["exec_id"]) for f in ent_f],
+                        "exit_exec_ids": [str(f["exec_id"]) for f in ext_f],
+                        "day_pnl": round(float(tm["day_pnl"]), 2),
+                        "day_closed_shares": round(float(tm["day_closed_shares"]), 4),
+                        "hold_seconds": tm["hold_seconds"],
+                        "is_primary_symbol": tm["is_primary_symbol"],
+                    }
+                )
+            sib_bridges.sort(
+                key=lambda b: (
+                    b["entry_ts_utc"] if b["entry_ts_utc"] is not None else -1,
+                    b["exit_ts_utc"] if b["exit_ts_utc"] is not None else -1,
+                    b["trade_id"],
+                )
+            )
+            per_sym_counter: Dict[str, int] = collections.defaultdict(int)
+            sib_summaries: Dict[str, Dict[str, Any]] = {}
+            for br in sib_bridges:
+                s_k = br["symbol"]
+                per_sym_counter[s_k] += 1
+                sib_summaries[br["trade_id"]] = {
+                    "trade_id": br["trade_id"],
+                    "symbol": s_k,
+                    "asset_type": br["asset_type"],
+                    "contract_label": br["contract_label"],
+                    "side": br["side"],
+                    "status": br["status"],
+                    "display_pnl": br["day_pnl"],
+                    "day_closed_shares": br["day_closed_shares"],
+                    "hold_seconds": br["hold_seconds"],
+                    "trade_num": per_sym_counter[s_k],
+                    "is_primary_symbol": br["is_primary_symbol"],
+                }
+            sib_overlay = {
+                "sibling_count": len(sib_symbols_sorted),
+                "sibling_symbols": sib_symbols_sorted,
+                "fills": sib_fills,
+                "trade_bridges": sib_bridges,
+                "trade_summaries": sib_summaries,
+            }
+
+        return {
+            "equity_split_fills": equity_split_fills,
+            "all_underlying_fills": all_underlying_fills,
+            "has_legacy_contract_bars": has_legacy_contract_bars,
+            "sibling_overlay": sib_overlay,
+        }
 
     @staticmethod
     def _read_day_bars_in_tx(
@@ -14290,7 +15290,7 @@ class JournalDB:
         finer-resolution caches against unintended API overwrites/downgrades, preserves
         `lookback_attempted` monotonically, and maintains strict mutual exclusion between
         `ohlcv_bars` rows and `ohlcv_days.bars_zblob`."""
-        sym = normalize_chart_symbol(symbol)
+        sym = normalize_bar_cache_symbol(symbol)
         start_utc, end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
         src_clean = re.sub(r"[^a-z0-9_.-]", "_", str(source or "unknown").strip().lower())[:24] or "unknown"
         new_iv = int(bar_interval_min) if bar_interval_min is not None else infer_ohlcv_interval_min(src_clean)
@@ -14567,17 +15567,21 @@ class JournalDB:
         update_target: bool = True,
         restamp_target_fetched_at: bool = False,
         win_start_date_et: Optional[str] = None,
+        incomplete_prior_dates: Optional[Iterable[str]] = None,
+        target_day_symbol: Optional[str] = None,
         lock_timeout_sec: float = 1.5,
     ) -> Dict[str, Any]:
-        """Atomically upserts a multi-day Schwab lookback batch in ONE `BEGIN IMMEDIATE` transaction
+        """Atomically upserts a multi-day Schwab/Webull lookback batch in ONE `BEGIN IMMEDIATE` transaction
         sharing a single `batch_fetched_at` timestamp across every written day (`H3`/`M3`).
-        - Traded days (having rows in `executions` for `(symbol, d_str)`, plus `trade_date_et`
-          when `update_target=True`) store bars in `ohlcv_bars` with `bars_zblob = NULL`.
+        - Traded days (having rows in `executions` for `(symbol, d_str)` or option contracts sharing
+          the same underlying root, plus `trade_date_et` when `update_target=True`) store bars in
+          `ohlcv_bars` with `bars_zblob = NULL`.
         - Untraded prior lookback-context days store ONLY `ohlcv_days.bars_zblob` (0 `ohlcv_bars`
           rows), preserving `.prev` rollback compatibility on traded days and exact `.pnlbak` counts.
         - Never overwrites CSV-protected days or strictly finer cached resolutions, never writes
           empty tombstones, and applies the `M5` earliest-bar truncation & interval age gates."""
-        sym = normalize_chart_symbol(symbol)
+        sym = normalize_bar_cache_symbol(symbol)
+        incomplete_prior_set = {str(d).strip() for d in (incomplete_prior_dates or ()) if str(d or "").strip()}
         t_start_utc, t_end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
         src_clean = re.sub(r"[^a-z0-9_.-]", "_", str(source or "unknown").strip().lower())[:24] or "unknown"
         new_iv = int(bar_interval_min) if bar_interval_min is not None else infer_ohlcv_interval_min(src_clean)
@@ -14818,19 +15822,34 @@ class JournalDB:
                 prior_bars_saved = 0
                 if prior_sanitized:
                     min_p_date = prior_sanitized[0][0]
-                    traded_prior_dates = {
-                        str(r[0])
-                        for r in conn.execute(
-                            """
-                            SELECT DISTINCT trade_date_et
-                              FROM executions
-                             WHERE symbol = ?
-                               AND trade_date_et >= ?
-                               AND trade_date_et < ?
-                            """,
-                            (sym, min_p_date, trade_date_et),
-                        ).fetchall()
-                    }
+                    eq_al, rev_al = bar_symbol_reverse_aliases(sym)
+                    tp_clauses: List[str] = []
+                    tp_params: List[Any] = [min_p_date, trade_date_et]
+                    if eq_al:
+                        ph_eq = ",".join("?" for _ in eq_al)
+                        tp_clauses.append(f"UPPER(symbol) IN ({ph_eq})")
+                        tp_params.extend(eq_al)
+                    if rev_al:
+                        ph_rv = ",".join("?" for _ in rev_al)
+                        root_sql = _sql_option_root_expr("underlying", "symbol")
+                        tp_clauses.append(f"(asset_type = 'OPTION' AND {root_sql} IN ({ph_rv}))")
+                        tp_params.extend(rev_al)
+                    if tp_clauses:
+                        traded_prior_dates = {
+                            str(r[0])
+                            for r in conn.execute(
+                                f"""
+                                SELECT DISTINCT trade_date_et
+                                  FROM executions
+                                 WHERE trade_date_et >= ?
+                                   AND trade_date_et < ?
+                                   AND ({" OR ".join(tp_clauses)})
+                                """,
+                                tp_params,
+                            ).fetchall()
+                        }
+                    else:
+                        traded_prior_dates = set()
                     for d_str, d_start, d_end, d_2005, sorted_d in prior_sanitized:
                         ex_d = conn.execute(
                             """
@@ -14871,6 +15890,8 @@ class JournalDB:
                             )
                             earliest_min_et = f_et.hour * 60 + f_et.minute
                         if d_str == oldest_prior_date and earliest_min_et > 570:
+                            d_base_complete = False
+                        if d_str in incomplete_prior_set:
                             d_base_complete = False
 
                         d_age_days = max(0, (today_obj - dt.date.fromisoformat(d_str)).days)
@@ -14953,8 +15974,9 @@ class JournalDB:
                         prior_bars_saved += d_bar_cnt
 
                 # Stamp target row `lookback_attempted = 1` (and optional `fetched_at_utc = batch_fetched_at`)
-                # ONLY if `(sym, trade_date_et)` already exists in `ohlcv_days` (zero tombstones).
+                # ONLY if `(target_day_sym, trade_date_et)` already exists in `ohlcv_days` (zero tombstones).
                 if mark_lookback_attempted and not (update_target and target_saved > 0):
+                    t_upd_sym = normalize_bar_cache_symbol(target_day_symbol) if target_day_symbol else sym
                     if restamp_target_fetched_at:
                         conn.execute(
                             """
@@ -14963,7 +15985,7 @@ class JournalDB:
                                    fetched_at_utc = ?
                              WHERE symbol = ? AND trade_date_et = ?
                             """,
-                            (batch_fetched_at, sym, trade_date_et),
+                            (batch_fetched_at, t_upd_sym, trade_date_et),
                         )
                     else:
                         conn.execute(
@@ -14972,7 +15994,7 @@ class JournalDB:
                                SET lookback_attempted = 1
                              WHERE symbol = ? AND trade_date_et = ?
                             """,
-                            (sym, trade_date_et),
+                            (t_upd_sym, trade_date_et),
                         )
 
                 conn.execute("COMMIT;")
@@ -15010,7 +16032,7 @@ class JournalDB:
     ) -> bool:
         """Stamps `lookback_attempted = 1` on an existing `(symbol, trade_date_et)` row in
         `ohlcv_days` (preserving zero tombstones when no row exists)."""
-        sym = normalize_chart_symbol(symbol)
+        sym = normalize_bar_cache_symbol(symbol)
         acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
         if not acquired:
             return False
@@ -15050,7 +16072,7 @@ class JournalDB:
     ) -> bool:
         """Marks an existing partial `ohlcv_days` row complete (`is_complete = 1`) once its finer
         tier has aged past broker retention and the cached bars already cover every traded fill."""
-        sym = normalize_chart_symbol(symbol)
+        sym = normalize_bar_cache_symbol(symbol)
         acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
         if not acquired:
             return False
@@ -15077,35 +16099,64 @@ class JournalDB:
         finally:
             self._write_lock.release()
 
-    def get_ohlcv_day_bars(self, symbol: str, trade_date_et: str) -> Dict[str, Any]:
+    def get_ohlcv_day_bars(
+        self,
+        symbol: str,
+        trade_date_et: str,
+        *,
+        alias_symbols: Sequence[str] = (),
+    ) -> Dict[str, Any]:
         """Reads cached intraday OHLCV bars (`1m`, `5m`, or `15m`) for `(symbol, trade_date_et)`
         preferring `ohlcv_bars` rows (`WITHOUT ROWID` PK scan) and falling back to compressed
-        `ohlcv_days.bars_zblob` (`PNLBAR01`), computing canonical US Eastern `min_et` and `t_et`."""
-        sym = normalize_chart_symbol(symbol)
+        `ohlcv_days.bars_zblob` (`PNLBAR01`), computing canonical US Eastern `min_et` and `t_et`.
+        When optional `alias_symbols` are given (e.g. share-class aliases `BRK/B`, `BRK-B` for
+        `BRK.B`), transparently falls back to cached alias rows if `symbol` itself has no rows."""
+        sym = normalize_bar_cache_symbol(symbol)
         start_utc, end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
         is_std_day = (end_utc_excl - start_utc) == 86400
 
+        cand_syms: List[str] = [sym]
+        for raw_al in (alias_symbols or ()):
+            try:
+                al_norm = normalize_bar_cache_symbol(str(raw_al))
+            except ValueError:
+                continue
+            if al_norm not in cand_syms:
+                cand_syms.append(al_norm)
+
+        bar_rows: List[sqlite3.Row] = []
+        day_row: Optional[sqlite3.Row] = None
+        matched_sym = sym
         conn = self._connect()
         try:
-            bar_rows = conn.execute(
-                """
-                SELECT bar_ts_utc, open, high, low, close, volume, source
-                  FROM ohlcv_bars
-                 WHERE symbol = ?
-                   AND bar_ts_utc >= ?
-                   AND bar_ts_utc < ?
-                 ORDER BY bar_ts_utc ASC
-                """,
-                (sym, start_utc, end_utc_excl),
-            ).fetchall()
-            day_row = conn.execute(
-                """
-                SELECT source, bar_count, has_volume, fetched_at_utc, is_complete, lookback_attempted, bars_zblob
-                  FROM ohlcv_days
-                 WHERE symbol = ? AND trade_date_et = ?
-                """,
-                (sym, trade_date_et),
-            ).fetchone()
+            for c_sym in cand_syms:
+                c_bars = conn.execute(
+                    """
+                    SELECT bar_ts_utc, open, high, low, close, volume, source
+                      FROM ohlcv_bars
+                     WHERE symbol = ?
+                       AND bar_ts_utc >= ?
+                       AND bar_ts_utc < ?
+                     ORDER BY bar_ts_utc ASC
+                    """,
+                    (c_sym, start_utc, end_utc_excl),
+                ).fetchall()
+                c_day = conn.execute(
+                    """
+                    SELECT source, bar_count, has_volume, fetched_at_utc, is_complete, lookback_attempted, bars_zblob
+                      FROM ohlcv_days
+                     WHERE symbol = ? AND trade_date_et = ?
+                    """,
+                    (c_sym, trade_date_et),
+                ).fetchone()
+                has_z = bool(c_day is not None and c_day["bars_zblob"] is not None)
+                if c_bars or has_z:
+                    bar_rows = c_bars
+                    day_row = c_day
+                    matched_sym = c_sym
+                    break
+                if c_sym == sym and day_row is None:
+                    day_row = c_day
         finally:
             conn.close()
 
@@ -15189,6 +16240,7 @@ class JournalDB:
 
         return {
             "symbol": sym,
+            "matched_symbol": matched_sym,
             "date": trade_date_et,
             "bar_interval_min": iv_min,
             "bars": bars_out,
@@ -15200,11 +16252,14 @@ class JournalDB:
         symbol: str,
         start_date_et: str,
         end_date_et_excl: str,
+        *,
+        alias_symbols: Sequence[str] = (),
     ) -> Dict[str, Dict[str, Any]]:
         """Reads all cached OHLCV sessions for `symbol` in `[start_date_et, end_date_et_excl)`
         via one `ohlcv_days` range query plus one `ohlcv_bars` PK range scan, seamlessly combining
-        traded `ohlcv_bars` rows and untraded `ohlcv_days.bars_zblob` blobs."""
-        sym = normalize_chart_symbol(symbol)
+        traded `ohlcv_bars` rows and untraded `ohlcv_days.bars_zblob` blobs, with optional
+        share-class `alias_symbols` fallback for dates missing under `symbol`."""
+        sym = normalize_bar_cache_symbol(symbol)
         d_cur = dt.date.fromisoformat(start_date_et)
         d_end_excl = dt.date.fromisoformat(end_date_et_excl)
         if d_cur >= d_end_excl:
@@ -15220,108 +16275,122 @@ class JournalDB:
         win_start_utc = date_bounds[0][1]
         win_end_utc_excl = date_bounds[-1][2]
 
-        conn = self._connect()
-        try:
-            day_rows = conn.execute(
-                """
-                SELECT trade_date_et, source, bar_count, has_volume, fetched_at_utc,
-                       is_complete, lookback_attempted, bars_zblob
-                  FROM ohlcv_days
-                 WHERE symbol = ?
-                   AND trade_date_et >= ?
-                   AND trade_date_et < ?
-                 ORDER BY trade_date_et ASC
-                """,
-                (sym, start_date_et, end_date_et_excl),
-            ).fetchall()
-            bar_rows = conn.execute(
-                """
-                SELECT bar_ts_utc, open, high, low, close, volume, source
-                  FROM ohlcv_bars
-                 WHERE symbol = ?
-                   AND bar_ts_utc >= ?
-                   AND bar_ts_utc < ?
-                 ORDER BY bar_ts_utc ASC
-                """,
-                (sym, win_start_utc, win_end_utc_excl),
-            ).fetchall()
-        finally:
-            conn.close()
-
-        day_meta_by_date: Dict[str, sqlite3.Row] = {str(r["trade_date_et"]): r for r in day_rows}
-        bars_by_date: Dict[str, List[Tuple[int, float, float, float, float, float]]] = {}
-        first_src_by_date: Dict[str, str] = {}
-
-        b_idx = 0
-        n_bounds = len(date_bounds)
-        for r in bar_rows:
-            ts_i = int(r["bar_ts_utc"])
-            while b_idx < n_bounds and ts_i >= date_bounds[b_idx][2]:
-                b_idx += 1
-            if b_idx >= n_bounds:
-                break
-            ds, s_u, e_u = date_bounds[b_idx]
-            if ts_i < s_u:
+        cand_syms: List[str] = [sym]
+        for raw_al in (alias_symbols or ()):
+            try:
+                al_norm = normalize_bar_cache_symbol(str(raw_al))
+            except ValueError:
                 continue
-            lst = bars_by_date.setdefault(ds, [])
-            if ds not in first_src_by_date:
-                first_src_by_date[ds] = str(r["source"] or "")
-            lst.append(
-                (
-                    ts_i,
-                    float(r["open"]),
-                    float(r["high"]),
-                    float(r["low"]),
-                    float(r["close"]),
-                    float(r["volume"] or 0.0),
-                )
-            )
+            if al_norm not in cand_syms:
+                cand_syms.append(al_norm)
 
         out: Dict[str, Dict[str, Any]] = {}
-        for ds, s_u, e_u in date_bounds:
-            day_row = day_meta_by_date.get(ds)
-            tuples = bars_by_date.get(ds)
-            if not tuples and day_row is not None and day_row["bars_zblob"] is not None:
-                decoded = decode_ohlcv_day_zblob(
-                    day_row["bars_zblob"],
-                    start_utc=s_u,
-                    end_utc_excl=e_u,
-                    expected_count=int(day_row["bar_count"] or 0),
-                )
-                if decoded:
-                    tuples = decoded
-            if not tuples:
-                continue
+        conn = self._connect()
+        try:
+            for c_sym in cand_syms:
+                if len(out) >= len(date_bounds):
+                    break
+                day_rows = conn.execute(
+                    """
+                    SELECT trade_date_et, source, bar_count, has_volume, fetched_at_utc,
+                           is_complete, lookback_attempted, bars_zblob
+                      FROM ohlcv_days
+                     WHERE symbol = ?
+                       AND trade_date_et >= ?
+                       AND trade_date_et < ?
+                     ORDER BY trade_date_et ASC
+                    """,
+                    (c_sym, start_date_et, end_date_et_excl),
+                ).fetchall()
+                bar_rows = conn.execute(
+                    """
+                    SELECT bar_ts_utc, open, high, low, close, volume, source
+                      FROM ohlcv_bars
+                     WHERE symbol = ?
+                       AND bar_ts_utc >= ?
+                       AND bar_ts_utc < ?
+                     ORDER BY bar_ts_utc ASC
+                    """,
+                    (c_sym, win_start_utc, win_end_utc_excl),
+                ).fetchall()
 
-            src_s = str(day_row["source"]) if day_row is not None else (first_src_by_date.get(ds) or "cached")
-            iv_min = infer_ohlcv_interval_min(src_s)
-            if iv_min == 1 and not src_s.endswith("_1m") and "_api" not in src_s and not is_csv_ohlcv_source(src_s):
-                iv_min = infer_ohlcv_interval_min(src_s, [{"ts": t[0]} for t in tuples[:12]])
-            any_pos_vol = any(t[5] > 0.0 for t in tuples)
-            if day_row is not None:
-                has_vol = (
-                    bool(int(day_row["has_volume"] or 0) and any_pos_vol)
-                    if is_csv_ohlcv_source(src_s)
-                    else bool(int(day_row["has_volume"] or 0))
-                )
-                fetched_at = str(day_row["fetched_at_utc"] or "")
-                is_comp = bool(int(day_row["is_complete"] or 0))
-            else:
-                has_vol = any_pos_vol
-                fetched_at = ""
-                is_comp = False
+                day_meta_by_date: Dict[str, sqlite3.Row] = {str(r["trade_date_et"]): r for r in day_rows}
+                bars_by_date: Dict[str, List[Tuple[int, float, float, float, float, float]]] = {}
+                first_src_by_date: Dict[str, str] = {}
 
-            out[ds] = {
-                "date": ds,
-                "source": src_s,
-                "bar_interval_min": iv_min,
-                "has_volume": has_vol,
-                "fetched_at_utc": fetched_at,
-                "is_complete": is_comp,
-                "start_utc": s_u,
-                "end_utc_excl": e_u,
-                "bars": tuples,
-            }
+                b_idx = 0
+                n_bounds = len(date_bounds)
+                for r in bar_rows:
+                    ts_i = int(r["bar_ts_utc"])
+                    while b_idx < n_bounds and ts_i >= date_bounds[b_idx][2]:
+                        b_idx += 1
+                    if b_idx >= n_bounds:
+                        break
+                    ds, s_u, e_u = date_bounds[b_idx]
+                    if ts_i < s_u or ds in out:
+                        continue
+                    lst = bars_by_date.setdefault(ds, [])
+                    if ds not in first_src_by_date:
+                        first_src_by_date[ds] = str(r["source"] or "")
+                    lst.append(
+                        (
+                            ts_i,
+                            float(r["open"]),
+                            float(r["high"]),
+                            float(r["low"]),
+                            float(r["close"]),
+                            float(r["volume"] or 0.0),
+                        )
+                    )
+
+                for ds, s_u, e_u in date_bounds:
+                    if ds in out:
+                        continue
+                    day_row = day_meta_by_date.get(ds)
+                    tuples = bars_by_date.get(ds)
+                    if not tuples and day_row is not None and day_row["bars_zblob"] is not None:
+                        decoded = decode_ohlcv_day_zblob(
+                            day_row["bars_zblob"],
+                            start_utc=s_u,
+                            end_utc_excl=e_u,
+                            expected_count=int(day_row["bar_count"] or 0),
+                        )
+                        if decoded:
+                            tuples = decoded
+                    if not tuples:
+                        continue
+
+                    src_s = str(day_row["source"]) if day_row is not None else (first_src_by_date.get(ds) or "cached")
+                    iv_min = infer_ohlcv_interval_min(src_s)
+                    if iv_min == 1 and not src_s.endswith("_1m") and "_api" not in src_s and not is_csv_ohlcv_source(src_s):
+                        iv_min = infer_ohlcv_interval_min(src_s, [{"ts": t[0]} for t in tuples[:12]])
+                    any_pos_vol = any(t[5] > 0.0 for t in tuples)
+                    if day_row is not None:
+                        has_vol = (
+                            bool(int(day_row["has_volume"] or 0) and any_pos_vol)
+                            if is_csv_ohlcv_source(src_s)
+                            else bool(int(day_row["has_volume"] or 0))
+                        )
+                        fetched_at = str(day_row["fetched_at_utc"] or "")
+                        is_comp = bool(int(day_row["is_complete"] or 0))
+                    else:
+                        has_vol = any_pos_vol
+                        fetched_at = ""
+                        is_comp = False
+
+                    out[ds] = {
+                        "date": ds,
+                        "source": src_s,
+                        "bar_interval_min": iv_min,
+                        "has_volume": has_vol,
+                        "fetched_at_utc": fetched_at,
+                        "is_complete": is_comp,
+                        "start_utc": s_u,
+                        "end_utc_excl": e_u,
+                        "bars": tuples,
+                    }
+        finally:
+            conn.close()
         return out
 
     # --------------------------------------------------------------------------

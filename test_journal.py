@@ -6510,7 +6510,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.8.3")
+        self.assertEqual(APP_VERSION, "2.9.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -14087,7 +14087,8 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         res_pg = ad_pg.fetch_intraday_1m_bars("NVDA", "2026-12-08", manual=True)
         self.assertTrue(res_pg["ok"])
         self.assertTrue(res_pg["entitlement_ok"])
-        self.assertEqual(len(seen_params), 2)
+        # max_pages = 3 with strict backward-progress guard: page 3 sees repeated p2_bars oldest timestamp and stops cleanly
+        self.assertEqual(len(seen_params), 3)
         # Verifies min(epoch_us) raw ISO +0000 string was sent verbatim as last_time (NOT result[-1]!)
         self.assertEqual(seen_params[1]["last_time"], p1_oldest_iso)
         # Adjacent Dec 9 bars were discarded
@@ -15127,17 +15128,25 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         today_s = jdb.now_et_date_str()
         today_d = dt.date.fromisoformat(today_s)
 
-        def _past_day(days_ago: int) -> str:
+        def _past_day(days_ago: int, *, max_age: Optional[int] = None) -> str:
             d = today_d - dt.timedelta(days=days_ago)
+            while d.weekday() >= 5 or jdb.get_nyse_holiday(d) is not None:
+                cand = d - dt.timedelta(days=1)
+                if max_age is not None and (today_d - cand).days > max_age:
+                    d = today_d - dt.timedelta(days=days_ago)
+                    while d.weekday() >= 5 or jdb.get_nyse_holiday(d) is not None:
+                        d += dt.timedelta(days=1)
+                    break
+                d = cand
             return d.isoformat()
 
-        d_55 = _past_day(55)     # > 50d -> 5m fallback finalized (`is_complete=True`)
-        d_230 = _past_day(230)   # >= 220d -> 15m fallback finalized + auto skips 1m/5m
-        d_10 = _past_day(10)     # < 50d -> 5m fallback stays `is_complete=False` for 1m upgrade
-        d_12 = _past_day(12)     # dual-broker paused non-descent
-        d_56 = _past_day(56)     # H1 partial 1m covering 100% fills -> finalize
-        d_57 = _past_day(57)     # H1 partial 1m with 3 morning fills missing afternoon fill -> replace with 5m
-        d_11 = _past_day(11)     # < 50d partial 1m cache clamped ladder + L4 incomplete 1m upgrade guard
+        d_55 = _past_day(55, max_age=59)     # > 50d and < 60d -> 5m fallback finalized (`is_complete=True`)
+        d_230 = _past_day(230)               # >= 220d -> 15m fallback finalized + auto skips 1m/5m
+        d_10 = _past_day(10, max_age=45)     # < 50d -> 5m fallback stays `is_complete=False` for 1m upgrade
+        d_12 = _past_day(12, max_age=45)     # dual-broker paused non-descent
+        d_56 = _past_day(56, max_age=59)     # H1 partial 1m covering 100% fills -> finalize
+        d_57 = _past_day(57, max_age=59)     # H1 partial 1m with 3 morning fills missing afternoon fill -> replace with 5m
+        d_11 = _past_day(11, max_age=45)     # < 50d partial 1m cache clamped ladder + L4 incomplete 1m upgrade guard
 
         execs = []
         seq = 1
@@ -16385,6 +16394,1067 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         run_js = _run_node_harness(node_bin, self.tmp_path, "v290_chart_harness.js", harness)
         self.assertEqual(run_js.returncode, 0, msg=f"V290 JS harness failed:\nSTDOUT: {run_js.stdout}\nSTDERR: {run_js.stderr}")
         self.assertIn("V290_CHART_JS_HARNESS_OK", run_js.stdout)
+
+    def test_option_underlying_webull_shared_enforcer_waterfall_budget_and_classifier(self) -> None:
+        """Verifies Webull-only shared PnL Enforcer option underlying 1m/5m waterfall, read-only
+        Enforcer token/config preservation, non-starving wb_budget=[4] probe cap across 3-page
+        HTTP 200 pagination + US_ETF wire memoization, PNLBAR01 zblob vs ohlcv_bars storage,
+        incomplete_prior_dates pre-market cutoff guard, live Enforcer mutex pause, and 4-bucket
+        Webull market-data error classifier."""
+        import broker_sync as bsync
+        import journal_db as jdb
+        from journal_server import JournalAppContext
+
+        bsync._evict_webull_wire_memo("SPY")
+        bsync._evict_webull_wire_memo("QQQ")
+
+        # Set up Webull-only shared PnL Enforcer files (ZERO Schwab config)
+        enf_dir = self.tmp_path / ".pnl_enforcer"
+        enf_conf_dir = enf_dir / "conf"
+        enf_conf_dir.mkdir(parents=True, exist_ok=True)
+        enf_cfg_path = enf_dir / "enforcer_config.json"
+        enf_tok_path = enf_conf_dir / "token.txt"
+        cfg_bytes = json.dumps(
+            {
+                "brokers": {
+                    "WEBULL": {
+                        "app_key": "WB_ENF_SHARED_KEY_8888",
+                        "app_secret": "WB_ENF_SHARED_SECRET_9999",
+                        "cached_accounts": [{"id": "WB_SH_1", "account": "WEBULL_11112222", "label": "Webull (...2222)"}],
+                    }
+                }
+            }
+        ).encode("utf-8")
+        tok_bytes = b"ENF_SHARED_TOKEN_ABCDEF123456\n2099-01-01\nNORMAL\n"
+        enf_cfg_path.write_bytes(cfg_bytes)
+        enf_tok_path.write_bytes(tok_bytes)
+        cfg_mtime_before = enf_cfg_path.stat().st_mtime_ns
+        tok_mtime_before = enf_tok_path.stat().st_mtime_ns
+
+        j_cfg = self.tmp_path / "pnl_journal_config.json"
+        j_cfg.write_text(json.dumps({"use_enforcer_credentials": True, "auto_fetch_chart_bars": True}), encoding="utf-8")
+
+        # Seed option trades on 2026-12-10 (target) and 2026-12-08 (prior traded), leaving 2026-12-09 untraded
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    exec_id="spy_opt_p1", account="WEBULL_11112222", symbol="SPY 261218P590",
+                    underlying="SPY", asset_type="OPTION", exec_time_et="2026-12-08 09:40:00",
+                    side="BUY", qty="2", price="1.80", pos_effect="TO OPEN", source_seq=1,
+                ),
+                self._mk_exec(
+                    exec_id="spy_opt_p2", account="WEBULL_11112222", symbol="SPY 261218P590",
+                    underlying="SPY", asset_type="OPTION", exec_time_et="2026-12-08 10:05:00",
+                    side="SELL", qty="2", price="2.10", pos_effect="TO CLOSE", source_seq=2,
+                ),
+                self._mk_exec(
+                    exec_id="spy_opt_t1", account="WEBULL_11112222", symbol="SPY 261218C600",
+                    underlying="SPY", asset_type="OPTION", exec_time_et="2026-12-10 09:42:15",
+                    side="BUY", qty="2", price="2.35", pos_effect="TO OPEN", source_seq=3,
+                ),
+                self._mk_exec(
+                    exec_id="spy_opt_t2", account="WEBULL_11112222", symbol="SPY 261218C600",
+                    underlying="SPY", asset_type="OPTION", exec_time_et="2026-12-10 09:50:30",
+                    side="SELL", qty="2", price="3.10", pos_effect="TO CLOSE", source_seq=4,
+                ),
+            ]
+        )
+
+        # Build 3 full pages of 1,650 1m bars on US_ETF spanning Dec 11 -> Dec 10 -> Dec 9 -> Dec 8 (cutting off at 07:15 ET on Dec 8!)
+        s_dec11, _, _ = jdb.et_date_utc_bounds("2026-12-11")
+        s_dec10, _, _ = jdb.et_date_utc_bounds("2026-12-10")
+        s_dec9, _, _ = jdb.et_date_utc_bounds("2026-12-09")
+        s_dec8, _, _ = jdb.et_date_utc_bounds("2026-12-08")
+
+        def _mk_wb_bar(ts_s: int, px: float) -> dict:
+            return {
+                "time": str(ts_s),
+                "open": f"{px:.2f}",
+                "high": f"{px + 0.40:.2f}",
+                "low": f"{px - 0.30:.2f}",
+                "close": f"{px + 0.15:.2f}",
+                "volume": "15000",
+            }
+
+        # Page 1: Dec 11 (newest) + afternoon Dec 10 down to 13:00 ET (1650 entries total)
+        p1_bars = [_mk_wb_bar(s_dec10 + 13 * 3600 + i * 60, 599.0) for i in range(180)]
+        p1_bars += [_mk_wb_bar(s_dec11 + 9 * 3600 + (i % 400) * 60, 601.0) for i in range(1650 - len(p1_bars))]
+        # Page 2: Dec 10 09:30..12:59 ET + afternoon Dec 9 (1650 entries total, oldest = Dec 9 12:00 ET)
+        p2_bars = [_mk_wb_bar(s_dec9 + 12 * 3600 + (i % 360) * 60, 596.0) for i in range(1440)]
+        p2_bars += [_mk_wb_bar(s_dec10 + 9 * 3600 + 30 * 60 + i * 60, 598.2) for i in range(210)]
+        # Page 3: Dec 9 morning + Dec 8 07:15..16:00 ET (1650 entries, full page cutting off at 07:15 ET on Dec 8!)
+        p3_bars = [_mk_wb_bar(s_dec8 + 7 * 3600 + 15 * 60 + (i % 525) * 60, 594.0) for i in range(1200)]
+        p3_bars += [_mk_wb_bar(s_dec9 + 9 * 3600 + (i % 180) * 60, 595.5) for i in range(450)]
+        self.assertEqual(len(p1_bars), 1650)
+        self.assertEqual(len(p2_bars), 1650)
+        self.assertEqual(len(p3_bars), 1650)
+
+        enf_open = {"live": True}
+        wb_calls: list = []
+
+        def _wb_http(uri: str, params: dict, hdrs: dict):
+            wb_calls.append((uri, dict(params), dict(hdrs)))
+            # Shared Enforcer read-only token MUST be attached
+            self.assertEqual(hdrs.get("x-access-token"), "ENF_SHARED_TOKEN_ABCDEF123456")
+            cat = params.get("category")
+            if cat == "US_STOCK":
+                return 400, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found in US_STOCK"}
+            self.assertEqual(cat, "US_ETF")
+            lt = params.get("last_time")
+            if not lt:
+                return 200, {"result": p1_bars}
+            if lt == str(s_dec10 + 13 * 3600):
+                return 200, {"result": p2_bars}
+            return 200, {"result": p3_bars}
+
+        ad_sc_none = SchwabSyncAdapter(
+            token_path=str(self.tmp_path / "no_sc_tok.json"),
+            config_path=str(self.tmp_path / "no_sc_cfg.json"),
+            owns_token=True,
+            enforcer_running_fn=lambda: False,
+        )
+        ad_wb = WebullSyncAdapter(
+            config_path=str(enf_cfg_path),
+            standalone_mode=False,
+            webull_token_path=str(enf_tok_path),
+            http_get_fn=_wb_http,
+            enforcer_running_fn=lambda: enf_open["live"],
+            sleep_fn=lambda _s: None,
+        )
+        ctx = JournalAppContext(
+            db=self.db,
+            schwab_adapter=ad_sc_none,
+            webull_adapter=ad_wb,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(self.tmp_path / "no_sc_tok.json"),
+            config_path=str(enf_cfg_path),
+            token_path=str(self.tmp_path / "no_sc_tok.json"),
+            diagnostics_path=str(self.tmp_path / "wb_opt_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "wb_opt_bug.json"),
+            sync_cooldown_sec=0.0,
+        )
+
+        # 1. Live PnL Enforcer mutex -> paused with 0 HTTP calls
+        snap_live = ctx.get_chart_bars_snapshot("SPY 261218C600", "2026-12-10")
+        self.assertTrue(snap_live["manual_fetch_paused"])
+        self.assertFalse(snap_live["can_fetch_api"])
+        self.assertEqual(wb_calls, [])
+
+        # 2. Enforcer closes -> first-time SPY probe tries US_STOCK (400 miss) then US_ETF + completes multi-page 200 pagination!
+        enf_open["live"] = False
+        st_ok, pay_ok = ctx.fetch_chart_bars_coordinated("SPY 261218C600", "2026-12-10", manual=True)
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(pay_ok["fetched"])
+        self.assertEqual(pay_ok["fetched_broker"], "WEBULL")
+        self.assertEqual(pay_ok["bar_symbol"], "SPY")
+        self.assertTrue(pay_ok["is_option_underlying_chart"])
+        self.assertEqual(wb_calls[0][1]["category"], "US_STOCK")
+        self.assertEqual(wb_calls[1][1]["category"], "US_ETF")
+        self.assertEqual(wb_calls[2][1]["category"], "US_ETF")
+        # Wire memo cached ("SPY", "US_ETF")!
+        self.assertEqual(bsync._get_webull_wire_memo("SPY"), ("SPY", "US_ETF"))
+        # Shared Enforcer config and token.txt remained 100% untouched read-only!
+        self.assertEqual(enf_cfg_path.read_bytes(), cfg_bytes)
+        self.assertEqual(enf_tok_path.read_bytes(), tok_bytes)
+        self.assertEqual(enf_cfg_path.stat().st_mtime_ns, cfg_mtime_before)
+        self.assertEqual(enf_tok_path.stat().st_mtime_ns, tok_mtime_before)
+
+        # Verify PNLBAR01 storage: Dec 10 (target) in ohlcv_bars; Dec 9 (untraded prior) in ohlcv_days.bars_zblob (0 ohlcv_bars rows)!
+        conn = self.db._connect()
+        try:
+            d10_row = conn.execute("SELECT bars_zblob, bar_count FROM ohlcv_days WHERE symbol='SPY' AND trade_date_et='2026-12-10'").fetchone()
+            d9_row = conn.execute("SELECT bars_zblob, bar_count, is_complete FROM ohlcv_days WHERE symbol='SPY' AND trade_date_et='2026-12-09'").fetchone()
+            d9_bars_cnt = conn.execute(
+                "SELECT COUNT(*) FROM ohlcv_bars WHERE symbol='SPY' AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                (s_dec9, s_dec10),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertIsNotNone(d10_row)
+        self.assertIsNone(d10_row["bars_zblob"])
+        self.assertIsNotNone(d9_row)
+        self.assertIsNotNone(d9_row["bars_zblob"])
+        self.assertEqual(d9_bars_cnt, 0)
+
+        # 3. Direct 3-page fetch reaching Dec 8 (07:15 ET cutoff on full 1650 page 3) -> incomplete_prior_dates flags 2026-12-08!
+        # Also proves memoized ("SPY", "US_ETF") skips US_STOCK completely (0 wasted probes) and non-starving budget stays 4!
+        wb_calls.clear()
+        budget_check = [4]
+        res_3p = ad_wb.fetch_intraday_1m_bars(
+            "SPY",
+            "2026-12-09",
+            manual=True,
+            start_date_et="2026-12-07",
+            symbol_candidates=("SPY",),
+            probe_budget=budget_check,
+        )
+        self.assertTrue(res_3p["ok"])
+        self.assertEqual(len(wb_calls), 3)
+        self.assertTrue(all(c[1]["category"] == "US_ETF" for c in wb_calls))
+        self.assertEqual(budget_check[0], 4)  # productive pagination NEVER consumes probe budget!
+        self.assertIn("2026-12-08", res_3p["incomplete_prior_dates"])
+
+        # Persisting via upsert_ohlcv_lookback_batch stores Dec 8 (option-traded prior day) in ohlcv_bars with is_complete=0 (pre-market cutoff)!
+        p_map = ctx._partition_bars_by_et_date(res_3p["lookback_bars"], "2026-12-07", "2026-12-09")
+        self.db.upsert_ohlcv_lookback_batch(
+            "SPY",
+            "2026-12-09",
+            p_map,
+            source="webull_api",
+            bar_interval_min=1,
+            mark_lookback_attempted=False,
+            update_target=False,
+            incomplete_prior_dates=res_3p["incomplete_prior_dates"],
+        )
+        conn = self.db._connect()
+        try:
+            d8_row = conn.execute("SELECT bars_zblob, is_complete FROM ohlcv_days WHERE symbol='SPY' AND trade_date_et='2026-12-08'").fetchone()
+            d8_bars_cnt = conn.execute(
+                "SELECT COUNT(*) FROM ohlcv_bars WHERE symbol='SPY' AND bar_ts_utc >= ? AND bar_ts_utc < ?",
+                (s_dec8, s_dec9),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertIsNotNone(d8_row)
+        self.assertIsNone(d8_row["bars_zblob"])  # Dec 8 had SPY option trade -> stored in ohlcv_bars, NOT zblob!
+        self.assertGreater(d8_bars_cnt, 0)
+        self.assertEqual(int(d8_row["is_complete"]), 0)  # incomplete_prior_dates forced is_complete=0 despite 07:15 ET < 09:30 ET!
+
+        # 4. 4-Bucket Precedence Classifier matrix
+        c_b1_tok = bsync._classify_webull_md_failure(401, {"error_code": "INVALID_TOKEN", "message": "Token expired"})
+        self.assertEqual(c_b1_tok["bucket"], "token_401")
+        self.assertTrue(c_b1_tok["latch_eligible"])
+        self.assertEqual(c_b1_tok["latch_kind"], "token_401")
+
+        c_b1_ip = bsync._classify_webull_md_failure(403, {"error_code": "IP_NOT_ALLOWED", "message": "IP not in whitelist"})
+        self.assertEqual(c_b1_ip["bucket"], "ip_whitelist")
+        self.assertTrue(c_b1_ip["latch_eligible"])
+        self.assertEqual(c_b1_ip["latch_kind"], "entitlement")
+
+        c_b2_403 = bsync._classify_webull_md_failure(403, {"error_code": "SYMBOL_NOT_FOUND", "message": "Instrument not found"})
+        self.assertEqual(c_b2_403["bucket"], "symbol_or_category_miss")
+        self.assertFalse(c_b2_403["latch_eligible"])
+        self.assertEqual(c_b2_403["reason"], "symbol_not_found")
+
+        c_b3_403 = bsync._classify_webull_md_failure(403, {"error_code": "FORBIDDEN", "message": "Access denied"})
+        self.assertEqual(c_b3_403["bucket"], "entitlement")
+        self.assertTrue(c_b3_403["latch_eligible"])
+        self.assertEqual(c_b3_403["reason"], "webull_marketdata_unentitled")
+
+        c_b3_200 = bsync._classify_webull_md_failure(200, {"error_code": "SUBSCRIPTION_REQUIRED", "message": "Quote plan required"})
+        self.assertEqual(c_b3_200["bucket"], "entitlement")
+        self.assertTrue(c_b3_200["latch_eligible"])
+
+        c_b4_sig = bsync._classify_webull_md_failure(401, {"error_code": "INVALID_SIGNATURE", "message": "Bad x-signature"})
+        self.assertEqual(c_b4_sig["bucket"], "unknown_non_latching")
+        self.assertFalse(c_b4_sig["latch_eligible"])
+        self.assertEqual(c_b4_sig["reason"], "webull_marketdata_error")
+
+        c_b4_200 = bsync._classify_webull_md_failure(200, {"error_code": "SYSTEM_BUSY", "message": "Please retry shortly"})
+        self.assertEqual(c_b4_200["bucket"], "unknown_non_latching")
+        self.assertFalse(c_b4_200["latch_eligible"])
+        self.assertEqual(c_b4_200["reason"], "webull_marketdata_error")
+
+        # Audit regression (M4): HTTP 500 with "unknown"+"stock" & HTTP 401 with "invalid"+"security" stay Bucket 4, NOT Bucket 2!
+        c_b4_500 = bsync._classify_webull_md_failure(500, {"error_code": "INTERNAL_ERROR", "message": "Unknown error loading stock bars"})
+        self.assertEqual(c_b4_500["bucket"], "unknown_non_latching")
+        self.assertFalse(c_b4_500["latch_eligible"])
+        c_b4_401 = bsync._classify_webull_md_failure(401, {"error_code": "INVALID_SIGNATURE", "message": "Invalid security signature"})
+        self.assertEqual(c_b4_401["bucket"], "unknown_non_latching")
+        self.assertFalse(c_b4_401["latch_eligible"])
+
+        # Audit regression (M3): Disguised Webull HTTP 200 SYMBOL_NOT_FOUND memoizes 15m immediately without descending to 5m!
+        bsync._evict_webull_wire_memo("GHOST")
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    exec_id="gh_1", account="WEBULL_11112222", symbol="GHOST 261218C10",
+                    underlying="GHOST", asset_type="OPTION", exec_time_et="2026-12-10 09:40:00",
+                    side="BUY", qty="1", price="0.50", pos_effect="TO OPEN", source_seq=99,
+                )
+            ]
+        )
+        gh_intervals: list = []
+        ad_wb_gh = WebullSyncAdapter(
+            config_path=str(enf_cfg_path),
+            standalone_mode=False,
+            webull_token_path=str(enf_tok_path),
+            http_get_fn=lambda u, p, h: gh_intervals.append(p.get("interval")) or (200, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found"}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        ctx_gh = JournalAppContext(
+            db=self.db, schwab_adapter=ad_sc_none, webull_adapter=ad_wb_gh,
+            journal_config_path=str(j_cfg), journal_token_path=str(self.tmp_path / "no_sc_tok.json"),
+            config_path=str(enf_cfg_path), token_path=str(self.tmp_path / "no_sc_tok.json"),
+            diagnostics_path=str(self.tmp_path / "gh_d.jsonl"), bug_buffer_path=str(self.tmp_path / "gh_b.json"),
+            sync_cooldown_sec=0.0,
+        )
+        st_gh, pay_gh = ctx_gh.fetch_chart_bars_coordinated("GHOST 261218C10", "2026-12-10", manual=False)
+        self.assertEqual(st_gh, 200)
+        self.assertFalse(pay_gh["fetched"])
+        self.assertTrue(all(iv == "M1" for iv in gh_intervals))  # NEVER descended to M5/M15!
+        self.assertTrue(pay_gh["empty_bars_cached"])
+        self.assertFalse(pay_gh["should_auto_fetch"])
+
+    def test_option_root_index_resolution_consent_gate_weekend_and_schwab_404_memo(self) -> None:
+        """Verifies read-side option/index/share-class/adjusted-root resolution, strict public `$`
+        rejection vs internal allowlisted index normalizer, exact consent gate, Webull cash-index
+        exclusion + Schwab `$SPX` fetch, weekend/holiday auto-fetch suppression, and Schwab 400/404
+        empty memoization."""
+        import journal_db as jdb
+        from journal_server import JournalAppContext
+
+        # 1. Public vs internal `$` boundary
+        with self.assertRaises(ValueError):
+            jdb.normalize_chart_symbol("$SPX")
+        self.assertEqual(jdb.normalize_bar_cache_symbol("$SPX"), "$SPX")
+        self.assertTrue(jdb.is_bar_cache_symbol("$SPX"))
+        with self.assertRaises(ValueError):
+            jdb.normalize_bar_cache_symbol("$EVIL")
+
+        # 2. Option root, OCC, share-class, adjusted-root, and cash-index matrix
+        sp_spy = jdb.resolve_chart_instrument_spec("SPY 261120C600", asset_type="OPTION")
+        self.assertTrue(sp_spy["resolvable"] and sp_spy["is_option"] and not sp_spy["is_index"])
+        self.assertEqual(sp_spy["cache_symbol"], "SPY")
+        self.assertEqual(sp_spy["strike"], 600.0)
+        self.assertEqual(sp_spy["right"], "C")
+        self.assertEqual(sp_spy["expiry_short"], "11/20")
+        self.assertEqual(sp_spy["contract_label"], "11/20 600C")
+
+        sp_occ = jdb.resolve_chart_instrument_spec("QQQ261218P00510500", asset_type="OPTION")
+        self.assertTrue(sp_occ["resolvable"] and sp_occ["is_option"])
+        self.assertEqual(sp_occ["cache_symbol"], "QQQ")
+        self.assertEqual(sp_occ["strike"], 510.5)
+        self.assertEqual(sp_occ["put_call"], "PUT")
+
+        for brk_raw in ("BRK/B 261218C450", "BRK-B 261218C450", "BRK.B 261218C450", "BRKB 261218C450"):
+            sp_b = jdb.resolve_chart_instrument_spec(brk_raw, asset_type="OPTION")
+            self.assertEqual(sp_b["cache_symbol"], "BRK.B")
+            self.assertEqual(sp_b["cache_read_aliases"], ("BRK.B", "BRK/B", "BRK-B"))
+            self.assertEqual(sp_b["schwab_symbol"], "BRK/B")
+            self.assertEqual(sp_b["webull_symbols"], ("BRK-B", "BRK.B"))
+
+        sp_adj = jdb.resolve_chart_instrument_spec("TSLA1 261218C400", asset_type="OPTION")
+        self.assertTrue(sp_adj["resolvable"] and sp_adj["is_adjusted_root"])
+        self.assertEqual(sp_adj["display_underlying"], "TSLA")
+        self.assertEqual(sp_adj["cache_symbol"], "TSLA")
+        self.assertEqual(sp_adj["option_root"], "TSLA1")
+
+        for root_in, want_cache, want_disp in (
+            ("SPX 261204C5950", "$SPX", "SPX"),
+            ("SPXW 261204P5950", "$SPX", "SPX"),
+            ("NDX 261218C21000", "$NDX", "NDX"),
+            ("NDXP 261218P21000", "$NDX", "NDX"),
+            ("RUT 261218C2300", "$RUT", "RUT"),
+            ("RUTW 261218P2300", "$RUT", "RUT"),
+            ("VIX 261218C18", "$VIX", "VIX"),
+            ("VIXW 261218P18", "$VIX", "VIX"),
+            ("XSP 261218C600", "$XSP", "XSP"),
+            ("DJX 261218C440", "$DJX", "DJX"),
+            ("OEX 261218C2800", "$OEX", "OEX"),
+            ("XEO 261218P2800", "$OEX", "OEX"),
+        ):
+            sp_i = jdb.resolve_chart_instrument_spec(root_in, asset_type="OPTION")
+            self.assertTrue(sp_i["resolvable"] and sp_i["is_index"], msg=root_in)
+            self.assertEqual(sp_i["cache_symbol"], want_cache)
+            self.assertEqual(sp_i["display_underlying"], want_disp)
+            self.assertEqual(sp_i["schwab_symbol"], want_cache)
+            self.assertEqual(sp_i["webull_symbols"], ())
+
+        # Reduced-value NQX / MRUT MUST NOT map to full-value $NDX / $RUT
+        sp_nqx = jdb.resolve_chart_instrument_spec("NQX 261218C4200", asset_type="OPTION")
+        self.assertFalse(sp_nqx["is_index"])
+        self.assertEqual(sp_nqx["cache_symbol"], "NQX")
+
+        # Invalid option syntax / bad calendar date fails closed
+        for bad_opt in ("BADOPT 991332X0", "SPY 260230C500", "SPY 261218C0"):
+            sp_bad = jdb.resolve_chart_instrument_spec(bad_opt, asset_type="OPTION")
+            self.assertFalse(sp_bad["resolvable"], msg=bad_opt)
+            self.assertTrue(sp_bad["is_option"], msg=bad_opt)
+
+        # 3. Seed trades: SPXW on Dec 10, BRKB option on Dec 10 (with cached BRK/B equity bars),
+        #    NQX option on Dec 10 (for Schwab 404 memo), unresolvable option on Dec 10, and SPY option on Saturday & Christmas!
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="spx_1", account="WEBULL_111", symbol="SPXW 261204P5950", underlying="SPXW", asset_type="OPTION", exec_time_et="2026-12-10 10:00:00", side="BUY", qty="1", price="12.50", pos_effect="TO OPEN", source_seq=1),
+                self._mk_exec(exec_id="spx_2", account="WEBULL_111", symbol="SPXW 261204P5950", underlying="SPXW", asset_type="OPTION", exec_time_et="2026-12-10 10:15:00", side="SELL", qty="1", price="15.00", pos_effect="TO CLOSE", source_seq=2),
+                self._mk_exec(exec_id="brk_1", account="SCHWAB_101", symbol="BRKB 261218C450", underlying="BRKB", asset_type="OPTION", exec_time_et="2026-12-10 10:00:00", side="BUY", qty="1", price="4.10", pos_effect="TO OPEN", source_seq=3),
+                self._mk_exec(exec_id="nqx_1", account="SCHWAB_101", symbol="NQX 261218C4200", underlying="NQX", asset_type="OPTION", exec_time_et="2026-12-10 10:05:00", side="BUY", qty="1", price="3.00", pos_effect="TO OPEN", source_seq=4),
+                self._mk_exec(exec_id="bad_1", account="SCHWAB_101", symbol="WEIRD OPT CONTRACT", underlying="", asset_type="OPTION", exec_time_et="2026-12-10 10:06:00", side="BUY", qty="1", price="1.00", pos_effect="TO OPEN", source_seq=5),
+                self._mk_exec(exec_id="sat_1", account="SCHWAB_101", symbol="SPY 261218C600", underlying="SPY", asset_type="OPTION", exec_time_et="2026-12-12 10:00:00", side="BUY", qty="1", price="2.00", pos_effect="TO OPEN", source_seq=6),
+                self._mk_exec(exec_id="xmas_1", account="SCHWAB_101", symbol="SPY 261218C600", underlying="SPY", asset_type="OPTION", exec_time_et="2026-12-25 10:00:00", side="BUY", qty="1", price="2.00", pos_effect="TO OPEN", source_seq=7),
+            ]
+        )
+
+        # Share-class alias read fallback: bars cached under "BRK/B" are transparently found when viewing "BRKB 261218C450"
+        s_d10, _, _ = jdb.et_date_utc_bounds("2026-12-10")
+        self.db.upsert_ohlcv_day_bars(
+            "BRK/B",
+            "2026-12-10",
+            [{"bar_ts_utc": s_d10 + 10 * 3600, "open": 451.0, "high": 452.5, "low": 450.5, "close": 452.0, "volume": 5000}],
+            source="schwab_api",
+            bar_interval_min=1,
+            is_complete=True,
+        )
+
+        # Webull-only context: SPXW excludes WEBULL with 0 HTTP calls + calm index subtitle
+        wb_cfg = self.tmp_path / "wb_idx_cfg.json"
+        wb_cfg.write_text(json.dumps({"brokers": {"WEBULL": {"app_key": "WK1", "app_secret": "WS1"}}}), encoding="utf-8")
+        j_cfg = self.tmp_path / "j_idx_cfg.json"
+        j_cfg.write_text(json.dumps({"auto_fetch_chart_bars": True}), encoding="utf-8")
+        wb_idx_hits: list = []
+        ad_wb_idx = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True,
+            http_get_fn=lambda u, p, h: wb_idx_hits.append((u, p)) or (200, {}),
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        ad_sc_none = SchwabSyncAdapter(
+            token_path=str(self.tmp_path / "no_tok.json"), config_path=str(self.tmp_path / "no_cfg.json"),
+            owns_token=True, enforcer_running_fn=lambda: False,
+        )
+        ctx_wb_only = JournalAppContext(
+            db=self.db, schwab_adapter=ad_sc_none, webull_adapter=ad_wb_idx,
+            journal_config_path=str(j_cfg), journal_token_path=str(self.tmp_path / "no_tok.json"),
+            diagnostics_path=str(self.tmp_path / "idx_d.jsonl"), bug_buffer_path=str(self.tmp_path / "idx_b.json"),
+            sync_cooldown_sec=0.0,
+        )
+        snap_wb_spx = ctx_wb_only.get_chart_bars_snapshot("SPXW 261204P5950", "2026-12-10")
+        self.assertFalse(snap_wb_spx["can_fetch_api"])
+        self.assertEqual(snap_wb_spx["manual_brokers"], [])
+        self.assertIn("$SPX", snap_wb_spx["subtitle"])
+        self.assertIn("SPX/SPXW", snap_wb_spx["subtitle"])
+        # Direct Webull adapter call on "$SPX" also makes 0 HTTP calls!
+        res_wb_idx_direct = ad_wb_idx.fetch_intraday_1m_bars("$SPX", "2026-12-10", manual=True)
+        self.assertEqual(res_wb_idx_direct["reason"], "webull_index_unsupported")
+        self.assertEqual(wb_idx_hits, [])
+
+        # Schwab-enabled context: fetches $SPX (encoded %24SPX), rejects untraded equity "SPX" (403),
+        # memoizes Schwab 404 on NQX, fails closed on WEIRD OPT CONTRACT, suppresses weekend/holiday auto-fetch!
+        sc_tok = self.tmp_path / "sc_idx_tok.json"
+        sc_tok.write_text(json.dumps({"creation_timestamp": 1796000000, "token": {"access_token": "T1", "refresh_token": "R1", "expires_at": int(time.time()) + 1800}}), encoding="utf-8")
+        sc_cfg = self.tmp_path / "sc_idx_cfg.json"
+        sc_cfg.write_text(json.dumps({"brokers": {"SCHWAB": {"app_key": "SK1", "app_secret": "SS1"}}}), encoding="utf-8")
+        sc_urls: list = []
+
+        def _sc_get(url: str, _tok: str):
+            sc_urls.append(url)
+            if "symbol=%24SPX" in url:
+                return 200, {"candles": [{"datetime": (s_d10 + 10 * 3600) * 1000, "open": 5950.0, "high": 5955.0, "low": 5948.0, "close": 5952.0, "volume": 0}]}
+            if "symbol=NQX" in url:
+                return 404, {"error": "symbol not found"}
+            return 200, {"candles": []}
+
+        ad_sc = SchwabSyncAdapter(
+            token_path=str(sc_tok), config_path=str(sc_cfg), owns_token=True,
+            http_get_fn=_sc_get, enforcer_running_fn=lambda: False,
+        )
+        ctx_sc = JournalAppContext(
+            db=self.db, schwab_adapter=ad_sc, webull_adapter=ad_wb_idx,
+            journal_config_path=str(j_cfg), journal_token_path=str(sc_tok),
+            diagnostics_path=str(self.tmp_path / "sc_idx_d.jsonl"), bug_buffer_path=str(self.tmp_path / "sc_idx_b.json"),
+            sync_cooldown_sec=0.0,
+        )
+
+        # Exact consent gate: untraded equity "SPX" rejected with 403!
+        st_403, pay_403 = ctx_sc.fetch_chart_bars_coordinated("SPX", "2026-12-10", manual=True)
+        self.assertEqual(st_403, 403)
+        self.assertEqual(pay_403["code"], "untraded_symbol_date")
+
+        # Share-class alias read fallback verified via snapshot
+        snap_brk = ctx_sc.get_chart_bars_snapshot("BRKB 261218C450", "2026-12-10")
+        self.assertEqual(snap_brk["bar_symbol"], "BRK.B")
+        self.assertEqual(len(snap_brk["bars"]), 1)
+        self.assertAlmostEqual(snap_brk["bars"][0]["c"], 452.0, places=2)
+
+        # Schwab $SPX fetch succeeds with zero volume
+        st_spx, pay_spx = ctx_sc.fetch_chart_bars_coordinated("SPXW 261204P5950", "2026-12-10", manual=True)
+        self.assertEqual(st_spx, 200)
+        self.assertTrue(pay_spx["fetched"])
+        self.assertEqual(pay_spx["bar_symbol"], "$SPX")
+        self.assertFalse(pay_spx["has_volume"])
+        self.assertTrue(any("symbol=%24SPX" in u for u in sc_urls))
+
+        # Unresolvable option fails closed cleanly
+        st_bad, pay_bad = ctx_sc.fetch_chart_bars_coordinated("WEIRD OPT CONTRACT", "2026-12-10", manual=True)
+        self.assertEqual(st_bad, 200)
+        self.assertFalse(pay_bad["fetched"])
+        self.assertEqual(pay_bad["reason"], "option_contract")
+
+        # Schwab 404 on NQX memoizes empty at 15m so auto-fetch never loops!
+        sc_urls.clear()
+        st_nqx, pay_nqx = ctx_sc.fetch_chart_bars_coordinated("NQX 261218C4200", "2026-12-10", manual=False)
+        self.assertEqual(st_nqx, 200)
+        self.assertFalse(pay_nqx["fetched"])
+        self.assertEqual(len(sc_urls), 1)
+        self.assertTrue(pay_nqx["empty_bars_cached"])
+        self.assertFalse(pay_nqx["should_auto_fetch"])
+
+        # Weekend (Saturday 2026-12-12) & NYSE holiday (Christmas 2026-12-25) suppress auto-fetch (snapshot + coordinated!)
+        self.assertFalse(ctx_sc.get_chart_bars_snapshot("SPY 261218C600", "2026-12-12")["should_auto_fetch"])
+        self.assertFalse(ctx_sc.get_chart_bars_snapshot("SPY 261218C600", "2026-12-25")["should_auto_fetch"])
+        sc_urls.clear()
+        st_wknd, pay_wknd = ctx_sc.fetch_chart_bars_coordinated("SPY 261218C600", "2026-12-12", manual=False)
+        self.assertEqual(st_wknd, 200)
+        self.assertEqual(pay_wknd["reason"], "non_trading_day")
+        self.assertEqual(sc_urls, [])
+
+        # Audit regression (H1): Pre-existing BRK/B alias cache row (`lookback_attempted=0`) updates matched_symbol `BRK/B` on backfill so it NEVER loops!
+        s_d09, _, _ = jdb.et_date_utc_bounds("2026-12-09")
+        sc_urls.clear()
+        st_bk, pay_bk = ctx_sc.fetch_chart_bars_coordinated("BRKB 261218C450", "2026-12-10", manual=False)
+        self.assertEqual(st_bk, 200)
+        self.assertTrue(pay_bk["lookback_complete"])
+        self.assertFalse(pay_bk["should_backfill_lookback"])
+
+        # Audit regression (H2): Schwab cash-index option with underlying='SPX.X' still matches `$SPX` sibling overlay & traded_prior_dates!
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="spxx_p1", account="SCHWAB_101", symbol="SPXW 261204C6000", underlying="SPX.X", asset_type="OPTION", exec_time_et="2026-12-09 10:00:00", side="BUY", qty="1", price="8.00", pos_effect="TO OPEN", source_seq=50),
+                self._mk_exec(exec_id="spxx_t1", account="SCHWAB_101", symbol="SPXW 261204C6000", underlying="SPX.X", asset_type="OPTION", exec_time_et="2026-12-10 10:05:00", side="BUY", qty="1", price="9.00", pos_effect="TO OPEN", source_seq=51),
+            ]
+        )
+        spx_sp = jdb.resolve_chart_instrument_spec("SPXW 261204P5950", asset_type="OPTION")
+        spx_aux = self.db.get_underlying_chart_day_aux(spx_sp, "SPXW 261204P5950", "2026-12-10")
+        self.assertEqual(spx_aux["sibling_overlay"]["sibling_count"], 2)
+        self.assertIn("SPXW 261204C6000", spx_aux["sibling_overlay"]["sibling_symbols"])
+        self.db.upsert_ohlcv_lookback_batch(
+            "$SPX",
+            "2026-12-10",
+            {
+                "2026-12-09": [{"bar_ts_utc": s_d09 + 10 * 3600, "open": 5940.0, "high": 5945.0, "low": 5938.0, "close": 5942.0, "volume": 0}],
+                "2026-12-10": [{"bar_ts_utc": s_d10 + 10 * 3600, "open": 5950.0, "high": 5955.0, "low": 5948.0, "close": 5952.0, "volume": 0}],
+            },
+            source="schwab_api",
+            has_volume=False,
+            bar_interval_min=1,
+            target_is_complete=True,
+        )
+        conn_h2 = self.db._connect()
+        try:
+            spx_d9_row = conn_h2.execute("SELECT bars_zblob FROM ohlcv_days WHERE symbol='$SPX' AND trade_date_et='2026-12-09'").fetchone()
+            spx_d9_cnt = conn_h2.execute("SELECT COUNT(*) FROM ohlcv_bars WHERE symbol='$SPX' AND bar_ts_utc >= ? AND bar_ts_utc < ?", (s_d09, s_d10)).fetchone()[0]
+        finally:
+            conn_h2.close()
+        self.assertIsNotNone(spx_d9_row)
+        self.assertIsNone(spx_d9_row["bars_zblob"])
+        self.assertEqual(spx_d9_cnt, 1)
+
+    def test_option_split_exclusion_csv_misupload_legacy_contract_blank_underlying_and_pnlbak(self) -> None:
+        """Verifies split-normalization exclusion of option fills, OTM & deep-ITM option-premium
+        CSV mis-upload guard, SPX alias CSV upload, legacy contract-CSV [Underlying | Contract CSV]
+        preservation, blank-underlying SQL prefix fallback, manual_expiry coverage exclusion, and
+        .pnlbak row-count parity with cash-index + option-underlying bars."""
+        import journal_db as jdb
+        from journal_server import JournalAppContext
+
+        s_d10, _, _ = jdb.et_date_utc_bounds("2026-12-10")
+        s_d09, _, _ = jdb.et_date_utc_bounds("2026-12-09")
+        t_940 = s_d10 + 9 * 3600 + 40 * 60
+        t_945 = s_d10 + 9 * 3600 + 45 * 60
+        t_1615 = s_d10 + 16 * 3600 + 15 * 60
+
+        # 1. Split-normalization exclusion: $2.35 option fills on $598 SPY bars MUST be no-op!
+        spy_bars = [
+            {"bar_ts_utc": t_940, "open": 598.0, "high": 599.0, "low": 597.5, "close": 598.5, "volume": 10000},
+            {"bar_ts_utc": t_945, "open": 598.5, "high": 599.5, "low": 598.0, "close": 599.0, "volume": 12000},
+        ]
+        opt_fills_only = [
+            {"exec_ts_utc": t_940 + 10, "price": 2.35, "asset_type": "OPTION", "symbol": "SPY 261218C600"},
+            {"exec_ts_utc": t_945 + 10, "price": 2.85, "asset_type": "OPTION", "symbol": "SPY 261218C600"},
+        ]
+        self.assertFalse(jdb.normalize_bars_for_post_trade_split(spy_bars, opt_fills_only, bar_interval_min=1)["applied"])
+
+        # Mixed equity + option day: equity 2:1 reverse-split fills trigger exact 2:1 scaling while option fills are ignored
+        mixed_fills = opt_fills_only + [
+            {"exec_ts_utc": t_940 + 15, "price": 299.20, "asset_type": "EQUITY", "symbol": "SPY"},
+            {"exec_ts_utc": t_945 + 15, "price": 299.50, "asset_type": "EQUITY", "symbol": "SPY"},
+        ]
+        sp_mix = jdb.normalize_bars_for_post_trade_split(spy_bars, mixed_fills, bar_interval_min=1)
+        self.assertTrue(sp_mix["applied"])
+        self.assertAlmostEqual(sp_mix["factor"], 2.0, places=4)
+
+        # 2. Option-premium CSV mis-upload guard: rejects BOTH OTM ($2.35 on 600C) and deep-ITM ($45 on 555C)
+        otm_csv = (
+            "time,open,high,low,close,volume\n"
+            f"{t_940},2.30,2.45,2.25,2.40,120\n"
+            f"{t_940 + 60},2.40,2.60,2.35,2.55,100\n"
+            f"{t_945},2.80,2.95,2.75,2.90,90\n"
+        ).encode("utf-8")
+        with self.assertRaisesRegex(ValueError, "option contract premiums"):
+            jdb.parse_ohlcv_1m_csv_bytes(
+                otm_csv, "SPY", "2026-12-10",
+                option_fills=opt_fills_only, option_strike=600.0,
+            )
+
+        itm_fills = [
+            {"exec_ts_utc": t_940 + 10, "price": 45.00, "asset_type": "OPTION", "symbol": "SPY 261218C555"},
+            {"exec_ts_utc": t_945 + 10, "price": 46.20, "asset_type": "OPTION", "symbol": "SPY 261218C555"},
+        ]
+        itm_csv = (
+            "time,open,high,low,close,volume\n"
+            f"{t_940},44.80,45.40,44.60,45.10,80\n"
+            f"{t_940 + 60},45.10,45.60,45.00,45.50,60\n"
+            f"{t_945},46.00,46.50,45.80,46.30,70\n"
+        ).encode("utf-8")
+        with self.assertRaisesRegex(ValueError, "option contract premiums"):
+            jdb.parse_ohlcv_1m_csv_bytes(
+                itm_csv, "SPY", "2026-12-10",
+                option_fills=itm_fills, option_strike=555.0,
+            )
+
+        # Legitimate SPX underlying CSV using ^GSPC alias succeeds for $SPX
+        spx_csv = (
+            "symbol,time,open,high,low,close\n"
+            f"^GSPC,{t_940},5950.0,5955.0,5948.0,5952.0\n"
+            f"^GSPC,{t_940 + 60},5952.0,5958.0,5951.0,5956.0\n"
+            f"^GSPC,{t_945},5956.0,5960.0,5954.0,5959.0\n"
+        ).encode("utf-8")
+        spx_spec = jdb.resolve_chart_instrument_spec("SPXW 261204P5950", asset_type="OPTION")
+        parsed_spx = jdb.parse_ohlcv_1m_csv_bytes(
+            spx_csv, "$SPX", "2026-12-10",
+            accepted_symbols=spx_spec["csv_symbol_aliases"],
+            option_fills=[{"exec_ts_utc": t_940 + 10, "price": 12.50, "asset_type": "OPTION"}],
+            option_strike=5950.0,
+        )
+        self.assertEqual(parsed_spx["symbol"], "$SPX")
+        self.assertEqual(len(parsed_spx["bars"]), 3)
+        self.assertFalse(parsed_spx["has_volume"])
+
+        # 3. manual_expiry (16:15 ET $0.00) excluded from _count_covered_fill_buckets
+        cov_c, tot_c = jdb._count_covered_fill_buckets(
+            [t_940, t_945],
+            [
+                {"exec_ts_utc": t_940 + 5, "source": "tos_csv"},
+                {"exec_ts_utc": t_1615, "source": "manual_expiry"},
+            ],
+            1,
+        )
+        self.assertEqual((cov_c, tot_c), (1, 1))
+
+        # 4. Legacy contract CSV preservation ([Underlying | Contract CSV]) + blank-underlying SQL fallback
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="leg_1", account="SCHWAB_101", symbol="SPY 261218C600", underlying="SPY", asset_type="OPTION", exec_time_et="2026-12-10 09:40:10", side="BUY", qty="1", price="2.35", pos_effect="TO OPEN", source_seq=1),
+                self._mk_exec(exec_id="leg_2", account="SCHWAB_101", symbol="SPY 261218C600", underlying="SPY", asset_type="OPTION", exec_time_et="2026-12-10 09:45:10", side="SELL", qty="1", price="2.85", pos_effect="TO CLOSE", source_seq=2),
+                # Blank-underlying legacy CSV option execution on TSLA1 (prior day Dec 9 + target day Dec 10)
+                self._mk_exec(exec_id="bl_p1", account="SCHWAB_101", symbol="TSLA1 261218C400", underlying="", asset_type="OPTION", exec_time_et="2026-12-09 09:40:10", side="BUY", qty="1", price="5.00", pos_effect="TO OPEN", source_seq=3),
+                self._mk_exec(exec_id="bl_p2", account="SCHWAB_101", symbol="TSLA1 261218C400", underlying="", asset_type="OPTION", exec_time_et="2026-12-09 09:45:10", side="SELL", qty="1", price="6.00", pos_effect="TO CLOSE", source_seq=4),
+                self._mk_exec(exec_id="bl_t1", account="SCHWAB_101", symbol="TSLA1 261218C400", underlying="", asset_type="OPTION", exec_time_et="2026-12-10 09:40:10", side="BUY", qty="1", price="5.50", pos_effect="TO OPEN", source_seq=5),
+                self._mk_exec(exec_id="bl_t2", account="SCHWAB_101", symbol="TSLA 261218P380", underlying="", asset_type="OPTION", exec_time_et="2026-12-10 09:45:10", side="BUY", qty="1", price="4.20", pos_effect="TO OPEN", source_seq=6),
+            ]
+        )
+        # Seed BOTH underlying SPY bars ($598) AND legacy contract-keyed CSV bars ($2.35)
+        self.db.upsert_ohlcv_day_bars("SPY", "2026-12-10", spy_bars, source="schwab_api", bar_interval_min=1, is_complete=True)
+        self.db.upsert_ohlcv_day_bars(
+            "SPY 261218C600",
+            "2026-12-10",
+            [{"bar_ts_utc": t_940, "open": 2.30, "high": 2.45, "low": 2.25, "close": 2.40, "volume": 50}],
+            source="csv_1m",
+            bar_interval_min=1,
+            is_complete=True,
+        )
+        self.db.upsert_ohlcv_day_bars("$SPX", "2026-12-10", parsed_spx["bars"], source="csv_1m", has_volume=False, bar_interval_min=1, is_complete=True)
+
+        # Upsert TSLA multi-day batch: blank-underlying TSLA1 on Dec 9 MUST be detected as traded_prior_date -> ohlcv_bars (bars_zblob IS NULL)!
+        self.db.upsert_ohlcv_lookback_batch(
+            "TSLA",
+            "2026-12-10",
+            {
+                "2026-12-09": [{"bar_ts_utc": s_d09 + 9 * 3600 + 40 * 60, "open": 395.0, "high": 398.0, "low": 394.0, "close": 397.0, "volume": 5000}],
+                "2026-12-10": [{"bar_ts_utc": t_940, "open": 401.0, "high": 403.0, "low": 400.0, "close": 402.0, "volume": 6000}],
+            },
+            source="schwab_api",
+            bar_interval_min=1,
+            target_is_complete=True,
+        )
+        conn = self.db._connect()
+        try:
+            tsla_d9 = conn.execute("SELECT bars_zblob FROM ohlcv_days WHERE symbol='TSLA' AND trade_date_et='2026-12-09'").fetchone()
+            tsla_d9_rows = conn.execute("SELECT COUNT(*) FROM ohlcv_bars WHERE symbol='TSLA' AND bar_ts_utc >= ? AND bar_ts_utc < ?", (s_d09, s_d10)).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertIsNotNone(tsla_d9)
+        self.assertIsNone(tsla_d9["bars_zblob"])
+        self.assertEqual(tsla_d9_rows, 1)
+
+        # Verify get_underlying_chart_day_aux finds BOTH blank-underlying TSLA1 and TSLA sibling options!
+        tsla_spec = jdb.resolve_chart_instrument_spec("TSLA1 261218C400", asset_type="OPTION")
+        tsla_aux = self.db.get_underlying_chart_day_aux(tsla_spec, "TSLA1 261218C400", "2026-12-10")
+        self.assertEqual(tsla_aux["sibling_overlay"]["sibling_count"], 2)
+        self.assertEqual(set(tsla_aux["sibling_overlay"]["sibling_symbols"]), {"TSLA1 261218C400", "TSLA 261218P380"})
+
+        j_cfg = self.tmp_path / "j_leg_cfg.json"
+        j_cfg.write_text(json.dumps({"auto_fetch_chart_bars": False}), encoding="utf-8")
+        ad_sc_none = SchwabSyncAdapter(token_path=str(self.tmp_path / "nt.json"), config_path=str(self.tmp_path / "nc.json"), owns_token=True, enforcer_running_fn=lambda: False)
+        ad_wb_none = WebullSyncAdapter(config_path=str(self.tmp_path / "nw.json"), standalone_mode=True, enforcer_running_fn=lambda: False)
+        ctx = JournalAppContext(
+            db=self.db, schwab_adapter=ad_sc_none, webull_adapter=ad_wb_none,
+            journal_config_path=str(j_cfg), journal_token_path=str(self.tmp_path / "nt.json"),
+            diagnostics_path=str(self.tmp_path / "lg_d.jsonl"), bug_buffer_path=str(self.tmp_path / "lg_b.json"),
+            sync_cooldown_sec=0.0,
+        )
+        snap_und = ctx.get_chart_bars_snapshot("SPY 261218C600", "2026-12-10")
+        self.assertTrue(snap_und["has_legacy_contract_bars"])
+        self.assertEqual(snap_und["bar_scope"], "underlying")
+        self.assertEqual(snap_und["bar_symbol"], "SPY")
+        self.assertAlmostEqual(snap_und["bars"][0]["o"], 598.0, places=2)
+        self.assertIsNone(snap_und["split_adjustment"])
+
+        snap_con = ctx.get_chart_bars_snapshot("SPY 261218C600", "2026-12-10", bar_scope="contract")
+        self.assertEqual(snap_con["bar_scope"], "contract")
+        self.assertEqual(snap_con["bar_symbol"], "SPY 261218C600")
+        self.assertAlmostEqual(snap_con["bars"][0]["o"], 2.30, places=2)
+
+        # 5. .pnlbak backup/restore roundtrip preserves exact ohlcv_bars counts including $SPX + SPY + TSLA
+        bak_path = self.tmp_path / "opt_bars.pnlbak"
+        exp_res = jdb.write_journal_backup_file(
+            self.db,
+            str(bak_path),
+            journal_config_path=str(j_cfg),
+            app_version="2.8.3",
+        )
+        self.assertEqual(exp_res["counts"]["ohlcv_bars"], 8)  # 2 SPY + 1 legacy SPY opt + 3 $SPX + 2 TSLA
+        stage_d = self.tmp_path / "pnlbak_stage"
+        stage_d.mkdir(parents=True, exist_ok=True)
+        staged = jdb.stage_journal_backup_restore(str(bak_path), str(stage_d), target_page_size=self.db.get_page_size())
+        self.assertEqual(staged["counts"]["ohlcv_bars"], exp_res["counts"]["ohlcv_bars"])
+
+    def test_option_underlying_chart_js_canvas_harness(self) -> None:
+        """Node.js canvas execution harness verifying mixed [All <Underlying>] share+option overlays,
+        per-fill & per-bridge asset_type anchoring, Auto-Y immunity to option premiums & far-OTM
+        strikes, all 3 resolveBridgeEndpoint branches, carried_in & 16:15 ET manual_expiry anchoring,
+        zero-volume index full-height plot (volH === 0), Call/Put Open/Close glyphs, same-second
+        vertical fan de-collision, mobile touch sibling popover vs primary spotlight, and sibling
+        zero-network offline broadcast."""
+        from journal_server import DASHBOARD_HTML_TEMPLATE
+
+        m_sc = re.search(r"<script>([\s\S]*?)</script>", DASHBOARD_HTML_TEMPLATE)
+        self.assertIsNotNone(m_sc)
+        assert m_sc is not None
+        js_code = m_sc.group(1)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        def _extract_fn(src: str, sig: str) -> str:
+            idx = src.index(sig)
+            brace = src.index("{", idx)
+            depth = 0
+            in_str = None
+            esc_ch = False
+            in_sl = False
+            in_ml = False
+            i = brace
+            while i < len(src):
+                ch = src[i]
+                nxt = src[i + 1] if i + 1 < len(src) else ""
+                if in_sl:
+                    if ch == "\n":
+                        in_sl = False
+                elif in_ml:
+                    if ch == "*" and nxt == "/":
+                        in_ml = False
+                        i += 1
+                elif in_str:
+                    if esc_ch:
+                        esc_ch = False
+                    elif ch == "\\":
+                        esc_ch = True
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch == "/" and nxt == "/":
+                        in_sl = True
+                        i += 1
+                    elif ch == "/" and nxt == "*":
+                        in_ml = True
+                        i += 1
+                    elif ch in ("'", '"', "`"):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return src[idx : i + 1]
+                i += 1
+            raise AssertionError(f"Could not extract {sig}")
+
+        consts_start = js_code.index("const CHART_IND_TYPES =")
+        consts_end = js_code.index("function cloneDefaultDayChartPrefs()")
+        consts_js = js_code[consts_start:consts_end]
+        fns_js = "\n\n".join(
+            _extract_fn(js_code, sig)
+            for sig in (
+                "function cloneDefaultDayChartPrefs(",
+                "function getEffectiveChartHeightPx(",
+                "function formatIsoMmDd(",
+                "function fmtCompactStrike(",
+                "function buildAggregatedMarkersForFills(",
+                "function computeIndicatorsOnComputed(",
+                "function createIntradayTickerChart(",
+            )
+        )
+        harness = (
+            "const assert = require('assert');\n"
+            + consts_js + "\n"
+            "class FakeClassList {\n"
+            "  constructor() { this.s = new Set(); }\n"
+            "  add(c) { this.s.add(c); }\n"
+            "  remove(c) { this.s.delete(c); }\n"
+            "  contains(c) { return this.s.has(c); }\n"
+            "  toggle(c, f) { const on = (f === undefined) ? !this.s.has(c) : Boolean(f); if (on) this.s.add(c); else this.s.delete(c); return on; }\n"
+            "}\n"
+            "function makeMockCtx() {\n"
+            "  const log = { texts: [], fills: [], strokes: [], moveTos: [], lineTos: [] };\n"
+            "  const ctx = {\n"
+            "    _log: log, fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1, font: '', textAlign: 'left', textBaseline: 'top',\n"
+            "    setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, closePath() {}, clip() {}, rect() {}, arc() {}, setLineDash() {},\n"
+            "    moveTo(x, y) { log.moveTos.push([x, y]); },\n"
+            "    lineTo(x, y) { log.lineTos.push([x, y]); },\n"
+            "    fillRect() {}, strokeRect() {},\n"
+            "    fill() { log.fills.push({ style: this.fillStyle, alpha: this.globalAlpha }); },\n"
+            "    stroke() { log.strokes.push({ style: this.strokeStyle, alpha: this.globalAlpha }); },\n"
+            "    fillText(t, x, y) { log.texts.push({ text: String(t), x, y, style: this.fillStyle, alpha: this.globalAlpha }); },\n"
+            "    strokeText() {},\n"
+            "    measureText(t) { return { width: String(t).length * 6.5 }; },\n"
+            "  };\n"
+            "  return ctx;\n"
+            "}\n"
+            "class FakeDomNode {\n"
+            "  constructor(role) {\n"
+            "    this.role = role || ''; this.style = {}; this.className = ''; this.textContent = ''; this.innerHTML = '';\n"
+            "    this.classList = new FakeClassList(); this._listeners = new Map(); this.captured = new Set();\n"
+            "    this.clientWidth = 900; this.clientHeight = 440; this.width = 0; this.height = 0; this._children = [];\n"
+            "    this._ctx = role === 'canvas' ? makeMockCtx() : null;\n"
+            "  }\n"
+            "  getContext() { return this._ctx; }\n"
+            "  addEventListener(t, fn) { if (!this._listeners.has(t)) this._listeners.set(t, []); this._listeners.get(t).push(fn); }\n"
+            "  removeEventListener(t, fn) { const a = this._listeners.get(t); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } }\n"
+            "  dispatch(t, ev) { const a = (this._listeners.get(t) || []).slice(); a.forEach(fn => fn(ev)); }\n"
+            "  setPointerCapture(id) { this.captured.add(id); }\n"
+            "  hasPointerCapture(id) { return this.captured.has(id); }\n"
+            "  releasePointerCapture(id) { this.captured.delete(id); }\n"
+            "  getBoundingClientRect() { return { left: 0, top: 0, width: 900, height: 440 }; }\n"
+            "  contains(target) { return target === this || this._children.includes(target); }\n"
+            "  querySelector(sel) { return this._roles && this._roles[sel] ? this._roles[sel] : null; }\n"
+            "  querySelectorAll() { return []; }\n"
+            "}\n"
+            "const winNode = new FakeDomNode('window');\n"
+            "const docNode = new FakeDomNode('document');\n"
+            "const window = {\n"
+            "  innerWidth: 1280, innerHeight: 900, devicePixelRatio: 1,\n"
+            "  matchMedia: () => ({ matches: false }),\n"
+            "  addEventListener: (t, fn) => winNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => winNode.removeEventListener(t, fn),\n"
+            "  requestAnimationFrame: (fn) => { fn(); return 0; }, cancelAnimationFrame: () => {},\n"
+            "};\n"
+            "const document = {\n"
+            "  addEventListener: (t, fn) => docNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => docNode.removeEventListener(t, fn),\n"
+            "  getElementById: () => null,\n"
+            "};\n"
+            "let lastAnyScrollMs = 0; let autoLoadToggleInFlight = false;\n"
+            "const dayChartRegistry = new Map(); const spotMaps = new Map();\n"
+            "const scrolledRows = [];\n"
+            "function getBoundedSpotlightMap(d, create) { if (!spotMaps.has(d) && create) spotMaps.set(d, new Map()); return spotMaps.get(d) || new Map(); }\n"
+            "function syncSubTableSpotlightClasses() {}\n"
+            "function scrollSubTableRowIntoViewLocal(idx, tid) { scrolledRows.push([idx, tid]); }\n"
+            "function saveDayChartPrefs() {}\n"
+            "function appendPriceFilterToParams() {}\n"
+            "function assignPriceFilterToBody(b) { return b; }\n"
+            "function readBlobAsBase64() { return Promise.resolve(''); }\n"
+            "function hexToRgba(h, a) { return 'rgba(56,189,248,' + a + ')'; }\n"
+            "function fmtShares(v) { return String(v || 0); }\n"
+            "function fmtMoney(v, sign) { const n = Number(v || 0); return (sign && n > 0 ? '+' : '') + '$' + n.toFixed(2); }\n"
+            "function fmtPrice(v) { return '$' + Number(v || 0).toFixed(2); }\n"
+            "function fmtAxisPrice(v) { return '$' + Number(v || 0).toFixed(2); }\n"
+            "function fmtHold(s) { return String(s || 0) + 's'; }\n"
+            "function fmtCompactVol(v) { return String(v || 0); }\n"
+            "function fmtSecEtFull(s) { const hh = Math.floor(s / 3600); const mm = Math.floor((s % 3600) / 60); const ss = s % 60; return String(hh).padStart(2,'0')+':'+String(mm).padStart(2,'0')+':'+String(ss).padStart(2,'0'); }\n"
+            "function formatMinEtLabel(m) { return String(Math.floor(m / 60)).padStart(2,'0')+':'+String(m % 60).padStart(2,'0'); }\n"
+            "function pnlClass(v) { return Number(v || 0) >= 0 ? 'pos' : 'neg'; }\n"
+            "function computeNiceTicks(lo, hi, n) { const step = (hi - lo) / Math.max(1, n); const ticks = []; for (let k = 0; k <= n; k++) ticks.push(lo + k * step); return { ticks }; }\n"
+            "function traceRoundRect() {}\n"
+            "function positionAnchoredMarkerTooltip(w, tip) { tip.style.display = 'block'; }\n"
+            "function esc(s) { return String(s == null ? '' : s); }\n"
+            "const state = {\n"
+            "  accountFilter: 'ALL', pnlMode: 'net', navActionSeq: 1, openIndConfigChartKey: null,\n"
+            "  dayChartPrefs: null, dayChartViewports: new Map(),\n"
+            "  currentDayTradesBySymbol: new Map([\n"
+            "    ['SPY 261222C600', [{ trade_id: 't_opt_1', side: 'LONG', hold_seconds: 600, display_pnl: 150, day_closed_shares: 2 }, { trade_id: 't_carry', side: 'LONG', hold_seconds: 86400, display_pnl: 200, day_closed_shares: 1 }]],\n"
+            "    ['SPXW 261222P5950', [{ trade_id: 't_spx', side: 'LONG', hold_seconds: 300, display_pnl: 300, day_closed_shares: 1 }]]\n"
+            "  ]),\n"
+            "  autoFetchChartBars: false,\n"
+            "};\n"
+            "const apiPayloads = new Map();\n"
+            "const apiCalls = [];\n"
+            "async function apiCall(url, method, body) {\n"
+            "  apiCalls.push({ url, method: method || 'GET', body });\n"
+            "  if (url === '/api/chart-bars/fetch') return Object.assign({}, apiPayloads.get(body.symbol), { fetched: true });\n"
+            "  const m = url.match(/symbol=([^&]+)/);\n"
+            "  const sym = m ? decodeURIComponent(m[1]).replace(/\\+/g, ' ') : '';\n"
+            "  return apiPayloads.get(sym);\n"
+            "}\n"
+            + fns_js + "\n"
+            "function makeHost() {\n"
+            "  const host = new FakeDomNode('host');\n"
+            "  const toolbar = new FakeDomNode('toolbar'); const indTray = new FakeDomNode('indTray');\n"
+            "  const subMsg = new FakeDomNode('subMsg'); const subHint = new FakeDomNode('subHint');\n"
+            "  const wrap = new FakeDomNode('wrap'); const cvs = new FakeDomNode('canvas');\n"
+            "  const overlay = new FakeDomNode('overlay'); const tip = new FakeDomNode('tip');\n"
+            "  const grip = new FakeDomNode('grip'); const csvInput = new FakeDomNode('csvInput');\n"
+            "  wrap._children.push(cvs, overlay, tip);\n"
+            "  host._roles = {\n"
+            "    '[data-role=\"toolbar\"]': toolbar, '[data-role=\"indTray\"]': indTray,\n"
+            "    '[data-role=\"subMsg\"]': subMsg, '[data-role=\"subHint\"]': subHint,\n"
+            "    '[data-role=\"wrap\"]': wrap, '[data-role=\"canvas\"]': cvs,\n"
+            "    '[data-role=\"overlay\"]': overlay, '[data-role=\"tip\"]': tip,\n"
+            "    '[data-role=\"grip\"]': grip, '[data-role=\"csvInput\"]': csvInput\n"
+            "  };\n"
+            "  return { host, toolbar, cvs, tip };\n"
+            "}\n"
+            "(async () => {\n"
+            "  state.dayChartPrefs = cloneDefaultDayChartPrefs();\n"
+            "  const spyBars = [];\n"
+            "  for (let m = 570; m < 660; m++) {\n"
+            "    if (m === 575) spyBars.push({ min_et: 575, o: 598.0, h: 599.2, l: 597.8, c: 599.0, v: 5000 });\n"
+            "    else if (m === 580) spyBars.push({ min_et: 580, o: 599.0, h: 600.0, l: 598.6, c: 599.6, v: 6000 });\n"
+            "    else if (m === 585) spyBars.push({ min_et: 585, o: 599.6, h: 600.4, l: 599.2, c: 600.2, v: 5500 });\n"
+            "    else spyBars.push({ min_et: m, o: 598.4, h: 599.2, l: 598.0, c: 598.8, v: 4200 });\n"
+            "  }\n"
+            "  spyBars.push({ min_et: 960, o: 598.2, h: 598.6, l: 597.9, c: 598.1, v: 9000 });\n"
+            "  const priorSpy = [[0, 575, 594.0, 595.0, 593.5, 594.8, 4000]];\n"
+            "  const optPrimaryFills = [\n"
+            "    // Same-second vertical spread / multi-leg collision test + Call Open + Put Open + Close + manual_expiry\n"
+            "    { exec_id: 'e_o1', trade_id: 't_opt_1', symbol: 'SPY 261222C600', underlying: 'SPY', asset_type: 'OPTION', source: 'webull_api', leg_role: 'ENTRY', side: 'BUY', pos_effect: 'TO OPEN', matched_qty: 2, price: 2.35, exec_ts_utc: 1000, time_et: '09:35:30', min_et: 575, sec_et: 30, put_call: 'CALL', right: 'C', strike: 600, expiry_short: '12/22', contract_label: '12/22 600C', is_primary_symbol: true },\n"
+            "    { exec_id: 'e_o2', trade_id: 't_opt_1', symbol: 'SPY 261222C600', underlying: 'SPY', asset_type: 'OPTION', source: 'webull_api', leg_role: 'EXIT', side: 'SELL', pos_effect: 'TO CLOSE', matched_qty: 2, price: 3.10, exec_ts_utc: 1600, time_et: '09:45:00', min_et: 585, sec_et: 0, put_call: 'CALL', right: 'C', strike: 600, expiry_short: '12/22', contract_label: '12/22 600C', is_primary_symbol: true },\n"
+            "    { exec_id: 'e_exp', trade_id: 't_exp', symbol: 'SPY 261222C600', underlying: 'SPY', asset_type: 'OPTION', source: 'manual_expiry', leg_role: 'EXIT', side: 'SELL', pos_effect: 'TO CLOSE', matched_qty: 1, price: 0.0, exec_ts_utc: 24000, time_et: '16:15:00', min_et: 975, sec_et: 0, put_call: 'CALL', right: 'C', strike: 600, expiry_short: '12/22', contract_label: '12/22 600C', is_primary_symbol: true },\n"
+            "    { exec_id: 'e_car_x', trade_id: 't_carry', symbol: 'SPY 261222C600', underlying: 'SPY', asset_type: 'OPTION', source: 'webull_api', leg_role: 'EXIT', side: 'SELL', pos_effect: 'TO CLOSE', matched_qty: 1, price: 4.50, exec_ts_utc: 1300, time_et: '09:40:00', min_et: 580, sec_et: 0, put_call: 'CALL', right: 'C', strike: 600, expiry_short: '12/22', contract_label: '12/22 600C', is_primary_symbol: true }\n"
+            "  ];\n"
+            "  const mixedOverlayFills = optPrimaryFills.concat([\n"
+            "    // Same-second Put sibling leg colliding at 09:35:30 -> vertical fan de-collision!\n"
+            "    { exec_id: 'e_sib_p', trade_id: 't_sib_p', symbol: 'SPY 261222P650', underlying: 'SPY', asset_type: 'OPTION', source: 'webull_api', leg_role: 'ENTRY', side: 'BUY', pos_effect: 'TO OPEN', matched_qty: 1, price: 1.80, exec_ts_utc: 1000, time_et: '09:35:30', min_et: 575, sec_et: 30, put_call: 'PUT', right: 'P', strike: 650, expiry_short: '12/22', contract_label: '12/22 650P', is_primary_symbol: false },\n"
+            "    // Equity share fill inside mixed [All SPY] overlay -> MUST plot at exact share execution price $598.20!\n"
+            "    { exec_id: 'e_sh1', trade_id: 't_sh', symbol: 'SPY', underlying: 'SPY', asset_type: 'EQUITY', source: 'webull_api', leg_role: 'ENTRY', side: 'BUY', pos_effect: '', matched_qty: 100, price: 598.20, exec_ts_utc: 1005, time_et: '09:35:35', min_et: 575, sec_et: 35, is_primary_symbol: false },\n"
+            "    { exec_id: 'e_sh2', trade_id: 't_sh', symbol: 'SPY', underlying: 'SPY', asset_type: 'EQUITY', source: 'webull_api', leg_role: 'EXIT', side: 'SELL', pos_effect: '', matched_qty: 100, price: 599.80, exec_ts_utc: 1605, time_et: '09:45:05', min_et: 585, sec_et: 5, is_primary_symbol: false }\n"
+            "  ]);\n"
+            "  const optBridges = [\n"
+            "    { trade_id: 't_opt_1', symbol: 'SPY 261222C600', asset_type: 'OPTION', carried_in: false, still_open_or_future_exit: false, entry_price: 2.35, exit_price: 3.10, entry_min_et: 575, entry_sec_et: 30, exit_min_et: 585, exit_sec_et: 0, entry_exec_ids: ['e_o1'], exit_exec_ids: ['e_o2'], day_pnl: 150, is_primary_symbol: true },\n"
+            "    // Carried-in option bridge (uniq.length === 0 for entry -> uses priorBarByDateMin 594.8, NEVER option entry_price $1.50!)\n"
+            "    { trade_id: 't_carry', symbol: 'SPY 261222C600', asset_type: 'OPTION', carried_in: true, carried_entry_date_et: '2026-12-21', carried_entry_min_et: 575, still_open_or_future_exit: false, entry_price: 1.50, exit_price: 4.50, entry_min_et: null, exit_min_et: 580, exit_sec_et: 0, entry_exec_ids: [], exit_exec_ids: ['e_car_x'], day_pnl: 200, is_primary_symbol: true },\n"
+            "    // Multi-fill option bridge + non-carried uniq.length === 0 fallback bridge\n"
+            "    { trade_id: 't_opt_fb', symbol: 'SPY 261222C600', asset_type: 'OPTION', carried_in: false, still_open_or_future_exit: false, entry_price: 1.10, exit_price: 1.90, entry_min_et: 575, entry_sec_et: 0, exit_min_et: 580, exit_sec_et: 0, entry_exec_ids: ['missing_id'], exit_exec_ids: ['e_o1', 'e_o2'], day_pnl: 80, is_primary_symbol: true }\n"
+            "  ];\n"
+            "  const mixedBridges = optBridges.concat([\n"
+            "    { trade_id: 't_sh', symbol: 'SPY', asset_type: 'EQUITY', carried_in: false, still_open_or_future_exit: false, entry_price: 598.20, exit_price: 599.80, entry_min_et: 575, entry_sec_et: 35, exit_min_et: 585, exit_sec_et: 5, entry_exec_ids: ['e_sh1'], exit_exec_ids: ['e_sh2'], day_pnl: 160, is_primary_symbol: false }\n"
+            "  ]);\n"
+            "  apiPayloads.set('SPY 261222C600', {\n"
+            "    ok: true, symbol: 'SPY 261222C600', bar_symbol: 'SPY', bar_scope: 'underlying', has_legacy_contract_bars: false,\n"
+            "    is_option_underlying_chart: true, date: '2026-12-22', bar_interval_min: 1, has_volume: true,\n"
+            "    instrument_spec: { resolvable: true, is_option: true, is_index: false, is_adjusted_root: false, display_underlying: 'SPY', cache_symbol: 'SPY', strike: 600, right: 'C', put_call: 'CALL', expiry_short: '12/22', contract_label: '12/22 600C' },\n"
+            "    bars: spyBars, prior_sessions: [{ date: '2026-12-21', day_offset: -1, bar_interval_min: 1, has_volume: true, bars: priorSpy }],\n"
+            "    day_meta: { source: 'webull_api', bar_interval_min: 1, is_complete: true, has_volume: true },\n"
+            "    fills: optPrimaryFills, trade_bridges: optBridges,\n"
+            "    underlying_overlay: {\n"
+            "      sibling_count: 3, sibling_symbols: ['SPY 261222C600', 'SPY', 'SPY 261222P650'],\n"
+            "      fills: mixedOverlayFills, trade_bridges: mixedBridges,\n"
+            "      trade_summaries: {\n"
+            "        t_sib_p: { trade_id: 't_sib_p', symbol: 'SPY 261222P650', asset_type: 'OPTION', side: 'LONG', hold_seconds: 120, display_pnl: -50, trade_num: 1, is_primary_symbol: false },\n"
+            "        t_sh: { trade_id: 't_sh', symbol: 'SPY', asset_type: 'EQUITY', side: 'LONG', hold_seconds: 600, display_pnl: 160, trade_num: 1, is_primary_symbol: false }\n"
+            "      }\n"
+            "    },\n"
+            "    can_fetch_api: true, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const h1 = makeHost();\n"
+            "  const ctrl = createIntradayTickerChart(h1.host, 0, 'SPY 261222C600', '2026-12-22', 1);\n"
+            "  dayChartRegistry.set('SPY 261222C600', ctrl);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  // Verify toolbar badges & toggles\n"
+            "  assert.ok(h1.toolbar.innerHTML.includes('Underlying: SPY'));\n"
+            "  assert.ok(h1.toolbar.innerHTML.includes('Strike 600'));\n"
+            "  assert.ok(h1.toolbar.innerHTML.includes('All SPY (3)'));\n"
+            "  // Enable [All SPY (3)] and [Strike] toggles and force full-day framing so all markers & bridges draw\n"
+            "  ctrl.showAllUnderlying = true; ctrl.showStrikeLine = true;\n"
+            "  ctrl.scopePreset = 'full';\n"
+            "  ctrl.onPrefsChanged(false, { indicatorsChanged: false });\n"
+            "  // Rebuild series with showAllUnderlying=true by calling loadOffline? Actually simulate toolbar action:\n"
+            "  h1.toolbar.dispatch('click', { stopPropagation() {}, target: { closest: () => ({ getAttribute: (k) => k === 'data-act' ? 'set_all_underlying' : '1' }) } });\n"
+            "  ctrl.showAllUnderlying = false;\n"
+            "  h1.toolbar.dispatch('click', { stopPropagation() {}, target: { closest: () => ({ getAttribute: (k) => k === 'data-act' ? 'set_all_underlying' : '1' }) } });\n"
+            "  ctrl.viewStart = 0; ctrl.viewEnd = ctrl.computed.slots.length; ctrl.redraw();\n"
+            "  // 1. Auto-Y immunity: minP > 590 (NEVER pulled down to $2.35 option premium or $1.50 carry!) & maxP < 610 (far-OTM strike 650 NOT distorting Y!)\n"
+            "  assert.ok(ctrl.geom.lastYBounds.min > 590 && ctrl.geom.lastYBounds.min < 596, 'Auto-Y min must stay on underlying scale: ' + JSON.stringify(ctrl.geom.lastYBounds));\n"
+            "  assert.ok(ctrl.geom.lastYBounds.max > 600 && ctrl.geom.lastYBounds.max < 615, 'Auto-Y max must ignore far-OTM 650 strike: ' + JSON.stringify(ctrl.geom.lastYBounds));\n"
+            "  // Far-OTM 650 strike rendered as ▲ Strike 650 edge tag!\n"
+            "  assert.ok(h1.cvs._ctx._log.texts.some(t => t.text === '▲ Strike 650'), 'Expected ▲ Strike 650 edge tag');\n"
+            "  // 2. Per-fill anchoring: equity share marker plots at exact $598.20 while option markers anchor to underlying candles (~598.5) & manual_expiry anchors to RTH close $598.10!\n"
+            "  const mShare = ctrl.hitMarkers.find(m => !m.isOption && m.symbol === 'SPY' && m.side === 'BUY');\n"
+            "  const mCall = ctrl.hitMarkers.find(m => m.isOption && m.right === 'C' && m.isEntryEffect);\n"
+            "  const mPutSib = ctrl.hitMarkers.find(m => m.isOption && m.right === 'P' && m.isPrimarySymbol === false);\n"
+            "  const mExp = ctrl.hitMarkers.find(m => m.isManualExpiry);\n"
+            "  assert.ok(mShare && mCall && mPutSib && mExp);\n"
+            "  assert.strictEqual(mShare.plotPrice, 598.20);\n"
+            "  assert.strictEqual(mShare.optionPrice, null);\n"
+            "  assert.ok(Math.abs(mCall.plotPrice - 598.5) < 0.05, 'Call should interpolate mid-bar: ' + mCall.plotPrice);\n"
+            "  assert.strictEqual(mCall.optionPrice, 2.35);\n"
+            "  assert.strictEqual(mExp.plotPrice, 598.1);\n"
+            "  // 3. Same-second vertical fan de-collision between mCall and mPutSib at 09:35:30!\n"
+            "  assert.ok(mCall.isFanned || mPutSib.isFanned);\n"
+            "  assert.ok(Math.abs(mCall.fy - mPutSib.fy) >= 7.5, 'Expected ~8px vertical fan separation: ' + Math.abs(mCall.fy - mPutSib.fy));\n"
+            "  // 4. Call/Put micro-badges ('C' emerald, 'P' amber) & dark-core Close fill + × expiry glyph rendered!\n"
+            "  assert.ok(h1.cvs._ctx._log.texts.some(t => t.text === 'C' && t.style === '#00e599'));\n"
+            "  assert.ok(h1.cvs._ctx._log.texts.some(t => t.text === 'P' && t.style === '#f59e0b'));\n"
+            "  assert.ok(h1.cvs._ctx._log.texts.some(t => t.text === '×'));\n"
+            "  assert.ok(h1.cvs._ctx._log.fills.some(f => f.style === '#0b1422'));\n"
+            "  // 5. Mobile touch parity: tapping sibling marker pins popover WITHOUT calling scrollSubTableRowIntoViewLocal, while tapping primary marker spotlights + scrolls!\n"
+            "  const pe = (id, x, y, pt='touch') => ({ pointerId: id, clientX: x, clientY: y, pointerType: pt, button: 0, preventDefault() {}, stopPropagation() {} });\n"
+            "  h1.cvs.dispatch('pointerdown', pe(1, mPutSib.fx, mPutSib.fy, 'touch'));\n"
+            "  winNode.dispatch('pointerup', pe(1, mPutSib.fx, mPutSib.fy, 'touch'));\n"
+            "  assert.strictEqual(ctrl.pinnedSiblingMarkerKey, mPutSib.key);\n"
+            "  assert.strictEqual(scrolledRows.length, 0);\n"
+            "  assert.ok(h1.tip.innerHTML.includes('BOT 1 · SPY 12/22 650P @ $1.80 (TO OPEN)'));\n"
+            "  assert.ok(h1.tip.innerHTML.includes('Underlying SPY'));\n"
+            "  // Hover manual_expiry marker -> popover shows Expired Worthless @ $0.00 · RTH Close\n"
+            "  ctrl.hoverX = mExp.fx; ctrl.hoverY = mExp.fy; ctrl.redraw();\n"
+            "  assert.ok(h1.tip.innerHTML.includes('Expired Worthless @ $0.00 · RTH Close $598.10'));\n"
+            "  // Tap primary Call marker -> spotlights trade AND scrolls drawer row!\n"
+            "  h1.cvs.dispatch('pointerdown', pe(2, mCall.fx, mCall.fy, 'touch'));\n"
+            "  winNode.dispatch('pointerup', pe(2, mCall.fx, mCall.fy, 'touch'));\n"
+            "  assert.strictEqual(spotMaps.get('2026-12-22').get('SPY 261222C600').tradeId, 't_opt_1');\n"
+            "  assert.strictEqual(scrolledRows.length, 1);\n"
+            "  // 6. Zero-volume cash index ($SPX) uses 100% full plot height (volH === 0, priceH === totalPlotH)!\n"
+            "  apiPayloads.set('SPXW 261222P5950', {\n"
+            "    ok: true, symbol: 'SPXW 261222P5950', bar_symbol: '$SPX', bar_scope: 'underlying', has_legacy_contract_bars: false,\n"
+            "    is_option_underlying_chart: true, date: '2026-12-22', bar_interval_min: 1, has_volume: false,\n"
+            "    instrument_spec: { resolvable: true, is_option: true, is_index: true, is_adjusted_root: false, display_underlying: 'SPX', cache_symbol: '$SPX', strike: 5950, right: 'P', put_call: 'PUT', expiry_short: '12/22', contract_label: '12/22 5950P' },\n"
+            "    bars: [{ min_et: 575, o: 5950, h: 5955, l: 5948, c: 5952, v: 0 }, { min_et: 576, o: 5952, h: 5956, l: 5950, c: 5954, v: 0 }],\n"
+            "    prior_sessions: [], day_meta: { source: 'schwab_api', bar_interval_min: 1, is_complete: true, has_volume: false },\n"
+            "    fills: [{ exec_id: 'sx1', trade_id: 't_spx', symbol: 'SPXW 261222P5950', underlying: 'SPX', asset_type: 'OPTION', source: 'schwab_api', leg_role: 'ENTRY', side: 'BUY', pos_effect: 'TO OPEN', matched_qty: 1, price: 12.0, exec_ts_utc: 1000, time_et: '09:35:00', min_et: 575, sec_et: 0, put_call: 'PUT', right: 'P', strike: 5950, expiry_short: '12/22', contract_label: '12/22 5950P', is_primary_symbol: true }],\n"
+            "    trade_bridges: [], underlying_overlay: { sibling_count: 1, sibling_symbols: ['SPXW 261222P5950'], fills: [], trade_bridges: [], trade_summaries: {} },\n"
+            "    can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hSpx = makeHost();\n"
+            "  const ctrlSpx = createIntradayTickerChart(hSpx.host, 1, 'SPXW 261222P5950', '2026-12-22', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  assert.strictEqual(ctrlSpx.geom.volH, 0);\n"
+            "  assert.strictEqual(ctrlSpx.geom.priceH, ctrlSpx.geom.totalPlotH);\n"
+            "  assert.ok(hSpx.toolbar.innerHTML.includes('Underlying: $SPX'));\n"
+            "  // 7. Sibling chart zero-network offline broadcast when fetch_api succeeds on same bar_symbol!\n"
+            "  let sibOfflineArgs = null;\n"
+            "  const fakeSibCtrl = { date: '2026-12-22', destroyed: false, data: { bar_symbol: 'SPY' }, loadOffline(o) { sibOfflineArgs = o; } };\n"
+            "  dayChartRegistry.set('SPY 261222P650', fakeSibCtrl);\n"
+            "  await ctrl.triggerBrokerFetch(true);\n"
+            "  assert.deepStrictEqual(sibOfflineArgs, { preserveViewport: true });\n"
+            "  ctrl.destroy(); ctrlSpx.destroy();\n"
+            "  console.log('OPTION_UNDERLYING_CANVAS_HARNESS_OK');\n"
+            "})().catch(err => { console.error(err); process.exit(1); });\n"
+        )
+        run_opt = _run_node_harness(node_bin, self.tmp_path, "option_underlying_canvas_harness.js", harness)
+        self.assertEqual(run_opt.returncode, 0, msg=f"Option canvas JS harness failed:\nSTDOUT: {run_opt.stdout}\nSTDERR: {run_opt.stderr}")
+        self.assertIn("OPTION_UNDERLYING_CANVAS_HARNESS_OK", run_opt.stdout)
 
 
 class TestDiagnosticsSupportBundleAndOpenLogsFolder(SandboxedJournalTestCase):

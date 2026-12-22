@@ -325,6 +325,7 @@ try:
         SCHEMA_VERSION,
         SplitAdjustedCSVConfirmationRequired,
         TradeOverrideOpenTradeError,
+        _ALLOWED_INDEX_CACHE_SYMBOLS,
         _SYNC_TARGET_REF_RE,
         _UNSET,
         _count_covered_fill_buckets,
@@ -343,10 +344,12 @@ try:
         get_nyse_holiday,
         has_pending_legacy_migration,
         infer_ohlcv_interval_min,
+        is_bar_cache_symbol,
         is_csv_ohlcv_source,
         is_equity_chart_symbol,
         is_migration_lock_held,
         migration_lock_scope,
+        normalize_bar_cache_symbol,
         normalize_bars_for_post_trade_split,
         normalize_chart_prefs,
         normalize_chart_symbol,
@@ -354,6 +357,7 @@ try:
         now_et_date_str,
         parse_ohlcv_1m_csv_bytes,
         prepare_legacy_migration,
+        resolve_chart_instrument_spec,
         resolve_default_db_path,
         resolve_journal_data_dir,
         resolve_v22_legacy_db_path,
@@ -378,7 +382,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.8.3"
+APP_VERSION = "2.9.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -10332,7 +10336,8 @@ class JournalAppContext:
         trade_date_et: str,
         required_interval: Optional[int] = None,
     ) -> bool:
-        key = (str(broker).upper(), str(symbol).upper(), str(trade_date_et))
+        sym_u = normalize_bar_cache_symbol(symbol)
+        key = (str(broker).upper(), sym_u, str(trade_date_et))
         req_iv = int(required_interval) if required_interval is not None else (
             1 if trade_date_et == now_et_date_str() else 15
         )
@@ -10357,7 +10362,8 @@ class JournalAppContext:
         trade_date_et: str,
         max_probed_interval: int = 15,
     ) -> None:
-        key = (str(broker).upper(), str(symbol).upper(), str(trade_date_et))
+        sym_u = normalize_bar_cache_symbol(symbol)
+        key = (str(broker).upper(), sym_u, str(trade_date_et))
         ttl = 90.0 if trade_date_et == now_et_date_str() else 900.0
         now_m = time.monotonic()
         eff_iv = max(1, int(max_probed_interval))
@@ -10381,13 +10387,13 @@ class JournalAppContext:
             self._md_empty_memo[key] = (now_m + ttl, eff_iv)
 
     def clear_md_empty_memo_for_day(self, symbol: str, trade_date_et: str) -> None:
-        sym_u = str(symbol).upper()
+        sym_u = normalize_bar_cache_symbol(symbol)
         with self._md_lock:
             for b_k in ("SCHWAB", "WEBULL"):
                 self._md_empty_memo.pop((b_k, sym_u, trade_date_et), None)
 
     def _is_lookback_backfill_cooling_down(self, symbol: str, trade_date_et: str) -> bool:
-        sym_u = normalize_chart_symbol(symbol)
+        sym_u = normalize_bar_cache_symbol(symbol)
         now_m = time.monotonic()
         with self._md_lock:
             until = self._lookback_backfill_cooldown.get((sym_u, trade_date_et))
@@ -10399,7 +10405,7 @@ class JournalAppContext:
             return True
 
     def _set_lookback_backfill_cooldown(self, symbol: str, trade_date_et: str, cooldown_sec: float = 120.0) -> None:
-        sym_u = normalize_chart_symbol(symbol)
+        sym_u = normalize_bar_cache_symbol(symbol)
         now_m = time.monotonic()
         with self._md_lock:
             self._lookback_backfill_cooldown[(sym_u, trade_date_et)] = now_m + max(1.0, float(cooldown_sec))
@@ -10506,12 +10512,16 @@ class JournalAppContext:
         *,
         manual: bool,
         snap_fn: Callable[[], Dict[str, Any]],
+        schwab_symbol: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Dedicated backfill for legacy complete/fresh 1-day caches (`lookback_attempted == 0`).
         Must be called while holding `self._chart_fetch_lock`. Fetches `[d_target - 16d .. trade_date_et]`
         from Schwab at `existing_iv`, writes prior sessions (`update_target=False`), stamps
         `lookback_attempted = 1` (plus `fetched_at_utc = batch_fetched_at` when returned target bars
         match target's split basis), and sets a 120s cooldown on transient failure."""
+        bar_sym = normalize_bar_cache_symbol(sym)
+        target_day_sym = normalize_bar_cache_symbol(str(re_bars.get("matched_symbol") or bar_sym))
+        wire_sc_sym = normalize_bar_cache_symbol(schwab_symbol) if schwab_symbol else bar_sym
         existing_iv = int(re_meta.get("bar_interval_min") or 1)
         if existing_iv not in (1, 5, 15):
             existing_iv = 1
@@ -10546,7 +10556,7 @@ class JournalAppContext:
 
         res = dict(
             self.schwab_adapter.fetch_intraday_1m_bars(  # type: ignore[attr-defined]
-                sym,
+                wire_sc_sym,
                 trade_date_et,
                 **call_kwargs,
             )
@@ -10558,7 +10568,7 @@ class JournalAppContext:
         if res.get("entitlement_ok") is True and int(res.get("http_status") or 0) == 200:
             self._evict_md_latch("SCHWAB")
             if res.get("reason") == "misaligned_bars":
-                self._set_lookback_backfill_cooldown(sym, trade_date_et, 120.0)
+                self._set_lookback_backfill_cooldown(bar_sym, trade_date_et, 120.0)
                 snap = snap_fn()
                 snap.update({"fetched": False, "reason": "misaligned_bars", "fetch_subtitle": last_subtitle if manual else ""})
                 return snap
@@ -10567,7 +10577,7 @@ class JournalAppContext:
             bars_by_date = self._partition_bars_by_et_date(got_bars, win_start_str, trade_date_et)
             prior_dates = [d for d in bars_by_date.keys() if d < trade_date_et and bars_by_date[d]]
             if not prior_dates:
-                self.db.mark_ohlcv_lookback_attempted(sym, trade_date_et)
+                self.db.mark_ohlcv_lookback_attempted(target_day_sym, trade_date_et)
                 snap = snap_fn()
                 snap.update({"fetched": False, "reason": "lookback_empty", "fetch_subtitle": ""})
                 return snap
@@ -10576,7 +10586,7 @@ class JournalAppContext:
             same_basis = self._target_bars_match_split_basis(re_bars.get("bars") or [], ret_target)
             src_tag = "schwab_api" if existing_iv == 1 else f"schwab_api_{existing_iv}m"
             up_res = self.db.upsert_ohlcv_lookback_batch(
-                sym,
+                bar_sym,
                 trade_date_et,
                 bars_by_date,
                 source=src_tag,
@@ -10586,6 +10596,7 @@ class JournalAppContext:
                 update_target=False,
                 restamp_target_fetched_at=same_basis,
                 win_start_date_et=win_start_str,
+                target_day_symbol=target_day_sym,
             )
             prior_saved = int(up_res.get("prior_days_saved") or 0)
             snap = snap_fn()
@@ -10611,7 +10622,7 @@ class JournalAppContext:
                 subtitle=last_subtitle or "Schwab market-data rate limited (HTTP 429).",
                 cooldown_sec=cd_s,
             )
-            self._set_lookback_backfill_cooldown(sym, trade_date_et, max(120.0, cd_s))
+            self._set_lookback_backfill_cooldown(bar_sym, trade_date_et, max(120.0, cd_s))
         elif res.get("latch_eligible") and res.get("latch_identity"):
             self._latch_md_broker(
                 "SCHWAB",
@@ -10621,9 +10632,9 @@ class JournalAppContext:
                 subtitle=last_subtitle or "Schwab market-data unavailable.",
                 auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
             )
-            self._set_lookback_backfill_cooldown(sym, trade_date_et, 120.0)
+            self._set_lookback_backfill_cooldown(bar_sym, trade_date_et, 120.0)
         else:
-            self._set_lookback_backfill_cooldown(sym, trade_date_et, 120.0)
+            self._set_lookback_backfill_cooldown(bar_sym, trade_date_et, 120.0)
 
         snap = snap_fn()
         snap.update(
@@ -10639,6 +10650,7 @@ class JournalAppContext:
         self,
         session_ctx: Dict[str, Any],
         pref_bundle: Dict[str, Any],
+        spec: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Evaluates local-only broker eligibility, circuit-breaker latch state, and the exact
         calm 1-line subtitle for 0-bar Execution Map fallback. Makes ZERO network calls."""
@@ -10649,13 +10661,17 @@ class JournalAppContext:
         disc_cache = pref_bundle["discovered_accounts_cache"]
         auto_pref = bool(pref_bundle["preferences"]["auto_fetch_chart_bars"])
         asset_type = str(session_ctx.get("asset_type") or "")
+        eff_spec = spec or session_ctx.get("instrument_spec") or resolve_chart_instrument_spec(
+            session_ctx.get("symbol", ""), asset_type=asset_type
+        )
 
-        if asset_type == "OPTION" or (asset_type != "EQUITY" and not is_equity_chart_symbol(session_ctx.get("symbol", ""))):
+        if eff_spec.get("is_option") and not eff_spec.get("resolvable"):
             return {
                 "can_fetch_api": False,
                 "auto_fetch_eligible": False,
                 "manual_fetch_paused": False,
                 "enforcer_paused_webull": False,
+                "has_temporarily_paused_broker": False,
                 "manual_brokers": [],
                 "auto_brokers": [],
                 "latched_brokers": {},
@@ -10670,13 +10686,20 @@ class JournalAppContext:
             elif ak_u.startswith("WEBULL_"):
                 traded_brokers.add("WEBULL")
 
-        broker_order = sorted(
-            ("SCHWAB", "WEBULL"),
-            key=lambda b: (0 if b in traded_brokers else 1, 0 if b == "SCHWAB" else 1),
-        )
+        if eff_spec.get("is_option"):
+            # On options, prioritize SCHWAB first when configured (16d 1m lookback + cash indices, no extra quote fee);
+            # Webull-only / shared-Enforcer-Webull setups automatically pick WEBULL.
+            broker_order = ["SCHWAB", "WEBULL"]
+        else:
+            broker_order = sorted(
+                ("SCHWAB", "WEBULL"),
+                key=lambda b: (0 if b in traded_brokers else 1, 0 if b == "SCHWAB" else 1),
+            )
 
+        is_index_spec = bool(eff_spec.get("is_index") or not eff_spec.get("webull_symbols"))
         configured_brokers: List[str] = []
         disabled_only_brokers: List[str] = []
+        webull_index_excluded = False
         enforcer_paused_wb = False
         has_temporarily_paused_broker = False
         manual_brokers: List[str] = []
@@ -10691,6 +10714,10 @@ class JournalAppContext:
             if not is_cfg:
                 continue
             configured_brokers.append(b_tag)
+
+            if b_tag == "WEBULL" and is_index_spec:
+                webull_index_excluded = True
+                continue
 
             known_keys = self.known_sync_account_keys_for_broker(b_tag, st_doc, disc_cache)
             if known_keys and known_keys.issubset(disabled_set):
@@ -10730,6 +10757,14 @@ class JournalAppContext:
 
         if not configured_brokers:
             subtitle = "Offline / CSV mode — showing Execution Timeline (use Import CSV to load 1m candlesticks & VWAP/EMA)."
+        elif not manual_brokers and webull_index_excluded and not disabled_only_brokers and not latched_brokers and not not_ready_msgs:
+            idx_cache = str(eff_spec.get("cache_symbol") or "$SPX")
+            idx_disp = str(eff_spec.get("display_underlying") or "SPX")
+            idx_roots = "/".join(eff_spec.get("reverse_underlying_aliases") or (idx_disp,))
+            subtitle = (
+                f"Webull OpenAPI does not serve cash-index ({idx_cache}) bars — "
+                f"import an {idx_disp} CSV once (shared across all {idx_roots} trades) or connect Schwab."
+            )
         elif not manual_brokers and disabled_only_brokers and len(disabled_only_brokers) == len(configured_brokers):
             subtitle = "All broker accounts are unchecked for sync — showing Execution Timeline (use Import CSV for candles)."
         elif not manual_brokers and enforcer_paused_wb:
@@ -10770,9 +10805,11 @@ class JournalAppContext:
         max_price: Any = None,
         max_price_lt: Any = None,
         include_prior: bool = True,
+        bar_scope: str = "underlying",
     ) -> Dict[str, Any]:
         """100% offline SQLite read + local broker eligibility snapshot for `GET /api/chart-bars`."""
         sym = normalize_chart_symbol(symbol)
+        req_scope = "contract" if str(bar_scope or "").strip().lower() == "contract" else "underlying"
         session_ctx = self.db.get_chart_session_context(
             sym,
             trade_date_et,
@@ -10782,9 +10819,37 @@ class JournalAppContext:
             max_price=max_price,
             max_price_lt=max_price_lt,
         )
-        bar_data = self.db.get_ohlcv_day_bars(sym, trade_date_et)
+        spec = session_ctx.get("instrument_spec") or resolve_chart_instrument_spec(
+            sym, asset_type=session_ctx.get("asset_type", "")
+        )
+        aux = self.db.get_underlying_chart_day_aux(
+            spec,
+            sym,
+            trade_date_et,
+            account=account,
+            pnl_mode=pnl_mode,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+        )
+        has_legacy_contract_bars = bool(aux.get("has_legacy_contract_bars"))
+        eff_bar_scope = "contract" if (
+            (req_scope == "contract" and has_legacy_contract_bars)
+            or (spec.get("is_option") and not spec.get("resolvable"))
+        ) else "underlying"
+        if eff_bar_scope == "contract":
+            bar_symbol = sym
+            read_aliases: Sequence[str] = ()
+        elif spec.get("resolvable") and spec.get("cache_symbol"):
+            bar_symbol = str(spec["cache_symbol"])
+            read_aliases = tuple(spec.get("cache_read_aliases") or ())
+        else:
+            bar_symbol = sym
+            read_aliases = ()
+
+        bar_data = self.db.get_ohlcv_day_bars(bar_symbol, trade_date_et, alias_symbols=read_aliases)
         pref_b = self.read_user_preferences_and_relay()
-        broker_st = self._evaluate_chart_broker_state(session_ctx, pref_b)
+        broker_st = self._evaluate_chart_broker_state(session_ctx, pref_b, spec=spec)
 
         day_meta = bar_data.get("day_meta")
         bars_list = bar_data.get("bars") or []
@@ -10794,19 +10859,11 @@ class JournalAppContext:
             or 1
         )
         split_adj: Optional[Dict[str, Any]] = None
-        if bars_list:
-            acct_filtered = bool(account and str(account).strip().upper() != "ALL")
-            price_filtered = any(
-                v is not None and str(v).strip() != "" for v in (min_price, max_price, max_price_lt)
-            )
-            ref_fills = (
-                self.db.verify_symbol_traded_on_date(sym, trade_date_et)["fills"]
-                if (acct_filtered or price_filtered)
-                else session_ctx["fills"]
-            )
-            if ref_fills:
+        if bars_list and eff_bar_scope != "contract":
+            eq_split_fills = aux.get("equity_split_fills") or []
+            if eq_split_fills:
                 split_res = normalize_bars_for_post_trade_split(
-                    bars_list, ref_fills, bar_interval_min=base_iv
+                    bars_list, eq_split_fills, bar_interval_min=base_iv
                 )
                 if split_res["applied"]:
                     bars_list = split_res["bars"]
@@ -10822,6 +10879,8 @@ class JournalAppContext:
         today_et_s = now_et_date_str()
         is_today = bool(trade_date_et == today_et_s)
         age_days = self._session_age_days(trade_date_et, today_et_s)
+        d_target_obj = dt.date.fromisoformat(trade_date_et)
+        is_non_trading_day = bool(d_target_obj.weekday() >= 5 or get_nyse_holiday(d_target_obj) is not None)
         cache_complete = bool(day_meta and day_meta.get("is_complete"))
         source_s = str(day_meta.get("source") or "") if day_meta else ""
         has_volume = bool(day_meta.get("has_volume")) if day_meta else False
@@ -10833,8 +10892,9 @@ class JournalAppContext:
         empty_bars_cached = bool(
             not bars_list
             and unlatched_manual
+            and eff_bar_scope != "contract"
             and all(
-                self._is_md_empty_memo_active(b, sym, trade_date_et, required_interval=empty_req_iv)
+                self._is_md_empty_memo_active(b, bar_symbol, trade_date_et, required_interval=empty_req_iv)
                 for b in unlatched_manual
             )
         )
@@ -10857,13 +10917,15 @@ class JournalAppContext:
         req_memo_iv = max(probe_tiers) if probe_tiers else 0
 
         should_auto_fetch = bool(
-            broker_st["auto_fetch_eligible"]
+            eff_bar_scope != "contract"
+            and not is_non_trading_day
+            and broker_st["auto_fetch_eligible"]
             and session_ctx["traded"]
             and not is_csv_ohlcv_source(source_s)
             and not cache_complete
             and bool(probe_tiers)
             and any(
-                not self._is_md_empty_memo_active(b, sym, trade_date_et, required_interval=req_memo_iv)
+                not self._is_md_empty_memo_active(b, bar_symbol, trade_date_et, required_interval=req_memo_iv)
                 for b in broker_st["auto_brokers"]
             )
         )
@@ -10885,20 +10947,26 @@ class JournalAppContext:
 
         lookback_complete = bool(day_meta and day_meta.get("lookback_attempted"))
         should_backfill_lookback = bool(
-            bars_list
+            eff_bar_scope != "contract"
+            and not is_non_trading_day
+            and bars_list
             and session_ctx["traded"]
             and not is_csv_ohlcv_source(source_s)
             and not lookback_complete
             and "SCHWAB" in broker_st["auto_brokers"]
             and broker_st["auto_fetch_eligible"]
-            and not self._is_lookback_backfill_cooling_down(sym, trade_date_et)
+            and not self._is_lookback_backfill_cooling_down(bar_symbol, trade_date_et)
         )
 
         prior_sessions: List[Dict[str, Any]] = []
-        if include_prior and bars_list:
-            d_target_obj = dt.date.fromisoformat(trade_date_et)
+        if include_prior and bars_list and eff_bar_scope != "contract":
             win_start_d = d_target_obj - dt.timedelta(days=CHART_LOOKBACK_CAL_DAYS)
-            raw_prior_map = self.db.get_ohlcv_prior_sessions_raw(sym, win_start_d.isoformat(), trade_date_et)
+            raw_prior_map = self.db.get_ohlcv_prior_sessions_raw(
+                bar_symbol,
+                win_start_d.isoformat(),
+                trade_date_et,
+                alias_symbols=read_aliases,
+            )
             target_fetched_at = str(day_meta.get("fetched_at_utc") or "") if isinstance(day_meta, dict) else ""
             next_first_open = float(bars_list[0]["o"])
             accepted_rev: List[Dict[str, Any]] = []
@@ -10969,6 +11037,18 @@ class JournalAppContext:
         return {
             "ok": True,
             "symbol": sym,
+            "bar_symbol": bar_symbol,
+            "bar_scope": eff_bar_scope,
+            "has_legacy_contract_bars": has_legacy_contract_bars,
+            "is_option_underlying_chart": bool(spec.get("is_option") and spec.get("resolvable") and eff_bar_scope != "contract"),
+            "instrument_spec": spec,
+            "underlying_overlay": aux.get("sibling_overlay") or {
+                "sibling_count": 0,
+                "sibling_symbols": [],
+                "fills": [],
+                "trade_bridges": [],
+                "trade_summaries": {},
+            },
             "date": trade_date_et,
             "traded": session_ctx["traded"],
             "asset_type": session_ctx["asset_type"],
@@ -11044,12 +11124,30 @@ class JournalAppContext:
             snap.update({"fetched": False, "reason": "auto_fetch_disabled"})
             return 200, snap
 
-        if auth_ctx["asset_type"] != "EQUITY" or not is_equity_chart_symbol(sym):
+        if not manual:
+            d_req = dt.date.fromisoformat(trade_date_et)
+            if d_req.weekday() >= 5 or get_nyse_holiday(d_req) is not None:
+                snap = _snap_cur()
+                snap.update({"fetched": False, "reason": "non_trading_day"})
+                return 200, snap
+
+        spec = auth_ctx.get("instrument_spec") or resolve_chart_instrument_spec(
+            sym, asset_type=auth_ctx.get("asset_type", "")
+        )
+        if not spec.get("resolvable") or not spec.get("cache_symbol"):
             snap = _snap_cur()
             snap.update({"fetched": False, "reason": "option_contract"})
             return 200, snap
 
-        cur_bars = self.db.get_ohlcv_day_bars(sym, trade_date_et)
+        bar_symbol = str(spec["cache_symbol"])
+        read_aliases = tuple(spec.get("cache_read_aliases") or ())
+        schwab_wire_sym = str(spec.get("schwab_symbol") or bar_symbol)
+        webull_candidates = tuple(spec.get("webull_symbols") or ())
+
+        aux = self.db.get_underlying_chart_day_aux(spec, sym, trade_date_et)
+        cov_fills = aux.get("all_underlying_fills") or auth_ctx["fills"]
+
+        cur_bars = self.db.get_ohlcv_day_bars(bar_symbol, trade_date_et, alias_symbols=read_aliases)
         cur_meta = cur_bars.get("day_meta")
         cur_is_csv = bool(cur_meta and is_csv_ohlcv_source(cur_meta.get("source")))
         cur_needs_backfill = bool(
@@ -11073,7 +11171,7 @@ class JournalAppContext:
                 except ValueError:
                     pass
 
-        broker_st = self._evaluate_chart_broker_state(auth_ctx, pref_b)
+        broker_st = self._evaluate_chart_broker_state(auth_ctx, pref_b, spec=spec)
         candidates = list(broker_st["manual_brokers"] if manual else broker_st["auto_brokers"])
         if not candidates:
             snap = _snap_cur()
@@ -11089,7 +11187,7 @@ class JournalAppContext:
                 except ValueError:
                     pass
             if (cur_meta.get("is_complete") or cur_is_fresh_today) and (
-                "SCHWAB" not in candidates or self._is_lookback_backfill_cooling_down(sym, trade_date_et)
+                "SCHWAB" not in candidates or self._is_lookback_backfill_cooling_down(bar_symbol, trade_date_et)
             ):
                 snap = _snap_cur()
                 snap.update({"fetched": False, "reason": "fresh_cache" if cur_is_fresh_today else "cache_hit"})
@@ -11111,7 +11209,8 @@ class JournalAppContext:
 
         try:
             # M2: Re-read SQLite cache inside `_chart_fetch_lock` on BOTH auto and manual fetches
-            re_bars = self.db.get_ohlcv_day_bars(sym, trade_date_et)
+            re_bars = self.db.get_ohlcv_day_bars(bar_symbol, trade_date_et, alias_symbols=read_aliases)
+            re_target_sym = str(re_bars.get("matched_symbol") or bar_symbol)
             re_meta = re_bars.get("day_meta")
             today_s = now_et_date_str()
             is_today = bool(trade_date_et == today_s)
@@ -11133,16 +11232,17 @@ class JournalAppContext:
                     and not re_lookback_attempted
                     and pref_auto
                     and "SCHWAB" in candidates
-                    and not self._is_lookback_backfill_cooling_down(sym, trade_date_et)
+                    and not self._is_lookback_backfill_cooling_down(bar_symbol, trade_date_et)
                 ):
                     return 200, self._backfill_schwab_lookback_under_lock(
-                        sym,
+                        bar_symbol,
                         trade_date_et,
                         re_bars,
                         re_meta,
                         pref_b,
                         manual=False,
                         snap_fn=_snap_cur,
+                        schwab_symbol=schwab_wire_sym,
                     )
                 snap = _snap_cur()
                 snap.update({"fetched": False, "reason": "fresh_cache" if re_is_fresh_today else "cache_hit"})
@@ -11158,13 +11258,14 @@ class JournalAppContext:
                 and "SCHWAB" in candidates
             ):
                 return 200, self._backfill_schwab_lookback_under_lock(
-                    sym,
+                    bar_symbol,
                     trade_date_et,
                     re_bars,
                     re_meta,
                     pref_b,
                     manual=True,
                     snap_fn=_snap_cur,
+                    schwab_symbol=schwab_wire_sym,
                 )
 
             age_days = self._session_age_days(trade_date_et, today_s)
@@ -11217,16 +11318,17 @@ class JournalAppContext:
                     and not re_lookback_attempted
                     and (manual or pref_auto)
                     and "SCHWAB" in candidates
-                    and (manual or not self._is_lookback_backfill_cooling_down(sym, trade_date_et))
+                    and (manual or not self._is_lookback_backfill_cooling_down(bar_symbol, trade_date_et))
                 ):
                     return 200, self._backfill_schwab_lookback_under_lock(
-                        sym,
+                        bar_symbol,
                         trade_date_et,
                         re_bars,
                         re_meta,
                         pref_b,
                         manual=manual,
                         snap_fn=_snap_cur,
+                        schwab_symbol=schwab_wire_sym,
                     )
                 snap = _snap_cur()
                 snap.update({"fetched": False, "reason": "cache_hit", "fetch_subtitle": ""})
@@ -11243,10 +11345,10 @@ class JournalAppContext:
                 and not existing_complete
             ):
                 cov_f, tot_f = _count_covered_fill_buckets(
-                    [int(b["ts"]) for b in re_bars["bars"]], auth_ctx["fills"], 1
+                    [int(b["ts"]) for b in re_bars["bars"]], cov_fills, 1
                 )
                 if tot_f == 0 or cov_f >= tot_f:
-                    self.db.finalize_ohlcv_day_complete(sym, trade_date_et)
+                    self.db.finalize_ohlcv_day_complete(re_target_sym, trade_date_et)
                     snap = _snap_cur()
                     snap.update({"fetched": False, "reason": "partial_finalized", "fetch_subtitle": ""})
                     return 200, snap
@@ -11260,6 +11362,7 @@ class JournalAppContext:
             active_candidates = list(candidates)
             max_probed_by_broker: Dict[str, int] = {}
             max_empty_by_broker: Dict[str, int] = {}
+            wb_probe_budget: List[int] = [4]
 
             for iv_min in raw_ladder:
                 if not active_candidates:
@@ -11283,7 +11386,7 @@ class JournalAppContext:
                             if cur_l.get("reason") == "rate_limited":
                                 non_latched_skipped_or_errored = True
                             continue
-                        if self._is_md_empty_memo_active(b_tag, sym, trade_date_et, required_interval=iv_min):
+                        if self._is_md_empty_memo_active(b_tag, bar_symbol, trade_date_et, required_interval=iv_min):
                             definitive_empty_at_tier.append(b_tag)
                             continue
                     else:
@@ -11295,6 +11398,9 @@ class JournalAppContext:
                             non_latched_skipped_or_errored = True
                             continue
 
+                    if b_tag == "WEBULL" and wb_probe_budget[0] <= 0:
+                        continue
+
                     if self.chart_fetch_pace_sec > 0.0:
                         elapsed_since = time.monotonic() - self._last_chart_fetch_mono
                         if elapsed_since < self.chart_fetch_pace_sec:
@@ -11303,6 +11409,7 @@ class JournalAppContext:
 
                     adapter = self.schwab_adapter if b_tag == "SCHWAB" else self.webull_adapter
                     auth_known = self.known_sync_account_keys_for_broker(b_tag, adapter.get_status(), disc_cache_f)
+                    wire_sym_for_broker = schwab_wire_sym if b_tag == "SCHWAB" else bar_symbol
                     schwab_accepts_start = (
                         b_tag == "SCHWAB"
                         and _callable_accepts_kwarg(adapter.fetch_intraday_1m_bars, "start_date_et")  # type: ignore[attr-defined]
@@ -11316,15 +11423,22 @@ class JournalAppContext:
                     }
                     if schwab_accepts_start:
                         fetch_kwargs["start_date_et"] = win_start_str if want_multiday else trade_date_et
+                    if b_tag == "WEBULL":
+                        if _callable_accepts_kwarg(adapter.fetch_intraday_1m_bars, "start_date_et"):  # type: ignore[attr-defined]
+                            fetch_kwargs["start_date_et"] = win_start_str
+                        if _callable_accepts_kwarg(adapter.fetch_intraday_1m_bars, "symbol_candidates"):  # type: ignore[attr-defined]
+                            fetch_kwargs["symbol_candidates"] = webull_candidates
+                        if _callable_accepts_kwarg(adapter.fetch_intraday_1m_bars, "probe_budget"):  # type: ignore[attr-defined]
+                            fetch_kwargs["probe_budget"] = wb_probe_budget
 
                     res = dict(
                         adapter.fetch_intraday_1m_bars(  # type: ignore[attr-defined]
-                            sym,
+                            wire_sym_for_broker,
                             trade_date_et,
                             **fetch_kwargs,
                         )
                     )
-                    # M5: Single-day safety fallback if multi-day Schwab request hits non-auth/429 error or misalignment
+                    # M5: Single-day safety fallback if multi-day Schwab request hits non-auth/429/400/404 error or misalignment
                     _no_fallback_reasons = (
                         "enforcer_live_shared_skip",
                         "enforcer_live_paused",
@@ -11334,11 +11448,12 @@ class JournalAppContext:
                         "not_configured",
                         "all_accounts_disabled",
                         "option_contract",
+                        "symbol_not_found",
                     )
                     if want_multiday and (
                         (
                             not res.get("ok")
-                            and int(res.get("http_status") or 0) not in (401, 403, 429)
+                            and int(res.get("http_status") or 0) not in (400, 401, 403, 404, 429)
                             and str(res.get("reason") or "") not in _no_fallback_reasons
                         )
                         or res.get("reason") == "misaligned_bars"
@@ -11347,7 +11462,7 @@ class JournalAppContext:
                         fetch_kwargs["start_date_et"] = trade_date_et
                         res = dict(
                             adapter.fetch_intraday_1m_bars(  # type: ignore[attr-defined]
-                                sym,
+                                wire_sym_for_broker,
                                 trade_date_et,
                                 **fetch_kwargs,
                             )
@@ -11382,12 +11497,22 @@ class JournalAppContext:
                                 {"broker": b_tag, "reason": "misaligned_bars", "interval_min": iv_min, "http_status": 200},
                             )
                             continue
+                        if res.get("reason") == "symbol_not_found":
+                            self._set_md_empty_memo(b_tag, bar_symbol, trade_date_et, max_probed_interval=15)
+                            continue
 
                         max_probed_by_broker[b_tag] = max(max_probed_by_broker.get(b_tag, 0), iv_min)
                         got_bars = res.get("bars") or []
+                        wb_lookback_raw = (res.get("lookback_bars") or []) if b_tag == "WEBULL" else []
+                        use_wb_multiday = False
                         if want_multiday and got_bars:
                             bars_by_date = self._partition_bars_by_et_date(got_bars, win_start_str, trade_date_et)
                             target_bars = bars_by_date.get(trade_date_et, [])
+                        elif b_tag == "WEBULL" and got_bars and wb_lookback_raw:
+                            target_bars = list(got_bars)
+                            bars_by_date = self._partition_bars_by_et_date(wb_lookback_raw, win_start_str, trade_date_et)
+                            bars_by_date[trade_date_et] = target_bars
+                            use_wb_multiday = any(d < trade_date_et and v for d, v in bars_by_date.items())
                         else:
                             target_bars = list(got_bars)
                             bars_by_date = {trade_date_et: target_bars} if target_bars else {}
@@ -11403,9 +11528,9 @@ class JournalAppContext:
                                 eff_complete = bool(base_complete and age_days >= 205)
 
                             src_tag = f"{b_tag.lower()}_api" if iv_min == 1 else f"{b_tag.lower()}_api_{iv_min}m"
-                            if want_multiday:
+                            if want_multiday or use_wb_multiday:
                                 up_res = self.db.upsert_ohlcv_lookback_batch(
-                                    sym,
+                                    bar_symbol,
                                     trade_date_et,
                                     bars_by_date,
                                     source=src_tag,
@@ -11413,15 +11538,16 @@ class JournalAppContext:
                                     bar_interval_min=iv_min,
                                     target_is_complete=eff_complete,
                                     target_protect_csv=not manual,
-                                    session_fills=auth_ctx["fills"],
+                                    session_fills=cov_fills,
                                     allow_stale_partial_replace=allow_stale_1m_downgrade,
-                                    mark_lookback_attempted=True,
+                                    mark_lookback_attempted=bool(want_multiday),
                                     update_target=True,
                                     win_start_date_et=win_start_str,
+                                    incomplete_prior_dates=(res.get("incomplete_prior_dates") or () if use_wb_multiday else None),
                                 )
                             else:
                                 up_res = self.db.upsert_ohlcv_day_bars(
-                                    sym,
+                                    bar_symbol,
                                     trade_date_et,
                                     target_bars,
                                     source=src_tag,
@@ -11429,18 +11555,18 @@ class JournalAppContext:
                                     is_complete=eff_complete,
                                     protect_csv=not manual,
                                     bar_interval_min=iv_min,
-                                    session_fills=auth_ctx["fills"],
+                                    session_fills=cov_fills,
                                     allow_stale_partial_replace=allow_stale_1m_downgrade,
                                 )
                             if int(up_res.get("saved") or 0) > 0:
                                 saved_count = int(up_res["saved"])
                                 fetched_broker = b_tag
-                                self.clear_md_empty_memo_for_day(sym, trade_date_et)
+                                self.clear_md_empty_memo_for_day(bar_symbol, trade_date_et)
                                 # Preserve finer-tier empty memos when saving a non-final coarse fallback (<50d 5m / <205d 15m)
                                 if not eff_complete and iv_min > 1:
                                     for b_e, e_iv in max_empty_by_broker.items():
                                         if e_iv < iv_min:
-                                            self._set_md_empty_memo(b_e, sym, trade_date_et, max_probed_interval=e_iv)
+                                            self._set_md_empty_memo(b_e, bar_symbol, trade_date_et, max_probed_interval=e_iv)
                                 break
                             if up_res.get("skipped_finer_resolution"):
                                 last_reason = "already_finer_cached"
@@ -11462,6 +11588,10 @@ class JournalAppContext:
                             max_empty_by_broker[b_tag] = max(max_empty_by_broker.get(b_tag, 0), iv_min)
                             definitive_empty_at_tier.append(b_tag)
                             continue
+
+                    if int(res.get("http_status") or 0) in (400, 404) or last_reason == "symbol_not_found":
+                        self._set_md_empty_memo(b_tag, bar_symbol, trade_date_et, max_probed_interval=15)
+                        continue
 
                     if int(res.get("http_status") or 0) == 429:
                         non_latched_skipped_or_errored = True
@@ -11490,7 +11620,13 @@ class JournalAppContext:
 
                     # Any non-entitlement error/skip (network, 5xx, enforcer pause, expired token) blocks auto-descent
                     non_latched_skipped_or_errored = True
-                    if last_reason not in ("enforcer_live_paused", "enforcer_live_shared_skip", "not_configured", "missing_token"):
+                    if last_reason not in (
+                        "enforcer_live_paused",
+                        "enforcer_live_shared_skip",
+                        "not_configured",
+                        "missing_token",
+                        "webull_index_unsupported",
+                    ):
                         issue_det: Dict[str, Any] = {
                             "broker": b_tag,
                             "interval_min": iv_min,
@@ -11523,10 +11659,10 @@ class JournalAppContext:
                     and not non_latched_skipped_or_errored
                 ):
                     cov_f, tot_f = _count_covered_fill_buckets(
-                        [int(b["ts"]) for b in re_bars["bars"]], auth_ctx["fills"], 1
+                        [int(b["ts"]) for b in re_bars["bars"]], cov_fills, 1
                     )
                     if tot_f == 0 or cov_f >= tot_f:
-                        self.db.finalize_ohlcv_day_complete(sym, trade_date_et)
+                        self.db.finalize_ohlcv_day_complete(re_target_sym, trade_date_et)
                         last_reason = "partial_finalized"
                         last_subtitle = ""
                         break
@@ -11539,8 +11675,10 @@ class JournalAppContext:
                     break
 
             if saved_count == 0:
+                if wb_probe_budget[0] <= 0 and "WEBULL" in max_probed_by_broker and not non_latched_skipped_or_errored:
+                    max_probed_by_broker["WEBULL"] = max(max_probed_by_broker["WEBULL"], 15)
                 for b_probed, max_iv in max_probed_by_broker.items():
-                    self._set_md_empty_memo(b_probed, sym, trade_date_et, max_probed_interval=max_iv)
+                    self._set_md_empty_memo(b_probed, bar_symbol, trade_date_et, max_probed_interval=max_iv)
                 if (
                     not manual
                     and has_existing
@@ -11550,16 +11688,17 @@ class JournalAppContext:
                     and not re_lookback_attempted
                     and pref_auto
                     and "SCHWAB" in candidates
-                    and not self._is_lookback_backfill_cooling_down(sym, trade_date_et)
+                    and not self._is_lookback_backfill_cooling_down(bar_symbol, trade_date_et)
                 ):
                     return 200, self._backfill_schwab_lookback_under_lock(
-                        sym,
+                        bar_symbol,
                         trade_date_et,
                         re_bars,
                         re_meta,
                         pref_b,
                         manual=False,
                         snap_fn=_snap_cur,
+                        schwab_symbol=schwab_wire_sym,
                     )
                 if has_existing and last_reason in ("no_bars_returned", "webull_lookback_exceeded"):
                     max_p = max(max_probed_by_broker.values(), default=existing_iv or 1)
@@ -12280,6 +12419,7 @@ def make_request_handler(ctx: JournalAppContext):
                         min_price=_q("min_price") or None,
                         max_price=_q("max_price") or None,
                         max_price_lt=_q("max_price_lt") or None,
+                        bar_scope=_q("bar_scope", "underlying") or "underlying",
                     )
                     self._send_json(200, snap_c)
                 elif path.startswith("/api/day/"):
@@ -14038,14 +14178,39 @@ def make_request_handler(ctx: JournalAppContext):
                             {"ok": False, "error": f"Chart CSV exceeds {MAX_SINGLE_CHART_CSV_BYTES // 1_000_000} MB limit."},
                         )
                         return
+                    spec_imp = auth_ctx.get("instrument_spec") or resolve_chart_instrument_spec(
+                        sym_norm, asset_type=auth_ctx.get("asset_type", "")
+                    )
+                    aux_imp = ctx.db.get_underlying_chart_day_aux(spec_imp, sym_norm, date_s)
+                    bar_sym_imp = (
+                        str(spec_imp["cache_symbol"])
+                        if (spec_imp.get("resolvable") and spec_imp.get("cache_symbol"))
+                        else sym_norm
+                    )
+                    read_aliases_imp = tuple(spec_imp.get("cache_read_aliases") or ())
+                    ex_day_imp = ctx.db.get_ohlcv_day_bars(bar_sym_imp, date_s, alias_symbols=read_aliases_imp)
+                    ex_ref_bars = (
+                        ex_day_imp["bars"]
+                        if (
+                            ex_day_imp.get("bars")
+                            and ex_day_imp.get("day_meta")
+                            and not is_csv_ohlcv_source(ex_day_imp["day_meta"].get("source"))
+                        )
+                        else ()
+                    )
                     try:
                         parsed_csv = parse_ohlcv_1m_csv_bytes(
                             raw_csv_bytes,
-                            target_symbol=sym_norm,
+                            target_symbol=bar_sym_imp,
                             target_date_et=date_s,
-                            session_fills=auth_ctx["fills"],
+                            session_fills=aux_imp.get("equity_split_fills") or (),
                             file_name=fname_s,
                             allow_split_adjusted=(body.get("confirm_split_adjusted") is True),
+                            accepted_symbols=spec_imp.get("csv_symbol_aliases") or (bar_sym_imp,),
+                            option_fills=(auth_ctx["fills"] if (spec_imp.get("is_option") and spec_imp.get("resolvable")) else ()),
+                            existing_ref_bars=ex_ref_bars,
+                            option_strike=spec_imp.get("strike"),
+                            is_adjusted_root=bool(spec_imp.get("is_adjusted_root")),
                         )
                     except SplitAdjustedCSVConfirmationRequired as split_err:
                         self._send_json(
@@ -14062,7 +14227,7 @@ def make_request_handler(ctx: JournalAppContext):
                     try:
                         csv_iv = int(parsed_csv.get("bar_interval_min") or 1)
                         up_res = ctx.db.upsert_ohlcv_day_bars(
-                            sym_norm,
+                            bar_sym_imp,
                             date_s,
                             parsed_csv["bars"],
                             source=f"csv_{csv_iv}m",
@@ -14074,7 +14239,7 @@ def make_request_handler(ctx: JournalAppContext):
                     except JournalDBBusyError as busy_err:
                         self._send_json(503, {"ok": False, "code": "db_busy", "error": str(busy_err)})
                         return
-                    ctx.clear_md_empty_memo_for_day(sym_norm, date_s)
+                    ctx.clear_md_empty_memo_for_day(bar_sym_imp, date_s)
                     snap_imp = ctx.get_chart_bars_snapshot(
                         symbol=sym_norm,
                         trade_date_et=date_s,
@@ -18018,6 +18183,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-radius: 5px;
     padding: 2px 8px;
     white-space: nowrap;
+  }
+  .tk-chart-under-badge {
+    font-size: 11px;
+    font-weight: 700;
+    color: #c4b5fd;
+    background: rgba(139, 92, 246, 0.14);
+    border: 1px solid rgba(139, 92, 246, 0.42);
+    border-radius: 5px;
+    padding: 2px 8px;
+    white-space: nowrap;
+    letter-spacing: 0.2px;
   }
   .tk-chart-overlay {
     position: absolute;
@@ -24362,11 +24538,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     return 3600;
   }
 
+  function fmtCompactStrike(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "";
+    if (Math.abs(n - Math.round(n)) < 1e-6) return String(Math.round(n));
+    return n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+  }
+
   function buildAggregatedMarkersForFills(fillsList) {
     const out = [];
     if (!Array.isArray(fillsList) || !fillsList.length) return out;
     const sorted = fillsList.slice().sort(function(a, b) {
       return (Number(a.exec_ts_utc) - Number(b.exec_ts_utc))
+        || (String(a.symbol || "").localeCompare(String(b.symbol || "")))
         || (a.side === b.side ? 0 : (a.side === "BUY" ? -1 : 1))
         || (Number(a.price) - Number(b.price));
     });
@@ -24377,13 +24561,46 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const tid = String(f.trade_id || "");
       const side = String(f.side || "BUY");
       const priceNum = Number(f.price || 0);
-      const bKey = side + "|" + Number(f.min_et || 0) + "|" + Number(f.sec_et || 0) + "|" + priceNum.toFixed(6);
-      let grp = (eid && byExecKey.get(eid)) || byBucketKey.get(bKey) || null;
+      const isOptFill = (String(f.asset_type || "").toUpperCase() === "OPTION");
+      const fSym = String(f.symbol || "");
+      const posEff = String(f.pos_effect || "");
+      const fSrc = String(f.source || "");
+      const isManExp = (fSrc.toLowerCase() === "manual_expiry");
+      const posUp = posEff.toUpperCase();
+      const isEntryEff = isManExp
+        ? false
+        : (posUp.indexOf("OPEN") >= 0
+            ? true
+            : (posUp.indexOf("CLOSE") >= 0 ? false : (String(f.leg_role || "").toUpperCase() === "ENTRY")));
+      const bKey = isOptFill
+        ? ("OPT|" + fSym + "|" + side + "|" + posEff + "|" + Number(f.min_et || 0) + "|" + Number(f.sec_et || 0) + "|" + priceNum.toFixed(6))
+        : (side + "|" + Number(f.min_et || 0) + "|" + Number(f.sec_et || 0) + "|" + priceNum.toFixed(6));
+      const execMapKey = isOptFill ? (eid ? (eid + "|" + fSym + "|" + posEff) : "") : eid;
+      let grp = (execMapKey && byExecKey.get(execMapKey)) || byBucketKey.get(bKey) || null;
       if (!grp) {
+        const strikeNum = (f.strike !== undefined && f.strike !== null && Number.isFinite(Number(f.strike)))
+          ? Number(f.strike)
+          : null;
         grp = {
           key: bKey,
           side: side,
           price: priceNum,
+          plotPrice: priceNum,
+          optionPrice: isOptFill ? priceNum : null,
+          isOption: isOptFill,
+          symbol: fSym,
+          underlying: String(f.underlying || ""),
+          posEffect: posEff,
+          legRole: String(f.leg_role || ""),
+          source: fSrc,
+          isManualExpiry: isManExp,
+          isEntryEffect: isEntryEff,
+          putCall: String(f.put_call || ""),
+          right: String(f.right || ""),
+          strike: strikeNum,
+          expiryShort: String(f.expiry_short || ""),
+          contractLabel: String(f.contract_label || ""),
+          isPrimarySymbol: (f.is_primary_symbol === undefined ? true : Boolean(f.is_primary_symbol)),
           min_et: Number(f.min_et || 0),
           sec_et: Number(f.sec_et || 0),
           time_et: String(f.time_et || fmtSecEtFull(Number(f.min_et || 0) * 60 + Number(f.sec_et || 0))),
@@ -24396,13 +24613,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           isOpen: false,
           fx: 0,
           fy: 0,
+          exactFy: 0,
+          isFanned: false,
           sz: 8
         };
         byBucketKey.set(bKey, grp);
         out.push(grp);
       }
+      if (execMapKey) {
+        byExecKey.set(execMapKey, grp);
+      }
       if (eid) {
-        byExecKey.set(eid, grp);
         if (!grp.execIds.has(eid)) {
           grp.execIds.add(eid);
           grp.fillCount += 1;
@@ -24419,6 +24640,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       if (tid && grp.tradeIds.indexOf(tid) < 0) grp.tradeIds.push(tid);
       if (f.trade_status === "OPEN") grp.isOpen = true;
+      if (f.is_primary_symbol === true) grp.isPrimarySymbol = true;
       grp.fills.push(f);
     });
     return out;
@@ -24542,6 +24764,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       statusTone: "",
       computed: null,
       scopePreset: "trades", // 'trades' | 'rth' | 'full' | 'custom'
+      barScope: "underlying", // 'underlying' | 'contract'
+      showStrikeLine: false,
+      showAllUnderlying: false,
+      pinnedSiblingMarkerKey: null,
       clusterIdx: 0,
       viewStart: 0,
       viewEnd: 1,
@@ -24576,8 +24802,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function clearTouchCrosshairPin() {
-      if (ctrl.touchCrosshairPinned) {
+      if (ctrl.touchCrosshairPinned || ctrl.pinnedSiblingMarkerKey !== null) {
         ctrl.touchCrosshairPinned = false;
+        ctrl.pinnedSiblingMarkerKey = null;
         ctrl.hoverX = null;
         ctrl.hoverY = null;
         ctrl.hoverIdx = null;
@@ -25163,8 +25390,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
       const rawBars = Array.isArray(d.bars) ? d.bars : [];
-      const fills = Array.isArray(d.fills) ? d.fills : [];
-      const bridges = Array.isArray(d.trade_bridges) ? d.trade_bridges : [];
+      const effBarScope = String(d.bar_scope || ctrl.barScope || "underlying");
+      const useAllUnderlying = Boolean(
+        ctrl.showAllUnderlying
+        && effBarScope !== "contract"
+        && rawBars.length > 0
+        && d.underlying_overlay
+        && Number(d.underlying_overlay.sibling_count || 0) > 1
+        && Array.isArray(d.underlying_overlay.fills)
+        && d.underlying_overlay.fills.length > 0
+      );
+      const fills = useAllUnderlying
+        ? d.underlying_overlay.fills
+        : (Array.isArray(d.fills) ? d.fills : []);
+      const bridges = useAllUnderlying
+        ? (Array.isArray(d.underlying_overlay.trade_bridges) ? d.underlying_overlay.trade_bridges : [])
+        : (Array.isArray(d.trade_bridges) ? d.trade_bridges : []);
       const hasVol = Boolean(d.has_volume);
       const clInfo = computeClustersFromFills(fills);
 
@@ -25188,6 +25429,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         ctrl.computed = {
           mode: "exec_map",
+          barScope: effBarScope,
+          showAllUnderlying: false,
           defaultMinSec: defWin[0],
           defaultMaxSec: defWin[1],
           panMinSec: panMinSec,
@@ -25197,14 +25440,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           bridges: bridges,
           clusters: clInfo.clusters,
           defaultClusterIdx: clInfo.defaultClusterIdx,
-          hasVol: false
+          hasVol: false,
+          activeOptionStrikes: []
         };
         applyViewport(vpReason || "init", vpOpts);
         return;
       }
 
+      const baseTf = getBaseIntervalMin();
       const tf = getEffectiveTimeframe();
       const bucketMap = new Map();
+      const baseBarByMin = new Map();
+      const priorBarByDateMin = new Map();
+      const priorLastCloseByDate = new Map();
 
       // Filter prior_sessions to contiguous trailing sessions whose bar_interval_min <= tf
       const rawPriors = Array.isArray(d.prior_sessions) ? d.prior_sessions : [];
@@ -25217,7 +25465,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         validPriors.unshift(ps);
       }
 
-      function ingestSessionBars(barsArr, isTuple, dayOffset, dateEt) {
+      function ingestSessionBars(barsArr, isTuple, dayOffset, dateEt, sessionIv) {
         const mmdd = formatIsoMmDd(dateEt);
         let extPV = 0;
         let extV = 0;
@@ -25231,6 +25479,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const lVal = isTuple ? Number(b[4]) : Number(b.l);
           const cVal = isTuple ? Number(b[5]) : Number(b.c);
           const vVal = isTuple ? Number(b[6] || 0) : Number(b.v || 0);
+          if (dayOffset === 0) {
+            const bm = Math.floor(minEt / baseTf) * baseTf;
+            baseBarByMin.set(bm, { min_et: minEt, o: oVal, h: hVal, l: lVal, c: cVal });
+          } else if (dateEt) {
+            const pStep = Math.max(1, Number(sessionIv || 1));
+            const pm = Math.floor(minEt / pStep) * pStep;
+            priorBarByDateMin.set(dateEt + "|" + pm, { min_et: minEt, o: oVal, h: hVal, l: lVal, c: cVal });
+            priorLastCloseByDate.set(dateEt, cVal);
+          }
           const tp = (hVal + lVal + cVal) / 3.0;
           if (vVal > 0) {
             extPV += tp * vVal;
@@ -25282,12 +25539,82 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       validPriors.forEach(function(ps) {
-        ingestSessionBars(ps.bars, true, Number(ps.day_offset), String(ps.date || ""));
+        ingestSessionBars(ps.bars, true, Number(ps.day_offset), String(ps.date || ""), Number(ps.bar_interval_min || 1));
       });
 
       const targetDateEt = String(d.date || ctrl.date || "");
       const targetMmdd = formatIsoMmDd(targetDateEt);
-      ingestSessionBars(rawBars, false, 0, targetDateEt);
+      ingestSessionBars(rawBars, false, 0, targetDateEt, baseTf);
+
+      const targetSortedBars = rawBars.slice().sort(function(a, b) { return Number(a.min_et) - Number(b.min_et); });
+      const targetFirstOpen = targetSortedBars.length ? Number(targetSortedBars[0].o) : 0;
+      let targetLastRthClose = targetSortedBars.length ? Number(targetSortedBars[targetSortedBars.length - 1].c) : targetFirstOpen;
+      for (let ti = targetSortedBars.length - 1; ti >= 0; ti -= 1) {
+        if (Number(targetSortedBars[ti].min_et) <= 960) {
+          targetLastRthClose = Number(targetSortedBars[ti].c);
+          break;
+        }
+      }
+
+      function resolveUnderlyingAnchorPrice(minEtVal, secEtVal, isManualExp) {
+        if (isManualExp) return targetLastRthClose;
+        const mEt = Number(minEtVal || 0);
+        const sEt = Number(secEtVal || 0);
+        const baseBucketMin = Math.floor(mEt / baseTf) * baseTf;
+        const b = baseBarByMin.get(baseBucketMin);
+        if (b) {
+          const secInBase = Math.max(0, Math.min(baseTf * 60, (mEt - baseBucketMin) * 60 + sEt));
+          const interp = b.o + ((secInBase / (baseTf * 60)) * (b.c - b.o));
+          return Math.max(b.l, Math.min(b.h, interp));
+        }
+        const slHit = bucketMap.get(Math.floor(mEt / tf) * tf);
+        if (slHit && slHit.hasOhlc && Number.isFinite(slHit.c)) {
+          return slHit.c;
+        }
+        let bestBar = null;
+        let bestDist = Infinity;
+        for (let k = 0; k < targetSortedBars.length; k += 1) {
+          const dist = Math.abs(Number(targetSortedBars[k].min_et) - mEt);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestBar = targetSortedBars[k];
+          }
+        }
+        return bestBar ? Number(bestBar.c) : targetFirstOpen;
+      }
+
+      function resolveCarriedOptionPrice(br) {
+        if (!br) return targetFirstOpen;
+        const cDate = String(br.carried_entry_date_et || br.entry_date_et || "");
+        const cMin = br.carried_entry_min_et;
+        if (cDate && cMin !== null && cMin !== undefined && Number.isFinite(Number(cMin))) {
+          const mNum = Number(cMin);
+          const stepTries = [baseTf, 1, 5, 15];
+          for (let stepTryIdx = 0; stepTryIdx < stepTries.length; stepTryIdx += 1) {
+            const stp = stepTries[stepTryIdx];
+            const key = cDate + "|" + (Math.floor(mNum / stp) * stp);
+            const hit = priorBarByDateMin.get(key);
+            if (hit && Number.isFinite(hit.c)) return hit.c;
+          }
+          // Nearest prior bar on cDate if exact minute wasn't cached
+          let bestC = null;
+          let bestD = Infinity;
+          priorBarByDateMin.forEach(function(val, kStr) {
+            if (kStr.indexOf(cDate + "|") === 0) {
+              const dist = Math.abs(Number(val.min_et) - mNum);
+              if (dist < bestD) {
+                bestD = dist;
+                bestC = val.c;
+              }
+            }
+          });
+          if (bestC !== null && Number.isFinite(bestC)) return bestC;
+        }
+        if (cDate && priorLastCloseByDate.has(cDate)) {
+          return Number(priorLastCloseByDate.get(cDate));
+        }
+        return targetFirstOpen;
+      }
 
       fills.forEach(function(f) {
         const minOfDay = Math.floor(Number(f.min_et) / tf) * tf;
@@ -25325,9 +25652,28 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const sessionRanges = [];
       let targetDayStartIdx = -1;
       let targetDayEndIdx = slots.length;
+      const strikeSet = new Set();
+      const primSpec = d.instrument_spec || null;
+      const primIsAdj = Boolean(primSpec && primSpec.is_adjusted_root);
+
       slots.forEach(function(sl, i) {
         slotIndexByMin.set(sl.bMin, i);
         sl.markers = buildAggregatedMarkersForFills(sl.fills);
+        sl.markers.forEach(function(m) {
+          if (effBarScope !== "contract" && m.isOption) {
+            m.optionPrice = m.price;
+            m.plotPrice = resolveUnderlyingAnchorPrice(m.min_et, m.sec_et, m.isManualExpiry);
+            if (m.strike !== null && m.strike > 0) {
+              const isAdjFill = (primIsAdj && m.isPrimarySymbol);
+              if (!isAdjFill && !/[0-9]\s/.test(String(m.symbol || ""))) {
+                strikeSet.add(m.strike);
+              }
+            }
+          } else {
+            m.optionPrice = m.isOption ? m.price : null;
+            m.plotPrice = m.price;
+          }
+        });
         if (sl.hasOhlc) {
           sl.ohlcIdx = ohlcSlots.length;
           ohlcSlots.push(sl);
@@ -25354,8 +25700,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         targetDayEndIdx = slots.length;
       }
 
+      if (
+        effBarScope !== "contract"
+        && !useAllUnderlying
+        && primSpec && primSpec.is_option && primSpec.resolvable
+        && !primIsAdj
+        && primSpec.strike !== null && primSpec.strike !== undefined && Number(primSpec.strike) > 0
+      ) {
+        strikeSet.add(Number(primSpec.strike));
+      }
+      const activeOptionStrikes = Array.from(strikeSet).sort(function(a, b) { return a - b; });
+
       const compObj = {
         mode: "candles",
+        barScope: effBarScope,
+        showAllUnderlying: useAllUnderlying,
         tf: tf,
         slots: slots,
         ohlcSlots: ohlcSlots,
@@ -25367,7 +25726,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         bridges: bridges,
         clusters: clInfo.clusters,
         defaultClusterIdx: clInfo.defaultClusterIdx,
-        hasVol: hasVol
+        hasVol: hasVol,
+        activeOptionStrikes: activeOptionStrikes,
+        targetFirstOpen: targetFirstOpen,
+        targetLastRthClose: targetLastRthClose,
+        resolveUnderlyingAnchorPrice: resolveUnderlyingAnchorPrice,
+        resolveCarriedOptionPrice: resolveCarriedOptionPrice
       };
       computeIndicatorsOnComputed(compObj, state.dayChartPrefs);
       ctrl.computed = compObj;
@@ -25675,6 +26039,24 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const splitLabel = (d && d.split_adjustment && d.split_adjustment.applied && d.split_adjustment.label)
         ? String(d.split_adjustment.label)
         : "";
+      const instSpec = (d && d.instrument_spec) ? d.instrument_spec : null;
+      const isOptionChart = Boolean(instSpec && instSpec.is_option);
+      const isOptionResolvable = Boolean(isOptionChart && instSpec.resolvable && instSpec.display_underlying);
+      const underLabelShort = isOptionResolvable
+        ? (instSpec.is_index ? (instSpec.cache_symbol || ("$" + instSpec.display_underlying)) : instSpec.display_underlying)
+        : ((instSpec && instSpec.display_underlying) || (d && d.bar_symbol) || ctrl.sym);
+      const underBadgeTxt = isOptionResolvable
+        ? ("Underlying: " + underLabelShort + (instSpec.is_adjusted_root && instSpec.option_root ? (" · Adj " + instSpec.option_root) : ""))
+        : "";
+      const hasLegacyContract = Boolean(d && d.has_legacy_contract_bars);
+      const effBarScope = String((d && d.bar_scope) || ctrl.barScope || "underlying");
+      const activeStrikes = (comp && Array.isArray(comp.activeOptionStrikes)) ? comp.activeOptionStrikes : [];
+      const canShowStrikeToggle = Boolean(
+        hasBars && effBarScope !== "contract" && activeStrikes.length > 0
+        && ((d && d.is_option_underlying_chart && !(instSpec && instSpec.is_adjusted_root)) || (ctrl.showAllUnderlying && activeStrikes.length > 0))
+      );
+      const sibCount = (d && d.underlying_overlay) ? Number(d.underlying_overlay.sibling_count || 0) : 0;
+      const canShowAllUnderToggle = Boolean(hasBars && effBarScope !== "contract" && sibCount > 1);
 
       let overlayMode = "none";
       if (ctrl.pendingSplitCsv) {
@@ -25726,12 +26108,27 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ctrl.lastFetchFailed ? "1" : "0",
         autoOn ? "1" : "0",
         autoEligible ? "1" : "0",
-        splitLabel
+        splitLabel,
+        underBadgeTxt,
+        hasLegacyContract ? "1" : "0",
+        effBarScope,
+        canShowStrikeToggle ? ("1:" + activeStrikes.join(",")) : "0",
+        ctrl.showStrikeLine ? "1" : "0",
+        canShowAllUnderToggle ? ("1:" + sibCount) : "0",
+        ctrl.showAllUnderlying ? "1" : "0"
       ].join("|");
 
       if (tbSig !== ctrl.lastToolbarSig) {
         ctrl.lastToolbarSig = tbSig;
         let leftHtml = '<div class="tk-chart-grp">';
+        if (underBadgeTxt) {
+          leftHtml += '<span class="tk-chart-under-badge" title="Underlying security plotted for this option contract">' + esc(underBadgeTxt) + '</span>';
+        }
+        if (hasLegacyContract && isOptionResolvable) {
+          leftHtml += '<button type="button" class="tk-chart-pill' + (effBarScope !== "contract" ? ' active' : '') + '" data-act="set_bar_scope" data-val="underlying" title="Plot underlying security candles">Underlying ' + esc(underLabelShort) + '</button>';
+          leftHtml += '<button type="button" class="tk-chart-pill' + (effBarScope === "contract" ? ' active' : '') + '" data-act="set_bar_scope" data-val="contract" title="View legacy contract-keyed CSV candles">Contract CSV</button>';
+          leftHtml += '<span class="tk-chart-sep"></span>';
+        }
         if (hasBars) {
           [1, 5, 15].forEach(function(tfv) {
             const isDis = tfv < baseTf;
@@ -25767,6 +26164,20 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               + '<span class="tk-ind-dot" style="background:' + esc(sl.color) + ';"></span>' + esc(lbl) + '</button>';
           });
           leftHtml += '<button type="button" class="tk-chart-pill' + (isCfgOpen ? ' cfg-open' : '') + '" data-act="toggle_ind_cfg" title="Configure 8 indicator slots & colors" aria-expanded="' + (isCfgOpen ? 'true' : 'false') + '">&#9881;</button>';
+          if (canShowStrikeToggle) {
+            const stLbl = activeStrikes.length === 1
+              ? ("Strike " + fmtCompactStrike(activeStrikes[0]))
+              : ("Strikes (" + activeStrikes.length + ")");
+            leftHtml += '<span class="tk-chart-sep"></span>';
+            leftHtml += '<button type="button" class="tk-chart-pill' + (ctrl.showStrikeLine ? ' active' : '') + '" data-act="toggle_strike" title="Toggle option strike reference line on underlying chart">' + esc(stLbl) + '</button>';
+          }
+          if (canShowAllUnderToggle) {
+            const primLbl = isOptionChart ? "This Contract" : "Shares Only";
+            const allLbl = "All " + underLabelShort + " (" + sibCount + ")";
+            leftHtml += '<span class="tk-chart-sep"></span>';
+            leftHtml += '<button type="button" class="tk-chart-pill' + (!ctrl.showAllUnderlying ? ' active' : '') + '" data-act="set_all_underlying" data-val="0" title="Show executions for this row only">' + esc(primLbl) + '</button>';
+            leftHtml += '<button type="button" class="tk-chart-pill' + (ctrl.showAllUnderlying ? ' active' : '') + '" data-act="set_all_underlying" data-val="1" title="Overlay all traded contracts and shares on ' + esc(underLabelShort) + ' for this session">' + esc(allLbl) + '</button>';
+          }
         } else if (overlayMode !== "none") {
           leftHtml += '<span style="font-size:11px;font-weight:700;color:var(--accent-sky);letter-spacing:0.3px;">' + esc(ctrl.sym) + ' &middot; INTRADAY CHART</span>';
         } else {
@@ -26029,6 +26440,30 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         applyViewport("reset", { preset: "trades" });
         renderToolbarAndSubtitle();
         scheduleDraw();
+      } else if (act === "set_bar_scope") {
+        const nextScope = (val === "contract") ? "contract" : "underlying";
+        if (ctrl.barScope !== nextScope) {
+          ctrl.barScope = nextScope;
+          if (nextScope === "contract") {
+            ctrl.showAllUnderlying = false;
+            ctrl.showStrikeLine = false;
+          }
+          clearTouchCrosshairPin();
+          loadOffline({ preserveViewport: false });
+        }
+      } else if (act === "toggle_strike") {
+        ctrl.showStrikeLine = !ctrl.showStrikeLine;
+        renderToolbarAndSubtitle();
+        scheduleDraw();
+      } else if (act === "set_all_underlying") {
+        const nextAll = (String(val) === "1");
+        if (ctrl.showAllUnderlying !== nextAll) {
+          ctrl.showAllUnderlying = nextAll;
+          clearTouchCrosshairPin();
+          computeSeries("data_loaded");
+          renderToolbarAndSubtitle();
+          scheduleDraw();
+        }
       } else if (act === "fetch_api") {
         triggerBrokerFetch(true);
       } else if (act === "toggle_autoload") {
@@ -26114,11 +26549,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }));
         if (ctrl.destroyed) return;
         ctrl.data = res;
+        if (res && res.bar_scope) ctrl.barScope = String(res.bar_scope);
         ctrl.lastFetchFailed = false;
         savedVp = null;
         ctrl.statusOverride = res.alignment_note ? res.alignment_note : "";
         ctrl.statusTone = res.alignment_note ? "warn" : "";
         computeSeries("data_loaded");
+        notifySiblingChartsBarUpdate(res);
       } catch (err) {
         if (ctrl.destroyed) return;
         ctrl.statusOverride = (err && err.message) ? err.message : "Could not import 1m CSV.";
@@ -26174,11 +26611,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             return;
           }
           ctrl.data = res;
+          if (res && res.bar_scope) ctrl.barScope = String(res.bar_scope);
           ctrl.lastFetchFailed = false;
           savedVp = null;
           ctrl.statusOverride = res.alignment_note ? res.alignment_note : "";
           ctrl.statusTone = res.alignment_note ? "warn" : "";
           computeSeries("data_loaded");
+          notifySiblingChartsBarUpdate(res);
         } catch (err) {
           if (ctrl.destroyed) return;
           ctrl.statusOverride = (err && err.message) ? err.message : "Could not import 1m CSV.";
@@ -26604,6 +27043,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const ly = ev.clientY - rect.top;
           const hit = findHitMarkerAt(lx, ly, isTouch ? 22 : 15);
           if (hit && hit.tradeIds && hit.tradeIds.length) {
+            if (hit.isPrimarySymbol === false) {
+              // Sibling-row marker in [All <Underlying>] overlay: pin/toggle its popover without scrolling closed sibling drawers
+              if (ctrl.pinnedSiblingMarkerKey === hit.key) {
+                clearTouchCrosshairPin();
+              } else {
+                ctrl.hoverX = hit.fx;
+                ctrl.hoverY = hit.fy;
+                ctrl.touchCrosshairPinned = true;
+                ctrl.pinnedSiblingMarkerKey = hit.key;
+              }
+              scheduleDraw();
+              return;
+            }
             clearTouchCrosshairPin();
             const curSpot = getSpotlightState();
             const curTid = curSpot ? curSpot.tradeId : null;
@@ -26625,6 +27077,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               }
             }
           } else if (isTouch) {
+            ctrl.pinnedSiblingMarkerKey = null;
             const g = ctrl.geom;
             if (g && lx >= g.padL && lx <= g.padL + g.plotW && ly >= g.padT && ly <= g.padT + g.totalPlotH) {
               ctrl.hoverX = lx;
@@ -26654,6 +27107,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         syncPointerTypeHint(pType);
         if (ctrl.dragMode && ctrl.dragMode !== "pan_pending") return;
         ctrl.touchCrosshairPinned = false;
+        ctrl.pinnedSiblingMarkerKey = null;
         const rect = cvs.getBoundingClientRect();
         const lx = ev.clientX - rect.left;
         const ly = ev.clientY - rect.top;
@@ -26843,24 +27297,139 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const cx = m.fx;
       const cy = m.fy;
       const dirRight = m.side === "BUY";
-      const coreCol = dirRight ? "#00e599" : "#ff4d6d";
+      const isSibling = (m.isPrimarySymbol === false);
+      const isOptM = Boolean(m.isOption);
 
       ctx.save();
-      if (isDim) {
-        ctx.globalAlpha = 0.24;
+      if (m.isFanned && !isDim && Number.isFinite(m.exactFy)) {
+        ctx.save();
+        ctx.globalAlpha = isSibling ? 0.45 : 0.65;
+        ctx.strokeStyle = "#cbd5e1";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx, m.exactFy);
+        ctx.lineTo(cx, cy);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (isSibling && !isDim && !isSpot && !isRowHover) {
+        ctx.globalAlpha = 0.78;
+      }
+
+      if (!isOptM) {
+        const coreCol = dirRight ? "#00e599" : "#ff4d6d";
+        if (isDim) {
+          ctx.globalAlpha = 0.24;
+          ctx.beginPath();
+          if (dirRight) {
+            ctx.moveTo(cx + sz * 0.85, cy);
+            ctx.lineTo(cx - sz * 0.75, cy - sz * 0.72);
+            ctx.lineTo(cx - sz * 0.75, cy + sz * 0.72);
+          } else {
+            ctx.moveTo(cx - sz * 0.85, cy);
+            ctx.lineTo(cx + sz * 0.75, cy - sz * 0.72);
+            ctx.lineTo(cx + sz * 0.75, cy + sz * 0.72);
+          }
+          ctx.closePath();
+          ctx.fillStyle = coreCol;
+          ctx.fill();
+          ctx.restore();
+          return;
+        }
+
+        if (isSpot || isRowHover) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, sz + 5.5, 0, Math.PI * 2);
+          ctx.fillStyle = isSpot ? "rgba(56, 189, 248, 0.24)" : "rgba(251, 191, 36, 0.22)";
+          ctx.fill();
+          ctx.strokeStyle = isSpot ? "#38bdf8" : "#fbbf24";
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+        }
+
+        const tipX = dirRight ? (cx - 1.5) : (cx + 1.5);
         ctx.beginPath();
         if (dirRight) {
-          ctx.moveTo(cx + sz * 0.85, cy);
-          ctx.lineTo(cx - sz * 0.75, cy - sz * 0.72);
-          ctx.lineTo(cx - sz * 0.75, cy + sz * 0.72);
+          ctx.moveTo(tipX, cy);
+          ctx.lineTo(tipX - sz * 1.35, cy - sz * 0.80);
+          ctx.lineTo(tipX - sz * 1.35, cy + sz * 0.80);
         } else {
-          ctx.moveTo(cx - sz * 0.85, cy);
-          ctx.lineTo(cx + sz * 0.75, cy - sz * 0.72);
-          ctx.lineTo(cx + sz * 0.75, cy + sz * 0.72);
+          ctx.moveTo(tipX, cy);
+          ctx.lineTo(tipX + sz * 1.35, cy - sz * 0.80);
+          ctx.lineTo(tipX + sz * 1.35, cy + sz * 0.80);
         }
         ctx.closePath();
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = "#050a12";
+        ctx.lineWidth = 5.0;
+        ctx.stroke();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
         ctx.fillStyle = coreCol;
         ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, 2.6, 0, Math.PI * 2);
+        ctx.fillStyle = "#ffffff";
+        ctx.fill();
+        ctx.strokeStyle = "#050a12";
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        if (m.fillCount > 1) {
+          ctx.font = "bold 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+          const tag = "×" + m.fillCount;
+          const tx = dirRight ? (tipX - sz * 1.35 - 3) : (tipX + sz * 1.35 + 3);
+          ctx.textAlign = dirRight ? "right" : "left";
+          ctx.textBaseline = "middle";
+          ctx.strokeStyle = "#050a12";
+          ctx.lineWidth = 3;
+          ctx.strokeText(tag, tx, cy);
+          ctx.fillStyle = "#f8fafc";
+          ctx.fillText(tag, tx, cy);
+        }
+        ctx.restore();
+        return;
+      }
+
+      // Option marker: BOT (▶) vs SOLD (◀), Solid = Open vs Dark-Core Ringed = Close (× for manual_expiry), plus C/P micro-badge
+      const isCall = (m.right === "C" || m.putCall === "CALL");
+      const isPut = (m.right === "P" || m.putCall === "PUT");
+      const rightCol = isCall ? "#00e599" : (isPut ? "#f59e0b" : (dirRight ? "#00e599" : "#ff4d6d"));
+      const isOpenAct = Boolean(m.isEntryEffect && !m.isManualExpiry);
+
+      if (isDim) {
+        ctx.globalAlpha = 0.24;
+        if (m.isManualExpiry) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, sz * 0.65, 0, Math.PI * 2);
+          ctx.fillStyle = "#0b1422";
+          ctx.fill();
+          ctx.strokeStyle = "#ff4d6d";
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          if (dirRight) {
+            ctx.moveTo(cx + sz * 0.85, cy);
+            ctx.lineTo(cx - sz * 0.75, cy - sz * 0.72);
+            ctx.lineTo(cx - sz * 0.75, cy + sz * 0.72);
+          } else {
+            ctx.moveTo(cx - sz * 0.85, cy);
+            ctx.lineTo(cx + sz * 0.75, cy - sz * 0.72);
+            ctx.lineTo(cx + sz * 0.75, cy + sz * 0.72);
+          }
+          ctx.closePath();
+          ctx.fillStyle = isOpenAct ? rightCol : "#0b1422";
+          ctx.fill();
+          if (!isOpenAct) {
+            ctx.strokeStyle = "#ff4d6d";
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+          }
+        }
         ctx.restore();
         return;
       }
@@ -26876,40 +27445,92 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       const tipX = dirRight ? (cx - 1.5) : (cx + 1.5);
-      ctx.beginPath();
-      if (dirRight) {
-        ctx.moveTo(tipX, cy);
-        ctx.lineTo(tipX - sz * 1.35, cy - sz * 0.80);
-        ctx.lineTo(tipX - sz * 1.35, cy + sz * 0.80);
+      if (m.isManualExpiry) {
+        const er = Math.max(6.2, sz * 0.76);
+        ctx.beginPath();
+        ctx.arc(cx, cy, er, 0, Math.PI * 2);
+        ctx.strokeStyle = "#050a12";
+        ctx.lineWidth = 4.2;
+        ctx.stroke();
+        ctx.fillStyle = "#0b1422";
+        ctx.fill();
+        ctx.strokeStyle = "#ff4d6d";
+        ctx.lineWidth = 2.1;
+        ctx.stroke();
+        ctx.font = "bold 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+        ctx.fillStyle = "#fecdd3";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("×", cx, cy + 0.5);
       } else {
-        ctx.moveTo(tipX, cy);
-        ctx.lineTo(tipX + sz * 1.35, cy - sz * 0.80);
-        ctx.lineTo(tipX + sz * 1.35, cy + sz * 0.80);
-      }
-      ctx.closePath();
-      ctx.lineJoin = "round";
-      ctx.strokeStyle = "#050a12";
-      ctx.lineWidth = 5.0;
-      ctx.stroke();
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 2.4;
-      ctx.stroke();
-      ctx.fillStyle = coreCol;
-      ctx.fill();
+        ctx.beginPath();
+        if (dirRight) {
+          ctx.moveTo(tipX, cy);
+          ctx.lineTo(tipX - sz * 1.35, cy - sz * 0.80);
+          ctx.lineTo(tipX - sz * 1.35, cy + sz * 0.80);
+        } else {
+          ctx.moveTo(tipX, cy);
+          ctx.lineTo(tipX + sz * 1.35, cy - sz * 0.80);
+          ctx.lineTo(tipX + sz * 1.35, cy + sz * 0.80);
+        }
+        ctx.closePath();
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = "#050a12";
+        ctx.lineWidth = 5.0;
+        ctx.stroke();
+        if (isOpenAct) {
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2.4;
+          ctx.stroke();
+          ctx.fillStyle = rightCol;
+          ctx.fill();
+        } else {
+          // Dark-core ringed interior for TO CLOSE / EXIT
+          ctx.strokeStyle = "#ff4d6d";
+          ctx.lineWidth = 2.6;
+          ctx.stroke();
+          ctx.fillStyle = "#0b1422";
+          ctx.fill();
+        }
 
-      ctx.beginPath();
-      ctx.arc(cx, cy, 2.6, 0, Math.PI * 2);
-      ctx.fillStyle = "#ffffff";
-      ctx.fill();
-      ctx.strokeStyle = "#050a12";
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = isOpenAct ? "#ffffff" : "#ff4d6d";
+        ctx.fill();
+        ctx.strokeStyle = "#050a12";
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+      }
+
+      // Crisp C / P micro-badge tucked cleanly behind tail (or beside × expiry badge)
+      const rightChar = isCall ? "C" : (isPut ? "P" : "");
+      let badgeEdgeX = m.isManualExpiry
+        ? (cx + Math.max(6.2, sz * 0.76) + 2)
+        : (dirRight ? (tipX - sz * 1.35 - 2) : (tipX + sz * 1.35 + 2));
+      if (rightChar) {
+        const bw = 11;
+        const bh = 11;
+        const bx = (!m.isManualExpiry && dirRight) ? (badgeEdgeX - bw) : badgeEdgeX;
+        const by = cy - bh * 0.5;
+        ctx.fillStyle = "#050a12";
+        ctx.strokeStyle = rightCol;
+        ctx.lineWidth = 1.25;
+        traceRoundRect(ctx, bx, by, bw, bh, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.font = "bold 8.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+        ctx.fillStyle = rightCol;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(rightChar, bx + bw * 0.5, by + bh * 0.5 + 0.5);
+        badgeEdgeX = (!m.isManualExpiry && dirRight) ? (bx - 2) : (bx + bw + 2);
+      }
 
       if (m.fillCount > 1) {
         ctx.font = "bold 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
         const tag = "×" + m.fillCount;
-        const tx = dirRight ? (tipX - sz * 1.35 - 3) : (tipX + sz * 1.35 + 3);
-        ctx.textAlign = dirRight ? "right" : "left";
+        const tx = badgeEdgeX + ((!m.isManualExpiry && dirRight) ? -1 : 1);
+        ctx.textAlign = (!m.isManualExpiry && dirRight) ? "right" : "left";
         ctx.textBaseline = "middle";
         ctx.strokeStyle = "#050a12";
         ctx.lineWidth = 3;
@@ -26951,7 +27572,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       relevant.forEach(function(m) {
         const isBuy = m.side === "BUY";
         const isLastExit = Boolean(lastExitExecId && m.execIds.has(lastExitExecId) && brObj && !brObj.still_open_or_future_exit);
-        let txt = (isBuy ? "B " : "S ") + fmtShares(m.totalQty) + " @ " + fmtAxisPrice(m.price);
+        let txt = "";
+        if (m.isOption) {
+          const optTag = (m.strike !== null && m.right) ? (fmtCompactStrike(m.strike) + m.right) : (m.contractLabel || "");
+          if (m.isManualExpiry) {
+            txt = "EXP " + fmtShares(m.totalQty) + (optTag ? (" " + optTag) : "") + " @ $0.00";
+          } else {
+            txt = (isBuy ? "B " : "S ") + fmtShares(m.totalQty) + (optTag ? (" " + optTag) : "") + " @ " + fmtAxisPrice(m.price);
+          }
+        } else {
+          txt = (isBuy ? "B " : "S ") + fmtShares(m.totalQty) + " @ " + fmtAxisPrice(m.price);
+        }
         if (m.fillCount > 1) txt += " ×" + m.fillCount;
         if (isLastExit) txt += " (" + fmtMoney(brObj.day_pnl, true) + ")";
         const tw = ctx.measureText(txt).width + 12;
@@ -27036,29 +27667,74 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       if (ctrl.hoveredMarkerKey !== hitMarker.key) {
         ctrl.hoveredMarkerKey = hitMarker.key;
+        const d = ctrl.data || {};
+        const comp = ctrl.computed;
         const tkTrades = state.currentDayTradesBySymbol.get(ctrl.sym) || [];
+        const sibSummaries = (d.underlying_overlay && d.underlying_overlay.trade_summaries) ? d.underlying_overlay.trade_summaries : {};
         const isBuy = hitMarker.side === "BUY";
-        const fCol = isBuy ? "#00e599" : "#ff4d6d";
-        let html = '<div class="num" style="font-weight:700;color:' + fCol + ';">'
-          + (isBuy ? "&#9654; BUY " : "&#9664; SELL ")
-          + esc(fmtShares(hitMarker.totalQty) + " @ " + fmtPrice(hitMarker.price))
-          + (hitMarker.fillCount > 1 ? (' <span style="color:var(--accent-sky);">(&times;' + esc(hitMarker.fillCount) + ' fills)</span>') : '')
-          + '</div>'
-          + '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(hitMarker.time_et + " ET") + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+        const isOptM = Boolean(hitMarker.isOption);
+        const isUnderCandle = Boolean(comp && comp.mode === "candles" && comp.barScope !== "contract");
+        const underName = (d.instrument_spec && (d.instrument_spec.is_index ? d.instrument_spec.cache_symbol : d.instrument_spec.display_underlying))
+          || hitMarker.underlying || d.bar_symbol || ctrl.sym;
+
+        let html = "";
+        if (isOptM) {
+          const isCall = (hitMarker.right === "C" || hitMarker.putCall === "CALL");
+          const fCol = hitMarker.isManualExpiry ? "#fca5a5" : (isCall ? "#00e599" : (hitMarker.right === "P" ? "#f59e0b" : (isBuy ? "#00e599" : "#ff4d6d")));
+          const effTag = hitMarker.isManualExpiry
+            ? "EXPIRED"
+            : (hitMarker.posEffect ? hitMarker.posEffect.toUpperCase() : (hitMarker.isEntryEffect ? "TO OPEN" : "TO CLOSE"));
+          const contractPart = hitMarker.contractLabel
+            ? (underName + " " + hitMarker.contractLabel)
+            : (hitMarker.symbol || ctrl.sym);
+          if (hitMarker.isManualExpiry) {
+            html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
+              + '&times; EXPIRED ' + esc(fmtShares(hitMarker.totalQty) + " · " + contractPart + " @ $0.00")
+              + '</div>';
+          } else {
+            html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
+              + (isBuy ? "&#9654; BOT " : "&#9664; SOLD ")
+              + esc(fmtShares(hitMarker.totalQty) + " · " + contractPart + " @ " + fmtPrice(hitMarker.price) + " (" + effTag + ")")
+              + (hitMarker.fillCount > 1 ? (' <span style="color:var(--accent-sky);">(&times;' + esc(hitMarker.fillCount) + ' fills)</span>') : '')
+              + '</div>';
+          }
+          if (isUnderCandle) {
+            const line2 = hitMarker.isManualExpiry
+              ? ("Expired Worthless @ $0.00 · RTH Close " + fmtPrice(hitMarker.plotPrice))
+              : (hitMarker.time_et + " ET · Underlying " + underName + " " + fmtPrice(hitMarker.plotPrice) + (hitMarker.isOpen ? " · Open" : ""));
+            html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(line2) + '</div>';
+          } else {
+            html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(hitMarker.time_et + " ET") + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+          }
+        } else {
+          const fCol = isBuy ? "#00e599" : "#ff4d6d";
+          const sharePrefix = (hitMarker.isPrimarySymbol === false && hitMarker.symbol) ? (hitMarker.symbol + " ") : "";
+          html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
+            + (isBuy ? "&#9654; BUY " : "&#9664; SELL ")
+            + esc(sharePrefix + fmtShares(hitMarker.totalQty) + " @ " + fmtPrice(hitMarker.price))
+            + (hitMarker.fillCount > 1 ? (' <span style="color:var(--accent-sky);">(&times;' + esc(hitMarker.fillCount) + ' fills)</span>') : '')
+            + '</div>'
+            + '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(hitMarker.time_et + " ET") + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+        }
 
         if (hitMarker.tradeIds && hitMarker.tradeIds.length) {
           html += '<div style="border-top:1px solid rgba(53,82,122,0.55);margin-top:4px;padding-top:4px;">';
           hitMarker.tradeIds.forEach(function(tid) {
             const trIdx = tkTrades.findIndex(function(t) { return t.trade_id === tid; });
-            const tr = trIdx >= 0 ? tkTrades[trIdx] : null;
+            const tr = trIdx >= 0 ? tkTrades[trIdx] : (sibSummaries[tid] || null);
             if (tr) {
+              const trNumDisp = trIdx >= 0 ? (trIdx + 1) : (tr.trade_num || "?");
               html += '<div class="num" style="color:var(--text-primary);">'
-                + 'Trade #' + (trIdx + 1) + ' · ' + esc(tr.side) + ' · ' + esc(fmtHold(tr.hold_seconds))
+                + 'Trade #' + esc(trNumDisp) + ' · ' + esc(tr.side) + ' · ' + esc(fmtHold(tr.hold_seconds))
                 + ' · <span class="' + pnlClass(tr.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tr.display_pnl, true)) + '</span>'
                 + '</div>';
             }
           });
-          html += '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;">Click marker to spotlight trade</div></div>';
+          if (hitMarker.isPrimarySymbol === false) {
+            html += '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;">Sibling overlay (' + esc(hitMarker.symbol || underName) + ')</div></div>';
+          } else {
+            html += '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;">Click marker to spotlight trade</div></div>';
+          }
         }
         ctrl.tip.innerHTML = html;
       }
@@ -27104,10 +27780,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const padB = 22;
       const plotW = Math.max(40, w - padL - padR);
       const totalPlotH = Math.max(60, h - padT - padB);
-      const priceH = isCandle ? Math.round(totalPlotH * 0.77) : totalPlotH;
-      const volGap = isCandle ? 8 : 0;
+      const showVolPane = Boolean(isCandle && comp.hasVol);
+      const priceH = showVolPane ? Math.round(totalPlotH * 0.77) : totalPlotH;
+      const volGap = showVolPane ? 8 : 0;
       const volTop = padT + priceH + volGap;
-      const volH = isCandle ? Math.max(26, totalPlotH - priceH - volGap) : 0;
+      const volH = showVolPane ? Math.max(26, totalPlotH - priceH - volGap) : 0;
 
       const g = {
         w: w,
@@ -27167,8 +27844,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (sl.v > maxV) maxV = sl.v;
           }
           (sl.markers || []).forEach(function(m) {
-            if (m.price < coreMin) coreMin = m.price;
-            if (m.price > coreMax) coreMax = m.price;
+            const pVal = Number.isFinite(m.plotPrice) ? m.plotPrice : m.price;
+            if (pVal < coreMin) coreMin = pVal;
+            if (pVal > coreMax) coreMax = pVal;
           });
         }
         if (!Number.isFinite(coreMin) || !Number.isFinite(coreMax)) {
@@ -27214,12 +27892,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
           }
         }
+        if (ctrl.showStrikeLine && comp.barScope !== "contract" && Array.isArray(comp.activeOptionStrikes)) {
+          comp.activeOptionStrikes.forEach(function(stVal) {
+            maybeExpandAutoY(stVal);
+          });
+        }
         (comp.bridges || []).forEach(function(br) {
-          if (br.carried_in && !br.still_open_or_future_exit && br.exit_min_et !== null && br.entry_price > 0) {
+          if (br.carried_in && !br.still_open_or_future_exit && br.exit_min_et !== null) {
             const exB = Math.floor(br.exit_min_et / comp.tf) * comp.tf;
             const exSl = comp.slotIndexByMin.get(exB);
             if (exSl !== undefined && exSl >= firstVis && exSl <= lastVis) {
-              maybeExpandAutoY(br.entry_price);
+              const isOptBr = (comp.barScope !== "contract" && String(br.asset_type || "").toUpperCase() === "OPTION");
+              if (isOptBr) {
+                const cPlot = typeof comp.resolveCarriedOptionPrice === "function"
+                  ? comp.resolveCarriedOptionPrice(br)
+                  : comp.targetFirstOpen;
+                if (Number.isFinite(cPlot) && cPlot > 0) maybeExpandAutoY(cPlot);
+              } else if (br.entry_price > 0) {
+                maybeExpandAutoY(br.entry_price);
+              }
             }
           }
         });
@@ -27259,11 +27950,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.fillText(fmtAxisPrice(tv), padL + plotW + 5, yy);
         });
 
-        ctx.strokeStyle = "rgba(31, 47, 69, 0.85)";
-        ctx.beginPath();
-        ctx.moveTo(padL, padT + priceH + 3.5);
-        ctx.lineTo(padL + plotW, padT + priceH + 3.5);
-        ctx.stroke();
+        if (showVolPane) {
+          ctx.strokeStyle = "rgba(31, 47, 69, 0.85)";
+          ctx.beginPath();
+          ctx.moveTo(padL, padT + priceH + 3.5);
+          ctx.lineTo(padL + plotW, padT + priceH + 3.5);
+          ctx.stroke();
+        }
 
         if (stepX >= 40) {
           ctx.strokeStyle = "rgba(56, 189, 248, 0.075)";
@@ -27511,7 +28204,65 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           else drawIndicatorLineSlot(sIdx, cfg.color, 1.4);
         }
 
-        // PASS 1: Unconditional Marker Layout
+        // Optional Strike Reference Lines & Far-OTM Edge Tags
+        if (ctrl.showStrikeLine && comp.barScope !== "contract" && Array.isArray(comp.activeOptionStrikes) && comp.activeOptionStrikes.length) {
+          let topOtmIdx = 0;
+          let botOtmIdx = 0;
+          ctx.save();
+          ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+          comp.activeOptionStrikes.forEach(function(stVal) {
+            const stStr = fmtCompactStrike(stVal);
+            if (stVal >= minP && stVal <= maxP) {
+              const sy = Math.round(yForPrice(stVal)) + 0.5;
+              ctx.strokeStyle = "rgba(167, 139, 250, 0.72)";
+              ctx.lineWidth = 1.2;
+              ctx.setLineDash([5, 4]);
+              ctx.beginPath();
+              ctx.moveTo(padL, sy);
+              ctx.lineTo(padL + plotW, sy);
+              ctx.stroke();
+              ctx.setLineDash([]);
+              const pillTxt = "Strike " + stStr;
+              const pw = ctx.measureText(pillTxt).width + 10;
+              const ph = 16;
+              const px = padL + plotW - pw - 4;
+              const py = Math.max(padT + 2, Math.min(padT + priceH - ph - 2, sy - ph * 0.5));
+              ctx.fillStyle = "rgba(24, 18, 48, 0.90)";
+              ctx.strokeStyle = "rgba(167, 139, 250, 0.75)";
+              ctx.lineWidth = 1;
+              traceRoundRect(ctx, px, py, pw, ph, 4);
+              ctx.fill();
+              ctx.stroke();
+              ctx.fillStyle = "#ddd6fe";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(pillTxt, px + pw * 0.5, py + ph * 0.5 + 0.5);
+            } else {
+              const isAbove = stVal > maxP;
+              const tagTxt = (isAbove ? "▲ " : "▼ ") + "Strike " + stStr;
+              const pw = ctx.measureText(tagTxt).width + 10;
+              const ph = 16;
+              const px = padL + plotW - pw - 4;
+              const lane = isAbove ? (topOtmIdx++) : (botOtmIdx++);
+              const py = isAbove
+                ? (padT + 4 + lane * (ph + 3))
+                : (padT + priceH - ph - 4 - lane * (ph + 3));
+              ctx.fillStyle = "rgba(24, 18, 48, 0.88)";
+              ctx.strokeStyle = "rgba(167, 139, 250, 0.65)";
+              ctx.lineWidth = 1;
+              traceRoundRect(ctx, px, py, pw, ph, 4);
+              ctx.fill();
+              ctx.stroke();
+              ctx.fillStyle = "#ddd6fe";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(tagTxt, px + pw * 0.5, py + ph * 0.5 + 0.5);
+            }
+          });
+          ctx.restore();
+        }
+
+        // PASS 1: Unconditional Marker Layout + Same-Slot Vertical Fan De-Collision
         const rampT = Math.max(0, Math.min(1, (stepX - 10) / 30));
         const usableHalf = stepX * (0.16 + 0.25 * rampT);
         const baseSz = Math.max(6.8, Math.min(12.8, 5.2 + Math.sqrt(stepX) * 1.05));
@@ -27558,17 +28309,58 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           sl.markers.forEach(function(m, mi) {
             const isSpot = Boolean(spotTid && m.tradeIds.indexOf(spotTid) >= 0);
             const isRowH = Boolean(hoverTid && m.tradeIds.indexOf(hoverTid) >= 0);
+            const pPlot = Number.isFinite(m.plotPrice) ? m.plotPrice : m.price;
             m.fx = xs[mi];
-            m.fy = yForPrice(m.price);
+            m.exactFy = yForPrice(pPlot);
+            m.fy = m.exactFy;
+            m.isFanned = false;
             m.sz = baseSz + ((isSpot || isRowH) ? 1.8 : 0);
+          });
+
+          // Vertical fan de-collision when 2+ markers in same slot collide (|dx| < 7 && |dy| < 9)
+          if (nM > 1) {
+            const visited = new Array(nM).fill(false);
+            for (let a = 0; a < nM; a += 1) {
+              if (visited[a]) continue;
+              const clusterIdxList = [a];
+              visited[a] = true;
+              for (let q = 0; q < clusterIdxList.length; q += 1) {
+                const curI = clusterIdxList[q];
+                const mCur = sl.markers[curI];
+                for (let b = 0; b < nM; b += 1) {
+                  if (visited[b]) continue;
+                  const mB = sl.markers[b];
+                  if (Math.abs(mCur.fx - mB.fx) < 7 && Math.abs(mCur.fy - mB.fy) < 9) {
+                    visited[b] = true;
+                    clusterIdxList.push(b);
+                  }
+                }
+              }
+              if (clusterIdxList.length >= 2) {
+                const groupMs = clusterIdxList.map(function(ci) { return sl.markers[ci]; });
+                let sumY = 0;
+                groupMs.forEach(function(gm) { sumY += gm.exactFy; });
+                const meanY = sumY / groupMs.length;
+                const kCnt = groupMs.length;
+                groupMs.forEach(function(gm, gi) {
+                  const rawY = meanY + (gi - (kCnt - 1) * 0.5) * 8;
+                  gm.fy = Math.max(padT + 8, Math.min(padT + priceH - 8, rawY));
+                  gm.isFanned = (Math.abs(gm.fy - gm.exactFy) >= 1.5);
+                });
+              }
+            }
+          }
+
+          sl.markers.forEach(function(m) {
             m.execIds.forEach(function(eid) { markerByExecId.set(eid, m); });
             laidOutMarkers.push(m);
             ctrl.hitMarkers.push(m);
           });
         }
 
-        // PASS 2: Exact Fill-Anchored P&L Bridges
-        function resolveBridgeEndpoint(execIds, fallbackMinEt, fallbackSecEt, fallbackPrice, isCarriedIn) {
+        // PASS 2: Exact Fill-Anchored P&L Bridges (per-bridge asset_type aware)
+        function resolveBridgeEndpoint(execIds, fallbackMinEt, fallbackSecEt, fallbackPrice, isCarriedIn, br) {
+          const isOptBr = Boolean(comp.barScope !== "contract" && br && String(br.asset_type || "").toUpperCase() === "OPTION");
           const uniq = [];
           const seen = new Set();
           (execIds || []).forEach(function(eid) {
@@ -27583,33 +28375,50 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
           if (uniq.length > 1) {
             let sumX = 0;
-            uniq.forEach(function(m) { sumX += m.fx; });
-            return { x: sumX / uniq.length, y: yForPrice(fallbackPrice), markers: uniq, isMulti: true, offRange: false };
+            let wPlotSum = 0;
+            let wQtySum = 0;
+            uniq.forEach(function(m) {
+              sumX += m.fx;
+              const q = Math.max(0.0001, Number(m.totalQty || 1));
+              const pp = Number.isFinite(m.plotPrice) ? m.plotPrice : m.price;
+              wPlotSum += q * pp;
+              wQtySum += q;
+            });
+            const yPrice = isOptBr ? (wQtySum > 0 ? (wPlotSum / wQtySum) : comp.targetFirstOpen) : fallbackPrice;
+            return { x: sumX / uniq.length, y: yForPrice(yPrice), markers: uniq, isMulti: true, offRange: false };
           }
           if (isCarriedIn || fallbackMinEt === null || fallbackMinEt === undefined) {
-            const offTop = fallbackPrice > maxP;
-            const offBot = fallbackPrice < minP;
-            const clampedY = offTop ? (padT + 10) : (offBot ? (padT + priceH - 10) : yForPrice(fallbackPrice));
+            const effPrice = isOptBr
+              ? (typeof comp.resolveCarriedOptionPrice === "function" ? comp.resolveCarriedOptionPrice(br) : comp.targetFirstOpen)
+              : fallbackPrice;
+            const offTop = effPrice > maxP;
+            const offBot = effPrice < minP;
+            const clampedY = offTop ? (padT + 10) : (offBot ? (padT + priceH - 10) : yForPrice(effPrice));
             const carryX = Math.max(padL + 6, padL + ((comp.targetDayStartIdx || 0) - vStart) * stepX + 4);
-            return { x: carryX, y: clampedY, markers: [], isMulti: false, offRange: offTop || offBot, offTop: offTop };
+            return { x: carryX, y: clampedY, markers: [], isMulti: false, offRange: offTop || offBot, offTop: offTop, effPrice: effPrice, isOptBridge: isOptBr };
           }
           const bMin = Math.floor(fallbackMinEt / comp.tf) * comp.tf;
           const slIdx = comp.slotIndexByMin.get(bMin);
           if (slIdx === undefined) return null;
           const secInB = (fallbackMinEt - bMin) * 60 + (fallbackSecEt || 0);
           const frac = Math.max(-0.5, Math.min(0.5, (secInB / (comp.tf * 60)) - 0.5));
-          return { x: xForIdx(slIdx) + frac * 2 * usableHalf, y: yForPrice(fallbackPrice), markers: [], isMulti: false, offRange: false };
+          const effFallbackPrice = isOptBr
+            ? (typeof comp.resolveUnderlyingAnchorPrice === "function" ? comp.resolveUnderlyingAnchorPrice(fallbackMinEt, fallbackSecEt || 0, false) : comp.targetFirstOpen)
+            : fallbackPrice;
+          return { x: xForIdx(slIdx) + frac * 2 * usableHalf, y: yForPrice(effFallbackPrice), markers: [], isMulti: false, offRange: false };
         }
 
         (comp.bridges || []).forEach(function(br) {
           if (br.still_open_or_future_exit || br.exit_price === null || br.exit_min_et === null) return;
-          const ep1 = resolveBridgeEndpoint(br.entry_exec_ids, br.entry_min_et, br.entry_sec_et, br.entry_price, br.carried_in);
-          const ep2 = resolveBridgeEndpoint(br.exit_exec_ids, br.exit_min_et, br.exit_sec_et, br.exit_price, false);
+          const ep1 = resolveBridgeEndpoint(br.entry_exec_ids, br.entry_min_et, br.entry_sec_et, br.entry_price, br.carried_in, br);
+          const ep2 = resolveBridgeEndpoint(br.exit_exec_ids, br.exit_min_et, br.exit_sec_et, br.exit_price, false, br);
           if (!ep1 || !ep2) return;
           const isSpot = Boolean(spotTid && br.trade_id === spotTid);
           const isRowH = Boolean(hoverTid && br.trade_id === hoverTid);
           const isHi = isSpot || isRowH;
-          const alpha = spotTid ? (isHi ? 0.96 : 0.16) : (isRowH ? 0.96 : 0.62);
+          const isSibBr = (br.is_primary_symbol === false);
+          const baseAlpha = isSibBr ? 0.42 : 0.62;
+          const alpha = spotTid ? (isHi ? 0.96 : 0.16) : (isRowH ? 0.96 : baseAlpha);
           const col = br.day_pnl > 0 ? "#00e599" : (br.day_pnl < 0 ? "#ff4d6d" : "#94a3b8");
 
           ctx.save();
@@ -27661,7 +28470,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
               ctx.textAlign = "left";
               ctx.textBaseline = "middle";
-              ctx.fillText((ep1.offTop ? "▲ " : "▼ ") + "Carry " + fmtAxisPrice(br.entry_price), ep1.x + 7, ep1.y);
+              const carryDisp = ep1.isOptBridge
+                ? ("Carry " + fmtAxisPrice(ep1.effPrice) + " (opt " + fmtAxisPrice(br.entry_price) + ")")
+                : ("Carry " + fmtAxisPrice(br.entry_price));
+              ctx.fillText((ep1.offTop ? "▲ " : "▼ ") + carryDisp, ep1.x + 7, ep1.y);
             }
           }
           if (isSpot) {
@@ -27696,7 +28508,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         ctx.restore();
 
-        if (maxV > 0) {
+        if (showVolPane && maxV > 0) {
           for (let i = firstVis; i <= lastVis; i += 1) {
             const sl = slots[i];
             if (!sl.hasOhlc || sl.v <= 0) continue;
@@ -27768,7 +28580,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
         }
 
-        const hudRow1 = [{ text: ctrl.sym + " · " + comp.tf + "m", color: "#7dd3fc", gap: 10 }];
+        const dCur = ctrl.data || {};
+        const hudTitle = (dCur.is_option_underlying_chart && dCur.instrument_spec && dCur.instrument_spec.display_underlying)
+          ? ((dCur.instrument_spec.is_index ? dCur.instrument_spec.cache_symbol : dCur.instrument_spec.display_underlying) + " (Underlying) · " + comp.tf + "m")
+          : (ctrl.sym + " · " + comp.tf + "m");
+        const hudRow1 = [{ text: hudTitle, color: "#7dd3fc", gap: 10 }];
         const hudRow2 = [];
         if (hudSlot) {
           const sessTag = hudSlot.minOfDay < 570 ? "PRE" : (hudSlot.minOfDay >= 960 ? "AH" : "RTH");
@@ -28147,6 +28963,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const prevTargetDayStartIdx = hadCandles ? (ctrl.computed.targetDayStartIdx || 0) : 0;
 
         ctrl.data = res;
+        if (res && res.bar_scope) ctrl.barScope = String(res.bar_scope);
         if (!isManual && res && res.busy && ctrl.busyRetryCount < 3) {
           const delays = [1500, 3000, 6000];
           const delayMs = delays[ctrl.busyRetryCount] || 3000;
@@ -28221,6 +29038,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         } else {
           computeSeries("data_loaded");
         }
+        if (res && res.fetched && Array.isArray(res.bars) && res.bars.length > 0) {
+          notifySiblingChartsBarUpdate(res);
+        }
       } catch (err) {
         if (ctrl.destroyed || (err && err.isAbort)) return;
         ctrl.lastFetchFailed = true;
@@ -28235,10 +29055,31 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
-    async function loadOffline() {
-      ctrl.loading = true;
-      renderSkeleton();
-      renderToolbarAndSubtitle();
+    function notifySiblingChartsBarUpdate(res) {
+      if (!res || !res.bar_symbol || !Array.isArray(res.bars) || res.bars.length === 0) return;
+      const targetBarSym = String(res.bar_symbol);
+      dayChartRegistry.forEach(function(otherCtrl) {
+        if (
+          otherCtrl && otherCtrl !== ctrl && !otherCtrl.destroyed
+          && otherCtrl.date === ctrl.date
+          && otherCtrl.data && String(otherCtrl.data.bar_symbol || "") === targetBarSym
+          && typeof otherCtrl.loadOffline === "function"
+        ) {
+          otherCtrl.loadOffline({ preserveViewport: true });
+        }
+      });
+    }
+
+    async function loadOffline(opts) {
+      const o = opts || {};
+      const preserveVp = Boolean(o.preserveViewport);
+      if (!preserveVp) {
+        ctrl.loading = true;
+        if (!ctrl.canvas) {
+          renderSkeleton();
+        }
+        renderToolbarAndSubtitle();
+      }
       if (ctrl.abortCtrl) {
         try { ctrl.abortCtrl.abort(); } catch (_) {}
       }
@@ -28247,6 +29088,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       p.set("date", ctrl.date);
       p.set("symbol", ctrl.sym);
       p.set("pnl_mode", state.pnlMode);
+      if (ctrl.barScope === "contract") {
+        p.set("bar_scope", "contract");
+      }
       if (state.accountFilter && state.accountFilter !== "ALL") {
         p.set("account", state.accountFilter);
       }
@@ -28255,10 +29099,36 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const sig = ctrl.abortCtrl ? ctrl.abortCtrl.signal : null;
         const res = await apiCall("/api/chart-bars?" + p.toString(), "GET", undefined, sig);
         if (ctrl.destroyed) return;
+        const hadCandles = Boolean(ctrl.computed && ctrl.computed.mode === "candles");
+        const prevTimeRange = (preserveVp && hadCandles) ? {
+          startMinEt: minEtAtSlotPos(ctrl.computed.slots, ctrl.viewStart, ctrl.computed.tf),
+          endMinEt: minEtAtSlotPos(ctrl.computed.slots, ctrl.viewEnd, ctrl.computed.tf)
+        } : null;
+        const prevYView = (preserveVp && hadCandles) ? (ctrl.yView ? { min: ctrl.yView.min, max: ctrl.yView.max } : null) : null;
+        const prevTargetDayStartIdx = (preserveVp && hadCandles) ? (ctrl.computed.targetDayStartIdx || 0) : 0;
+
         ctrl.loading = false;
         ctrl.data = res;
-        computeSeries("init");
-        if (res.should_auto_fetch || res.should_backfill_lookback) {
+        if (res && res.bar_scope) {
+          ctrl.barScope = String(res.bar_scope);
+        }
+        if (res && Array.isArray(res.bars) && res.bars.length > 0) {
+          clearBusyRetryTimer();
+          ctrl.busyRetryCount = 0;
+          ctrl.lastFetchFailed = false;
+          ctrl.statusOverride = "";
+          ctrl.statusTone = "";
+        }
+        if (preserveVp && hadCandles && Array.isArray(res.bars) && res.bars.length > 0) {
+          computeSeries("context_prepended", {
+            prevTimeRange: prevTimeRange,
+            prevYView: prevYView,
+            prevTargetDayStartIdx: prevTargetDayStartIdx
+          });
+        } else {
+          computeSeries(preserveVp ? "data_loaded" : "init");
+        }
+        if (!preserveVp && (res.should_auto_fetch || res.should_backfill_lookback)) {
           triggerBrokerFetch(false);
         } else {
           renderToolbarAndSubtitle();
@@ -28267,12 +29137,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       } catch (err) {
         if (ctrl.destroyed || (err && err.isAbort)) return;
         ctrl.loading = false;
-        ctrl.statusOverride = (err && err.message) ? err.message : "Could not load chart data.";
-        ctrl.statusTone = "warn";
-        renderToolbarAndSubtitle();
+        if (!preserveVp) {
+          ctrl.statusOverride = (err && err.message) ? err.message : "Could not load chart data.";
+          ctrl.statusTone = "warn";
+          renderToolbarAndSubtitle();
+        }
       }
     }
 
+    ctrl.loadOffline = loadOffline;
     ctrl.triggerBrokerFetch = triggerBrokerFetch;
 
     ctrl.applyHeight = function() {
