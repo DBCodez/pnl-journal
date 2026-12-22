@@ -34,6 +34,7 @@ import shutil
 import socket
 import ssl
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import zipfile
+import zlib
 
 _ORIG_URLOPEN = urllib.request.urlopen
 
@@ -376,7 +378,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.8.1"
+APP_VERSION = "2.8.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -2055,23 +2057,134 @@ _CHANGELOG_ANY_H2_RE = re.compile(r"^##[ \t]+")
 _CHANGELOG_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}(?=[^`\r\n]*$)|~{3,})")
 
 
+def _scan_release_note_bold_state(text: str) -> Tuple[bool, Optional[int], bool]:
+    """Scans `text` outside balanced inline-code spans using the same flanking `**`
+    rules as `appendBulletTextWithInlineCode()`. Returns
+    `(has_unclosed_bold, open_bold_raw_idx, ends_with_paired_closer)`."""
+    parts = text.split("`")
+    has_code = len(parts) >= 3 and (len(parts) % 2 == 1) and any(
+        parts[j] for j in range(1, len(parts), 2)
+    )
+    tokens: List[Tuple[str, str, int]] = []
+    if has_code:
+        raw_cursor = 0
+        for i, seg in enumerate(parts):
+            if seg:
+                tokens.append(("CODE" if (i % 2 == 1) else "TEXT", seg, raw_cursor))
+            raw_cursor += len(seg) + 1
+    else:
+        tokens.append(("TEXT", text, 0))
+
+    open_mark: Optional[Tuple[int, int, int]] = None
+    last_closer_raw_end = -1
+    for ti, (kind, seg, raw_base) in enumerate(tokens):
+        if kind != "TEXT":
+            continue
+        pos = 0
+        n_seg = len(seg)
+        while pos < n_seg:
+            if seg[pos] != "*":
+                pos += 1
+                continue
+            run_end = pos
+            while run_end < n_seg and seg[run_end] == "*":
+                run_end += 1
+            run_len = run_end - pos
+            if run_len >= 4:
+                pos = run_end
+                continue
+            if run_len == 1:
+                pos += 1
+                continue
+            if run_len == 3:
+                prev_is_code = pos == 0 and ti > 0 and tokens[ti - 1][0] == "CODE"
+                prev_ch = seg[pos - 1] if pos > 0 else None
+                next_is_code = (run_end == n_seg) and (ti + 1 < len(tokens)) and tokens[ti + 1][0] == "CODE"
+                next_ch = seg[run_end] if (run_end < n_seg) else None
+                if open_mark is None:
+                    if next_is_code or (next_ch is not None and not next_ch.isspace()):
+                        open_mark = (ti, pos, raw_base + pos)
+                        pos += 2
+                    else:
+                        pos = run_end
+                else:
+                    if prev_is_code or (prev_ch is not None and not prev_ch.isspace()):
+                        last_closer_raw_end = raw_base + pos + 3
+                        open_mark = None
+                    pos = run_end
+                continue
+            # run_len == 2
+            prev_is_code = pos == 0 and ti > 0 and tokens[ti - 1][0] == "CODE"
+            prev_ch = seg[pos - 1] if pos > 0 else None
+            next_is_code = (pos + 2 == n_seg) and (ti + 1 < len(tokens)) and tokens[ti + 1][0] == "CODE"
+            next_ch = seg[pos + 2] if (pos + 2 < n_seg) else None
+            if open_mark is None:
+                if next_is_code or (next_ch is not None and not next_ch.isspace()):
+                    open_mark = (ti, pos, raw_base + pos)
+            else:
+                can_close = prev_is_code or (prev_ch is not None and not prev_ch.isspace())
+                non_empty = not (open_mark[0] == ti and open_mark[1] + 2 == pos)
+                if can_close and non_empty:
+                    last_closer_raw_end = raw_base + pos + 2
+                    open_mark = None
+            pos += 2
+
+    if open_mark is not None:
+        return (True, open_mark[2], False)
+    return (False, None, last_closer_raw_end == len(text))
+
+
 def _truncate_release_note_bullet(item: str, max_chars: int = 1600) -> str:
     """Truncates a release-note bullet cleanly on a word boundary while keeping
-    cut-boundary inline backticks balanced for safe JS `<code>` rendering."""
+    cut-boundary inline backticks and `**bold**` spans balanced for safe DOM rendering."""
     if len(item) <= max_chars:
         return item
+
+    def _slice_clean(cap: int) -> str:
+        c = item[:cap]
+        sp = c.rfind(" ")
+        if sp > max(0, cap - 120):
+            c = c[:sp]
+        c = c.rstrip()
+        if c.count("`") % 2 == 1:
+            bt = c.rfind("`")
+            if bt > max(0, cap - 240):
+                c = c[:bt].rstrip()
+        if c.endswith("*") and not c.endswith("**"):
+            c = c[:-1].rstrip()
+        return c
+
     limit = max(1, max_chars - 3)
-    cut = item[:limit]
-    sp = cut.rfind(" ")
-    if sp > max(0, limit - 120):
-        cut = cut[:sp]
-    cut = cut.rstrip()
-    if cut.count("`") % 2 == 1:
-        bt = cut.rfind("`")
-        if bt > max(0, limit - 240):
-            cut = cut[:bt].rstrip()
+    cut = _slice_clean(limit)
     if not cut:
-        cut = item[:limit].replace("`", "").strip()
+        cut = item[:limit].replace("`", "").replace("*", "").strip()
+        return cut + "..."
+
+    has_open_bold, open_pos, ends_paired = _scan_release_note_bold_state(cut)
+    if has_open_bold:
+        if len(cut) + 5 > max_chars:
+            limit_bold = max(1, max_chars - 5)
+            cut = _slice_clean(limit_bold)
+            has_open_bold, open_pos, ends_paired = _scan_release_note_bold_state(cut)
+        if has_open_bold:
+            if open_pos is not None:
+                prefix = cut[: open_pos + 2]
+                body_clean = cut[open_pos + 2 :].rstrip("* \t")
+                if body_clean and (len(prefix) + len(body_clean) + 5) <= max_chars:
+                    cand = prefix + body_clean + "**..."
+                    still_open, _, _ = _scan_release_note_bold_state(cand)
+                    if not still_open:
+                        return cand
+                cut = cut[:open_pos].rstrip()
+                if cut.endswith("*") and not cut.endswith("**"):
+                    cut = cut[:-1].rstrip()
+                has_open_bold, open_pos, ends_paired = _scan_release_note_bold_state(cut)
+
+    if not has_open_bold and cut.endswith("**") and not cut.endswith("***") and not ends_paired:
+        cut = cut[:-2].rstrip()
+
+    if not cut:
+        cut = item[:limit].replace("`", "").replace("*", "").strip()
     return cut + "..."
 
 
@@ -2138,7 +2251,6 @@ def parse_dual_layer_release_notes(md_text: str, max_item_chars: int = 1600) -> 
             item = item[2:].strip()
         elif re.match(r"^[0-9]{1,2}\.\s+", item):
             item = re.sub(r"^[0-9]{1,2}\.\s+", "", item).strip()
-        item = re.sub(r"\*\*([^*]+)\*\*", r"\1", item)
         item = _strip_control_and_bidi(item, allow_newlines=False).strip()
         if not item:
             continue
@@ -11470,6 +11582,258 @@ class JournalAppContext:
             self._chart_fetch_lock.release()
 
 
+_PWA_ICON_CACHE: Dict[int, bytes] = {}
+_PWA_ICON_LOCK = threading.Lock()
+
+PWA_MANIFEST_JSON: Dict[str, Any] = {
+    "id": "/",
+    "name": "PnL Journal",
+    "short_name": "PnL Journal",
+    "description": "Local-first trading journal and execution analytics.",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "orientation": "any",
+    "background_color": "#0b111b",
+    "theme_color": "#0b111b",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+    ],
+}
+_PWA_MANIFEST_BYTES: bytes = json.dumps(PWA_MANIFEST_JSON, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _png_pack_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _get_pwa_icon_png(size: int, *, maskable_safe: bool = False) -> bytes:
+    """Generates and caches a deterministic pure-stdlib RGBA PNG icon (`180`/`192`/`512`)
+    with opaque dark-slate background (`#0b111b`), subtle rounded card (`#111a27` / `#1f2f45`),
+    and crisp anti-aliased ascending candlesticks + sky-blue/emerald sparkline kept strictly
+    inside the central 60% safe zone (compatible with `any`, `maskable`, and `apple-touch-icon`)."""
+    sz = int(size)
+    if sz < 16 or sz > 1024:
+        raise ValueError(f"Unsupported PWA icon size: {size!r}")
+    _ = maskable_safe  # Single safe-zone geometry satisfies any, maskable, and apple-touch-icon
+    with _PWA_ICON_LOCK:
+        cached = _PWA_ICON_CACHE.get(sz)
+        if cached is not None:
+            return cached
+
+    # Opaque `#0b111b` canvas (`11, 17, 27, 255`)
+    buf = bytearray(b"\x0b\x11\x1b\xff" * (sz * sz))
+    stride = sz * 4
+
+    def _blend_px(px: int, py: int, r: int, g: int, b: int, alpha: float) -> None:
+        if px < 0 or py < 0 or px >= sz or py >= sz or alpha <= 0.0:
+            return
+        off = py * stride + px * 4
+        if alpha >= 1.0:
+            buf[off] = r
+            buf[off + 1] = g
+            buf[off + 2] = b
+            buf[off + 3] = 255
+            return
+        inv = 1.0 - alpha
+        buf[off] = int(r * alpha + buf[off] * inv + 0.5)
+        buf[off + 1] = int(g * alpha + buf[off + 1] * inv + 0.5)
+        buf[off + 2] = int(b * alpha + buf[off + 2] * inv + 0.5)
+        buf[off + 3] = 255
+
+    def _fill_rect_aa(x0: float, y0: float, x1: float, y1: float, rgb: Tuple[int, int, int]) -> None:
+        r, g, b = rgb
+        ix0 = max(0, int(math.floor(x0)))
+        ix1 = min(sz - 1, int(math.ceil(x1)))
+        iy0 = max(0, int(math.floor(y0)))
+        iy1 = min(sz - 1, int(math.ceil(y1)))
+        if ix1 < ix0 or iy1 < iy0:
+            return
+        in_x0 = max(ix0, int(math.ceil(x0)))
+        in_x1 = min(ix1 + 1, int(math.floor(x1)))
+        in_y0 = max(iy0, int(math.ceil(y0)))
+        in_y1 = min(iy1 + 1, int(math.floor(y1)))
+        if in_x1 > in_x0 and in_y1 > in_y0:
+            row_fill = bytes((r, g, b, 255)) * (in_x1 - in_x0)
+            for py in range(in_y0, in_y1):
+                base = py * stride + in_x0 * 4
+                buf[base : base + len(row_fill)] = row_fill
+        for py in range(iy0, iy1 + 1):
+            cy = min(y1, py + 1.0) - max(y0, float(py))
+            if cy <= 0.0:
+                continue
+            for px in range(ix0, ix1 + 1):
+                if in_x0 <= px < in_x1 and in_y0 <= py < in_y1:
+                    continue
+                cx = min(x1, px + 1.0) - max(x0, float(px))
+                if cx > 0.0:
+                    _blend_px(px, py, r, g, b, cx * cy)
+
+    def _fill_rounded_card(
+        pad: float,
+        rad: float,
+        border_w: float,
+        fill_rgb: Tuple[int, int, int],
+        border_rgb: Tuple[int, int, int],
+    ) -> None:
+        x0, y0 = pad, pad
+        x1, y1 = sz - pad, sz - pad
+        # Fast interior band fill (rows strictly between rounded corners)
+        iy_top = int(math.ceil(y0 + rad))
+        iy_bot = int(math.floor(y1 - rad))
+        ix_in0 = int(math.ceil(x0 + border_w))
+        ix_in1 = int(math.floor(x1 - border_w))
+        if iy_bot > iy_top and ix_in1 > ix_in0:
+            fr, fg, fb = fill_rgb
+            row_fill = bytes((fr, fg, fb, 255)) * (ix_in1 - ix_in0)
+            for py in range(iy_top, iy_bot):
+                off = py * stride + ix_in0 * 4
+                buf[off : off + len(row_fill)] = row_fill
+        # Anti-aliased perimeter + corner SDF
+        half_w = (x1 - x0) * 0.5
+        half_h = (y1 - y0) * 0.5
+        cx_c = (x0 + x1) * 0.5
+        cy_c = (y0 + y1) * 0.5
+        bx = half_w - rad
+        by = half_h - rad
+        fr, fg, fb = fill_rgb
+        br, bg, bb = border_rgb
+        p0 = max(0, int(math.floor(x0 - 1.5)))
+        p1 = min(sz - 1, int(math.ceil(x1 + 1.5)))
+        for py in range(p0, p1 + 1):
+            in_mid_y = iy_top <= py < iy_bot
+            dy_c = abs((py + 0.5) - cy_c)
+            for px in range(p0, p1 + 1):
+                if in_mid_y and ix_in0 <= px < ix_in1:
+                    continue
+                dx_c = abs((px + 0.5) - cx_c)
+                qx = dx_c - bx
+                qy = dy_c - by
+                dist = math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - rad
+                outer_a = max(0.0, min(1.0, 0.5 - dist))
+                if outer_a <= 0.0:
+                    continue
+                inner_a = max(0.0, min(1.0, 0.5 - (dist + border_w)))
+                if inner_a >= 1.0:
+                    _blend_px(px, py, fr, fg, fb, 1.0)
+                else:
+                    _blend_px(px, py, br, bg, bb, outer_a)
+                    if inner_a > 0.0:
+                        _blend_px(px, py, fr, fg, fb, inner_a)
+
+    def _draw_segment_aa(
+        ax: float, ay: float, bx_p: float, by_p: float, radius: float, rgb: Tuple[int, int, int]
+    ) -> None:
+        r, g, b = rgb
+        vx = bx_p - ax
+        vy = by_p - ay
+        vlen2 = vx * vx + vy * vy
+        if vlen2 <= 1e-9:
+            return
+        ix0 = max(0, int(math.floor(min(ax, bx_p) - radius - 1.5)))
+        ix1 = min(sz - 1, int(math.ceil(max(ax, bx_p) + radius + 1.5)))
+        iy0 = max(0, int(math.floor(min(ay, by_p) - radius - 1.5)))
+        iy1 = min(sz - 1, int(math.ceil(max(ay, by_p) + radius + 1.5)))
+        for py in range(iy0, iy1 + 1):
+            py_c = py + 0.5
+            for px in range(ix0, ix1 + 1):
+                px_c = px + 0.5
+                t = ((px_c - ax) * vx + (py_c - ay) * vy) / vlen2
+                if t < 0.0:
+                    t = 0.0
+                elif t > 1.0:
+                    t = 1.0
+                dx = px_c - (ax + t * vx)
+                dy = py_c - (ay + t * vy)
+                d = math.hypot(dx, dy) - radius
+                a = max(0.0, min(1.0, 0.5 - d))
+                if a > 0.0:
+                    _blend_px(px, py, r, g, b, a)
+
+    def _draw_circle_aa(cx: float, cy: float, radius: float, rgb: Tuple[int, int, int]) -> None:
+        r, g, b = rgb
+        ix0 = max(0, int(math.floor(cx - radius - 1.5)))
+        ix1 = min(sz - 1, int(math.ceil(cx + radius + 1.5)))
+        iy0 = max(0, int(math.floor(cy - radius - 1.5)))
+        iy1 = min(sz - 1, int(math.ceil(cy + radius + 1.5)))
+        for py in range(iy0, iy1 + 1):
+            dy = (py + 0.5) - cy
+            for px in range(ix0, ix1 + 1):
+                dx = (px + 0.5) - cx
+                a = max(0.0, min(1.0, 0.5 - (math.hypot(dx, dy) - radius)))
+                if a > 0.0:
+                    _blend_px(px, py, r, g, b, a)
+
+    # 1. Subtle dark-slate rounded card (`#111a27` fill, `#1f2f45` border)
+    _fill_rounded_card(
+        pad=sz * 0.11,
+        rad=sz * 0.16,
+        border_w=max(1.5, sz * 0.015),
+        fill_rgb=(17, 26, 39),
+        border_rgb=(31, 47, 69),
+    )
+
+    # 2. Subtle baseline & ascending candlesticks strictly inside central 60% safe zone (0.22..0.78)
+    _fill_rect_aa(sz * 0.23, sz * 0.745, sz * 0.77, sz * 0.745 + max(1.0, sz * 0.012), (31, 47, 69))
+
+    wick_hw = max(1.0, sz * 0.013)
+    body_hw = max(3.0, sz * 0.048)
+    candles = (
+        (0.32, 0.57, 0.69, 0.51, 0.73, (56, 189, 248)),   # Sky blue `#38bdf8`
+        (0.50, 0.45, 0.60, 0.39, 0.66, (52, 211, 153)),   # Emerald `#34d399`
+        (0.68, 0.31, 0.48, 0.25, 0.54, (52, 211, 153)),   # Emerald `#34d399`
+    )
+    for cx_f, btop_f, bbot_f, wtop_f, wbot_f, col in candles:
+        cx = sz * cx_f
+        _fill_rect_aa(cx - wick_hw, sz * wtop_f, cx + wick_hw, sz * wbot_f, col)
+        _fill_rect_aa(cx - body_hw, sz * btop_f, cx + body_hw, sz * bbot_f, col)
+
+    # 3. Ascending sky-blue P&L sparkline & highlight dot strictly inside central 60% safe zone
+    spark_pts = (
+        (sz * 0.24, sz * 0.71),
+        (sz * 0.41, sz * 0.56),
+        (sz * 0.55, sz * 0.60),
+        (sz * 0.75, sz * 0.28),
+    )
+    line_rad = max(1.4, sz * 0.016)
+    for idx_p in range(len(spark_pts) - 1):
+        _draw_segment_aa(
+            spark_pts[idx_p][0],
+            spark_pts[idx_p][1],
+            spark_pts[idx_p + 1][0],
+            spark_pts[idx_p + 1][1],
+            line_rad,
+            (56, 189, 248),
+        )
+    _draw_circle_aa(spark_pts[-1][0], spark_pts[-1][1], max(2.2, sz * 0.028), (125, 211, 252))
+
+    # 4. Pack PNG (8-bit RGBA color type 6, filter type 0 per scanline)
+    raw_scanlines = bytearray((stride + 1) * sz)
+    dst_step = stride + 1
+    for y in range(sz):
+        dst_off = y * dst_step
+        raw_scanlines[dst_off] = 0
+        src_off = y * stride
+        raw_scanlines[dst_off + 1 : dst_off + dst_step] = buf[src_off : src_off + stride]
+
+    ihdr = struct.pack(">IIBBBBB", sz, sz, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_scanlines), level=6)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_pack_chunk(b"IHDR", ihdr)
+        + _png_pack_chunk(b"IDAT", idat)
+        + _png_pack_chunk(b"IEND", b"")
+    )
+    with _PWA_ICON_LOCK:
+        _PWA_ICON_CACHE[sz] = png_bytes
+    return png_bytes
+
+
 def make_request_handler(ctx: JournalAppContext):
     class JournalRequestHandler(http.server.BaseHTTPRequestHandler):
         server_version = "PnLJournal/2.1"
@@ -11484,13 +11848,21 @@ def make_request_handler(ctx: JournalAppContext):
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self' 'unsafe-inline'; "
                 "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-                "connect-src 'self'; font-src 'self'; object-src 'none'; "
-                "base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+                "connect-src 'self'; font-src 'self'; manifest-src 'self'; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             )
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "no-store")
+
+        def _send_bytes(self, status: int, content_type: str, raw: bytes) -> None:
+            self.send_response(status)
+            self._send_security_headers()
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
 
         def _send_json(self, status: int, payload: Dict[str, Any], *, close_connection: bool = False) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -11751,6 +12123,22 @@ def make_request_handler(ctx: JournalAppContext):
                 self.send_response(204)
                 self._send_security_headers()
                 self.end_headers()
+                return
+
+            if path == "/manifest.json":
+                self._send_bytes(200, "application/manifest+json; charset=utf-8", _PWA_MANIFEST_BYTES)
+                return
+
+            if path == "/icon-192.png":
+                self._send_bytes(200, "image/png", _get_pwa_icon_png(192))
+                return
+
+            if path == "/icon-512.png":
+                self._send_bytes(200, "image/png", _get_pwa_icon_png(512))
+                return
+
+            if path == "/apple-touch-icon.png":
+                self._send_bytes(200, "image/png", _get_pwa_icon_png(180))
                 return
 
             if path == "/api/ping":
@@ -16417,7 +16805,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b111b">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PnL Journal">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <meta name="journal-csrf" content="__CSRF_TOKEN_HTML__">
 <title>PnL Journal</title>
 <style>
@@ -16455,6 +16851,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-size: 14px;
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
   }
   .num {
     font-family: var(--font-mono);
@@ -16471,7 +16868,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     z-index: 30;
     background: rgba(11, 17, 27, 0.96);
     border-bottom: 1px solid var(--border-subtle);
-    padding: 9px 20px;
+    padding: calc(9px + env(safe-area-inset-top, 0px)) calc(20px + env(safe-area-inset-right, 0px)) 9px calc(20px + env(safe-area-inset-left, 0px));
   }
   .topbar-inner {
     max-width: 1480px;
@@ -16479,6 +16876,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     gap: 8px;
+    min-width: 0;
   }
   .topbar-row {
     display: flex;
@@ -16486,6 +16884,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    min-width: 0;
   }
   .brand-tabs {
     display: flex;
@@ -16742,7 +17141,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .container {
     max-width: 1480px;
     margin: 0 auto;
-    padding: 16px 20px 44px;
+    padding: 16px calc(20px + env(safe-area-inset-right, 0px)) calc(44px + env(safe-area-inset-bottom, 0px)) calc(20px + env(safe-area-inset-left, 0px));
   }
   .view { display: none; }
   .view.active { display: block; }
@@ -17001,6 +17400,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-weight: 700;
     margin: 8px 0 3px;
   }
+  .cal-pnl-compact { display: none; }
   .cal-meta {
     font-size: 11.5px;
     color: var(--text-muted);
@@ -17092,6 +17492,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-radius: 10px;
     padding: 16px 18px;
     margin-bottom: 16px;
+    min-width: 0;
   }
   .sec-title {
     font-size: 13px;
@@ -17253,7 +17654,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .drill-split { grid-template-columns: 1fr; }
     .cal-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
     .cal-grid.workweek { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-    .cal-week-total { display: none; }
+    .cal-dow-total, .cal-week-total { display: none; }
+    .cal-tile { min-width: 0; overflow: hidden; }
   }
 
   /* SVG Chart Container */
@@ -17276,7 +17678,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   /* Tables */
-  .table-wrap { overflow-x: auto; }
+  .table-wrap {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
   table {
     width: 100%;
     border-collapse: collapse;
@@ -17332,6 +17738,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: #0d1520;
     border-left: 2px solid rgba(125, 211, 252, 0.35);
     padding: 0 12px 10px 24px;
+    position: sticky;
+    left: 0;
+    width: var(--tk-wrap-w, 100%);
+    box-sizing: border-box;
   }
   .ticker-trades-subscroll {
     max-height: min(320px, 48vh);
@@ -17711,6 +18121,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     cursor: ns-resize;
     border-radius: 4px;
     user-select: none;
+    touch-action: none;
   }
   .tk-chart-resize-grip::before {
     content: "";
@@ -17730,6 +18141,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     width: 100%;
     height: 100%;
     cursor: crosshair;
+    touch-action: none;
+    overscroll-behavior-x: contain;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
   }
   .tk-chart-canvas.dragging {
     cursor: grabbing;
@@ -17956,6 +18371,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     gap: 10px;
     margin-bottom: 16px;
   }
+  .metrics-grid > * { min-width: 0; }
   @media (max-width: 1439px) {
     .metrics-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   }
@@ -18110,6 +18526,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     display: none;
     align-items: center;
     justify-content: center;
+    padding: calc(12px + env(safe-area-inset-top, 0px)) calc(12px + env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) calc(12px + env(safe-area-inset-left, 0px));
     z-index: 50;
   }
   .modal-backdrop.open { display: flex; }
@@ -18312,6 +18729,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     color: var(--text-primary);
     overflow-wrap: anywhere;
   }
+  .changelog-list strong {
+    color: var(--text-primary);
+    font-weight: 700;
+  }
   .whats-new-tabs {
     display: none;
     align-items: center;
@@ -18392,6 +18813,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     border: 1px solid var(--border-subtle);
     border-radius: 8px;
     padding: 11px 13px;
+    min-width: 0;
   }
   .ai-gen-bar {
     display: flex;
@@ -18753,6 +19175,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     border: 1px solid var(--border-subtle);
     border-radius: 8px;
     background: #0c1420;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
   }
   .drilldown-badge {
     display: inline-block;
@@ -18788,20 +19212,290 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     padding: 4px 7px;
     font-size: 12px;
   }
+
+  /* Phase 2 Mobile Responsive Topbar, Drawer, Calendar Density & Touch Targets */
+  .tab-lbl-short { display: none; }
+  .mobile-only-btn { display: none; }
+  .mobile-filter-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.22);
+    border: 1px solid rgba(125, 211, 252, 0.55);
+    color: var(--accent-sky);
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+  }
+  #mobileFiltersToggleBtn.has-active {
+    border-color: rgba(125, 211, 252, 0.55);
+    color: var(--accent-sky);
+    background: rgba(56, 189, 248, 0.12);
+  }
+  .mobile-drawer-scrim {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 29;
+    background: rgba(5, 9, 15, 0.58);
+  }
+  @media (min-width: 768.02px) {
+    .mobile-only-btn { display: none !important; }
+  }
+  @media (max-width: 768px) {
+    .tab-lbl-full { display: none; }
+    .tab-lbl-short { display: inline; }
+    .mobile-only-btn { display: inline-flex; }
+    .mobile-drawer-scrim.open { display: block; }
+
+    .topbar {
+      background: var(--bg-base);
+      padding: calc(7px + env(safe-area-inset-top, 0px)) calc(12px + env(safe-area-inset-right, 0px)) 7px calc(12px + env(safe-area-inset-left, 0px));
+    }
+    .topbar.mobile-drawer-open {
+      max-height: 100vh;
+      max-height: 100dvh;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+    .topbar-inner { gap: 0; }
+    .topbar-primary-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-start;
+      row-gap: 0;
+      column-gap: 6px;
+    }
+    .topbar-primary-row::after {
+      content: "";
+      order: 6;
+      flex-basis: 100%;
+      height: 0;
+    }
+    .topbar.mobile-drawer-open .topbar-primary-row::before {
+      content: "";
+      order: 9;
+      flex-basis: 100%;
+      height: 0;
+      border-top: 1px solid var(--border-subtle);
+      margin-top: 8px;
+    }
+    .brand-tabs,
+    .action-controls {
+      display: contents;
+    }
+    .brand {
+      order: 1;
+      margin-right: auto;
+      font-size: 14.5px;
+      gap: 7px;
+      white-space: nowrap;
+    }
+    #updateAvailPill {
+      order: 2;
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+    #mobileQuickSyncBtn {
+      order: 3;
+      padding: 4px 9px;
+      font-size: 12px;
+    }
+    #openSettingsModalBtn {
+      order: 4;
+      padding: 4px 9px;
+      font-size: 12px;
+    }
+    #mobileFiltersToggleBtn {
+      order: 5;
+      padding: 4px 9px;
+      font-size: 12px;
+    }
+    .topbar-primary-row .nav-tabs {
+      order: 7;
+      flex: 1 1 auto;
+      margin-top: 6px;
+    }
+    .topbar-primary-row .nav-tab {
+      flex: 1 1 0;
+      text-align: center;
+      padding: 5px 10px;
+      font-size: 12.5px;
+    }
+    .topbar-primary-row .toggle-pill {
+      order: 8;
+      flex: 0 0 auto;
+      margin-top: 6px;
+    }
+    .topbar-primary-row .toggle-pill button {
+      padding: 4px 8px;
+      font-size: 11.5px;
+    }
+    #openImportModalBtn {
+      order: 10;
+      margin-top: 8px;
+    }
+    #syncControlsGroup {
+      order: 11;
+      margin-top: 8px;
+      flex-wrap: wrap;
+    }
+    #autoSyncLabelWrap {
+      order: 12;
+      margin-top: 8px;
+    }
+    .topbar-filter-row {
+      margin-top: 8px;
+      padding-bottom: 4px;
+    }
+    .topbar:not(.mobile-drawer-open) #openImportModalBtn,
+    .topbar:not(.mobile-drawer-open) #syncControlsGroup,
+    .topbar:not(.mobile-drawer-open) #autoSyncLabelWrap,
+    .topbar:not(.mobile-drawer-open) #topbarFilterRow {
+      display: none !important;
+    }
+    .filter-controls {
+      width: 100%;
+      gap: 6px;
+    }
+    .filter-controls .ctrl-group,
+    .filter-controls .preset-strip {
+      max-width: 100%;
+      flex-wrap: wrap;
+    }
+
+    .price-popover,
+    .sync-acct-popover,
+    .cal-sq-popover {
+      position: fixed;
+      left: 12px;
+      right: 12px;
+      width: auto;
+      min-width: 0;
+      max-width: calc(100vw - 24px);
+      max-height: calc(100vh - 24px);
+      max-height: calc(100dvh - 24px);
+      overflow-y: auto;
+      z-index: 60;
+    }
+    .cal-sq-popover {
+      z-index: 46;
+    }
+
+    .status-bar {
+      padding: 0 calc(10px + env(safe-area-inset-right, 0px)) 0 calc(10px + env(safe-area-inset-left, 0px));
+    }
+    .container {
+      padding: 12px calc(10px + env(safe-area-inset-right, 0px)) calc(44px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px));
+    }
+    .card { padding: 12px 11px; }
+    .ticker-trades-box { padding: 0 6px 8px 8px; }
+    .fills-box { padding: 8px 8px 10px 10px; }
+    .tk-chart-panel { padding: 8px 7px 7px; }
+
+    /* Compact Mobile Calendar Squares */
+    .cal-pnl-full { display: none; }
+    .cal-pnl-compact { display: inline; }
+    .cal-grid { gap: 5px; }
+    .cal-grid:not(.workweek) { gap: 3px; }
+    .cal-tile { min-height: 80px; padding: 6px 6px; border-radius: 7px; }
+    .cal-grid:not(.workweek) .cal-tile { min-height: 74px; padding: 5px 3px; border-radius: 6px; }
+    .cal-pnl {
+      font-size: clamp(11px, 3.1vw, 13.5px);
+      margin: 5px 0 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cal-grid:not(.workweek) .cal-pnl {
+      font-size: clamp(9.5px, 2.4vw, 11.5px);
+      letter-spacing: -0.3px;
+    }
+    .cal-meta {
+      font-size: 10px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cal-grid:not(.workweek) .cal-meta { font-size: 8.8px; }
+    .cal-empty-headline, .cal-holiday-name { font-size: 11px; }
+
+    /* Session Review KPI Cards */
+    .stat-strip {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .stat-card { padding: 10px 11px 12px; }
+    .stat-card .v { font-size: 16.5px; line-height: 1.25; }
+    .stat-card .sub {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.35;
+      padding-bottom: 1px;
+    }
+
+    /* 8-Slot Indicator Tray Mobile Reflow */
+    .tk-ind-grid {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 7px;
+    }
+    .tk-ind-row-main {
+      flex-wrap: wrap;
+      row-gap: 6px;
+    }
+    .tk-ind-swatches {
+      flex-wrap: wrap;
+      gap: 6px;
+      padding-left: 0;
+      margin-top: 2px;
+    }
+  }
+  @media (max-width: 339px) {
+    .stat-strip { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 768px), (pointer: coarse) {
+    .tk-chart-pill { min-height: 36px; padding: 6px 10px; font-size: 12px; }
+    .tk-ind-chk { width: 20px; height: 20px; }
+    .tk-ind-sel, .tk-ind-num { min-height: 36px; height: 36px; padding: 4px 7px; }
+    .tk-ind-color { width: 36px; height: 36px; padding: 2px; }
+    .tk-ind-swatch { width: 22px; height: 22px; }
+  }
+  @media (pointer: coarse) {
+    .tk-chart-resize-grip { min-height: 24px; }
+  }
+  @media (max-width: 768px) and (pointer: coarse) {
+    input[type="text"],
+    input[type="number"],
+    input[type="date"],
+    input[type="password"],
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+    .tk-ind-sel {
+      width: auto;
+      min-width: 78px;
+    }
+  }
 </style>
 </head>
 <body>
 
 <div id="appShell">
-<header class="topbar">
+<header class="topbar" id="appTopbar">
   <div class="topbar-inner">
     <!-- ROW 1: Brand, Main Views, Net/Gross, Import CSV, Broker Sync & Settings -->
-    <div class="topbar-row">
+    <div class="topbar-row topbar-primary-row">
       <div class="brand-tabs">
         <div class="brand"><span class="brand-dot" id="brandStatusDot"></span>PnL Journal</div>
         <div class="nav-tabs">
           <button class="nav-tab active" id="tabCalendarBtn" type="button">Calendar</button>
-          <button class="nav-tab" id="tabStatsBtn" type="button">Detailed Stats &amp; Breakdowns</button>
+          <button class="nav-tab" id="tabStatsBtn" type="button"><span class="tab-lbl-full">Detailed Stats &amp; Breakdowns</span><span class="tab-lbl-short">Stats</span></button>
         </div>
         <div class="toggle-pill" title="Switch Gross vs. Net P&amp;L across all views">
           <button type="button" id="modeNetBtn" class="active">Net P&amp;L</button>
@@ -18839,15 +19533,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span class="num" id="updateAvailPillVer"></span>
         </button>
 
+        <button class="btn mobile-only-btn" id="mobileQuickSyncBtn" type="button" style="display:none;" title="Pull recent executions from configured brokers">Sync</button>
+
         <button class="btn btn-subtle" id="openSettingsModalBtn" type="button" title="Configure optional Schwab or Webull broker sync &amp; local preferences">
           <span>Settings</span>
           <span class="alert-dot" id="settingsAlertDot"></span>
+        </button>
+
+        <button class="btn btn-subtle mobile-only-btn" id="mobileFiltersToggleBtn" type="button" aria-expanded="false" aria-controls="topbarFilterRow">
+          <span>Filters</span>
+          <span class="mobile-filter-badge num" id="mobileFilterCountBadge" style="display:none;">0</span>
         </button>
       </div>
     </div>
 
     <!-- ROW 2: Account, Ticker, Year, Date Range, Quick ET Presets & Highlighted Clear Filters -->
-    <div class="topbar-row">
+    <div class="topbar-row topbar-filter-row" id="topbarFilterRow">
       <div class="filter-controls">
         <div class="ctrl-group">
           <span class="ctrl-label">Account</span>
@@ -18930,6 +19631,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 </header>
+<div class="mobile-drawer-scrim" id="mobileDrawerScrim"></div>
 
 <div class="status-bar" id="statusBar">
   <div class="status-box" id="statusBox">
@@ -19040,7 +19742,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span>Tickers Traded</span>
           <button class="btn btn-subtle" id="dayTickersExpandAllBtn" type="button" style="display:none;padding:2px 8px;font-size:11px;text-transform:none;letter-spacing:0;">Expand All</button>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" id="dayTickersTableWrap">
           <table>
             <thead>
               <tr>
@@ -21129,20 +21831,31 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     return null;
   }
 
+  function countActiveFilters() {
+    let cnt = 0;
+    if (state.accountFilter && state.accountFilter !== "ALL") cnt += 1;
+    if (state.symbol) cnt += 1;
+    if (typeof hasActivePriceFilter === "function" && hasActivePriceFilter(state.priceFilter)) cnt += 1;
+    if (state.yearFilter && state.yearFilter !== "ALL") cnt += 1;
+    if (state.dateFrom || state.dateTo) cnt += 1;
+    return cnt;
+  }
+
   function hasAnyActiveFilter() {
-    return Boolean(
-      (state.accountFilter && state.accountFilter !== "ALL") ||
-      state.symbol ||
-      (typeof hasActivePriceFilter === "function" && hasActivePriceFilter(state.priceFilter)) ||
-      (state.yearFilter && state.yearFilter !== "ALL") ||
-      state.dateFrom ||
-      state.dateTo
-    );
+    return countActiveFilters() > 0;
   }
 
   function syncFilterBarHighlights() {
+    const cnt = countActiveFilters();
     const clearAll = document.getElementById("clearAllFiltersBtn");
-    clearAll.classList.toggle("active", hasAnyActiveFilter());
+    if (clearAll) clearAll.classList.toggle("active", cnt > 0);
+    const badge = document.getElementById("mobileFilterCountBadge");
+    if (badge) {
+      badge.textContent = String(cnt);
+      badge.style.display = cnt > 0 ? "inline-flex" : "none";
+    }
+    const mobFiltBtn = document.getElementById("mobileFiltersToggleBtn");
+    if (mobFiltBtn) mobFiltBtn.classList.toggle("has-active", cnt > 0);
     document.querySelectorAll("#datePresetStrip .preset-btn").forEach(function(btn) {
       btn.classList.toggle("active", btn.getAttribute("data-preset") === state.activePreset);
     });
@@ -21823,6 +22536,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (settingsModal) settingsModal.classList.remove("open");
     if (updateModal) updateModal.classList.remove("open");
     if (bugReportModal) bugReportModal.classList.remove("open");
+    if (typeof setMobileFilterDrawerOpen === "function") setMobileFilterDrawerOpen(false);
     hideStatus();
 
     const dot = document.getElementById("brandStatusDot");
@@ -21866,6 +22580,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (settingsModal) settingsModal.classList.remove("open");
     if (updateModal) updateModal.classList.remove("open");
     if (bugReportModal) bugReportModal.classList.remove("open");
+    if (typeof setMobileFilterDrawerOpen === "function") setMobileFilterDrawerOpen(false);
     hideStatus();
 
     const dot = document.getElementById("brandStatusDot");
@@ -22431,25 +23146,70 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
+  function positionMobileFixedPopover(popEl, triggerEl) {
+    if (!popEl) return;
+    const isMobile = Boolean(typeof window !== "undefined" && window.innerWidth && window.innerWidth <= 768);
+    if (!isMobile || !triggerEl || typeof triggerEl.getBoundingClientRect !== "function") {
+      popEl.style.top = "";
+      return;
+    }
+    const rect = triggerEl.getBoundingClientRect();
+    const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 640;
+    const popH = Math.min(popEl.offsetHeight || 260, Math.max(120, vh - 24));
+    let topPx = Math.round(rect.bottom + 6);
+    if (topPx + popH > vh - 12) {
+      topPx = Math.max(12, Math.round(rect.top - popH - 6));
+    }
+    if (topPx + popH > vh - 12) {
+      topPx = Math.max(12, Math.round(vh - popH - 12));
+    }
+    topPx = Math.max(12, topPx);
+    popEl.style.top = topPx + "px";
+  }
+
   function closeSyncAccountsPopover() {
     const pop = document.getElementById("syncAccountsPopover");
     const btn = document.getElementById("syncAccountsMenuBtn");
-    if (pop) pop.classList.remove("open");
+    if (pop) {
+      pop.classList.remove("open");
+      pop.style.top = "";
+    }
     if (btn) btn.setAttribute("aria-expanded", "false");
   }
 
   function closePriceFilterPopover() {
     const pop = document.getElementById("priceFilterPopover");
     const btn = document.getElementById("fPriceBtn");
-    if (pop) pop.classList.remove("open");
+    if (pop) {
+      pop.classList.remove("open");
+      pop.style.top = "";
+    }
     if (btn) btn.setAttribute("aria-expanded", "false");
   }
 
   function closeCalSquareInfoPopover() {
     const pop = document.getElementById("calSquareInfoPopover");
     const btn = document.getElementById("calSquareInfoBtn");
-    if (pop) pop.classList.remove("open");
+    if (pop) {
+      pop.classList.remove("open");
+      pop.style.top = "";
+    }
     if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+
+  function setMobileFilterDrawerOpen(open) {
+    const wantOpen = Boolean(open);
+    const topbar = document.getElementById("appTopbar");
+    const btn = document.getElementById("mobileFiltersToggleBtn");
+    const scrim = document.getElementById("mobileDrawerScrim");
+    if (topbar) topbar.classList.toggle("mobile-drawer-open", wantOpen);
+    if (btn) btn.setAttribute("aria-expanded", wantOpen ? "true" : "false");
+    if (scrim) scrim.classList.toggle("open", wantOpen);
+    closeCalSquareInfoPopover();
+    if (!wantOpen) {
+      closePriceFilterPopover();
+      closeSyncAccountsPopover();
+    }
   }
 
   function hasOpenModalLayer() {
@@ -22499,6 +23259,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const sPop = document.getElementById("syncAccountsPopover");
     if (sPop && sPop.classList.contains("open")) {
       closeSyncAccountsPopover();
+      return true;
+    }
+    const topbarEl = document.getElementById("appTopbar");
+    if (topbarEl && topbarEl.classList.contains("mobile-drawer-open")) {
+      setMobileFilterDrawerOpen(false);
       return true;
     }
     if (includeQuitDisarm && state.quitArmMode && !state.quitBusy && !state.shuttingDown) {
@@ -22582,6 +23347,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     closeSyncAccountsPopover();
     closePriceFilterPopover();
     closeCalSquareInfoPopover();
+    setMobileFilterDrawerOpen(false);
     if (state.quitArmMode && !state.quitBusy && !state.shuttingDown) {
       disarmQuitServerBtn();
     }
@@ -22932,6 +23698,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return sign + "$" + Math.round(abs).toLocaleString("en-US");
     }
 
+    function _fmtCalMobileMoney(val) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "\u2014";
+      const n = Number(val);
+      if (!Number.isFinite(n)) return "\u2014";
+      const cents = Math.round(Math.abs(n) * 100);
+      if (cents === 0) return "$0";
+      const negPrefix = n < 0 ? "-" : "";
+      if (cents < 10000) return negPrefix + "$" + (cents / 100).toFixed(2);
+      if (cents < 99950) return negPrefix + "$" + String(Math.round(cents / 100));
+      if (cents < 999500) return negPrefix + "$" + (Math.round(cents / 1000) / 100).toFixed(2).replace(/(\.\d*?[1-9])0+|\.0+$/, "$1") + "k";
+      if (cents < 9995000) return negPrefix + "$" + (Math.round(cents / 10000) / 10).toFixed(1).replace(/\.0$/, "") + "k";
+      if (cents < 99950000) return negPrefix + "$" + String(Math.round(cents / 100000)) + "k";
+      return negPrefix + "$" + (cents / 100000000).toFixed(cents >= 999500000 ? 1 : 2).replace(/(\.\d*?[1-9])0+|\.0+$/, "$1") + "M";
+    }
+
     function _fmtSqVol(val) {
       const n = Math.abs(Number(val || 0));
       if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
@@ -23025,7 +23806,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (hasTrades) {
       const pnlDiv = document.createElement("div");
       pnlDiv.className = "cal-pnl num " + pnlClass(d.pnl);
-      pnlDiv.textContent = fmtMoney(d.pnl, true);
+      const fullPnlText = fmtMoney(d.pnl, true);
+      pnlDiv.title = fullPnlText;
+      const pnlFullSpan = document.createElement("span");
+      pnlFullSpan.className = "cal-pnl-full";
+      pnlFullSpan.textContent = fullPnlText;
+      const pnlCompactSpan = document.createElement("span");
+      pnlCompactSpan.className = "cal-pnl-compact";
+      pnlCompactSpan.textContent = _fmtCalMobileMoney(d.pnl);
+      pnlDiv.appendChild(pnlFullSpan);
+      pnlDiv.appendChild(pnlCompactSpan);
       tile.appendChild(pnlDiv);
 
       const metaDiv = document.createElement("div");
@@ -23197,7 +23987,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const frag = document.createDocumentFragment();
     dows.forEach(function(dowLbl) {
       const dowEl = document.createElement("div");
-      dowEl.className = "cal-dow";
+      dowEl.className = (dowLbl === "Total") ? "cal-dow cal-dow-total" : "cal-dow";
       dowEl.textContent = dowLbl;
       frag.appendChild(dowEl);
     });
@@ -23532,12 +24322,18 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function getEffectiveChartHeightPx(isExecMap) {
-    const maxAllowed = Math.max(300, Math.min(760, (window.innerHeight || 900) - 160));
+    const winH = window.innerHeight || 900;
+    const winW = window.innerWidth || 1280;
+    const maxAllowed = Math.max(300, Math.min(760, winH - 160));
     const baseH = Math.max(300, Math.min(maxAllowed, Math.round(Number(state.dayChartPrefs.heightPx) || 440)));
-    if (isExecMap) {
-      return Math.max(280, Math.min(maxAllowed, Math.round(baseH * 0.75)));
+    const computedH = isExecMap
+      ? Math.max(280, Math.min(maxAllowed, Math.round(baseH * 0.75)))
+      : baseH;
+    if (winW <= 768) {
+      const mobCap = Math.round((window.innerHeight || 640) * (isExecMap ? 0.46 : 0.56));
+      return Math.max(220, Math.min(computedH, mobCap));
     }
-    return baseH;
+    return computedH;
   }
 
   function scrollSubTableRowIntoViewLocal(idx, tid) {
@@ -23713,7 +24509,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       ro: null,
       rafId: 0,
       isFocused: false,
-      dragMode: null, // null | 'pan_pending' | 'pan' | 'x_scale' | 'y_scale' | 'resize_h'
+      dragMode: null, // null | 'pan_pending' | 'pan' | 'pinch' | 'x_scale' | 'y_scale_pending' | 'y_scale' | 'resize_h'
+      pointers: new Map(), // pointerId -> { x, y, pointerType }
+      activePointerId: null,
+      pinchStartDist: 0,
+      pinchStartSpan: 1,
+      pinchAnchorUnit: 0,
+      suppressTap: false,
+      touchCrosshairPinned: false,
+      lastTouchUpMs: 0,
+      lastGutterTap: null, // { ms, x, y }
+      lastPointerType: (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(pointer: coarse)").matches) ? "touch" : "mouse",
       dragStartX: 0,
       dragStartY: 0,
       dragStartViewStart: 0,
@@ -23769,9 +24575,23 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return m.get(ctrl.sym) || null;
     }
 
+    function clearTouchCrosshairPin() {
+      if (ctrl.touchCrosshairPinned) {
+        ctrl.touchCrosshairPinned = false;
+        ctrl.hoverX = null;
+        ctrl.hoverY = null;
+        ctrl.hoverIdx = null;
+        ctrl.hoveredMarkerKey = null;
+        if (ctrl.tip) ctrl.tip.style.display = "none";
+      }
+    }
+
     function cancelActiveDrag() {
-      if (ctrl.dragMode) {
+      if (ctrl.dragMode || (ctrl.pointers && ctrl.pointers.size > 0)) {
         ctrl.dragMode = null;
+        ctrl.activePointerId = null;
+        ctrl.suppressTap = false;
+        if (ctrl.pointers) ctrl.pointers.clear();
         if (ctrl.canvas) ctrl.canvas.classList.remove("dragging");
         if (ctrl.grip) ctrl.grip.classList.remove("dragging");
       }
@@ -24030,6 +24850,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const o = opts || {};
       if (reason !== "context_prepended") {
         cancelActiveDrag();
+        clearTouchCrosshairPin();
       }
 
       const total = comp.mode === "candles" ? Math.max(1, comp.slots.length) : (comp.panMaxSec - comp.panMinSec);
@@ -24046,6 +24867,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (ctrl.dragMode === "pan" || ctrl.dragMode === "pan_pending" || ctrl.dragMode === "x_scale") {
               ctrl.dragStartViewStart += deltaIdx;
               ctrl.dragStartViewEnd += deltaIdx;
+            } else if (ctrl.dragMode === "pinch") {
+              ctrl.pinchAnchorUnit += deltaIdx;
             }
             if (typeof ctrl.hoverIdx === "number" && ctrl.hoverIdx >= 0) {
               ctrl.hoverIdx += deltaIdx;
@@ -24263,6 +25086,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     function zoomByFactor(factor, relX) {
       const comp = ctrl.computed;
       if (!comp) return;
+      clearTouchCrosshairPin();
       const minBound = comp.mode === "candles" ? 0 : comp.panMinSec;
       const maxBound = comp.mode === "candles" ? Math.max(1, comp.slots.length) : comp.panMaxSec;
       const maxSpan = Math.max(1, maxBound - minBound);
@@ -24797,6 +25621,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
+    function getChartInteractionHint() {
+      return ctrl.lastPointerType === "touch"
+        ? "Pinch to zoom \u00b7 Drag plot or price axis \u00b7 Tap bar or fill"
+        : "Wheel to zoom \u00b7 Drag plot or axes \u00b7 Click marker to spotlight";
+    }
+
+    function syncPointerTypeHint(pointerType) {
+      const norm = (pointerType === "touch") ? "touch" : "mouse";
+      if (ctrl.lastPointerType === norm) return;
+      ctrl.lastPointerType = norm;
+      const subHintEl = ctrl.hostEl ? ctrl.hostEl.querySelector('[data-role="subHint"]') : null;
+      if (subHintEl && subHintEl.textContent) {
+        subHintEl.textContent = getChartInteractionHint();
+      }
+    }
+
     function renderToolbarAndSubtitle() {
       if (ctrl.destroyed) return;
       const tbEl = ctrl.hostEl.querySelector('[data-role="toolbar"]');
@@ -25103,7 +25943,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       subMsgEl.textContent = msgText;
       if (subHintEl) {
         subHintEl.textContent = overlayMode === "none"
-          ? "Wheel to zoom · Drag plot or axes · Click marker to spotlight"
+          ? getChartInteractionHint()
           : "";
       }
       syncIndTrayValues();
@@ -25235,14 +26075,20 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const grip = ctrl.grip;
       const wrap = ctrl.wrap;
       if (!grip || !wrap) return;
-      grip.addEventListener("mousedown", function(ev) {
-        if (ev.button !== 0) return;
+      grip.addEventListener("pointerdown", function(ev) {
+        const pType = ev.pointerType || "mouse";
+        if (pType === "mouse" && ev.button !== 0) return;
+        if (ctrl.dragMode) return;
         ev.preventDefault();
         ev.stopPropagation();
         ctrl.dragMode = "resize_h";
+        ctrl.activePointerId = (ev.pointerId !== undefined && ev.pointerId !== null) ? ev.pointerId : 1;
         ctrl.dragStartY = ev.clientY;
         ctrl.dragStartHeight = wrap.clientHeight || getEffectiveChartHeightPx(false);
         grip.classList.add("dragging");
+        if (typeof grip.setPointerCapture === "function" && ev.pointerId !== undefined && ev.pointerId !== null) {
+          try { grip.setPointerCapture(ev.pointerId); } catch (_) {}
+        }
       });
       grip.addEventListener("dblclick", function(ev) {
         ev.stopPropagation();
@@ -25352,13 +26198,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       ctrl.windowListeners.push({ target: target, type: type, fn: fn, opts: opts });
     }
 
-    function findHitMarkerAt(lx, ly) {
+    function findHitMarkerAt(lx, ly, minRadius) {
       const markers = ctrl.hitMarkers || [];
+      const baseMin = (minRadius !== undefined && minRadius !== null) ? Number(minRadius) : 15;
       let best = null;
       let bestD = Infinity;
       for (let i = markers.length - 1; i >= 0; i -= 1) {
         const m = markers[i];
-        const r = Math.max(15, (m.sz || 8) + 6);
+        const r = Math.max(baseMin, (m.sz || 8) + 6);
         const d = Math.hypot(lx - m.fx, ly - m.fy);
         if (d <= r && d < bestD) {
           bestD = d;
@@ -25368,8 +26215,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return best;
     }
 
-    function isPointInRect(px, py, rect) {
-      return Boolean(rect && px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h);
+    function isPointInRect(px, py, rect, pad) {
+      if (!rect) return false;
+      const p = Number(pad || 0);
+      return px >= (rect.x - p) && px <= (rect.x + rect.w + p) && py >= (rect.y - p) && py <= (rect.y + rect.h + p);
     }
 
     function wireCanvasEvents() {
@@ -25377,26 +26226,94 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const wrap = ctrl.wrap;
       if (!cvs || !wrap) return;
 
-      cvs.addEventListener("mousedown", function(ev) {
-        if (ev.button !== 0 || !ctrl.computed) return;
-        const rect = cvs.getBoundingClientRect();
-        const lx = ev.clientX - rect.left;
-        const ly = ev.clientY - rect.top;
-        const g = ctrl.geom;
+      cvs.addEventListener("contextmenu", function(ev) {
+        if (ctrl.lastPointerType === "touch" || (Date.now() - ctrl.lastTouchUpMs) < 1000 || ctrl.pointers.size > 0) {
+          ev.preventDefault();
+        }
+      });
+
+      cvs.addEventListener("pointerdown", function(ev) {
+        if (!ctrl.computed) return;
+        const pType = ev.pointerType || "mouse";
+        const isTouch = (pType === "touch");
+        if (pType === "mouse" && ev.button !== 0) return;
+        syncPointerTypeHint(pType);
+
+        const pid = (ev.pointerId !== undefined && ev.pointerId !== null) ? ev.pointerId : 1;
+        // Ignore any 3rd simultaneous touch so an accidental palm touch never corrupts [p1, p2]
+        if (!ctrl.pointers.has(pid) && ctrl.pointers.size >= 2) {
+          if (isTouch) ev.preventDefault();
+          return;
+        }
+        // Ignore 2nd finger while actively scaling an axis, resizing height, or resting on AUTO pill
+        if (ctrl.pointers.size >= 1 && !ctrl.pointers.has(pid)) {
+          if (ctrl.dragMode !== "pan" && ctrl.dragMode !== "pan_pending") {
+            if (isTouch) ev.preventDefault();
+            return;
+          }
+        }
+
+        const wasEmpty = (ctrl.pointers.size === 0);
+        if (wasEmpty) {
+          ctrl.suppressTap = false;
+        }
+        ctrl.pointers.set(pid, { x: ev.clientX, y: ev.clientY, pointerType: pType });
+        if (typeof cvs.setPointerCapture === "function" && ev.pointerId !== undefined && ev.pointerId !== null) {
+          try { cvs.setPointerCapture(ev.pointerId); } catch (_) {}
+        }
 
         if (!ctrl.isFocused) {
           ctrl.isFocused = true;
           wrap.classList.add("zoom-focused");
         }
 
-        if (ctrl.yView !== null && isPointInRect(lx, ly, ctrl.autoYPillRect)) {
+        // 2nd finger entry -> smooth two-finger pinch anchored under live midpoint
+        if (ctrl.pointers.size === 2) {
+          ev.preventDefault();
+          ctrl.dragMode = "pinch";
+          ctrl.activePointerId = null;
+          ctrl.suppressTap = true;
+          ctrl.lastGutterTap = null;
+          clearTouchCrosshairPin();
+          cvs.classList.add("dragging");
+          if (ctrl.tip) ctrl.tip.style.display = "none";
+          ctrl.hoveredMarkerKey = null;
+          const pts = Array.from(ctrl.pointers.values());
+          const p1 = pts[0];
+          const p2 = pts[1];
+          const rect = cvs.getBoundingClientRect();
+          const g = ctrl.geom;
+          const padL = g ? g.padL : 10;
+          const plotW = g ? Math.max(40, g.plotW) : Math.max(40, rect.width - 70);
+          ctrl.pinchStartDist = Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+          ctrl.pinchStartSpan = Math.max(0.001, ctrl.viewEnd - ctrl.viewStart);
+          const midLx = ((p1.x + p2.x) * 0.5) - rect.left;
+          const relX = Math.max(0, Math.min(1, (midLx - padL) / plotW));
+          ctrl.pinchAnchorUnit = ctrl.viewStart + relX * ctrl.pinchStartSpan;
+          scheduleDraw();
+          return;
+        }
+
+        const rect = cvs.getBoundingClientRect();
+        const lx = ev.clientX - rect.left;
+        const ly = ev.clientY - rect.top;
+        const g = ctrl.geom;
+
+        if (ctrl.yView !== null && isPointInRect(lx, ly, ctrl.autoYPillRect, isTouch ? 8 : 0)) {
           ev.preventDefault();
           ctrl.yView = null;
+          ctrl.lastGutterTap = null;
+          ctrl.suppressTap = true;
+          ctrl.dragMode = null;
+          ctrl.activePointerId = null;
+          clearTouchCrosshairPin();
+          saveViewport();
           renderToolbarAndSubtitle();
           scheduleDraw();
           return;
         }
 
+        ctrl.activePointerId = pid;
         ctrl.dragStartX = ev.clientX;
         ctrl.dragStartY = ev.clientY;
         ctrl.dragStartViewStart = ctrl.viewStart;
@@ -25404,54 +26321,119 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         if (g && lx >= g.padL + g.plotW && ly >= g.padT && ly <= g.padT + g.priceH) {
           ev.preventDefault();
-          ctrl.dragMode = "y_scale";
-          ctrl.dragStartYView = ctrl.yView ? { min: ctrl.yView.min, max: ctrl.yView.max } : (g.lastYBounds ? { min: g.lastYBounds.min, max: g.lastYBounds.max } : null);
+          ctrl.dragMode = isTouch ? "y_scale_pending" : "y_scale";
+          ctrl.dragStartYView = ctrl.yView
+            ? { min: ctrl.yView.min, max: ctrl.yView.max }
+            : (g.lastYBounds ? { min: g.lastYBounds.min, max: g.lastYBounds.max } : null);
+          if (!isTouch) clearTouchCrosshairPin();
           return;
         }
         if (g && ly >= g.padT + g.totalPlotH) {
           ev.preventDefault();
           ctrl.dragMode = "x_scale";
+          ctrl.lastGutterTap = null;
+          clearTouchCrosshairPin();
           return;
         }
+        if (isTouch) ev.preventDefault();
         ctrl.dragMode = "pan_pending";
         ctrl.dragStartYView = ctrl.yView ? { min: ctrl.yView.min, max: ctrl.yView.max } : null;
       });
 
-      bindWindowListener(document, "mousedown", function(ev) {
-        if (ctrl.isFocused && !wrap.contains(ev.target)) {
-          // Never rebuild toolbar innerHTML here (fixes swallowed first click on toolbar buttons!)
-          ctrl.isFocused = false;
-          wrap.classList.remove("zoom-focused");
+      bindWindowListener(document, "pointerdown", function(ev) {
+        if (!wrap.contains(ev.target)) {
+          let needDraw = false;
+          if (ctrl.isFocused) {
+            // Never rebuild toolbar innerHTML here (fixes swallowed first click on toolbar buttons!)
+            ctrl.isFocused = false;
+            wrap.classList.remove("zoom-focused");
+          }
+          if (ctrl.touchCrosshairPinned) {
+            clearTouchCrosshairPin();
+            needDraw = true;
+          }
+          if (needDraw) scheduleDraw();
         }
       });
 
-      bindWindowListener(window, "mousemove", function(ev) {
+      bindWindowListener(window, "pointermove", function(ev) {
         if (!ctrl.dragMode || ctrl.destroyed) return;
+        const pid = (ev.pointerId !== undefined && ev.pointerId !== null) ? ev.pointerId : 1;
 
         if (ctrl.dragMode === "resize_h") {
+          if (ctrl.activePointerId !== null && pid !== ctrl.activePointerId) return;
           const isExec = Boolean(ctrl.data && (!ctrl.data.bars || ctrl.data.bars.length === 0));
-          const maxBase = Math.max(300, Math.min(760, (window.innerHeight || 900) - 160));
-          const maxH = isExec ? Math.max(280, Math.min(maxBase, Math.round(760 * 0.75))) : maxBase;
-          const minH = isExec ? 280 : 300;
+          const winW = window.innerWidth || 1280;
+          const winH = window.innerHeight || 900;
+          const maxBase = Math.max(300, Math.min(760, winH - 160));
+          const maxH = winW <= 768
+            ? Math.max(220, Math.round(winH * 0.78))
+            : (isExec ? Math.max(280, Math.min(maxBase, Math.round(760 * 0.75))) : maxBase);
+          const minH = winW <= 768 ? 220 : (isExec ? 280 : 300);
           const nextH = Math.max(minH, Math.min(maxH, Math.round(ctrl.dragStartHeight + (ev.clientY - ctrl.dragStartY))));
           wrap.style.height = nextH + "px";
           scheduleDraw();
           return;
         }
 
+        if (ctrl.pointers.has(pid)) {
+          const curPt = ctrl.pointers.get(pid);
+          curPt.x = ev.clientX;
+          curPt.y = ev.clientY;
+        }
+
         const comp = ctrl.computed;
         const g = ctrl.geom;
         if (!comp || !g) return;
 
+        if (ctrl.dragMode === "pinch") {
+          if (!ctrl.pointers.has(pid) || ctrl.pointers.size < 2) return;
+          const pts = Array.from(ctrl.pointers.values());
+          const p1 = pts[0];
+          const p2 = pts[1];
+          const rect = cvs.getBoundingClientRect();
+          const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+          const midLx = ((p1.x + p2.x) * 0.5) - rect.left;
+          const relX = Math.max(0, Math.min(1, (midLx - g.padL) / Math.max(40, g.plotW)));
+          const minBound = comp.mode === "candles" ? 0 : comp.panMinSec;
+          const maxBound = comp.mode === "candles" ? Math.max(1, comp.slots.length) : comp.panMaxSec;
+          const maxSpan = Math.max(1, maxBound - minBound);
+          const minSpan = comp.mode === "candles" ? Math.min(maxSpan, 4) : Math.min(maxSpan, 10);
+          const nextSpan = Math.max(minSpan, Math.min(maxSpan, ctrl.pinchStartSpan * (ctrl.pinchStartDist / dist)));
+          const ns = ctrl.pinchAnchorUnit - relX * nextSpan;
+          const sh = shiftWindowIntoBounds(ns, ns + nextSpan, nextSpan, minBound, maxBound);
+          ctrl.viewStart = sh[0];
+          ctrl.viewEnd = sh[1];
+          ctrl.scopePreset = "custom";
+          saveViewport();
+          scheduleDraw();
+          return;
+        }
+
+        if (ctrl.activePointerId !== null && pid !== ctrl.activePointerId) return;
+
+        const pType = ev.pointerType || "mouse";
+        const isTouch = (pType === "touch");
         const dx = ev.clientX - ctrl.dragStartX;
         const dy = ev.clientY - ctrl.dragStartY;
 
         if (ctrl.dragMode === "pan_pending") {
-          if (Math.hypot(dx, dy) < 4) return;
+          if (Math.hypot(dx, dy) < (isTouch ? 8 : 4)) return;
           ctrl.dragMode = "pan";
+          ctrl.suppressTap = true;
+          ctrl.lastGutterTap = null;
+          clearTouchCrosshairPin();
           cvs.classList.add("dragging");
           if (ctrl.tip) ctrl.tip.style.display = "none";
           ctrl.hoveredMarkerKey = null;
+        }
+
+        if (ctrl.dragMode === "y_scale_pending") {
+          if (Math.abs(dy) <= 6) return;
+          ctrl.dragMode = "y_scale";
+          ctrl.suppressTap = true;
+          ctrl.lastGutterTap = null;
+          clearTouchCrosshairPin();
         }
 
         if (ctrl.dragMode === "pan") {
@@ -25517,34 +26499,112 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       });
 
-      bindWindowListener(window, "mouseup", function(ev) {
-        if (!ctrl.dragMode) return;
-        const prevMode = ctrl.dragMode;
-        ctrl.dragMode = null;
-        cvs.classList.remove("dragging");
-        if (ctrl.grip) ctrl.grip.classList.remove("dragging");
+      function finishPointer(ev, isCancel) {
+        const pid = (ev.pointerId !== undefined && ev.pointerId !== null) ? ev.pointerId : 1;
+        const trackedPt = ctrl.pointers.get(pid) || null;
+        const pType = ev.pointerType || (trackedPt ? trackedPt.pointerType : "mouse");
+        const isTouch = (pType === "touch");
+        const hadTracked = ctrl.pointers.delete(pid);
 
-        if (prevMode === "resize_h") {
-          const isExec = Boolean(ctrl.data && (!ctrl.data.bars || ctrl.data.bars.length === 0));
-          const curH = wrap.clientHeight || 440;
-          const storedH = isExec ? Math.round(curH / 0.75) : curH;
-          state.dayChartPrefs.heightPx = Math.max(320, Math.min(760, storedH));
-          saveDayChartPrefs();
-          dayChartRegistry.forEach(function(otherCtrl) {
-            if (otherCtrl && otherCtrl !== ctrl && typeof otherCtrl.applyHeight === "function") {
-              otherCtrl.applyHeight();
+        if (typeof cvs.releasePointerCapture === "function" && ev.pointerId !== undefined && ev.pointerId !== null) {
+          try {
+            if (!cvs.hasPointerCapture || cvs.hasPointerCapture(ev.pointerId)) {
+              cvs.releasePointerCapture(ev.pointerId);
             }
-          });
+          } catch (_) {}
+        }
+
+        if (ctrl.dragMode === "resize_h") {
+          if (ctrl.activePointerId !== null && pid !== ctrl.activePointerId) return;
+          if (ctrl.grip && typeof ctrl.grip.releasePointerCapture === "function" && ev.pointerId !== undefined && ev.pointerId !== null) {
+            try {
+              if (!ctrl.grip.hasPointerCapture || ctrl.grip.hasPointerCapture(ev.pointerId)) {
+                ctrl.grip.releasePointerCapture(ev.pointerId);
+              }
+            } catch (_) {}
+          }
+          ctrl.dragMode = null;
+          ctrl.activePointerId = null;
+          if (ctrl.grip) ctrl.grip.classList.remove("dragging");
+          if (isCancel) {
+            applyHeightToWrap();
+          } else if ((window.innerWidth || 1280) > 768) {
+            const isExec = Boolean(ctrl.data && (!ctrl.data.bars || ctrl.data.bars.length === 0));
+            const curH = wrap.clientHeight || 440;
+            const storedH = isExec ? Math.round(curH / 0.75) : curH;
+            state.dayChartPrefs.heightPx = Math.max(320, Math.min(760, storedH));
+            saveDayChartPrefs();
+            dayChartRegistry.forEach(function(otherCtrl) {
+              if (otherCtrl && otherCtrl !== ctrl && typeof otherCtrl.applyHeight === "function") {
+                otherCtrl.applyHeight();
+              }
+            });
+          }
           scheduleDraw();
           return;
         }
 
-        if (prevMode === "pan_pending") {
+        // 2-to-1 finger lift during pinch -> re-baseline smoothly to remaining finger without jumping
+        if (ctrl.dragMode === "pinch" && ctrl.pointers.size === 1) {
+          const remEntry = ctrl.pointers.entries().next().value;
+          const remId = remEntry[0];
+          const rem = remEntry[1];
+          ctrl.activePointerId = remId;
+          ctrl.dragStartX = rem.x;
+          ctrl.dragStartY = rem.y;
+          ctrl.dragStartViewStart = ctrl.viewStart;
+          ctrl.dragStartViewEnd = ctrl.viewEnd;
+          ctrl.dragStartYView = ctrl.yView ? { min: ctrl.yView.min, max: ctrl.yView.max } : null;
+          ctrl.dragMode = "pan";
+          ctrl.suppressTap = true;
+          return;
+        }
+
+        if (ctrl.pointers.size > 0) return;
+        if (!hadTracked && !ctrl.dragMode) return;
+
+        if (isTouch) {
+          ctrl.lastTouchUpMs = Date.now();
+        }
+
+        const prevMode = ctrl.dragMode;
+        const wasSuppressed = Boolean(ctrl.suppressTap);
+        ctrl.dragMode = null;
+        ctrl.activePointerId = null;
+        ctrl.suppressTap = false;
+        cvs.classList.remove("dragging");
+        if (ctrl.grip) ctrl.grip.classList.remove("dragging");
+
+        if (isCancel) {
+          if (prevMode !== null) renderToolbarAndSubtitle();
+          scheduleDraw();
+          return;
+        }
+
+        if (prevMode === "y_scale_pending" && !wasSuppressed) {
+          const nowMs = Date.now();
+          const last = ctrl.lastGutterTap;
+          if (last && (nowMs - last.ms) <= 300 && Math.hypot(ev.clientX - last.x, ev.clientY - last.y) <= 24) {
+            ctrl.yView = null;
+            ctrl.lastGutterTap = null;
+            clearTouchCrosshairPin();
+            saveViewport();
+            renderToolbarAndSubtitle();
+            scheduleDraw();
+          } else {
+            ctrl.lastGutterTap = { ms: nowMs, x: ev.clientX, y: ev.clientY };
+          }
+          return;
+        }
+
+        if (prevMode === "pan_pending" && !wasSuppressed) {
+          ctrl.lastGutterTap = null;
           const rect = cvs.getBoundingClientRect();
           const lx = ev.clientX - rect.left;
           const ly = ev.clientY - rect.top;
-          const hit = findHitMarkerAt(lx, ly);
+          const hit = findHitMarkerAt(lx, ly, isTouch ? 22 : 15);
           if (hit && hit.tradeIds && hit.tradeIds.length) {
+            clearTouchCrosshairPin();
             const curSpot = getSpotlightState();
             const curTid = curSpot ? curSpot.tradeId : null;
             if (hit.tradeIds.length === 1) {
@@ -25564,15 +26624,36 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                 setSpotlightState(null, false);
               }
             }
+          } else if (isTouch) {
+            const g = ctrl.geom;
+            if (g && lx >= g.padL && lx <= g.padL + g.plotW && ly >= g.padT && ly <= g.padT + g.totalPlotH) {
+              ctrl.hoverX = lx;
+              ctrl.hoverY = ly;
+              ctrl.touchCrosshairPinned = true;
+              scheduleDraw();
+            }
           }
           return;
         }
 
-        renderToolbarAndSubtitle();
+        if (prevMode !== null) {
+          renderToolbarAndSubtitle();
+        }
+      }
+
+      bindWindowListener(window, "pointerup", function(ev) {
+        finishPointer(ev, false);
+      });
+      bindWindowListener(window, "pointercancel", function(ev) {
+        finishPointer(ev, true);
       });
 
-      cvs.addEventListener("mousemove", function(ev) {
+      cvs.addEventListener("pointermove", function(ev) {
+        const pType = ev.pointerType || "mouse";
+        if (pType === "touch") return;
+        syncPointerTypeHint(pType);
         if (ctrl.dragMode && ctrl.dragMode !== "pan_pending") return;
+        ctrl.touchCrosshairPinned = false;
         const rect = cvs.getBoundingClientRect();
         const lx = ev.clientX - rect.left;
         const ly = ev.clientY - rect.top;
@@ -25602,7 +26683,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         scheduleDraw();
       });
 
-      cvs.addEventListener("mouseleave", function() {
+      cvs.addEventListener("pointerleave", function(ev) {
+        const pType = ev.pointerType || "mouse";
+        if (pType === "touch" || ctrl.touchCrosshairPinned) return;
         ctrl.hoverX = null;
         ctrl.hoverY = null;
         ctrl.hoverIdx = null;
@@ -25616,6 +26699,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       cvs.addEventListener("dblclick", function(ev) {
         if (!ctrl.computed) return;
+        if (Date.now() - ctrl.lastTouchUpMs < 700) return;
         const rect = cvs.getBoundingClientRect();
         const lx = ev.clientX - rect.left;
         const ly = ev.clientY - rect.top;
@@ -27289,6 +28373,35 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     return ctrl;
   }
 
+  let dayTickersWrapRo = null;
+  function syncDayTickersWrapWidth() {
+    const wrap = document.getElementById("dayTickersTableWrap");
+    if (!wrap) return;
+    const rawW = wrap.clientWidth || 0;
+    const rectW = (typeof wrap.getBoundingClientRect === "function") ? wrap.getBoundingClientRect().width : 0;
+    const w = Math.floor(rectW > 0 && rawW > 0 ? Math.min(rawW, rectW) : (rawW || rectW));
+    if (w > 0) {
+      wrap.style.setProperty("--tk-wrap-w", w + "px");
+    } else {
+      wrap.style.removeProperty("--tk-wrap-w");
+    }
+  }
+  function attachDayTickersWrapObserver() {
+    if (dayTickersWrapRo) {
+      try { dayTickersWrapRo.disconnect(); } catch (_) {}
+      dayTickersWrapRo = null;
+    }
+    const wrap = document.getElementById("dayTickersTableWrap");
+    if (!wrap) return;
+    syncDayTickersWrapWidth();
+    if (typeof ResizeObserver !== "undefined") {
+      dayTickersWrapRo = new ResizeObserver(function() {
+        syncDayTickersWrapWidth();
+      });
+      dayTickersWrapRo.observe(wrap);
+    }
+  }
+
   function setTickerChartOpen(idx, sym, wantOpen, tradeCount) {
     const tBody = document.getElementById("dayTickersBody");
     const panelEl = document.getElementById("day-tk-chart-panel-" + idx);
@@ -27372,6 +28485,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     syncDayTickersExpandAllBtn();
     syncDrillSplitChartClass();
     if (isOpen) {
+      syncDayTickersWrapWidth();
       const openChartsSet = getBoundedDateSet(state.openDayChartsByDate, state.selectedDate, false);
       if (openChartsSet.has(sym)) {
         const panelEl = document.getElementById("day-tk-chart-panel-" + idx);
@@ -27628,6 +28742,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       tBody.innerHTML = tickerRowsHtml;
       syncDayTickersExpandAllBtn();
       syncDrillSplitChartClass();
+      attachDayTickersWrapObserver();
       chartsToMount.forEach(function(item) {
         const pEl = document.getElementById("day-tk-chart-panel-" + item.idx);
         if (pEl) {
@@ -30064,8 +31179,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const syncGrp = document.getElementById("syncControlsGroup");
     const autoWrap = document.getElementById("autoSyncLabelWrap");
+    const mobSyncBtn = document.getElementById("mobileQuickSyncBtn");
     if (syncGrp) syncGrp.style.display = isConfigured ? "flex" : "none";
     if (autoWrap) autoWrap.style.display = isConfigured ? "flex" : "none";
+    if (mobSyncBtn) mobSyncBtn.style.display = isConfigured ? "inline-flex" : "none";
 
     const scSt = bootOrSnap && (bootOrSnap.schwab && bootOrSnap.schwab.status ? bootOrSnap.schwab.status : bootOrSnap.schwab);
     const wbSt = bootOrSnap && (bootOrSnap.webull && bootOrSnap.webull.status ? bootOrSnap.webull.status : bootOrSnap.webull);
@@ -30389,6 +31506,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (!pop || !btn) return;
     const isOpen = pop.classList.toggle("open");
     btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    if (isOpen) {
+      positionMobileFixedPopover(pop, btn);
+    } else {
+      pop.style.top = "";
+    }
   });
   document.querySelectorAll("#calSquareInfoPopover input[data-sq-key]").forEach(function(chk) {
     chk.addEventListener("change", function() {
@@ -30663,20 +31785,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   document.getElementById("syncAccountsMenuBtn").addEventListener("click", function(ev) {
     ev.stopPropagation();
+    closePriceFilterPopover();
+    closeCalSquareInfoPopover();
     const pop = document.getElementById("syncAccountsPopover");
     const btn = document.getElementById("syncAccountsMenuBtn");
     if (!pop || !btn) return;
     const isOpen = pop.classList.toggle("open");
     btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    if (isOpen) {
+      positionMobileFixedPopover(pop, btn);
+    } else {
+      pop.style.top = "";
+    }
   });
 
   document.addEventListener("click", function(ev) {
     const wrap = document.getElementById("syncAccountsMenuWrap");
     const pop = document.getElementById("syncAccountsPopover");
-    const btn = document.getElementById("syncAccountsMenuBtn");
     if (pop && pop.classList.contains("open") && wrap && !wrap.contains(ev.target)) {
-      pop.classList.remove("open");
-      if (btn) btn.setAttribute("aria-expanded", "false");
+      closeSyncAccountsPopover();
     }
     const pWrap = document.getElementById("priceFilterWrap");
     const pPop = document.getElementById("priceFilterPopover");
@@ -30689,6 +31816,49 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       closeCalSquareInfoPopover();
     }
   });
+
+  // Mobile Collapsible Filter Drawer & Scrim
+  const mobileFiltersToggleBtnEl = document.getElementById("mobileFiltersToggleBtn");
+  if (mobileFiltersToggleBtnEl) {
+    mobileFiltersToggleBtnEl.addEventListener("click", function(ev) {
+      ev.stopPropagation();
+      const topbar = document.getElementById("appTopbar");
+      const isCurrentlyOpen = Boolean(topbar && topbar.classList.contains("mobile-drawer-open"));
+      setMobileFilterDrawerOpen(!isCurrentlyOpen);
+    });
+  }
+  const mobileDrawerScrimEl = document.getElementById("mobileDrawerScrim");
+  if (mobileDrawerScrimEl) {
+    mobileDrawerScrimEl.addEventListener("click", function() {
+      setMobileFilterDrawerOpen(false);
+    });
+  }
+  const appTopbarEl = document.getElementById("appTopbar");
+  if (appTopbarEl) {
+    appTopbarEl.addEventListener("scroll", function() {
+      const pPop = document.getElementById("priceFilterPopover");
+      if (pPop && pPop.classList.contains("open")) {
+        positionMobileFixedPopover(pPop, document.getElementById("fPriceBtn"));
+      }
+      const sPop = document.getElementById("syncAccountsPopover");
+      if (sPop && sPop.classList.contains("open")) {
+        positionMobileFixedPopover(sPop, document.getElementById("syncAccountsMenuBtn"));
+      }
+    }, { passive: true });
+  }
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    const desktopMq = window.matchMedia("(min-width: 768.02px)");
+    const onDesktopMqChange = function(e) {
+      if (e && e.matches) {
+        setMobileFilterDrawerOpen(false);
+      }
+    };
+    if (typeof desktopMq.addEventListener === "function") {
+      desktopMq.addEventListener("change", onDesktopMqChange);
+    } else if (typeof desktopMq.addListener === "function") {
+      desktopMq.addListener(onDesktopMqChange);
+    }
+  }
 
   // Global Price Filter Popover & Controls
   document.getElementById("fPriceBtn").addEventListener("click", function(ev) {
@@ -30703,6 +31873,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (isOpen) {
       const errEl = document.getElementById("priceFilterErr");
       if (errEl) { errEl.style.display = "none"; errEl.textContent = ""; }
+      positionMobileFixedPopover(pop, btn);
+    } else {
+      pop.style.top = "";
     }
   });
   document.getElementById("clearPriceBtn").addEventListener("click", function(ev) {
@@ -32267,17 +33440,43 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     sel.title = SYNC_LOOKBACK_TOOLTIPS[String(sel.value || "7")] || "Sync lookback window (ET)";
   }
 
+  function syncBrokerButtonsBusyState(isBusy) {
+    const syncBtn = document.getElementById("syncBrokersBtn");
+    const mobBtn = document.getElementById("mobileQuickSyncBtn");
+    const busy = Boolean(isBusy);
+    if (syncBtn) {
+      if (busy) {
+        syncBtn.disabled = true;
+        syncBtn.textContent = "Syncing...";
+        syncBtn.setAttribute("aria-busy", "true");
+      } else {
+        syncBtn.textContent = "Sync Now";
+        syncBtn.removeAttribute("aria-busy");
+        if (!state.serverStopped) syncBtn.disabled = false;
+      }
+    }
+    if (mobBtn) {
+      if (busy) {
+        mobBtn.disabled = true;
+        mobBtn.textContent = "Syncing...";
+        mobBtn.setAttribute("aria-busy", "true");
+      } else {
+        mobBtn.textContent = "Sync";
+        mobBtn.removeAttribute("aria-busy");
+        if (!state.serverStopped) mobBtn.disabled = false;
+      }
+    }
+  }
+
   async function triggerBrokerSync(isAuto, overrideOpts) {
     const syncBtn = document.getElementById("syncBrokersBtn");
-    if (syncBtn.disabled) return;
+    if (!syncBtn || syncBtn.disabled) return;
     const ov = overrideOpts || {};
     const isFeeBackfill = !isAuto && Boolean(ov.feeBackfill);
     const brokerVal = isAuto ? "ALL" : (isFeeBackfill ? "WEBULL" : (ov.broker || document.getElementById("syncBrokerSel").value || "ALL"));
     const lookbackVal = isFeeBackfill ? 58 : Number(ov.lookbackDays || document.getElementById("syncLookbackSel").value || 7);
 
-    syncBtn.disabled = true;
-    syncBtn.textContent = "Syncing...";
-    syncBtn.setAttribute("aria-busy", "true");
+    syncBrokerButtonsBusyState(true);
     if (!isAuto) {
       if (isFeeBackfill) {
         showStatus("Backfilling missing Webull regulatory fees (58d targeted)...", "");
@@ -32351,15 +33550,20 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (e) {
       if (!isAuto && (!e || !e.isOffline)) showStatus("Sync error: " + e.message, "err");
     } finally {
-      syncBtn.textContent = "Sync Now";
-      syncBtn.removeAttribute("aria-busy");
-      if (!state.serverStopped) syncBtn.disabled = false;
+      syncBrokerButtonsBusyState(false);
     }
   }
 
   document.getElementById("syncBrokersBtn").addEventListener("click", function() {
     triggerBrokerSync(false);
   });
+  const mobileQuickSyncBtnEl = document.getElementById("mobileQuickSyncBtn");
+  if (mobileQuickSyncBtnEl) {
+    mobileQuickSyncBtnEl.addEventListener("click", function() {
+      const syncBtn = document.getElementById("syncBrokersBtn");
+      if (syncBtn && !syncBtn.disabled) syncBtn.click();
+    });
+  }
   const syncLookbackSelEl = document.getElementById("syncLookbackSel");
   if (syncLookbackSelEl) {
     syncLookbackSelEl.addEventListener("change", updateSyncLookbackTooltip);
@@ -33860,6 +35064,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function appendBulletTextWithInlineCode(parentEl, rawText) {
     const s = String(rawText || "");
+    // Step A: Backtick tokenization first (strict balanced odd-count rule)
     const parts = s.split("`");
     let hasCodeSpan = false;
     if (parts.length >= 3 && (parts.length % 2) === 1) {
@@ -33867,19 +35072,121 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (parts[j]) { hasCodeSpan = true; break; }
       }
     }
-    if (!hasCodeSpan) {
+    const tokens = [];
+    if (hasCodeSpan) {
+      for (let i = 0; i < parts.length; i += 1) {
+        if (!parts[i]) continue;
+        tokens.push({ kind: (i % 2) === 1 ? "CODE" : "TEXT", text: parts[i] });
+      }
+    } else {
+      tokens.push({ kind: "TEXT", text: s });
+    }
+
+    // Step B: Flanking `**...**` pairing across TEXT tokens with nested CODE support
+    const spans = [];
+    let openMark = null;
+    for (let ti = 0; ti < tokens.length; ti += 1) {
+      if (tokens[ti].kind !== "TEXT") continue;
+      const txt = tokens[ti].text;
+      let pos = 0;
+      const nLen = txt.length;
+      while (pos < nLen) {
+        if (txt[pos] !== "*") {
+          pos += 1;
+          continue;
+        }
+        let runEnd = pos;
+        while (runEnd < nLen && txt[runEnd] === "*") runEnd += 1;
+        const runLen = runEnd - pos;
+        if (runLen >= 4) {
+          pos = runEnd;
+          continue;
+        }
+        if (runLen === 1) {
+          pos += 1;
+          continue;
+        }
+        if (runLen === 3) {
+          const prevIsCode3 = (pos === 0 && ti > 0 && tokens[ti - 1].kind === "CODE");
+          const prevCh3 = pos > 0 ? txt[pos - 1] : null;
+          const nextIsCode3 = (runEnd === nLen && ti + 1 < tokens.length && tokens[ti + 1].kind === "CODE");
+          const nextCh3 = (runEnd < nLen) ? txt[runEnd] : null;
+          if (openMark === null) {
+            if (nextIsCode3 || (nextCh3 !== null && !/\s/.test(nextCh3))) {
+              openMark = { ti: ti, pos: pos };
+              pos += 2;
+            } else {
+              pos = runEnd;
+            }
+          } else {
+            if (prevIsCode3 || (prevCh3 !== null && !/\s/.test(prevCh3))) {
+              spans.push({ startTi: openMark.ti, startPos: openMark.pos, endTi: ti, endPos: pos + 1 });
+              openMark = null;
+            }
+            pos = runEnd;
+          }
+          continue;
+        }
+        // runLen === 2
+        const prevIsCode = (pos === 0 && ti > 0 && tokens[ti - 1].kind === "CODE");
+        const prevCh = pos > 0 ? txt[pos - 1] : null;
+        const nextIsCode = (pos + 2 === nLen && ti + 1 < tokens.length && tokens[ti + 1].kind === "CODE");
+        const nextCh = (pos + 2 < nLen) ? txt[pos + 2] : null;
+        if (openMark === null) {
+          if (nextIsCode || (nextCh !== null && !/\s/.test(nextCh))) {
+            openMark = { ti: ti, pos: pos };
+          }
+        } else {
+          const canClose = prevIsCode || (prevCh !== null && !/\s/.test(prevCh));
+          const nonEmpty = !(openMark.ti === ti && openMark.pos + 2 === pos);
+          if (canClose && nonEmpty) {
+            spans.push({ startTi: openMark.ti, startPos: openMark.pos, endTi: ti, endPos: pos });
+            openMark = null;
+          }
+        }
+        pos += 2;
+      }
+    }
+
+    if (!hasCodeSpan && spans.length === 0) {
       parentEl.textContent = s;
       return;
     }
-    for (let i = 0; i < parts.length; i++) {
-      const seg = parts[i];
-      if (!seg) continue;
-      if ((i % 2) === 1) {
+
+    let spanIdx = 0;
+    let activeStrong = null;
+    for (let ti = 0; ti < tokens.length; ti += 1) {
+      const tok = tokens[ti];
+      if (tok.kind === "CODE") {
         const codeEl = document.createElement("code");
-        codeEl.textContent = seg;
-        parentEl.appendChild(codeEl);
-      } else {
-        parentEl.appendChild(document.createTextNode(seg));
+        codeEl.textContent = tok.text;
+        (activeStrong || parentEl).appendChild(codeEl);
+        continue;
+      }
+      const txt = tok.text;
+      let cursor = 0;
+      while (spanIdx < spans.length) {
+        const sp = spans[spanIdx];
+        if (!activeStrong && sp.startTi === ti) {
+          if (sp.startPos > cursor) {
+            parentEl.appendChild(document.createTextNode(txt.slice(cursor, sp.startPos)));
+          }
+          activeStrong = document.createElement("strong");
+          parentEl.appendChild(activeStrong);
+          cursor = sp.startPos + 2;
+        } else if (activeStrong && sp.endTi === ti) {
+          if (sp.endPos > cursor) {
+            activeStrong.appendChild(document.createTextNode(txt.slice(cursor, sp.endPos)));
+          }
+          activeStrong = null;
+          cursor = sp.endPos + 2;
+          spanIdx += 1;
+        } else {
+          break;
+        }
+      }
+      if (cursor < txt.length) {
+        (activeStrong || parentEl).appendChild(document.createTextNode(txt.slice(cursor)));
       }
     }
   }
@@ -37621,6 +38928,34 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       ev.preventDefault();
     }
   });
+
+  let viewportResizeRaf = 0;
+  function handleViewportResizeOrOrientation() {
+    if (viewportResizeRaf) return;
+    viewportResizeRaf = window.requestAnimationFrame(function() {
+      viewportResizeRaf = 0;
+      syncDayTickersWrapWidth();
+      dayChartRegistry.forEach(function(otherCtrl) {
+        if (otherCtrl && !otherCtrl.destroyed && typeof otherCtrl.applyHeight === "function") {
+          otherCtrl.applyHeight();
+        }
+      });
+      const pPop = document.getElementById("priceFilterPopover");
+      if (pPop && pPop.classList.contains("open")) {
+        positionMobileFixedPopover(pPop, document.getElementById("fPriceBtn"));
+      }
+      const sPop = document.getElementById("syncAccountsPopover");
+      if (sPop && sPop.classList.contains("open")) {
+        positionMobileFixedPopover(sPop, document.getElementById("syncAccountsMenuBtn"));
+      }
+      const cPop = document.getElementById("calSquareInfoPopover");
+      if (cPop && cPop.classList.contains("open")) {
+        positionMobileFixedPopover(cPop, document.getElementById("calSquareInfoBtn"));
+      }
+    });
+  }
+  window.addEventListener("resize", handleViewportResizeOrOrientation);
+  window.addEventListener("orientationchange", handleViewportResizeOrOrientation);
 
   async function reconcileUnsavedNotesStashOnBoot() {
     let stash = null;

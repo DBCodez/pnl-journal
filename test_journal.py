@@ -6489,7 +6489,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.8.1")
+        self.assertEqual(APP_VERSION, "2.8.2")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -27764,14 +27764,14 @@ class TestLocalUnreleasedChangelogAndWhatsNewModal(SandboxedJournalTestCase):
                 self.assertTrue(doc["ok"], label)
                 self.assertEqual(doc["version"], APP_VERSION, label)
                 self.assertEqual(doc["release_url"], f"https://github.com/DBCodez/pnl-journal/releases/tag/v{APP_VERSION}")
-                self.assertEqual(doc["friendly_summary"], ["Shipped Feature: Already released in current tag."])
+                self.assertEqual(doc["friendly_summary"], ["**Shipped Feature:** Already released in current tag."])
                 self.assertEqual(doc["has_unreleased"], exp_has_unrel, label)
                 self.assertNotIn("section_markdown", doc)
                 if exp_has_unrel:
                     self.assertIsInstance(doc["unreleased"], dict)
                     self.assertEqual(
                         doc["unreleased"]["friendly_summary"],
-                        ["Local Feature: Coded and committed locally before tagging."],
+                        ["**Local Feature:** Coded and committed locally before tagging."],
                     )
                     self.assertEqual(
                         doc["unreleased"]["detailed_summary"],
@@ -30696,6 +30696,906 @@ class TestTailscaleServeRemoteAccessPhase1(SandboxedJournalTestCase):
         )
         self.assertIsNone(merged_no_cfg)
         self.assertEqual(notices_no_cfg, [])
+
+
+class TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2(SandboxedJournalTestCase):
+    """Phase 2 verification suite covering standalone dark-mode PWA manifest/icons/CSP,
+    calendar weekday-shift parity & compact mobile P&L tiers, collapsible mobile topbar/drawer
+    & filter badge, unified pointer/touch intraday chart state machine, and What's New
+    `**bold**` + nested inline-code pure-DOM rendering & truncation balancing."""
+
+    @staticmethod
+    def _extract_js_fn(src: str, sig: str) -> str:
+        idx = src.index(sig)
+        brace = src.index("{", idx)
+        depth = 0
+        in_str = None
+        esc_ch = False
+        in_sl = False
+        in_ml = False
+        i = brace
+        while i < len(src):
+            ch = src[i]
+            nxt = src[i + 1] if i + 1 < len(src) else ""
+            if in_sl:
+                if ch == "\n":
+                    in_sl = False
+            elif in_ml:
+                if ch == "*" and nxt == "/":
+                    in_ml = False
+                    i += 1
+            elif in_str:
+                if esc_ch:
+                    esc_ch = False
+                elif ch == "\\":
+                    esc_ch = True
+                elif ch == in_str:
+                    in_str = None
+            else:
+                if ch == "/" and nxt == "/":
+                    in_sl = True
+                    i += 1
+                elif ch == "/" and nxt == "*":
+                    in_ml = True
+                    i += 1
+                elif ch in ("'", '"', "`"):
+                    in_str = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[idx : i + 1]
+            i += 1
+        raise AssertionError(f"Could not extract JS function {sig}")
+
+    @staticmethod
+    def _parse_and_verify_png(raw: bytes, expected_size: int) -> bytes:
+        import struct as _struct
+        import zlib as _zlib
+
+        if raw[:8] != b"\x89PNG\r\n\x1a\n":
+            raise AssertionError("Invalid PNG signature")
+        pos = 8
+        ihdr = None
+        idat_parts = []
+        seen_iend = False
+        while pos < len(raw):
+            if pos + 8 > len(raw):
+                raise AssertionError("Truncated PNG chunk header")
+            length, ctype = _struct.unpack(">I4s", raw[pos : pos + 8])
+            pos += 8
+            data = raw[pos : pos + length]
+            pos += length
+            crc_read = _struct.unpack(">I", raw[pos : pos + 4])[0]
+            pos += 4
+            crc_calc = _zlib.crc32(ctype + data) & 0xFFFFFFFF
+            if crc_read != crc_calc:
+                raise AssertionError(f"PNG CRC mismatch in chunk {ctype!r}")
+            if ctype == b"IHDR":
+                ihdr = _struct.unpack(">IIBBBBB", data)
+            elif ctype == b"IDAT":
+                idat_parts.append(data)
+            elif ctype == b"IEND":
+                seen_iend = True
+                break
+        if not seen_iend or pos != len(raw):
+            raise AssertionError("PNG missing IEND or has trailing bytes")
+        if ihdr is None:
+            raise AssertionError("PNG missing IHDR")
+        w, h, bit_depth, color_type, comp_m, filt_m, interlace = ihdr
+        if (w, h, bit_depth, color_type, comp_m, filt_m, interlace) != (expected_size, expected_size, 8, 6, 0, 0, 0):
+            raise AssertionError(f"Unexpected PNG IHDR: {ihdr}")
+        inflated = _zlib.decompress(b"".join(idat_parts))
+        expected_len = expected_size * (1 + expected_size * 4)
+        if len(inflated) != expected_len:
+            raise AssertionError(f"PNG inflated length {len(inflated)} != {expected_len}")
+        return inflated
+
+    def test_pwa_manifest_icons_csp_tailscale_and_lease_isolation(self) -> None:
+        jcfg = self.tmp_path / "pwa_cfg.json"
+        jcfg.write_text(json.dumps({"allow_tailscale_serve": True}), encoding="utf-8")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(self.tmp_path / "enforcer_cfg.json"),
+            token_path=str(self.tmp_path / "enforcer_tok.json"),
+            journal_config_path=str(jcfg),
+            journal_token_path=str(self.tmp_path / "pwa_tok.json"),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        port = ctx.bound_port
+        try:
+            # 1. Root HTML PWA head tags & zero external URLs
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+            r_root = conn.getresponse()
+            root_html = r_root.read().decode("utf-8")
+            self.assertEqual(r_root.status, 200)
+            csp_root = r_root.getheader("Content-Security-Policy") or ""
+            self.assertIn("manifest-src 'self'", csp_root)
+            self.assertEqual(r_root.headers.get_all("Cache-Control"), ["no-store"])
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", root_html), [])
+            for tag_tok in (
+                'viewport-fit=cover',
+                'name="theme-color" content="#0b111b"',
+                'name="mobile-web-app-capable" content="yes"',
+                'name="apple-mobile-web-app-capable" content="yes"',
+                'name="apple-mobile-web-app-status-bar-style" content="black-translucent"',
+                'name="apple-mobile-web-app-title" content="PnL Journal"',
+                'rel="manifest" href="/manifest.json"',
+                'rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"',
+                'rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png"',
+            ):
+                self.assertIn(tag_tok, root_html)
+            conn.close()
+
+            # Track tab-lease note_document_get calls across all static PWA asset requests
+            doc_get_calls = []
+            orig_note_doc_get = ctx.tab_leases.note_document_get
+
+            def _spy_note_doc_get(*a, **kw):
+                doc_get_calls.append((a, kw))
+                return orig_note_doc_get(*a, **kw)
+
+            ctx.tab_leases.note_document_get = _spy_note_doc_get
+
+            # 2. `/manifest.json` schema, headers, zero secrets/db_id/external URLs
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            conn.request("GET", "/manifest.json", headers={"Host": f"127.0.0.1:{port}"})
+            r_man = conn.getresponse()
+            man_raw = r_man.read().decode("utf-8")
+            self.assertEqual(r_man.status, 200)
+            self.assertEqual(r_man.getheader("Content-Type"), "application/manifest+json; charset=utf-8")
+            self.assertIn("manifest-src 'self'", r_man.getheader("Content-Security-Policy") or "")
+            self.assertEqual(r_man.headers.get_all("Cache-Control"), ["no-store"])
+            self.assertEqual(r_man.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertNotIn(ctx.csrf_token, man_raw)
+            self.assertNotIn(ctx.db_id, man_raw)
+            self.assertNotIn("127.0.0.1", man_raw)
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", man_raw), [])
+            man_obj = json.loads(man_raw)
+            self.assertEqual(man_obj["id"], "/")
+            self.assertEqual(man_obj["name"], "PnL Journal")
+            self.assertEqual(man_obj["short_name"], "PnL Journal")
+            self.assertEqual(man_obj["start_url"], "/")
+            self.assertEqual(man_obj["scope"], "/")
+            self.assertEqual(man_obj["display"], "standalone")
+            self.assertEqual(man_obj["background_color"], "#0b111b")
+            self.assertEqual(man_obj["theme_color"], "#0b111b")
+            self.assertEqual(len(man_obj["icons"]), 4)
+            self.assertEqual(
+                [(ic["src"], ic["sizes"], ic["purpose"]) for ic in man_obj["icons"]],
+                [
+                    ("/icon-192.png", "192x192", "any"),
+                    ("/icon-192.png", "192x192", "maskable"),
+                    ("/icon-512.png", "512x512", "any"),
+                    ("/icon-512.png", "512x512", "maskable"),
+                ],
+            )
+            conn.close()
+
+            # 3. Raster PNG icons (`/icon-192.png`, `/icon-512.png`, `/apple-touch-icon.png`)
+            for route, exp_sz in (
+                ("/icon-192.png", 192),
+                ("/icon-512.png", 512),
+                ("/apple-touch-icon.png", 180),
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                conn.request("GET", route, headers={"Host": f"127.0.0.1:{port}"})
+                r_ic = conn.getresponse()
+                raw_png = r_ic.read()
+                self.assertEqual(r_ic.status, 200, route)
+                self.assertEqual(r_ic.getheader("Content-Type"), "image/png", route)
+                self.assertEqual(r_ic.headers.get_all("Cache-Control"), ["no-store"], route)
+                self.assertIn("manifest-src 'self'", r_ic.getheader("Content-Security-Policy") or "", route)
+                inflated = self._parse_and_verify_png(raw_png, exp_sz)
+                # Verify filter byte 0, 100% opaque alpha (required for iOS apple-touch-icon), and non-blank glyph
+                row_step = 1 + exp_sz * 4
+                colors_seen = set()
+                for y in range(0, exp_sz, max(1, exp_sz // 32)):
+                    row_off = y * row_step
+                    self.assertEqual(inflated[row_off], 0)
+                    for x in range(0, exp_sz, max(1, exp_sz // 32)):
+                        px_off = row_off + 1 + x * 4
+                        self.assertEqual(inflated[px_off + 3], 255)
+                        colors_seen.add((inflated[px_off], inflated[px_off + 1], inflated[px_off + 2]))
+                self.assertGreaterEqual(len(colors_seen), 4, f"Icon {route} should render distinct dark + glyph colors")
+                conn.close()
+
+            # 4. Tailscale Serve passes, Tailscale Funnel & spoofed Host fail 403, and tokenless /api/* stays 403
+            ts_host = "desk-pc.tail9a8b7c.ts.net"
+            for route in ("/manifest.json", "/icon-192.png"):
+                # Valid Tailscale Serve private header set -> 200
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                conn.request(
+                    "GET",
+                    route,
+                    headers={
+                        "Host": ts_host,
+                        "X-Forwarded-Host": ts_host,
+                        "X-Forwarded-Proto": "https",
+                        "X-Forwarded-For": "100.64.0.9",
+                    },
+                )
+                r_ts = conn.getresponse()
+                _ = r_ts.read()
+                self.assertEqual(r_ts.status, 200, f"Tailscale Serve should allow {route}")
+                conn.close()
+
+                # Tailscale Funnel public marker -> hard 403
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                conn.request(
+                    "GET",
+                    route,
+                    headers={
+                        "Host": ts_host,
+                        "X-Forwarded-Host": ts_host,
+                        "X-Forwarded-Proto": "https",
+                        "X-Forwarded-For": "100.64.0.9",
+                        "Tailscale-Funnel-Request": "?1",
+                    },
+                )
+                r_fun = conn.getresponse()
+                _ = r_fun.read()
+                self.assertEqual(r_fun.status, 403, f"Tailscale Funnel must 403 on {route}")
+                conn.close()
+
+                # Spoofed Host header -> 403
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                conn.request("GET", route, headers={"Host": "evil.example.com"})
+                r_evil = conn.getresponse()
+                _ = r_evil.read()
+                self.assertEqual(r_evil.status, 403, f"Spoofed Host must 403 on {route}")
+                conn.close()
+
+            # Zero tab-lease note_document_get calls triggered by manifest/icon fetches
+            self.assertEqual(doc_get_calls, [])
+
+            # Tokenless /api/* remains strictly 403
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            conn.request("GET", "/api/stats", headers={"Host": f"127.0.0.1:{port}"})
+            r_api = conn.getresponse()
+            _ = r_api.read()
+            self.assertEqual(r_api.status, 403)
+            conn.close()
+        finally:
+            srv.shutdown()
+            t.join(timeout=3.0)
+            srv.server_close()
+
+    def test_calendar_grid_header_parity_and_mobile_compact_money_js(self) -> None:
+        html_txt = journal_server.DASHBOARD_HTML_TEMPLATE
+        self.assertIn(".cal-dow-total, .cal-week-total { display: none; }", html_txt)
+        self.assertIn(".cal-tile { min-width: 0; overflow: hidden; }", html_txt)
+        self.assertIn(".cal-pnl-compact { display: none; }", html_txt)
+        self.assertIn(".cal-pnl-full { display: none; }", html_txt)
+
+        m_sc = re.search(r"<script>([\s\S]*?)</script>", html_txt)
+        self.assertIsNotNone(m_sc)
+        assert m_sc is not None
+        js_code = m_sc.group(1)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        fns_js = "\n\n".join(
+            self._extract_js_fn(js_code, sig)
+            for sig in ("function buildCalendarTileElement(", "function renderCalendarGrid(")
+        )
+        harness = (
+            "const assert = require('assert');\n"
+            "class FakeEl {\n"
+            "  constructor(tag) { this.tagName = tag.toUpperCase(); this.className = ''; this.textContent = ''; this.title = ''; this.style = {}; this.attrs = {}; this.children = []; }\n"
+            "  setAttribute(k, v) { this.attrs[k] = String(v); }\n"
+            "  getAttribute(k) { return this.attrs[k] || null; }\n"
+            "  appendChild(c) { if (c.isFrag) { for (const x of c.children) this.appendChild(x); c.children = []; return c; } this.children.push(c); return c; }\n"
+            "  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c; }\n"
+            "  get firstChild() { return this.children[0] || null; }\n"
+            "  querySelectorAll(sel) {\n"
+            "    const cls = sel.startsWith('.') ? sel.slice(1) : '';\n"
+            "    const out = [];\n"
+            "    const walk = (n) => { for (const ch of n.children || []) { if (!cls || (ch.className || '').split(/\\s+/).includes(cls)) out.push(ch); walk(ch); } };\n"
+            "    walk(this); return out;\n"
+            "  }\n"
+            "}\n"
+            "const gridEl = new FakeEl('div');\n"
+            "const document = {\n"
+            "  getElementById: (id) => (id === 'calGrid' ? gridEl : null),\n"
+            "  createElement: (tag) => new FakeEl(tag),\n"
+            "  createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),\n"
+            "  createDocumentFragment: () => ({ isFrag: true, children: [], appendChild(c) { this.children.push(c); return c; } })\n"
+            "};\n"
+            "function fmtMoney(v, sp) {\n"
+            "  const n = Number(v || 0);\n"
+            "  const sign = n < 0 ? '-' : (n > 0 && sp ? '+' : '');\n"
+            "  return sign + '$' + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });\n"
+            "}\n"
+            "function pnlClass(v) { return Number(v) > 0 ? 'pos' : (Number(v) < 0 ? 'neg' : 'flat'); }\n"
+            "const state = { calWeekMode: 'workweek', calSquareView: 'clean', calSquarePrefs: null, calendarDaysByDate: new Map() };\n"
+            + fns_js
+            + "\n"
+            "const mkDay = (day, isWknd, pnl) => ({ date: '2026-04-' + String(day).padStart(2, '0'), day, in_month: true, is_weekend: isWknd, pnl, trade_count: 2 });\n"
+            "const wk7 = [mkDay(1, true, 0), mkDay(2, false, -21.91), mkDay(3, false, 94.5), mkDay(4, false, -215), mkDay(5, false, -4740), mkDay(6, false, 1020), mkDay(7, true, 0)];\n"
+            "const calData = { weeks: [{ label: 'Week 1', has_in_month_weekdays: true, total_pnl: -3862.41, trade_count: 10, weekend_trade_count: 0, days: wk7 }] };\n"
+            "// 1. Mon-Fri mode: 6 headers total (5 visible + 1 .cal-dow-total), 5 day tiles + 1 .cal-week-total\n"
+            "state.calWeekMode = 'workweek';\n"
+            "renderCalendarGrid(calData);\n"
+            "const wwDows = gridEl.querySelectorAll('.cal-dow');\n"
+            "const wwTotDows = gridEl.querySelectorAll('.cal-dow-total');\n"
+            "assert.strictEqual(wwDows.length, 6);\n"
+            "assert.strictEqual(wwTotDows.length, 1);\n"
+            "assert.strictEqual(wwTotDows[0].textContent, 'Total');\n"
+            "assert.strictEqual(wwDows.length - wwTotDows.length, 5);\n"
+            "assert.strictEqual(gridEl.querySelectorAll('.cal-tile').length, 5);\n"
+            "// 2. 7-Day mode: 8 headers total (7 visible + 1 .cal-dow-total), 7 day tiles + 1 .cal-week-total\n"
+            "state.calWeekMode = 'full';\n"
+            "renderCalendarGrid(calData);\n"
+            "const fullDows = gridEl.querySelectorAll('.cal-dow');\n"
+            "const fullTotDows = gridEl.querySelectorAll('.cal-dow-total');\n"
+            "assert.strictEqual(fullDows.length, 8);\n"
+            "assert.strictEqual(fullTotDows.length, 1);\n"
+            "assert.strictEqual(fullDows.length - fullTotDows.length, 7);\n"
+            "assert.strictEqual(gridEl.querySelectorAll('.cal-tile').length, 7);\n"
+            "// 3. Dual-span integer-cent tier boundaries\n"
+            "const cases = [\n"
+            "  [0, '$0'], [-0, '$0'], [-0.001, '$0'], [NaN, '\\u2014'], [-21.91, '-$21.91'], [94.5, '$94.50'], [99.99, '$99.99'], [99.995, '$100'],\n"
+            "  [100, '$100'], [-215, '-$215'], [968, '$968'], [999.49, '$999'],\n"
+            "  [999.5, '$1k'], [999.6, '$1k'], [1020, '$1.02k'], [-3090, '-$3.09k'], [-4740, '-$4.74k'], [9994.99, '$9.99k'],\n"
+            "  [9995, '$10k'], [-11300, '-$11.3k'], [99949, '$99.9k'],\n"
+            "  [99950, '$100k'], [142000, '$142k'], [999499, '$999k'],\n"
+            "  [999500, '$1M'], [1250000, '$1.25M'], [9995000, '$10M'], [12500000, '$12.5M']\n"
+            "];\n"
+            "for (const [val, expCompact] of cases) {\n"
+            "  const tile = buildCalendarTileElement(mkDay(9, false, val));\n"
+            "  const pnlDiv = tile.querySelectorAll('.cal-pnl')[0];\n"
+            "  const fullSp = tile.querySelectorAll('.cal-pnl-full')[0];\n"
+            "  const compSp = tile.querySelectorAll('.cal-pnl-compact')[0];\n"
+            "  assert.strictEqual(fullSp.textContent, fmtMoney(val, true));\n"
+            "  assert.strictEqual(pnlDiv.title, fmtMoney(val, true));\n"
+            "  assert.strictEqual(compSp.textContent, expCompact, 'Failed compact tier for ' + val);\n"
+            "}\n"
+            "console.log('PHASE2_CAL_OK');\n"
+        )
+        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(res.returncode, 0, msg=f"Calendar JS harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("PHASE2_CAL_OK", res.stdout)
+
+    def test_mobile_topbar_drawer_filter_badge_and_sync_busy_js(self) -> None:
+        html_txt = journal_server.DASHBOARD_HTML_TEMPLATE
+        # Zero duplicate DOM IDs in static HTML markup, and every JS getElementById matches template IDs
+        static_html = html_txt.split("<script>", 1)[0]
+        static_ids = re.findall(r'\bid="([^"]+)"', static_html)
+        self.assertEqual(len(static_ids), len(set(static_ids)), "Duplicate static HTML element id detected")
+        all_ids = set(re.findall(r'\bid="([^"]+)"', html_txt))
+        m_sc = re.search(r"<script>([\s\S]*?)</script>", html_txt)
+        self.assertIsNotNone(m_sc)
+        assert m_sc is not None
+        js_code = m_sc.group(1)
+        js_ids = set(re.findall(r'document\.getElementById\("([^"]+)"\)', js_code))
+        self.assertEqual(js_ids - all_ids, set())
+
+        # Static responsive CSS & layout invariants
+        for tok in (
+            "overflow-x: clip;",
+            "env(safe-area-inset-top, 0px)",
+            "env(safe-area-inset-bottom, 0px)",
+            "width: var(--tk-wrap-w, 100%);",
+            "typeof ResizeObserver !== \"undefined\"",
+            "@media (min-width: 768.02px)",
+            "@media (max-width: 768px) and (pointer: coarse)",
+            "font-size: 16px !important;",
+            "min-width: 78px;",
+            'id="mobileQuickSyncBtn"',
+            'id="mobileFiltersToggleBtn"',
+            'id="mobileFilterCountBadge"',
+            'id="mobileDrawerScrim"',
+            'id="topbarFilterRow"',
+            'id="dayTickersTableWrap"',
+            'class="tab-lbl-short">Stats</span>',
+        ):
+            self.assertIn(tok, html_txt)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        # Full dashboard JS syntax check
+        js_path = self.tmp_path / "phase2_dashboard_syntax.js"
+        js_path.write_text(js_code, encoding="utf-8")
+        syn = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(syn.returncode, 0, msg=f"Dashboard JS syntax error:\n{syn.stderr}")
+
+        fns_js = "\n\n".join(
+            self._extract_js_fn(js_code, sig)
+            for sig in (
+                "function parsePriceBoundStrict(",
+                "function emptyPriceFilter(",
+                "function normalizePriceFilterObj(",
+                "function hasActivePriceFilter(",
+                "function countActiveFilters(",
+                "function hasAnyActiveFilter(",
+                "function syncFilterBarHighlights(",
+                "function positionMobileFixedPopover(",
+                "function closeSyncAccountsPopover(",
+                "function closePriceFilterPopover(",
+                "function closeCalSquareInfoPopover(",
+                "function setMobileFilterDrawerOpen(",
+                "function dismissTopLayer(",
+                "function applyBrokerSyncToolbarVisibility(",
+                "function syncBrokerButtonsBusyState(",
+            )
+        )
+        harness = (
+            "const assert = require('assert');\n"
+            "const window = { innerWidth: 390, innerHeight: 640 };\n"
+            "class FakeClassList {\n"
+            "  constructor() { this.s = new Set(); }\n"
+            "  add(c) { this.s.add(c); }\n"
+            "  remove(c) { this.s.delete(c); }\n"
+            "  contains(c) { return this.s.has(c); }\n"
+            "  toggle(c, f) { const on = (f === undefined) ? !this.s.has(c) : Boolean(f); if (on) this.s.add(c); else this.s.delete(c); return on; }\n"
+            "}\n"
+            "function mkEl(id) { return { id, textContent: '', disabled: false, offsetHeight: 200, style: {}, attrs: {}, classList: new FakeClassList(), setAttribute(k, v) { this.attrs[k] = String(v); }, removeAttribute(k) { delete this.attrs[k]; }, getBoundingClientRect() { return { top: -30, bottom: -10 }; } }; }\n"
+            "const ids = ['appTopbar', 'mobileFiltersToggleBtn', 'mobileFilterCountBadge', 'mobileDrawerScrim', 'clearAllFiltersBtn', 'syncAccountsPopover', 'syncAccountsMenuBtn', 'priceFilterPopover', 'fPriceBtn', 'calSquareInfoPopover', 'calSquareInfoBtn', 'statsDrilldownModal', 'syncControlsGroup', 'autoSyncLabelWrap', 'mobileQuickSyncBtn', 'syncBrokersBtn', 'settingsAlertDot'];\n"
+            "const els = {}; ids.forEach(i => { els[i] = mkEl(i); });\n"
+            "const bugReportModal = null, updateModal = null, settingsModal = null, importModal = null;\n"
+            "function disarmQuitServerBtn() {}\n"
+            "const document = { getElementById: (id) => els[id] || null, querySelectorAll: () => [] };\n"
+            "const state = { accountFilter: 'ALL', symbol: '', priceFilter: { min: null, max: null, max_lt: null }, yearFilter: 'ALL', dateFrom: '', dateTo: '', activePreset: '', quitArmMode: false, quitBusy: false, shuttingDown: false, serverStopped: false };\n"
+            + fns_js
+            + "\n"
+            "// 1. countActiveFilters 0..5 parity & badge highlights\n"
+            "assert.strictEqual(countActiveFilters(), 0);\n"
+            "assert.strictEqual(hasAnyActiveFilter(), false);\n"
+            "syncFilterBarHighlights();\n"
+            "assert.strictEqual(els.mobileFilterCountBadge.style.display, 'none');\n"
+            "assert.strictEqual(els.mobileFiltersToggleBtn.classList.contains('has-active'), false);\n"
+            "state.accountFilter = 'SCHWAB_1';\n"
+            "state.symbol = 'AAPL';\n"
+            "state.priceFilter = { min: 1, max: null, max_lt: 5 };\n"
+            "state.yearFilter = '2026';\n"
+            "state.dateFrom = '2026-04-01';\n"
+            "assert.strictEqual(countActiveFilters(), 5);\n"
+            "syncFilterBarHighlights();\n"
+            "assert.strictEqual(els.mobileFilterCountBadge.textContent, '5');\n"
+            "assert.strictEqual(els.mobileFilterCountBadge.style.display, 'inline-flex');\n"
+            "assert.strictEqual(els.mobileFiltersToggleBtn.classList.contains('has-active'), true);\n"
+            "assert.strictEqual(els.clearAllFiltersBtn.classList.contains('active'), true);\n"
+            "// 2. Mobile drawer open closes calSquareInfoPopover; dismissTopLayer ordering (popover first, then drawer); top clamp >= 12px\n"
+            "els.calSquareInfoPopover.classList.add('open');\n"
+            "setMobileFilterDrawerOpen(true);\n"
+            "assert.strictEqual(els.calSquareInfoPopover.classList.contains('open'), false);\n"
+            "assert.strictEqual(els.appTopbar.classList.contains('mobile-drawer-open'), true);\n"
+            "assert.strictEqual(els.mobileFiltersToggleBtn.attrs['aria-expanded'], 'true');\n"
+            "assert.strictEqual(els.mobileDrawerScrim.classList.contains('open'), true);\n"
+            "positionMobileFixedPopover(els.priceFilterPopover, els.fPriceBtn);\n"
+            "assert.strictEqual(els.priceFilterPopover.style.top, '12px');\n"
+            "els.priceFilterPopover.classList.add('open');\n"
+            "assert.strictEqual(dismissTopLayer(true), true);\n"
+            "assert.strictEqual(els.priceFilterPopover.classList.contains('open'), false);\n"
+            "assert.strictEqual(els.appTopbar.classList.contains('mobile-drawer-open'), true);\n"
+            "assert.strictEqual(dismissTopLayer(true), true);\n"
+            "assert.strictEqual(els.appTopbar.classList.contains('mobile-drawer-open'), false);\n"
+            "assert.strictEqual(els.mobileDrawerScrim.classList.contains('open'), false);\n"
+            "// 3. Broker sync quick button visibility & busy state mirroring\n"
+            "applyBrokerSyncToolbarVisibility({ broker_sync_configured: false });\n"
+            "assert.strictEqual(els.mobileQuickSyncBtn.style.display, 'none');\n"
+            "applyBrokerSyncToolbarVisibility({ broker_sync_configured: true });\n"
+            "assert.strictEqual(els.mobileQuickSyncBtn.style.display, 'inline-flex');\n"
+            "syncBrokerButtonsBusyState(true);\n"
+            "assert.strictEqual(els.syncBrokersBtn.disabled, true);\n"
+            "assert.strictEqual(els.mobileQuickSyncBtn.disabled, true);\n"
+            "assert.strictEqual(els.mobileQuickSyncBtn.textContent, 'Syncing...');\n"
+            "assert.strictEqual(els.mobileQuickSyncBtn.attrs['aria-busy'], 'true');\n"
+            "syncBrokerButtonsBusyState(false);\n"
+            "assert.strictEqual(els.syncBrokersBtn.disabled, false);\n"
+            "assert.strictEqual(els.mobileQuickSyncBtn.disabled, false);\n"
+            "assert.strictEqual(els.mobileQuickSyncBtn.textContent, 'Sync');\n"
+            "assert.strictEqual(els.mobileQuickSyncBtn.attrs['aria-busy'], undefined);\n"
+            "state.serverStopped = true;\n"
+            "syncBrokerButtonsBusyState(true);\n"
+            "syncBrokerButtonsBusyState(false);\n"
+            "assert.strictEqual(els.mobileQuickSyncBtn.disabled, true);\n"
+            "console.log('PHASE2_TOPBAR_OK');\n"
+        )
+        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(res.returncode, 0, msg=f"Topbar JS harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("PHASE2_TOPBAR_OK", res.stdout)
+
+    def test_intraday_chart_pointer_touch_gestures_js_harness(self) -> None:
+        html_txt = journal_server.DASHBOARD_HTML_TEMPLATE
+        m_sc = re.search(r"<script>([\s\S]*?)</script>", html_txt)
+        self.assertIsNotNone(m_sc)
+        assert m_sc is not None
+        js_code = m_sc.group(1)
+
+        for tok in (
+            "touch-action: none;",
+            "overscroll-behavior-x: contain;",
+            "function getChartInteractionHint(",
+            "function syncPointerTypeHint(",
+            "function clearTouchCrosshairPin(",
+            '"y_scale_pending"',
+            '"pinch"',
+            "ctrl.lastTouchUpMs",
+            "ctrl.touchCrosshairPinned",
+        ):
+            self.assertIn(tok, html_txt)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        consts_start = js_code.index("const CHART_IND_TYPES =")
+        consts_end = js_code.index("function cloneDefaultDayChartPrefs()")
+        consts_js = js_code[consts_start:consts_end]
+        fns_js = "\n\n".join(
+            self._extract_js_fn(js_code, sig)
+            for sig in (
+                "function cloneDefaultDayChartPrefs(",
+                "function getEffectiveChartHeightPx(",
+                "function formatIsoMmDd(",
+                "function computeIndicatorsOnComputed(",
+                "function createIntradayTickerChart(",
+            )
+        )
+        harness = (
+            "const assert = require('assert');\n"
+            + consts_js + "\n"
+            "class FakeClassList {\n"
+            "  constructor() { this.s = new Set(); }\n"
+            "  add(c) { this.s.add(c); }\n"
+            "  remove(c) { this.s.delete(c); }\n"
+            "  contains(c) { return this.s.has(c); }\n"
+            "  toggle(c, f) { const on = (f === undefined) ? !this.s.has(c) : Boolean(f); if (on) this.s.add(c); else this.s.delete(c); return on; }\n"
+            "}\n"
+            "class FakeDomNode {\n"
+            "  constructor(role) {\n"
+            "    this.role = role || ''; this.style = {}; this.className = ''; this.textContent = '';\n"
+            "    this.classList = new FakeClassList(); this._listeners = new Map(); this.captured = new Set();\n"
+            "    this.clientWidth = 400; this.clientHeight = 320; this._children = [];\n"
+            "  }\n"
+            "  addEventListener(t, fn) { if (!this._listeners.has(t)) this._listeners.set(t, []); this._listeners.get(t).push(fn); }\n"
+            "  removeEventListener(t, fn) { const a = this._listeners.get(t); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } }\n"
+            "  dispatch(t, ev) { const a = (this._listeners.get(t) || []).slice(); a.forEach(fn => fn(ev)); }\n"
+            "  setPointerCapture(id) { this.captured.add(id); }\n"
+            "  hasPointerCapture(id) { return this.captured.has(id); }\n"
+            "  releasePointerCapture(id) { this.captured.delete(id); }\n"
+            "  getBoundingClientRect() { return { left: 10, top: 20, width: 400, height: 320 }; }\n"
+            "  contains(target) { return target === this || this._children.includes(target); }\n"
+            "  querySelector(sel) { return this._roles && this._roles[sel] ? this._roles[sel] : null; }\n"
+            "  querySelectorAll() { return []; }\n"
+            "}\n"
+            "const winNode = new FakeDomNode('window');\n"
+            "const docNode = new FakeDomNode('document');\n"
+            "const window = {\n"
+            "  innerWidth: 390, innerHeight: 700, devicePixelRatio: 1,\n"
+            "  matchMedia: () => ({ matches: false }),\n"
+            "  addEventListener: (t, fn) => winNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => winNode.removeEventListener(t, fn),\n"
+            "  requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},\n"
+            "};\n"
+            "const document = {\n"
+            "  addEventListener: (t, fn) => docNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => docNode.removeEventListener(t, fn),\n"
+            "  getElementById: () => null,\n"
+            "};\n"
+            "let lastAnyScrollMs = 0;\n"
+            "let autoLoadToggleInFlight = false;\n"
+            "const dayChartRegistry = new Map();\n"
+            "const spotMaps = new Map();\n"
+            "function getBoundedSpotlightMap(d, create) { if (!spotMaps.has(d) && create) spotMaps.set(d, new Map()); return spotMaps.get(d) || new Map(); }\n"
+            "function syncSubTableSpotlightClasses() {}\n"
+            "function scrollSubTableRowIntoViewLocal() {}\n"
+            "function saveDayChartPrefs() {}\n"
+            "function appendPriceFilterToParams() {}\n"
+            "function assignPriceFilterToBody(b) { return b; }\n"
+            "function readBlobAsBase64() { return Promise.resolve(''); }\n"
+            "function hexToRgba(h, a) { return 'rgba(56,189,248,' + a + ')'; }\n"
+            "function fmtShares(v) { return String(v || 0); }\n"
+            "function fmtMoney(v) { return '$' + Number(v || 0).toFixed(2); }\n"
+            "function formatMinEtLabel(m) { const hh = Math.floor(m / 60); const mm = m % 60; return (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm; }\n"
+            "function buildAggregatedMarkersForFills(f) { return f.map(x => ({ tradeIds: [x.trade_id || 't1'], price: x.price, side: x.side, min_et: x.min_et, sec_et: x.sec_et || 0, fills: [x] })); }\n"
+            "function computeClustersFromFills(f) { return { clusters: [{ minMinEt: 575, maxMinEt: 585, minSec: 575 * 60, maxSec: 585 * 60, fillCount: f.length, tradeIds: ['t1'] }], defaultClusterIdx: 0 }; }\n"
+            "function esc(s) { return String(s == null ? '' : s); }\n"
+            "const state = {\n"
+            "  accountFilter: 'ALL', pnlMode: 'net', navActionSeq: 1, openIndConfigChartKey: null,\n"
+            "  dayChartPrefs: null, dayChartViewports: new Map(), currentDayTradesBySymbol: new Map([['AAPL', [{ trade_id: 't1' }]]]),\n"
+            "  autoFetchChartBars: false,\n"
+            "};\n"
+            "let apiPayload = null;\n"
+            "async function apiCall() { return apiPayload; }\n"
+            + fns_js
+            + "\n"
+            "(async () => {\n"
+            "  state.dayChartPrefs = cloneDefaultDayChartPrefs();\n"
+            "  state.dayChartPrefs.heightPx = 560;\n"
+            "  // 1. Mobile chart height clamping WITHOUT mutating state.dayChartPrefs.heightPx\n"
+            "  assert.strictEqual(getEffectiveChartHeightPx(false), Math.round(700 * 0.56));\n"
+            "  assert.strictEqual(getEffectiveChartHeightPx(true), Math.round(700 * 0.46));\n"
+            "  assert.strictEqual(state.dayChartPrefs.heightPx, 560);\n"
+            "  // Prepare 1 prior session (60 7-tuple bars) + target day (60 bar objects) = 120 slots\n"
+            "  const priorBars = []; for (let i = 0; i < 60; i++) priorBars.push([0, 570 + i, 100 + i * 0.05, 101 + i * 0.05, 99 + i * 0.05, 100.5 + i * 0.05, 1000]);\n"
+            "  const todayBars = []; for (let i = 0; i < 60; i++) todayBars.push({ min_et: 570 + i, o: 104 + i * 0.05, h: 105 + i * 0.05, l: 103 + i * 0.05, c: 104.5 + i * 0.05, v: 1200 });\n"
+            "  apiPayload = {\n"
+            "    ok: true, symbol: 'AAPL', date: '2026-12-10', bar_interval_min: 1, source: 'schwab', is_complete: true,\n"
+            "    bars: todayBars, prior_sessions: [{ date: '2026-12-09', day_offset: -1, bars: priorBars }],\n"
+            "    fills: [{ trade_id: 't1', side: 'BUY', price: 104.5, shares: 100, min_et: 575, sec_et: 0, time_et: '09:35:00' }],\n"
+            "    bridges: [], brokers_ready: false, auto_fetch_chart_bars: false\n"
+            "  };\n"
+            "  const host = new FakeDomNode('host');\n"
+            "  const subHint = new FakeDomNode('subHint');\n"
+            "  const subMsg = new FakeDomNode('subMsg');\n"
+            "  const toolbar = new FakeDomNode('toolbar');\n"
+            "  const indTray = new FakeDomNode('indTray');\n"
+            "  const wrap = new FakeDomNode('wrap');\n"
+            "  const cvs = new FakeDomNode('canvas');\n"
+            "  const overlay = new FakeDomNode('overlay');\n"
+            "  const tip = new FakeDomNode('tip');\n"
+            "  const grip = new FakeDomNode('grip');\n"
+            "  const csvInput = new FakeDomNode('csvInput');\n"
+            "  wrap._children.push(cvs, overlay, tip);\n"
+            "  host._roles = {\n"
+            "    '[data-role=\"toolbar\"]': toolbar, '[data-role=\"indTray\"]': indTray,\n"
+            "    '[data-role=\"subMsg\"]': subMsg, '[data-role=\"subHint\"]': subHint,\n"
+            "    '[data-role=\"wrap\"]': wrap, '[data-role=\"canvas\"]': cvs,\n"
+            "    '[data-role=\"overlay\"]': overlay, '[data-role=\"tip\"]': tip,\n"
+            "    '[data-role=\"grip\"]': grip, '[data-role=\"csvInput\"]': csvInput\n"
+            "  };\n"
+            "  const ctrl = createIntradayTickerChart(host, 0, 'AAPL', '2026-12-10', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  assert.strictEqual(ctrl.computed.slots.length, 120);\n"
+            "  ctrl.geom = { padL: 10, padT: 30, plotW: 320, priceH: 220, totalPlotH: 260, lastYBounds: { min: 100, max: 110 } };\n"
+            "  ctrl.hitMarkers = [{ fx: 150, fy: 140, sz: 8, tradeIds: ['t1'] }];\n"
+            "  ctrl.autoYPillRect = { x: 336, y: 229, w: 46, h: 18 };\n"
+            "  const pe = (id, x, y, pt='touch', btn=0) => ({ pointerId: id, clientX: x, clientY: y, pointerType: pt, button: btn, preventDefault() {}, stopPropagation() {} });\n"
+            "  // 2. Hybrid hint switches mouse -> touch -> mouse in-place\n"
+            "  assert.ok(subHint.textContent.includes('Wheel to zoom'));\n"
+            "  // Set initial viewport inside today [60..120]\n"
+            "  ctrl.viewStart = 60; ctrl.viewEnd = 100;\n"
+            "  // 3. 1-finger touch pan right crosses into prior_sessions (< 60)\n"
+            "  cvs.dispatch('pointerdown', pe(10, 100, 140, 'touch'));\n"
+            "  assert.ok(subHint.textContent.includes('Pinch to zoom'));\n"
+            "  assert.strictEqual(cvs.captured.has(10), true);\n"
+            "  winNode.dispatch('pointermove', pe(10, 105, 140, 'touch')); // 5px < 8px touch slop -> still pan_pending\n"
+            "  assert.strictEqual(ctrl.dragMode, 'pan_pending');\n"
+            "  winNode.dispatch('pointermove', pe(10, 260, 140, 'touch')); // +160px -> pans -20 slots into prior_sessions\n"
+            "  assert.strictEqual(ctrl.dragMode, 'pan');\n"
+            "  assert.ok(ctrl.viewStart < 60, 'Panning right must scroll into prior_sessions');\n"
+            "  winNode.dispatch('pointerup', pe(10, 260, 140, 'touch'));\n"
+            "  assert.strictEqual(ctrl.dragMode, null);\n"
+            "  // 4. Synthetic dblclick within < 700ms of touch up is suppressed\n"
+            "  const vpAfterPan = ctrl.viewStart;\n"
+            "  cvs.dispatch('dblclick', { clientX: 200, clientY: 140 });\n"
+            "  assert.strictEqual(ctrl.viewStart, vpAfterPan);\n"
+            "  // 5. 2-finger pinch-to-zoom midpoint anchoring + 3rd palm finger ignored + 2-to-1 lift zero-jump\n"
+            "  ctrl.viewStart = 40; ctrl.viewEnd = 100; // span 60\n"
+            "  cvs.dispatch('pointerdown', pe(21, 100, 140, 'touch')); // lx=90\n"
+            "  cvs.dispatch('pointerdown', pe(22, 260, 140, 'touch')); // lx=250 -> midLx=170 -> relX=(170-10)/320=0.5 -> anchor=70\n"
+            "  assert.strictEqual(ctrl.dragMode, 'pinch');\n"
+            "  assert.strictEqual(cvs.captured.has(21), true);\n"
+            "  assert.strictEqual(cvs.captured.has(22), true);\n"
+            "  cvs.dispatch('pointerdown', pe(23, 300, 200, 'touch')); // 3rd palm finger ignored!\n"
+            "  assert.strictEqual(ctrl.pointers.size, 2);\n"
+            "  winNode.dispatch('pointermove', pe(21, 20, 140, 'touch')); // dist doubles from 160 -> 320 around midLx=170\n"
+            "  winNode.dispatch('pointermove', pe(22, 340, 140, 'touch'));\n"
+            "  const spanPinched = ctrl.viewEnd - ctrl.viewStart;\n"
+            "  assert.ok(Math.abs(spanPinched - 30) < 1.0, 'Doubling pinch distance should halve span: ' + spanPinched);\n"
+            "  const midUnitAfter = ctrl.viewStart + 0.5 * spanPinched;\n"
+            "  assert.ok(Math.abs(midUnitAfter - 70) < 0.5, 'Midpoint anchor unit must stay pinned at 70: ' + midUnitAfter);\n"
+            "  // Lift finger 21 -> re-baseline smoothly to finger 22 without jumping!\n"
+            "  const vsBeforeLift = ctrl.viewStart;\n"
+            "  winNode.dispatch('pointerup', pe(21, 20, 140, 'touch'));\n"
+            "  assert.strictEqual(ctrl.dragMode, 'pan');\n"
+            "  assert.strictEqual(ctrl.viewStart, vsBeforeLift);\n"
+            "  winNode.dispatch('pointermove', pe(22, 340, 140, 'touch')); // 0 delta -> zero jump\n"
+            "  assert.strictEqual(ctrl.viewStart, vsBeforeLift);\n"
+            "  winNode.dispatch('pointermove', pe(22, 300, 140, 'touch')); // drag finger 22 left -> shifts view right\n"
+            "  assert.ok(ctrl.viewStart > vsBeforeLift);\n"
+            "  winNode.dispatch('pointerup', pe(22, 300, 140, 'touch'));\n"
+            "  assert.strictEqual(ctrl.dragMode, null);\n"
+            "  // 6. Y-axis vertical touch drag (> 6px) + double-tap Auto-Y reset\n"
+            "  cvs.dispatch('pointerdown', pe(31, 360, 140, 'touch')); // lx=350 >= padL+plotW (330)\n"
+            "  assert.strictEqual(ctrl.dragMode, 'y_scale_pending');\n"
+            "  winNode.dispatch('pointermove', pe(31, 360, 190, 'touch')); // dy=+50 > 6px\n"
+            "  assert.strictEqual(ctrl.dragMode, 'y_scale');\n"
+            "  assert.ok(ctrl.yView !== null);\n"
+            "  winNode.dispatch('pointerup', pe(31, 360, 190, 'touch'));\n"
+            "  // Double-tap gutter -> resets ctrl.yView = null\n"
+            "  cvs.dispatch('pointerdown', pe(32, 360, 140, 'touch'));\n"
+            "  winNode.dispatch('pointerup', pe(32, 360, 140, 'touch'));\n"
+            "  assert.ok(ctrl.yView !== null); // first tap does not reset yet\n"
+            "  cvs.dispatch('pointerdown', pe(33, 362, 142, 'touch'));\n"
+            "  winNode.dispatch('pointerup', pe(33, 362, 142, 'touch'));\n"
+            "  assert.strictEqual(ctrl.yView, null);\n"
+            "  // 7. AUTO pill touch hit inflation (+8px), clears pinned crosshair, and ignores stray 2nd-finger pinch\n"
+            "  ctrl.yView = { min: 95, max: 115 };\n"
+            "  ctrl.touchCrosshairPinned = true; ctrl.hoverX = 70; ctrl.hoverY = 100;\n"
+            "  // Point 5px above autoYPillRect (y=229 -> ly=224 -> clientY=244): mouse misses, touch hits!\n"
+            "  cvs.dispatch('pointerdown', pe(41, 355, 244, 'mouse', 0));\n"
+            "  winNode.dispatch('pointerup', pe(41, 355, 244, 'mouse', 0));\n"
+            "  assert.ok(ctrl.yView !== null);\n"
+            "  assert.ok(subHint.textContent.includes('Wheel to zoom'));\n"
+            "  cvs.dispatch('pointerdown', pe(42, 355, 244, 'touch'));\n"
+            "  assert.strictEqual(ctrl.yView, null);\n"
+            "  assert.strictEqual(ctrl.touchCrosshairPinned, false);\n"
+            "  cvs.dispatch('pointerdown', pe(43, 180, 140, 'touch')); // 2nd finger while resting on AUTO pill must NOT enter pinch\n"
+            "  assert.strictEqual(ctrl.dragMode, null);\n"
+            "  winNode.dispatch('pointerup', pe(42, 355, 244, 'touch'));\n"
+            "  // 8. Single tap empty plot pins crosshair & survives touch pointerleave; marker tap clears pinned crosshair; pointercancel fires no tap\n"
+            "  cvs.dispatch('pointerdown', pe(52, 80, 120, 'touch')); // lx=70, ly=100 empty plot\n"
+            "  winNode.dispatch('pointerup', pe(52, 80, 120, 'touch'));\n"
+            "  assert.strictEqual(ctrl.touchCrosshairPinned, true);\n"
+            "  assert.strictEqual(ctrl.hoverX, 70);\n"
+            "  assert.strictEqual(ctrl.hoverY, 100);\n"
+            "  cvs.dispatch('pointerleave', { pointerType: 'touch' });\n"
+            "  assert.strictEqual(ctrl.hoverX, 70); // preserved across touch pointerleave!\n"
+            "  cvs.dispatch('pointerdown', pe(51, 160 + 18, 160, 'touch')); // lx=168 (18px from marker fx=150, within 22px touch radius)\n"
+            "  winNode.dispatch('pointerup', pe(51, 160 + 18, 160, 'touch'));\n"
+            "  assert.strictEqual(spotMaps.get('2026-12-10').get('AAPL').tradeId, 't1');\n"
+            "  assert.strictEqual(ctrl.touchCrosshairPinned, false);\n"
+            "  // pointercancel must never pin crosshair or trigger tap\n"
+            "  cvs.dispatch('pointerdown', pe(53, 80, 120, 'touch'));\n"
+            "  winNode.dispatch('pointercancel', pe(53, 80, 120, 'touch'));\n"
+            "  assert.strictEqual(ctrl.touchCrosshairPinned, false);\n"
+            "  assert.strictEqual(ctrl.dragMode, null);\n"
+            "  // 9. Resize grip: 2nd finger cannot hijack active resize, cancel restores height, mobile resize does not mutate desktop heightPx\n"
+            "  grip.dispatch('pointerdown', pe(61, 200, 320, 'touch'));\n"
+            "  assert.strictEqual(ctrl.dragMode, 'resize_h');\n"
+            "  assert.strictEqual(ctrl.activePointerId, 61);\n"
+            "  grip.dispatch('pointerdown', pe(62, 220, 340, 'touch')); // ignored!\n"
+            "  assert.strictEqual(ctrl.activePointerId, 61);\n"
+            "  winNode.dispatch('pointermove', pe(61, 200, 380, 'touch'));\n"
+            "  winNode.dispatch('pointerup', pe(61, 200, 380, 'touch'));\n"
+            "  assert.strictEqual(state.dayChartPrefs.heightPx, 560); // desktop pref untouched at innerWidth <= 768\n"
+            "  // 10. Lifting finger 2 during pinch also re-baselines cleanly to finger 1\n"
+            "  ctrl.viewStart = 40; ctrl.viewEnd = 100;\n"
+            "  cvs.dispatch('pointerdown', pe(71, 100, 140, 'touch'));\n"
+            "  cvs.dispatch('pointerdown', pe(72, 260, 140, 'touch'));\n"
+            "  assert.strictEqual(ctrl.dragMode, 'pinch');\n"
+            "  winNode.dispatch('pointerup', pe(72, 260, 140, 'touch'));\n"
+            "  assert.strictEqual(ctrl.dragMode, 'pan');\n"
+            "  assert.strictEqual(ctrl.activePointerId, 71);\n"
+            "  winNode.dispatch('pointerup', pe(71, 100, 140, 'touch'));\n"
+            "  assert.strictEqual(ctrl.dragMode, null);\n"
+            "  docNode.dispatch('pointerdown', { target: new FakeDomNode('outside') });\n"
+            "  assert.strictEqual(ctrl.touchCrosshairPinned, false);\n"
+            "  ctrl.destroy();\n"
+            "  console.log('PHASE2_TOUCH_CHART_OK');\n"
+            "})().catch(err => { console.error(err); process.exit(1); });\n"
+        )
+        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(res.returncode, 0, msg=f"Touch chart JS harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("PHASE2_TOUCH_CHART_OK", res.stdout)
+
+    def test_release_notes_bold_parser_truncation_and_modal_dom_js(self) -> None:
+        # 1. Backend parser keeps `**...**` intact even when nested inline code contains `*`
+        v281_bullet = (
+            "**Opt-In Private Tailscale Remote Access (`*.ts.net` via Tailscale Serve, `127.0.0.1` Only):** "
+            "Review your journal remotely."
+        )
+        parsed = parse_dual_layer_release_notes(f"### Friendly Summary\n- {v281_bullet}\n")
+        self.assertEqual(parsed["friendly_summary"], [v281_bullet])
+
+        # 2. Truncation balances both open backticks and open `**bold**` spans within max_chars
+        long_bold = "**" + ("important `*.ts.net` detail " * 70) + "** trailing text"
+        trunc_bold = _truncate_release_note_bullet(long_bold, max_chars=1600)
+        self.assertLessEqual(len(trunc_bold), 1600)
+        self.assertTrue(trunc_bold.endswith("**..."), f"Expected balanced bold close: {trunc_bold[-40:]!r}")
+        self.assertEqual(trunc_bold.count("`") % 2, 0)
+        has_open, _, _ = journal_server._scan_release_note_bold_state(trunc_bold)
+        self.assertFalse(has_open)
+
+        # Half-chopped closing `*` at cut boundary -> stripped and closed cleanly
+        half_star = "**" + ("a" * 30) + "** more"
+        trunc_half = _truncate_release_note_bullet(half_star, max_chars=36)
+        self.assertLessEqual(len(trunc_half), 36)
+        self.assertTrue(trunc_half.endswith("**..."), f"Got {trunc_half!r}")
+
+        # Dangling `**` opener right at cut boundary -> dropped cleanly instead of dangling
+        dangling_open = ("word " * 8) + "**nextword**"
+        trunc_dang = _truncate_release_note_bullet(dangling_open, max_chars=45)
+        self.assertLessEqual(len(trunc_dang), 45)
+        self.assertFalse(trunc_dang.endswith("**..."), f"Dangling opener should not stay: {trunc_dang!r}")
+
+        # Audit M2 repros: re-slice dangling `**` AND quad-star `****` collision must stay balanced & clean
+        reslice_dang = ("a" * 130) + "**bc" + ("d" * 10)
+        trunc_reslice = _truncate_release_note_bullet(reslice_dang, max_chars=137)
+        self.assertLessEqual(len(trunc_reslice), 137)
+        self.assertFalse(trunc_reslice.endswith("**..."), f"Re-slice leaked dangling **: {trunc_reslice[-20:]!r}")
+        self.assertFalse(journal_server._scan_release_note_bold_state(trunc_reslice)[0])
+
+        quad_src = "**foo ** bar baz qux"
+        trunc_quad = _truncate_release_note_bullet(quad_src, max_chars=15)
+        self.assertLessEqual(len(trunc_quad), 15)
+        self.assertNotIn("****", trunc_quad)
+        self.assertTrue(trunc_quad.endswith("**..."), f"Quad collision not cleaned: {trunc_quad!r}")
+        self.assertFalse(journal_server._scan_release_note_bold_state(trunc_quad)[0])
+
+        # Audit L6 repro: `***` flanking whitespace check parity in Python scanner
+        self.assertFalse(journal_server._scan_release_note_bold_state("*** foo **bar**")[0])
+        self.assertTrue(journal_server._scan_release_note_bold_state("**foo ***")[0])
+
+        # 3. Frontend pure-DOM renderer (`appendBulletTextWithInlineCode`) CSS + Node harness
+        html_txt = journal_server.DASHBOARD_HTML_TEMPLATE
+        self.assertIn(".changelog-list strong", html_txt)
+        m_sc = re.search(r"<script>([\s\S]*?)</script>", html_txt)
+        self.assertIsNotNone(m_sc)
+        assert m_sc is not None
+        js_code = m_sc.group(1)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        fn_js = self._extract_js_fn(js_code, "function appendBulletTextWithInlineCode(")
+        harness = (
+            "const assert = require('assert');\n"
+            "function mkEl(tag) {\n"
+            "  return {\n"
+            "    tagName: tag.toUpperCase(), children: [], _text: '',\n"
+            "    get textContent() { return this.children.length ? this.children.map(c => c.textContent).join('') : this._text; },\n"
+            "    set textContent(v) { this.children = []; this._text = String(v == null ? '' : v); },\n"
+            "    set innerHTML() { throw new Error('innerHTML forbidden'); },\n"
+            "    appendChild(c) { this.children.push(c); return c; }\n"
+            "  };\n"
+            "}\n"
+            "const document = { createElement: (t) => mkEl(t), createTextNode: (s) => ({ nodeType: 3, textContent: String(s) }) };\n"
+            + fn_js
+            + "\n"
+            "function render(raw) { const li = mkEl('li'); appendBulletTextWithInlineCode(li, raw); return li; }\n"
+            "// 1. Exact v2.8.1 Tailscale bullet: nested <code> inside <strong>\n"
+            f"const b1 = render({json.dumps(v281_bullet)});\n"
+            "assert.strictEqual(b1.children[0].tagName, 'STRONG');\n"
+            "const nestedCodes = b1.children[0].children.filter(c => c.tagName === 'CODE');\n"
+            "assert.strictEqual(nestedCodes.length, 2);\n"
+            "assert.strictEqual(nestedCodes[0].textContent, '*.ts.net');\n"
+            "assert.strictEqual(nestedCodes[1].textContent, '127.0.0.1');\n"
+            "assert.strictEqual(b1.textContent, 'Opt-In Private Tailscale Remote Access (*.ts.net via Tailscale Serve, 127.0.0.1 Only): Review your journal remotely.');\n"
+            "// 2. `**` inside inline code stays literal inside <code> with zero <strong>\n"
+            "const b2 = render('Run `code **literal**` safely');\n"
+            "assert.strictEqual(b2.children.filter(c => c.tagName === 'STRONG').length, 0);\n"
+            "const c2 = b2.children.filter(c => c.tagName === 'CODE');\n"
+            "assert.strictEqual(c2.length, 1);\n"
+            "assert.strictEqual(c2[0].textContent, 'code **literal**');\n"
+            "// 3. XSS payload inside **...** renders strictly as literal text node\n"
+            "const b3 = render('**<img src=x onerror=alert(1)>**');\n"
+            "assert.strictEqual(b3.children.length, 1);\n"
+            "assert.strictEqual(b3.children[0].tagName, 'STRONG');\n"
+            "assert.strictEqual(b3.children[0].children[0].nodeType, 3);\n"
+            "assert.strictEqual(b3.children[0].textContent, '<img src=x onerror=alert(1)>');\n"
+            "// 4. Fast-path plain & odd-backtick & spaced/unmatched/quad-star/triple-star bullets keep children.length === 0\n"
+            "for (const plain of ['Odd `backtick stays plain', 'Plain text', 'a ** b', '** spaced **', '****', 'unclosed **bold', '*** spaced', '**foo ***']) {\n"
+            "  const li = render(plain);\n"
+            "  assert.strictEqual(li.children.length, 0, 'Expected fast-path for: ' + plain);\n"
+            "  assert.strictEqual(li.textContent, plain);\n"
+            "}\n"
+            "// 4b. Audit L6: '*** foo **bar**' must NOT open bold at '*** '; only 'bar' is bold\n"
+            "const b4b = render('*** foo **bar**');\n"
+            "assert.strictEqual(b4b.children.length, 2);\n"
+            "assert.strictEqual(b4b.children[0].textContent, '*** foo ');\n"
+            "assert.strictEqual(b4b.children[1].tagName, 'STRONG');\n"
+            "assert.strictEqual(b4b.children[1].textContent, 'bar');\n"
+            "// 5. Bold wrapping pure inline code (`**\\`only_code\\`**`) and trailing unmatched `**`\n"
+            "const b5 = render('**`only_code`** and trailing **');\n"
+            "assert.strictEqual(b5.children[0].tagName, 'STRONG');\n"
+            "assert.strictEqual(b5.children[0].children[0].tagName, 'CODE');\n"
+            "assert.strictEqual(b5.children[0].children[0].textContent, 'only_code');\n"
+            "assert.strictEqual(b5.children[1].textContent, ' and trailing **');\n"
+            "// 6. Python-truncated 1600-char bold+code bullet renders cleanly with balanced <strong> and nested <code>\n"
+            f"const b6 = render({json.dumps(trunc_bold)});\n"
+            "assert.strictEqual(b6.children[0].tagName, 'STRONG');\n"
+            "assert.ok(b6.children[0].children.some(c => c.tagName === 'CODE' && c.textContent === '*.ts.net'));\n"
+            "assert.strictEqual(b6.children[b6.children.length - 1].textContent, '...');\n"
+            "console.log('PHASE2_BOLD_NOTES_OK');\n"
+        )
+        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(res.returncode, 0, msg=f"Bold notes JS harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("PHASE2_BOLD_NOTES_OK", res.stdout)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):
