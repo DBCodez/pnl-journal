@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import contextlib
 import ctypes
 import datetime as dt
@@ -269,11 +269,14 @@ try:
         DEFAULT_SCHWAB_CALLBACK_URL,
         DEFAULT_SCHWAB_TOKEN_PATH,
         SchwabSyncAdapter,
+        WEBULL_MD_RENEWAL_HINT,
+        WEBULL_MD_SETUP_HINT,
         WebullSyncAdapter,
         _CONFIG_LOCK,
         _TS_MAGICDNS_HOST_RE,
         _WEBULL_ERROR_CODE_RE,
         _assert_never_enforcer_path,
+        _clear_webull_wire_memo,
         _get_token_lock,
         _mask_account_label,
         _parse_retry_after_sec,
@@ -283,6 +286,7 @@ try:
         _write_json_atomic,
         build_schwab_authorize_url,
         classify_diagnostic_path_kind,
+        compute_webull_md_cred_tag,
         exchange_schwab_oauth_token,
         is_valid_webull_credential,
         list_enforcer_candidate_paths,
@@ -346,6 +350,7 @@ try:
         has_pending_legacy_migration,
         infer_ohlcv_interval_min,
         is_bar_cache_symbol,
+        is_completed_rth_session_et,
         is_csv_ohlcv_source,
         is_equity_chart_symbol,
         is_migration_lock_held,
@@ -356,11 +361,13 @@ try:
         normalize_chart_symbol,
         normalize_daily_tile_label,
         now_et_date_str,
+        now_utc_iso,
         parse_ohlcv_1m_csv_bytes,
         prepare_legacy_migration,
         resolve_chart_instrument_spec,
         resolve_default_db_path,
         resolve_journal_data_dir,
+        resolve_latest_completed_rth_date_et,
         resolve_v22_legacy_db_path,
         rollback_db_from_pre_restore,
         sanitize_and_merge_restored_config,
@@ -488,6 +495,7 @@ _HOST_ONLY_POST_ROUTES = frozenset(
         "/api/settings/schwab/disconnect",
         "/api/settings/webull/save",
         "/api/settings/webull/disconnect",
+        "/api/webull/verify-marketdata",
         "/api/settings/ai-review",
         "/api/ai-review/local-models",
         "/api/ai-review/cloud-models",
@@ -1849,6 +1857,7 @@ _ALLOWED_SUPPORT_BUNDLE_TOP_KEYS = frozenset(
         "summary",
         "environment",
         "broker_health",
+        "webull_diagnostics",
         "database_health",
         "recent_diagnostic_events",
         "bug_signatures",
@@ -1965,6 +1974,7 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/settings/schwab/disconnect",
         "/api/settings/webull/save",
         "/api/settings/webull/disconnect",
+        "/api/webull/verify-marketdata",
         "/api/ai-review/prompt",
         "/api/ai-review/generate",
         "/api/ai-review/local-models",
@@ -5769,6 +5779,10 @@ _SUPPORT_SAFE_LOWER_ENUM_TOKENS = frozenset(
         "schwab_oauth_network_error",
         "webull_all_accounts_disabled",
         "schwab_all_accounts_disabled",
+        "webull_diagnostics",
+        "webull_md_state_v1",
+        "webull_trading_sync_last_ok_utc",
+        "webull_verify_md",
         "container_with_top_fill_and_suborders",
         "filled_order_missing_price",
     }
@@ -6043,6 +6057,9 @@ _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
         "preserve_local_secrets",
         "notices_count",
         "wal_checkpointed",
+        "consecutive_zero_rth_pairs",
+        "md_verified",
+        "bars_returned",
     }
 )
 
@@ -6334,6 +6351,7 @@ def _sanitize_support_bundle_event(
     raw_rec: Dict[str, Any],
     proc_map: Dict[Any, str],
     tripwire_free_pats: Sequence[re.Pattern[str]],
+    tripwire_symbols: Sequence[str] = (),
 ) -> Tuple[Optional[Dict[str, Any]], int]:
     """Transforms a raw Tier-1 JSONL event into a strictly allowlisted Support Bundle event.
     Drops unknown fields, raw `message`/`partial_reasons`/`warning`/`preview` strings, and legacy
@@ -6381,11 +6399,20 @@ def _sanitize_support_bundle_event(
                 if isinstance(v, (bool, int, float)):
                     clean_det[ks] = v
             elif ks in _SUPPORT_CODE_KEYS:
-                vs = str(v or "").strip().lower()
-                if vs and _SUPPORT_CODE_RE.fullmatch(vs):
-                    clean_det[ks] = vs
-                elif v:
-                    red += 1
+                if ks == "error_code":
+                    raw_ec_s = str(v or "").strip()
+                    if raw_ec_s:
+                        clean_ec_ev = _sanitize_md_error_code(raw_ec_s, tripwire_symbols)
+                        if clean_ec_ev:
+                            clean_det["error_code"] = clean_ec_ev
+                        else:
+                            red += 1
+                else:
+                    vs = str(v or "").strip().lower()
+                    if vs and _SUPPORT_CODE_RE.fullmatch(vs):
+                        clean_det[ks] = vs
+                    elif v:
+                        red += 1
             elif ks in _SUPPORT_CLASS_KEYS:
                 vs = str(v or "").strip()
                 if vs and _SUPPORT_CLASS_RE.fullmatch(vs):
@@ -7569,6 +7596,48 @@ class ExclusiveThreadingHTTPServer(http.server.ThreadingHTTPServer):
             _append_journal_log(f"Unhandled HTTP request exception:\n{tb_txt}", log_path=self.log_path)
 
 
+WEBULL_MD_ROLLING_MAX_REQS = 9
+WEBULL_MD_ROLLING_WINDOW_SEC = 31.0
+WEBULL_VERIFY_DEBOUNCE_SEC = 3.0
+_WEBULL_SESSION_COUNTER_KEYS: Tuple[str, ...] = (
+    "bars_ok",
+    "no_bars_returned",
+    "marketdata_unentitled",
+    "token_rejected",
+    "ip_rejected",
+    "unknown_md_error",
+    "http_5xx",
+    "rate_limit_429_retries",
+    "enforcer_live_aborts",
+)
+
+
+def _is_wb_md_renewal_due(
+    cred_state: Optional[Dict[str, Any]],
+    *,
+    now_utc: Optional[dt.datetime] = None,
+    consecutive_zero_pairs_count: int = 0,
+) -> bool:
+    """Returns True when a verified Webull market-data pass appears due for Webull's
+    1-year `Nasdaq Basic Non-Display` renewal (`>= 360` days since `first_ok_utc`/`last_ok_utc`
+    or `>= 3` consecutive distinct completed RTH zero-bar pairs)."""
+    if not isinstance(cred_state, dict):
+        return False
+    if cred_state.get("verified") is True and int(consecutive_zero_pairs_count) >= 3:
+        return True
+    ref_now = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=dt.timezone.utc)
+    for ts_k in ("first_ok_utc", "last_ok_utc"):
+        raw_s = str(cred_state.get(ts_k) or "").strip()
+        if not raw_s:
+            continue
+        ts_dt = JournalDB._parse_meta_iso_utc_aware(raw_s)
+        if ts_dt is not None and (ref_now - ts_dt).total_seconds() >= 360 * 86400:
+            return True
+    return False
+
+
 class JournalAppContext:
     def __init__(
         self,
@@ -7757,6 +7826,15 @@ class JournalAppContext:
         self._md_circuit_breaker: Dict[str, Dict[str, Any]] = {}
         self._md_empty_memo: Dict[Tuple[str, str, str], float] = {}
         self._lookback_backfill_cooldown: Dict[Tuple[str, str], float] = {}
+        self._wb_md_quota_lock = threading.Lock()
+        self._wb_md_req_mono: deque[float] = deque()
+        self._wb_verify_last_mono: Optional[float] = None
+        self._wb_last_seen_md_cred_tag: str = ""
+        self._wb_consecutive_rth_zero_pairs: OrderedDict[Tuple[str, str], None] = OrderedDict()
+        self._wb_consecutive_zero_cred_tag: str = ""
+        self._wb_last_md_outcome: str = ""
+        self._wb_session_counters: Dict[str, int] = {k: 0 for k in _WEBULL_SESSION_COUNTER_KEYS}
+        self._wb_recent_md_events: deque[Dict[str, Any]] = deque(maxlen=10)
         self._chart_md_diag_lock = threading.Lock()
         self._chart_md_diag_last: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._shutdown_exec_lock = threading.Lock()
@@ -8043,6 +8121,7 @@ class JournalAppContext:
                 self._md_circuit_breaker.clear()
                 self._md_empty_memo.clear()
                 self._lookback_backfill_cooldown.clear()
+            self._reset_webull_md_runtime_state(clear_wire_memo=True, clear_counters=True)
             with self._sync_diag_throttle_lock:
                 self._sync_diag_last_state.clear()
             with self._chart_md_diag_lock:
@@ -9235,6 +9314,9 @@ class JournalAppContext:
         cached_chk = upd_snap["cached_check"]
         bug_summary = self.bug_buffer.get_summary_counts()
         ai_cfg = self.read_ai_review_config()
+        wb_cred_tag_settings = str(mode_info.get("active_webull_md_cred_tag") or "").strip().lower()
+        wb_md_state_settings = self.db.get_webull_md_cred_state(wb_cred_tag_settings)
+        wb_trading_last_ok_settings = self.db.get_webull_trading_sync_last_ok_utc()
 
         return {
             "app_version": APP_VERSION,
@@ -9311,6 +9393,9 @@ class JournalAppContext:
                 "app_key_masked": wb_meta["app_key_masked"],
                 "has_app_secret": wb_meta["has_app_secret"],
                 "accounts": wb_accounts,
+                "md_verified_for_current_creds": bool(wb_md_state_settings["verified"]),
+                "md_last_nonempty_ok_utc": wb_md_state_settings["last_ok_utc"],
+                "trading_sync_last_ok_utc": wb_trading_last_ok_settings,
             },
         }
 
@@ -9453,6 +9538,9 @@ class JournalAppContext:
                 "active": True,
                 "latch_kind": str(entry.get("latch_kind") or "unknown").lower()[:32],
                 "reason": str(entry.get("reason") or "unknown").lower()[:48],
+                "http_status": int(entry.get("http_status") or 0),
+                "error_code": str(entry.get("error_code") or ""),
+                "latched_at_utc": str(entry.get("latched_at_utc") or ""),
             }
             if ttl_rem is not None:
                 out["ttl_sec_remaining"] = ttl_rem
@@ -9755,8 +9843,9 @@ class JournalAppContext:
 
         proc_map: Dict[Any, str] = {}
         sanitized_all: List[Dict[str, Any]] = []
+        tw_syms_ev = list(tw_ids.get("symbols") or [])
         for raw_ev in raw_events:
-            sev, ev_red = _sanitize_support_bundle_event(raw_ev, proc_map, tripwire["free_text"])
+            sev, ev_red = _sanitize_support_bundle_event(raw_ev, proc_map, tripwire["free_text"], tw_syms_ev)
             total_redactions += ev_red
             if sev is not None:
                 sanitized_all.append(sev)
@@ -9897,6 +9986,173 @@ class JournalAppContext:
                 }
             )
 
+        # 7b. Sanitized `webull_diagnostics` block (zero network, zero token.txt I/O, zero writes)
+        tw_syms = list(tw_ids.get("symbols") or [])
+        if isinstance(wb_latch, dict) and wb_latch.get("error_code"):
+            wb_latch = dict(wb_latch)
+            wb_latch["error_code"] = _sanitize_md_error_code(wb_latch.get("error_code"), tw_syms)
+        if isinstance(sc_latch, dict) and sc_latch.get("error_code"):
+            sc_latch = dict(sc_latch)
+            sc_latch["error_code"] = _sanitize_md_error_code(sc_latch.get("error_code"), tw_syms)
+
+        wb_diag_configured = bool(
+            mode_info.get("active_webull_configured")
+            or wb_diag.get("ready")
+            or int(wb_diag.get("account_count") or 0) > 0
+        )
+        wb_diag_cred_tag = str(mode_info.get("active_webull_md_cred_tag") or "").strip().lower()
+        now_m_bundle = time.monotonic()
+        with self._md_lock:
+            if not wb_diag_cred_tag and wb_diag_configured:
+                wb_diag_cred_tag = self._wb_last_seen_md_cred_tag
+            wb_sess_counters: Dict[str, int] = {
+                k: int(self._wb_session_counters.get(k, 0))
+                for k in _WEBULL_SESSION_COUNTER_KEYS
+            }
+            active_wb_memos = 0
+            for (m_bk, _m_sym, _m_dt), m_val in self._md_empty_memo.items():
+                if m_bk != "WEBULL":
+                    continue
+                m_exp = float(m_val[0]) if isinstance(m_val, tuple) else float(m_val)
+                if now_m_bundle < m_exp:
+                    active_wb_memos += 1
+            wb_sess_counters["active_empty_memos"] = active_wb_memos
+            raw_wb_recent_evs = [dict(e) for e in self._wb_recent_md_events]
+            wb_last_outcome_snap = str(self._wb_last_md_outcome or "")
+            wb_zero_streak_cnt = (
+                len(self._wb_consecutive_rth_zero_pairs)
+                if (not wb_diag_cred_tag or self._wb_consecutive_zero_cred_tag == wb_diag_cred_tag)
+                else 0
+            )
+
+        wb_cred_state = (
+            self.db.get_webull_md_cred_state(wb_diag_cred_tag)
+            if wb_diag_configured
+            else {"verified": False, "first_ok_utc": None, "last_ok_utc": None}
+        )
+        wb_trading_last_ok = self.db.get_webull_trading_sync_last_ok_utc()
+
+        if isinstance(wb_latch, dict) and wb_latch.get("active"):
+            wb_cb_state: Dict[str, Any] = {
+                "latched": True,
+                "latch_kind": str(wb_latch.get("latch_kind") or ""),
+                "reason": str(wb_latch.get("reason") or ""),
+                "http_status": int(wb_latch.get("http_status") or 0),
+                "error_code": _sanitize_md_error_code(wb_latch.get("error_code") or "", tw_syms),
+                "latched_at_utc": str(wb_latch.get("latched_at_utc") or ""),
+            }
+        else:
+            wb_cb_state = {
+                "latched": False,
+                "latch_kind": "",
+                "reason": "",
+                "http_status": 0,
+                "error_code": "",
+                "latched_at_utc": "",
+            }
+
+        def _scrub_wb_recent_ev(ev_d: Dict[str, Any]) -> Dict[str, Any]:
+            ev_s = str(ev_d.get("event") or "").strip().lower()[:64]
+            if not ev_s or not _SUPPORT_CODE_RE.fullmatch(ev_s) or _scrub_support_acct_keys(ev_s)[1] > 0:
+                ev_s = "other"
+            rsn_s = str(ev_d.get("reason") or "").strip().lower()[:64]
+            if rsn_s and (not _SUPPORT_CODE_RE.fullmatch(rsn_s) or _scrub_support_acct_keys(rsn_s)[1] > 0):
+                rsn_s = "other"
+            bs_s = str(ev_d.get("body_shape") or "").strip().lower()[:32]
+            if bs_s and (not _SUPPORT_CODE_RE.fullmatch(bs_s) or _scrub_support_acct_keys(bs_s)[1] > 0):
+                bs_s = ""
+            ts_tok = str(ev_d.get("token_state") or "none").strip().lower()[:24]
+            if not ts_tok or not _SUPPORT_CODE_RE.fullmatch(ts_tok) or _scrub_support_acct_keys(ts_tok)[1] > 0:
+                ts_tok = "none"
+            return {
+                "ts_utc": str(ev_d.get("ts_utc") or "")[:32],
+                "event": ev_s,
+                "reason": rsn_s,
+                "http_status": int(ev_d.get("http_status") or 0),
+                "error_code": _sanitize_md_error_code(ev_d.get("error_code") or "", tw_syms),
+                "body_shape": bs_s,
+                "token_state": ts_tok,
+            }
+
+        if raw_wb_recent_evs:
+            wb_recent_events_out = [_scrub_wb_recent_ev(e) for e in raw_wb_recent_evs[-10:]]
+        else:
+            backfilled_wb_evs: List[Dict[str, Any]] = []
+            for ev_t1 in reversed(sanitized_all):
+                det_t1 = ev_t1.get("detail") if isinstance(ev_t1.get("detail"), dict) else {}
+                if (
+                    (ev_t1.get("category") == "chart_bars" or ev_t1.get("event") == "webull_verify_md")
+                    and str(det_t1.get("broker") or "").lower() == "webull"
+                ):
+                    backfilled_wb_evs.append(
+                        _scrub_wb_recent_ev(
+                            {
+                                "ts_utc": ev_t1.get("ts_utc") or "",
+                                "event": ev_t1.get("event") or "",
+                                "reason": det_t1.get("reason") or "",
+                                "http_status": det_t1.get("http_status") or 0,
+                                "error_code": det_t1.get("error_code") or "",
+                                "body_shape": det_t1.get("body_shape") or "",
+                                "token_state": det_t1.get("token_state") or "none",
+                            }
+                        )
+                    )
+                    if len(backfilled_wb_evs) >= 10:
+                        break
+            backfilled_wb_evs.reverse()
+            wb_recent_events_out = backfilled_wb_evs
+
+        wb_md_verified_now = bool(wb_cred_state["verified"])
+        wb_ren_due_now = _is_wb_md_renewal_due(wb_cred_state, now_utc=now_utc)
+        if not wb_diag_configured:
+            wb_inferred_hint = "not_configured"
+        elif (
+            (
+                wb_cb_state["latched"]
+                and (
+                    wb_cb_state["latch_kind"] == "token_401"
+                    or wb_cb_state["reason"] in ("webull_token_rejected", "webull_ip_rejected")
+                )
+            )
+            or wb_last_outcome_snap in ("token_rejected", "ip_rejected")
+        ):
+            wb_inferred_hint = "token_or_ip_rejected"
+        elif (
+            (wb_cb_state["latched"] and wb_cb_state["reason"] == "webull_marketdata_unentitled")
+            or wb_last_outcome_snap == "marketdata_unentitled"
+            or (wb_zero_streak_cnt >= 3 and wb_md_verified_now)
+            or (wb_last_outcome_snap in ("no_bars_returned", "unknown_md_error") and wb_ren_due_now)
+        ):
+            wb_inferred_hint = "likely_unclaimed_or_expired_nasdaq_basic"
+        elif wb_last_outcome_snap == "bars_ok":
+            wb_inferred_hint = "ok"
+        elif (not wb_md_verified_now) and (
+            wb_last_outcome_snap == "no_bars_returned"
+            or (wb_sess_counters["no_bars_returned"] > 0 and wb_zero_streak_cnt > 0)
+        ):
+            wb_inferred_hint = "unverified_zero_bars"
+        elif wb_last_outcome_snap in ("unknown_md_error", "http_5xx"):
+            wb_inferred_hint = "unclassified_vendor_error"
+        elif wb_md_verified_now:
+            wb_inferred_hint = "ok"
+        else:
+            wb_inferred_hint = "unverified_not_probed"
+
+        webull_diagnostics_block: Dict[str, Any] = {
+            "configured": wb_diag_configured,
+            "enforcer_linked_2fa": bool(
+                mode_info.get("mode") == "enforcer_readonly"
+                and str(wb_diag.get("token_state") or "") == "ok"
+            ),
+            "trading_sync_last_ok_utc": wb_trading_last_ok,
+            "md_verified_for_current_creds": wb_md_verified_now,
+            "md_last_nonempty_ok_utc": wb_cred_state["last_ok_utc"],
+            "circuit_breaker_state": wb_cb_state,
+            "session_counters": wb_sess_counters,
+            "recent_md_events": wb_recent_events_out,
+            "inferred_hint": wb_inferred_hint,
+        }
+
         bundle_obj: Dict[str, Any] = {
             "schema_version": SUPPORT_BUNDLE_SCHEMA_VERSION,
             "bundle_type": "support_diagnostic_bundle",
@@ -9947,6 +10203,7 @@ class JournalAppContext:
                     "has_rollback_notice": bool(upd_snap.get("last_rollback_notice")),
                 },
             },
+            "webull_diagnostics": webull_diagnostics_block,
             "database_health": db_health,
             "recent_diagnostic_events": chosen_events,
             "bug_signatures": bug_sigs,
@@ -10017,6 +10274,9 @@ class JournalAppContext:
                 truncated = True
             elif len(bundle_obj["bug_signatures"]) > 10:
                 bundle_obj["bug_signatures"].pop()
+                truncated = True
+            elif len(bundle_obj["webull_diagnostics"]["recent_md_events"]) > 3:
+                bundle_obj["webull_diagnostics"]["recent_md_events"] = bundle_obj["webull_diagnostics"]["recent_md_events"][-3:]
                 truncated = True
             else:
                 break
@@ -10504,6 +10764,91 @@ class JournalAppContext:
         self.diagnostics.record(str(level or "WARN").upper(), "chart_bars", event, emit_detail)
         return True
 
+    def _record_webull_md_http_dispatch(self) -> None:
+        """Records a Webull market-data HTTP dispatch timestamp into the rolling 9/31s quota window."""
+        now_m = time.monotonic()
+        cutoff = now_m - WEBULL_MD_ROLLING_WINDOW_SEC
+        with self._wb_md_quota_lock:
+            while self._wb_md_req_mono and self._wb_md_req_mono[0] <= cutoff:
+                self._wb_md_req_mono.popleft()
+            self._wb_md_req_mono.append(now_m)
+
+    def _check_webull_md_quota_retry_after(self) -> Optional[float]:
+        """Returns seconds to wait if Webull's rolling 9 reqs / 31s market-data quota is full, else None."""
+        now_m = time.monotonic()
+        cutoff = now_m - WEBULL_MD_ROLLING_WINDOW_SEC
+        with self._wb_md_quota_lock:
+            while self._wb_md_req_mono and self._wb_md_req_mono[0] <= cutoff:
+                self._wb_md_req_mono.popleft()
+            if len(self._wb_md_req_mono) >= WEBULL_MD_ROLLING_MAX_REQS:
+                oldest = self._wb_md_req_mono[0]
+                return max(1.0, (oldest + WEBULL_MD_ROLLING_WINDOW_SEC) - now_m)
+        return None
+
+    def _reset_webull_md_runtime_state(
+        self,
+        *,
+        clear_wire_memo: bool = False,
+        clear_counters: bool = False,
+    ) -> None:
+        """Unified reset for Webull market-data latches, empty memos, zero-bar streaks,
+        and (optionally) wire-symbol cache & session diagnostic counters."""
+        with self._md_lock:
+            self._md_circuit_breaker.pop("WEBULL", None)
+            for k in [k for k in self._md_empty_memo.keys() if k[0] == "WEBULL"]:
+                self._md_empty_memo.pop(k, None)
+            self._wb_consecutive_rth_zero_pairs.clear()
+            self._wb_consecutive_zero_cred_tag = ""
+            self._wb_last_md_outcome = ""
+            if clear_counters:
+                for ck in _WEBULL_SESSION_COUNTER_KEYS:
+                    self._wb_session_counters[ck] = 0
+                self._wb_recent_md_events.clear()
+                self._wb_last_seen_md_cred_tag = ""
+        if clear_counters:
+            with self._wb_md_quota_lock:
+                self._wb_md_req_mono.clear()
+                self._wb_verify_last_mono = None
+        if clear_wire_memo:
+            _clear_webull_wire_memo()
+
+    def _append_wb_recent_md_event_locked(
+        self,
+        *,
+        event: str,
+        reason: str,
+        http_status: int = 0,
+        error_code: Any = "",
+        body_shape: Any = "",
+        token_state: Any = "none",
+        candidate_syms: Sequence[str] = (),
+    ) -> None:
+        """Caller MUST hold `self._md_lock`. Appends a strictly pre-sanitized Webull market-data
+        event dict to `self._wb_recent_md_events` (bounded deque maxlen=10)."""
+        ev_s = str(event or "other").strip().lower()[:64]
+        if not ev_s or not _SUPPORT_CODE_RE.fullmatch(ev_s) or _scrub_support_acct_keys(ev_s)[1] > 0:
+            ev_s = "other"
+        rsn_s = str(reason or "").strip().lower()[:64]
+        if rsn_s and (not _SUPPORT_CODE_RE.fullmatch(rsn_s) or _scrub_support_acct_keys(rsn_s)[1] > 0):
+            rsn_s = "other"
+        bs_s = str(body_shape or "").strip().lower()[:32]
+        if bs_s and (not _SUPPORT_CODE_RE.fullmatch(bs_s) or _scrub_support_acct_keys(bs_s)[1] > 0):
+            bs_s = ""
+        tok_s = str(token_state or "none").strip().lower()[:24]
+        if not tok_s or not _SUPPORT_CODE_RE.fullmatch(tok_s) or _scrub_support_acct_keys(tok_s)[1] > 0:
+            tok_s = "none"
+        self._wb_recent_md_events.append(
+            {
+                "ts_utc": now_utc_iso(),
+                "event": ev_s,
+                "reason": rsn_s,
+                "http_status": int(http_status or 0),
+                "error_code": _sanitize_md_error_code(error_code, candidate_syms),
+                "body_shape": bs_s,
+                "token_state": tok_s,
+            }
+        )
+
     def _latch_md_broker(
         self,
         broker: str,
@@ -10525,6 +10870,19 @@ class JournalAppContext:
         b_up = str(broker or "").strip().upper()
         now_m = time.monotonic()
         cd_until = (now_m + max(1.0, float(cooldown_sec))) if cooldown_sec is not None else None
+        ev_name = "marketdata_rate_limited" if str(latch_kind or "").lower() == "rate_limit" else "marketdata_latched"
+        eff_st = http_status
+        if eff_st is None and isinstance(auth_diag, dict) and isinstance(auth_diag.get("http_status"), int):
+            eff_st = int(auth_diag["http_status"])
+        elif eff_st is None and ev_name == "marketdata_rate_limited":
+            eff_st = 429
+        raw_ec = (
+            error_code
+            if str(error_code or "").strip()
+            else (auth_diag.get("webull_error_code") if isinstance(auth_diag, dict) else "")
+        )
+        clean_ec = _sanitize_md_error_code(raw_ec, candidate_syms)
+        latched_at_utc = now_utc_iso()
         should_log = False
         with self._md_lock:
             prev = self._md_circuit_breaker.get(b_up)
@@ -10540,16 +10898,13 @@ class JournalAppContext:
                 "latch_kind": latch_kind,
                 "reason": reason,
                 "subtitle": subtitle,
+                "http_status": int(eff_st) if eff_st is not None else 0,
+                "error_code": clean_ec,
+                "latched_at_utc": latched_at_utc,
                 "latched_at_mono": now_m,
                 "cooldown_until_mono": cd_until,
             }
         if should_log and emit_diag:
-            ev_name = "marketdata_rate_limited" if str(latch_kind or "").lower() == "rate_limit" else "marketdata_latched"
-            eff_st = http_status
-            if eff_st is None and isinstance(auth_diag, dict) and isinstance(auth_diag.get("http_status"), int):
-                eff_st = int(auth_diag["http_status"])
-            elif eff_st is None and ev_name == "marketdata_rate_limited":
-                eff_st = 429
             meta_d = _build_chart_md_diag_detail(
                 broker=b_up,
                 reason=reason,
@@ -10557,7 +10912,7 @@ class JournalAppContext:
                 interval_min=interval_min,
                 auto=auto,
                 latch_kind=latch_kind,
-                error_code=error_code,
+                error_code=clean_ec,
                 body_shape=body_shape,
                 auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
                 candidate_syms=candidate_syms,
@@ -11204,11 +11559,44 @@ class JournalAppContext:
                 pass
 
         eff_subtitle = ""
+        md_setup_hint = ""
         if not bars_list:
             if empty_bars_cached:
                 eff_subtitle = "No intraday bars returned by broker for this session (e.g., outside lookback window) — showing Execution Timeline."
+                if (
+                    "WEBULL" in unlatched_manual
+                    and "SCHWAB" not in unlatched_manual
+                    and is_completed_rth_session_et(trade_date_et)
+                    and age_days <= 45
+                ):
+                    mode_snap = self.get_broker_mode()
+                    wb_cred_tag_snap = str(mode_snap.get("active_webull_md_cred_tag") or "").strip().lower()
+                    with self._md_lock:
+                        if not wb_cred_tag_snap:
+                            wb_cred_tag_snap = self._wb_last_seen_md_cred_tag
+                        zero_streak_snap = (
+                            len(self._wb_consecutive_rth_zero_pairs)
+                            if (not wb_cred_tag_snap or self._wb_consecutive_zero_cred_tag == wb_cred_tag_snap)
+                            else 0
+                        )
+                    cred_st_snap = self.db.get_webull_md_cred_state(wb_cred_tag_snap)
+                    ren_due_snap = _is_wb_md_renewal_due(cred_st_snap, consecutive_zero_pairs_count=zero_streak_snap)
+                    if (not cred_st_snap["verified"]) or zero_streak_snap >= 3 or ren_due_snap:
+                        md_setup_hint = (
+                            WEBULL_MD_RENEWAL_HINT
+                            if (cred_st_snap["verified"] or ren_due_snap)
+                            else WEBULL_MD_SETUP_HINT
+                        )
+                        eff_subtitle = f"{eff_subtitle} {md_setup_hint}"
             else:
                 eff_subtitle = broker_st["subtitle"]
+                wb_lat_info = broker_st["latched_brokers"].get("WEBULL")
+                if (
+                    isinstance(wb_lat_info, dict)
+                    and wb_lat_info.get("reason") == "webull_marketdata_unentitled"
+                    and "SCHWAB" not in unlatched_manual
+                ):
+                    md_setup_hint = WEBULL_MD_SETUP_HINT
 
         lookback_complete = bool(day_meta and day_meta.get("lookback_attempted"))
         should_backfill_lookback = bool(
@@ -11339,6 +11727,7 @@ class JournalAppContext:
             "empty_bars_cached": empty_bars_cached,
             "latched_brokers": broker_st["latched_brokers"],
             "subtitle": eff_subtitle,
+            "md_setup_hint": md_setup_hint,
         }
 
     def fetch_chart_bars_coordinated(
@@ -11628,6 +12017,24 @@ class JournalAppContext:
             max_probed_by_broker: Dict[str, int] = {}
             max_empty_by_broker: Dict[str, int] = {}
             wb_probe_budget: List[int] = [4]
+            wb_attempted = False
+            wb_got_any_bars = False
+            wb_had_lookback_bars = False
+            wb_last_cred_tag = ""
+            wb_last_reason = ""
+            wb_last_body_shape = ""
+            wb_last_token_state = "none"
+            md_setup_hint = ""
+
+            if manual:
+                # Manual retry clears per-day empty memos only (preserving wire-symbol memo and keeping
+                # any existing Webull latch intact until a valid HTTP 200 succeeds via Guard #1).
+                self.clear_md_empty_memo_for_day(bar_symbol, trade_date_et)
+
+            schwab_unlatched_ready = bool(
+                "SCHWAB" in broker_st["manual_brokers"]
+                and "SCHWAB" not in broker_st["latched_brokers"]
+            )
 
             for iv_min in raw_ladder:
                 if not active_candidates:
@@ -11695,6 +12102,8 @@ class JournalAppContext:
                             fetch_kwargs["symbol_candidates"] = webull_candidates
                         if _callable_accepts_kwarg(adapter.fetch_intraday_1m_bars, "probe_budget"):  # type: ignore[attr-defined]
                             fetch_kwargs["probe_budget"] = wb_probe_budget
+                        if _callable_accepts_kwarg(adapter.fetch_intraday_1m_bars, "on_http_dispatch_fn"):  # type: ignore[attr-defined]
+                            fetch_kwargs["on_http_dispatch_fn"] = self._record_webull_md_http_dispatch
 
                     res = dict(
                         adapter.fetch_intraday_1m_bars(  # type: ignore[attr-defined]
@@ -11749,6 +12158,26 @@ class JournalAppContext:
                         )
                         if s
                     )
+                    if b_tag == "WEBULL":
+                        wb_attempted = True
+                        wb_last_reason = last_reason
+                        wb_last_body_shape = str(
+                            res.get("body_shape")
+                            or (auth_diag.get("body_shape") if isinstance(auth_diag, dict) else "")
+                            or ""
+                        )
+                        wb_last_token_state = str(
+                            res.get("token_state")
+                            or (auth_diag.get("token_state") if isinstance(auth_diag, dict) else "")
+                            or "none"
+                        )
+                        wb_ct_res = str(res.get("md_cred_tag") or "").strip().lower()
+                        if not wb_ct_res:
+                            wb_ct_res = str(self.get_broker_mode().get("active_webull_md_cred_tag") or "").strip().lower()
+                        if wb_ct_res:
+                            wb_last_cred_tag = wb_ct_res
+                            with self._md_lock:
+                                self._wb_last_seen_md_cred_tag = wb_ct_res
 
                     # Guard #1: Evict active broker latch on ANY valid non-error HTTP 200 (even 0 bars)
                     if res.get("entitlement_ok") is True and res_http_st == 200:
@@ -11784,6 +12213,17 @@ class JournalAppContext:
                                 miss_det,
                                 throttle_key=("marketdata_symbol_miss", b_tag.lower(), "symbol_not_found", 200),
                             )
+                            if b_tag == "WEBULL":
+                                with self._md_lock:
+                                    self._append_wb_recent_md_event_locked(
+                                        event="marketdata_symbol_miss",
+                                        reason="symbol_not_found",
+                                        http_status=200,
+                                        error_code=res.get("error_code") or "",
+                                        body_shape=wb_last_body_shape,
+                                        token_state=wb_last_token_state,
+                                        candidate_syms=diag_cand_syms,
+                                    )
                             self._set_md_empty_memo(b_tag, bar_symbol, trade_date_et, max_probed_interval=15)
                             continue
                         if res.get("ok") is False:
@@ -11806,6 +12246,20 @@ class JournalAppContext:
                                 issue_200_det,
                                 throttle_key=("marketdata_fetch_issue", b_tag.lower(), last_reason.lower(), 200),
                             )
+                            if b_tag == "WEBULL":
+                                with self._md_lock:
+                                    if last_reason == "webull_unrecognized_payload":
+                                        self._wb_session_counters["unknown_md_error"] += 1
+                                        self._wb_last_md_outcome = "unknown_md_error"
+                                    self._append_wb_recent_md_event_locked(
+                                        event="marketdata_fetch_issue",
+                                        reason=last_reason,
+                                        http_status=200,
+                                        error_code=res.get("error_code") or "",
+                                        body_shape=wb_last_body_shape,
+                                        token_state=wb_last_token_state,
+                                        candidate_syms=diag_cand_syms,
+                                    )
                             continue
 
                         max_probed_by_broker[b_tag] = max(max_probed_by_broker.get(b_tag, 0), iv_min)
@@ -11823,6 +12277,25 @@ class JournalAppContext:
                         else:
                             target_bars = list(got_bars)
                             bars_by_date = {trade_date_et: target_bars} if target_bars else {}
+
+                        if b_tag == "WEBULL" and (target_bars or wb_lookback_raw):
+                            wb_got_any_bars = True
+                            if wb_lookback_raw:
+                                wb_had_lookback_bars = True
+                            with self._md_lock:
+                                was_in_zero_streak = bool(
+                                    wb_last_cred_tag
+                                    and self._wb_consecutive_zero_cred_tag == wb_last_cred_tag
+                                    and len(self._wb_consecutive_rth_zero_pairs) >= 3
+                                )
+                                self._wb_consecutive_rth_zero_pairs.clear()
+                                self._wb_consecutive_zero_cred_tag = wb_last_cred_tag
+                                self._wb_session_counters["bars_ok"] += 1
+                                self._wb_last_md_outcome = "bars_ok"
+                            self.db.record_webull_md_nonempty_ok(
+                                wb_last_cred_tag,
+                                force_roll_if_renewal_window=was_in_zero_streak,
+                            )
 
                         # H2: Drive ladder strictly off target-day bars (never short-circuit on prior-only bars)
                         if target_bars:
@@ -11914,6 +12387,17 @@ class JournalAppContext:
                             miss_det,
                             throttle_key=("marketdata_symbol_miss", b_tag.lower(), "symbol_not_found", res_http_st),
                         )
+                        if b_tag == "WEBULL":
+                            with self._md_lock:
+                                self._append_wb_recent_md_event_locked(
+                                    event="marketdata_symbol_miss",
+                                    reason="symbol_not_found",
+                                    http_status=res_http_st,
+                                    error_code=res.get("error_code") or "",
+                                    body_shape=wb_last_body_shape,
+                                    token_state=wb_last_token_state,
+                                    candidate_syms=diag_cand_syms,
+                                )
                         self._set_md_empty_memo(b_tag, bar_symbol, trade_date_et, max_probed_interval=15)
                         continue
 
@@ -11937,6 +12421,19 @@ class JournalAppContext:
                             rl_det,
                             throttle_key=("marketdata_rate_limited", b_tag.lower(), "rate_limited", 429),
                         )
+                        if b_tag == "WEBULL":
+                            with self._md_lock:
+                                self._wb_session_counters["rate_limit_429_retries"] += 1
+                                self._wb_last_md_outcome = "rate_limited"
+                                self._append_wb_recent_md_event_locked(
+                                    event="marketdata_rate_limited",
+                                    reason="rate_limited",
+                                    http_status=429,
+                                    error_code=res.get("error_code") or "",
+                                    body_shape=wb_last_body_shape,
+                                    token_state=wb_last_token_state,
+                                    candidate_syms=diag_cand_syms,
+                                )
                         self._latch_md_broker(
                             b_tag,
                             identity_hash="",
@@ -11945,6 +12442,10 @@ class JournalAppContext:
                             subtitle=last_subtitle or f"{b_tag.title()} market-data rate limited (HTTP 429).",
                             cooldown_sec=cd_s,
                             emit_diag=False,
+                            http_status=429,
+                            error_code=res.get("error_code") or "",
+                            body_shape=res.get("body_shape") or "",
+                            candidate_syms=diag_cand_syms,
                         )
                         continue
 
@@ -11969,6 +12470,28 @@ class JournalAppContext:
                             lat_det,
                             throttle_key=("marketdata_latched", b_tag.lower(), last_reason.lower(), res_http_st),
                         )
+                        if b_tag == "WEBULL":
+                            with self._md_lock:
+                                if last_reason == "webull_marketdata_unentitled":
+                                    self._wb_session_counters["marketdata_unentitled"] += 1
+                                    self._wb_last_md_outcome = "marketdata_unentitled"
+                                elif last_reason == "webull_token_rejected":
+                                    self._wb_session_counters["token_rejected"] += 1
+                                    self._wb_last_md_outcome = "token_rejected"
+                                elif last_reason == "webull_ip_rejected":
+                                    self._wb_session_counters["ip_rejected"] += 1
+                                    self._wb_last_md_outcome = "ip_rejected"
+                                self._append_wb_recent_md_event_locked(
+                                    event="marketdata_latched",
+                                    reason=last_reason,
+                                    http_status=res_http_st,
+                                    error_code=res.get("error_code") or (auth_diag.get("webull_error_code") if isinstance(auth_diag, dict) else ""),
+                                    body_shape=wb_last_body_shape,
+                                    token_state=wb_last_token_state,
+                                    candidate_syms=diag_cand_syms,
+                                )
+                            if last_reason == "webull_marketdata_unentitled":
+                                self.db.mark_webull_md_unentitled(wb_last_cred_tag)
                         self._latch_md_broker(
                             b_tag,
                             identity_hash=str(res["latch_identity"]),
@@ -11977,11 +12500,58 @@ class JournalAppContext:
                             subtitle=last_subtitle or f"{b_tag.title()} market-data unavailable.",
                             auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
                             emit_diag=False,
+                            http_status=res_http_st,
+                            error_code=res.get("error_code") or "",
+                            body_shape=res.get("body_shape") or "",
+                            candidate_syms=diag_cand_syms,
                         )
                         continue
 
                     # Any non-entitlement error/skip (network, 5xx, dead-route 404, enforcer pause, expired token) blocks auto-descent
                     non_latched_skipped_or_errored = True
+                    if b_tag == "WEBULL":
+                        if last_reason == "enforcer_live_paused":
+                            with self._md_lock:
+                                self._wb_session_counters["enforcer_live_aborts"] += 1
+                                self._wb_last_md_outcome = "enforcer_live_paused"
+                                self._append_wb_recent_md_event_locked(
+                                    event="marketdata_enforcer_paused",
+                                    reason="enforcer_live_paused",
+                                    http_status=0,
+                                    error_code="",
+                                    body_shape="",
+                                    token_state=wb_last_token_state,
+                                    candidate_syms=diag_cand_syms,
+                                )
+                        elif last_reason == "webull_marketdata_error" or res_http_st >= 500:
+                            with self._md_lock:
+                                if res_http_st >= 500:
+                                    self._wb_session_counters["http_5xx"] += 1
+                                    self._wb_last_md_outcome = "http_5xx"
+                                else:
+                                    self._wb_session_counters["unknown_md_error"] += 1
+                                    self._wb_last_md_outcome = "unknown_md_error"
+                                self._append_wb_recent_md_event_locked(
+                                    event="marketdata_fetch_issue",
+                                    reason=last_reason,
+                                    http_status=res_http_st,
+                                    error_code=res.get("error_code") or "",
+                                    body_shape=wb_last_body_shape,
+                                    token_state=wb_last_token_state,
+                                    candidate_syms=diag_cand_syms,
+                                )
+                            if last_reason == "webull_marketdata_error" and not schwab_unlatched_ready:
+                                b4_cred_st = self.db.get_webull_md_cred_state(wb_last_cred_tag)
+                                b4_ren_due = _is_wb_md_renewal_due(b4_cred_st)
+                                if (not b4_cred_st["verified"]) or b4_ren_due:
+                                    b4_hint = (
+                                        WEBULL_MD_RENEWAL_HINT
+                                        if (b4_cred_st["verified"] or b4_ren_due)
+                                        else WEBULL_MD_SETUP_HINT
+                                    )
+                                    md_setup_hint = b4_hint
+                                    if not has_existing and b4_hint not in last_subtitle:
+                                        last_subtitle = f"{last_subtitle} {b4_hint}".strip()
                     if last_reason not in (
                         "enforcer_live_paused",
                         "enforcer_live_shared_skip",
@@ -12044,6 +12614,75 @@ class JournalAppContext:
                     break
 
             if saved_count == 0:
+                if (
+                    wb_attempted
+                    and not wb_got_any_bars
+                    and wb_last_reason == "no_bars_returned"
+                    and last_reason == "no_bars_returned"
+                ):
+                    is_valid_recent_rth = (
+                        is_completed_rth_session_et(trade_date_et)
+                        and age_days <= 45
+                        and not wb_had_lookback_bars
+                    )
+                    with self._md_lock:
+                        self._wb_session_counters["no_bars_returned"] += 1
+                        if is_valid_recent_rth:
+                            self._wb_last_md_outcome = "no_bars_returned"
+                    if is_valid_recent_rth:
+                        with self._md_lock:
+                            if wb_last_cred_tag != self._wb_consecutive_zero_cred_tag:
+                                self._wb_consecutive_rth_zero_pairs.clear()
+                                self._wb_consecutive_zero_cred_tag = wb_last_cred_tag
+                            pair_k = (bar_symbol, trade_date_et)
+                            self._wb_consecutive_rth_zero_pairs[pair_k] = None
+                            self._wb_consecutive_rth_zero_pairs.move_to_end(pair_k)
+                            while len(self._wb_consecutive_rth_zero_pairs) > 16:
+                                self._wb_consecutive_rth_zero_pairs.popitem(last=False)
+                            zero_streak_len = len(self._wb_consecutive_rth_zero_pairs)
+                        wb_zero_cred_st = self.db.get_webull_md_cred_state(wb_last_cred_tag)
+                        wb_zero_ren_due = _is_wb_md_renewal_due(
+                            wb_zero_cred_st,
+                            consecutive_zero_pairs_count=zero_streak_len,
+                        )
+                        if (not wb_zero_cred_st["verified"]) or zero_streak_len >= 3 or wb_zero_ren_due:
+                            hint_txt = (
+                                WEBULL_MD_RENEWAL_HINT
+                                if (wb_zero_cred_st["verified"] or wb_zero_ren_due)
+                                else WEBULL_MD_SETUP_HINT
+                            )
+                            if not schwab_unlatched_ready:
+                                md_setup_hint = hint_txt
+                                if not has_existing and hint_txt not in last_subtitle:
+                                    last_subtitle = f"{last_subtitle} {hint_txt}".strip()
+                            with self._md_lock:
+                                self._append_wb_recent_md_event_locked(
+                                    event="marketdata_zero_bars_unverified",
+                                    reason="no_bars_returned",
+                                    http_status=200,
+                                    error_code="",
+                                    body_shape=wb_last_body_shape,
+                                    token_state=wb_last_token_state,
+                                )
+                            self._record_chart_md_diagnostic_throttled(
+                                "WARN",
+                                "marketdata_zero_bars_unverified",
+                                {
+                                    "broker": "webull",
+                                    "reason": "no_bars_returned",
+                                    "http_status": 200,
+                                    "interval_min": int(max_probed_by_broker.get("WEBULL") or 1),
+                                    "auto": not manual,
+                                    "md_verified": bool(wb_zero_cred_st["verified"]),
+                                    "consecutive_zero_rth_pairs": int(zero_streak_len),
+                                },
+                                throttle_key=(
+                                    "marketdata_zero_bars_unverified",
+                                    "webull",
+                                    bool(wb_zero_cred_st["verified"]),
+                                    bool(zero_streak_len >= 3),
+                                ),
+                            )
                 if wb_probe_budget[0] <= 0 and "WEBULL" in max_probed_by_broker and not non_latched_skipped_or_errored:
                     max_probed_by_broker["WEBULL"] = max(max_probed_by_broker["WEBULL"], 15)
                 for b_probed, max_iv in max_probed_by_broker.items():
@@ -12076,6 +12715,10 @@ class JournalAppContext:
             snap = _snap_cur()
             if not snap["bars"] and last_subtitle:
                 snap["subtitle"] = last_subtitle
+            if wb_had_lookback_bars and saved_count == 0:
+                snap["md_setup_hint"] = ""
+            elif not snap["bars"] and md_setup_hint and not snap.get("md_setup_hint"):
+                snap["md_setup_hint"] = md_setup_hint
             snap.update(
                 {
                     "fetched": bool(saved_count > 0),
@@ -12086,6 +12729,614 @@ class JournalAppContext:
                 }
             )
             return 200, snap
+        finally:
+            self._chart_fetch_lock.release()
+
+    def verify_webull_marketdata(self) -> Tuple[int, Dict[str, Any]]:
+        """Manual host-only Webull 1m market-data entitlement probe (`POST /api/webull/verify-marketdata`).
+        Sends a single bounded `SPY` (`US_ETF`, `count="5"`, `max_pages=1`) probe for the latest
+        completed RTH session, writes nothing to `ohlcv_days`, honors live-Enforcer / active-sync /
+        9-per-31s quota / 3s debounce guards, and returns a normalized sanitized status payload."""
+        if self.jobs.is_closing() or self.jobs.is_updating() or self.jobs.is_maintenance_running():
+            return 409, {
+                "ok": False,
+                "code": "server_busy",
+                "error": "Server is backing up, updating, or shutting down.",
+            }
+
+        if self.jobs.get_state().get("running"):
+            return 200, {
+                "ok": False,
+                "status": "sync_running",
+                "badge": "Sync In Progress",
+                "message": (
+                    "A broker sync or CSV import is currently running — wait for it to finish, "
+                    "then click Verify Chart Data (SPY) again."
+                ),
+            }
+
+        cur_l = self._get_active_md_latch("WEBULL")
+        if cur_l is not None and cur_l.get("reason") == "rate_limited" and cur_l.get("cooldown_until_mono"):
+            ra_rem = max(1, int(math.ceil(float(cur_l["cooldown_until_mono"]) - time.monotonic())))
+            return 200, {
+                "ok": False,
+                "status": "rate_limited",
+                "badge": "Rate Limited",
+                "retry_after_sec": ra_rem,
+                "message": f"Webull market-data rate limit cooldown active — wait ~{ra_rem}s and try again.",
+            }
+
+        quota_ra = self._check_webull_md_quota_retry_after()
+        if quota_ra is not None:
+            ra_i = max(1, int(math.ceil(quota_ra)))
+            return 200, {
+                "ok": False,
+                "status": "rate_limited",
+                "badge": "Rate Limited",
+                "retry_after_sec": ra_i,
+                "message": f"Webull market-data rate limit guard active (9 reqs / 31s) — wait ~{ra_i}s and try again.",
+            }
+
+        debounce_s = 0.0 if self.sync_cooldown_sec == 0.0 else WEBULL_VERIFY_DEBOUNCE_SEC
+        if debounce_s > 0.0:
+            now_m = time.monotonic()
+            with self._wb_md_quota_lock:
+                if self._wb_verify_last_mono is not None:
+                    rem_d = debounce_s - (now_m - self._wb_verify_last_mono)
+                    if rem_d > 0.0:
+                        ra_i = max(1, int(math.ceil(rem_d)))
+                        return 200, {
+                            "ok": False,
+                            "status": "rate_limited",
+                            "badge": "Please Wait",
+                            "retry_after_sec": ra_i,
+                            "message": f"Please wait ~{ra_i}s before verifying Webull market data again.",
+                        }
+
+        if not self._chart_fetch_lock.acquire(timeout=0.15):
+            return 200, {
+                "ok": False,
+                "status": "busy",
+                "badge": "Chart Fetch Busy",
+                "message": "Another chart fetch is currently running — wait a moment and try again.",
+            }
+
+        try:
+            # Re-verify ALL concurrency, maintenance, latch, quota, and debounce guards inside `_chart_fetch_lock`
+            if self.jobs.is_closing() or self.jobs.is_updating() or self.jobs.is_maintenance_running():
+                return 409, {
+                    "ok": False,
+                    "code": "server_busy",
+                    "error": "Server is backing up, updating, or shutting down.",
+                }
+            if self.jobs.get_state().get("running"):
+                return 200, {
+                    "ok": False,
+                    "status": "sync_running",
+                    "badge": "Sync In Progress",
+                    "message": (
+                        "A broker sync or CSV import is currently running — wait for it to finish, "
+                        "then click Verify Chart Data (SPY) again."
+                    ),
+                }
+            cur_l2 = self._get_active_md_latch("WEBULL")
+            if cur_l2 is not None and cur_l2.get("reason") == "rate_limited" and cur_l2.get("cooldown_until_mono"):
+                ra_rem2 = max(1, int(math.ceil(float(cur_l2["cooldown_until_mono"]) - time.monotonic())))
+                return 200, {
+                    "ok": False,
+                    "status": "rate_limited",
+                    "badge": "Rate Limited",
+                    "retry_after_sec": ra_rem2,
+                    "message": f"Webull market-data rate limit cooldown active — wait ~{ra_rem2}s and try again.",
+                }
+            quota_ra2 = self._check_webull_md_quota_retry_after()
+            if quota_ra2 is not None:
+                ra_i = max(1, int(math.ceil(quota_ra2)))
+                return 200, {
+                    "ok": False,
+                    "status": "rate_limited",
+                    "badge": "Rate Limited",
+                    "retry_after_sec": ra_i,
+                    "message": f"Webull market-data rate limit guard active (9 reqs / 31s) — wait ~{ra_i}s and try again.",
+                }
+
+            now_m2 = time.monotonic()
+            with self._wb_md_quota_lock:
+                if debounce_s > 0.0 and self._wb_verify_last_mono is not None:
+                    rem_d2 = debounce_s - (now_m2 - self._wb_verify_last_mono)
+                    if rem_d2 > 0.0:
+                        ra_i2 = max(1, int(math.ceil(rem_d2)))
+                        return 200, {
+                            "ok": False,
+                            "status": "rate_limited",
+                            "badge": "Please Wait",
+                            "retry_after_sec": ra_i2,
+                            "message": f"Please wait ~{ra_i2}s before verifying Webull market data again.",
+                        }
+                self._wb_verify_last_mono = now_m2
+
+            self.ensure_adapters_current()
+            probe_date_et = resolve_latest_completed_rth_date_et()
+            with self._md_lock:
+                self._md_empty_memo.pop(("WEBULL", "SPY", probe_date_et), None)
+
+            pref_b = self.read_user_preferences_and_relay()
+            disabled_set = set(pref_b["preferences"]["disabled_sync_accounts"])
+            wb_st = self.webull_adapter.get_status()
+            auth_known = self.known_sync_account_keys_for_broker(
+                "WEBULL", wb_st, pref_b["discovered_accounts_cache"]
+            )
+            mode_info = self.get_broker_mode()
+
+            probe_fn = getattr(self.webull_adapter, "probe_marketdata_entitlement", None)
+            if callable(probe_fn):
+                p_kwargs: Dict[str, Any] = {
+                    "symbol": "SPY",
+                    "disabled_accounts": disabled_set,
+                    "known_accounts": auth_known,
+                }
+                if _callable_accepts_kwarg(probe_fn, "on_http_dispatch_fn"):
+                    p_kwargs["on_http_dispatch_fn"] = self._record_webull_md_http_dispatch
+                res = dict(probe_fn(probe_date_et, **p_kwargs))
+            else:
+                f_fn = self.webull_adapter.fetch_intraday_1m_bars  # type: ignore[attr-defined]
+                f_kwargs: Dict[str, Any] = {
+                    "manual": True,
+                    "disabled_accounts": disabled_set,
+                    "known_accounts": auth_known,
+                    "interval_min": 1,
+                }
+                for opt_k, opt_v in (
+                    ("bar_count", 5),
+                    ("max_pages", 1),
+                    ("categories", ("US_ETF", "US_STOCK")),
+                    ("probe_budget", [3]),
+                    ("on_http_dispatch_fn", self._record_webull_md_http_dispatch),
+                    ("accept_any_entitled_bar", True),
+                ):
+                    if _callable_accepts_kwarg(f_fn, opt_k):
+                        f_kwargs[opt_k] = opt_v
+                res = dict(f_fn("SPY", probe_date_et, **f_kwargs))
+
+            auth_diag = res.pop("auth_diagnostics", None)
+            bars = res.get("bars") or []
+            reason = str(res.get("reason") or "no_bars_returned")
+            http_st = int(res.get("http_status") or 0)
+            raw_ec = str(
+                res.get("error_code")
+                or (auth_diag.get("webull_error_code") if isinstance(auth_diag, dict) else "")
+                or ""
+            )
+            verify_cand_syms: Sequence[str] = ("SPY",)
+            if raw_ec:
+                try:
+                    db_tw_syms = self.db.get_tripwire_identifiers().get("symbols") or []
+                    if db_tw_syms:
+                        verify_cand_syms = tuple(["SPY", *db_tw_syms])
+                except Exception:
+                    verify_cand_syms = ("SPY",)
+            clean_ec = _sanitize_md_error_code(raw_ec, verify_cand_syms)
+            body_shape = str(
+                res.get("body_shape")
+                or (auth_diag.get("body_shape") if isinstance(auth_diag, dict) else "")
+                or ""
+            )
+            tok_state = str(
+                res.get("token_state")
+                or (auth_diag.get("token_state") if isinstance(auth_diag, dict) else "")
+                or "none"
+            )
+            cred_tag = (
+                str(res.get("md_cred_tag") or "").strip().lower()
+                or str(mode_info.get("active_webull_md_cred_tag") or "").strip().lower()
+            )
+            if cred_tag:
+                with self._md_lock:
+                    self._wb_last_seen_md_cred_tag = cred_tag
+
+            if len(bars) > 0:
+                self.db.record_webull_md_nonempty_ok(cred_tag, force_roll_if_renewal_window=True)
+                with self._md_lock:
+                    self._md_circuit_breaker.pop("WEBULL", None)
+                    for mk in [k for k in self._md_empty_memo.keys() if k[0] == "WEBULL"]:
+                        self._md_empty_memo.pop(mk, None)
+                    self._wb_consecutive_rth_zero_pairs.clear()
+                    self._wb_consecutive_zero_cred_tag = cred_tag
+                    self._wb_session_counters["bars_ok"] += 1
+                    self._wb_last_md_outcome = "bars_ok"
+                    self._append_wb_recent_md_event_locked(
+                        event="webull_verify_md",
+                        reason="ok",
+                        http_status=http_st or 200,
+                        error_code="",
+                        body_shape=body_shape,
+                        token_state=tok_state,
+                        candidate_syms=("SPY",),
+                    )
+                self.diagnostics.record(
+                    "INFO",
+                    "broker_setup",
+                    "webull_verify_md",
+                    {
+                        "broker": "webull",
+                        "status": "verified",
+                        "reason": "ok",
+                        "http_status": http_st or 200,
+                        "bars_returned": len(bars),
+                    },
+                )
+                trading_last_ok = self.db.get_webull_trading_sync_last_ok_utc()
+                acct_cnt = len(wb_st.get("accounts") or [])
+                trade_note = (
+                    f"Trading sync last succeeded {trading_last_ok}."
+                    if trading_last_ok
+                    else (
+                        f"Trading API discovered {acct_cnt} account(s)."
+                        if acct_cnt > 0
+                        else "Trading API credentials are configured."
+                    )
+                )
+                return 200, {
+                    "ok": True,
+                    "status": "verified",
+                    "badge": "Market Data Verified",
+                    "probe_date_et": probe_date_et,
+                    "bars_returned": len(bars),
+                    "http_status": http_st or 200,
+                    "trading_sync_last_ok_utc": trading_last_ok,
+                    "message": (
+                        f"Loaded {len(bars)} SPY 1m candle(s) for {probe_date_et} — "
+                        f"Webull OpenAPI Market Data (Nasdaq Basic Non-Display) is active. {trade_note}"
+                    ),
+                }
+
+            if reason in ("webull_marketdata_unentitled", "no_bars_returned"):
+                if reason == "webull_marketdata_unentitled":
+                    self.db.mark_webull_md_unentitled(cred_tag)
+                    with self._md_lock:
+                        self._wb_session_counters["marketdata_unentitled"] += 1
+                        self._wb_last_md_outcome = "marketdata_unentitled"
+                        self._append_wb_recent_md_event_locked(
+                            event="webull_verify_md",
+                            reason=reason,
+                            http_status=http_st,
+                            error_code=clean_ec,
+                            body_shape=body_shape,
+                            token_state=tok_state,
+                            candidate_syms=("SPY",),
+                        )
+                    if res.get("latch_eligible") and res.get("latch_identity"):
+                        self._latch_md_broker(
+                            "WEBULL",
+                            identity_hash=str(res["latch_identity"]),
+                            latch_kind=str(res.get("latch_kind") or "entitlement"),
+                            reason=reason,
+                            subtitle=str(res.get("subtitle") or ""),
+                            auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
+                            emit_diag=False,
+                            http_status=http_st,
+                            error_code=clean_ec,
+                            body_shape=body_shape,
+                            candidate_syms=("SPY",),
+                        )
+                else:
+                    if res.get("entitlement_ok") is True and http_st == 200:
+                        self._evict_md_latch("WEBULL")
+                    with self._md_lock:
+                        self._wb_session_counters["no_bars_returned"] += 1
+                        self._wb_last_md_outcome = "no_bars_returned"
+                        self._append_wb_recent_md_event_locked(
+                            event="webull_verify_md",
+                            reason=reason,
+                            http_status=http_st or 200,
+                            error_code="",
+                            body_shape=body_shape,
+                            token_state=tok_state,
+                            candidate_syms=verify_cand_syms,
+                        )
+                v_det: Dict[str, Any] = {
+                    "broker": "webull",
+                    "status": "unentitled_or_zero_bars",
+                    "reason": reason,
+                    "http_status": http_st,
+                    "bars_returned": 0,
+                }
+                if clean_ec:
+                    v_det["error_code"] = clean_ec
+                self.diagnostics.record("WARN", "broker_setup", "webull_verify_md", v_det)
+                code_part = f" ({clean_ec})" if clean_ec else ""
+                http_part = f"HTTP {http_st}{code_part}" if http_st else "0 bars"
+                return 200, {
+                    "ok": False,
+                    "status": "unentitled_or_zero_bars",
+                    "badge": "Market Data Not Enabled",
+                    "probe_date_et": probe_date_et,
+                    "bars_returned": 0,
+                    "reason": reason,
+                    "http_status": http_st,
+                    "error_code": clean_ec,
+                    "message": (
+                        f"SPY 1m chart probe returned {http_part} for {probe_date_et}. "
+                        "In webull.com/developer/center (live mode): "
+                        "(1) Access Credentials -> API Keys -> check Market Data alongside Trading, and "
+                        "(2) Overview -> Advanced Quotes -> Market Data (?mode=openApi) -> claim free Nasdaq Basic Non-Display "
+                        "(OpenAPI quotes are separate from Desktop/Mobile app subscriptions)."
+                    ),
+                }
+
+            if reason in ("webull_token_rejected", "webull_ip_rejected"):
+                is_tok = reason == "webull_token_rejected"
+                with self._md_lock:
+                    if is_tok:
+                        self._wb_session_counters["token_rejected"] += 1
+                        self._wb_last_md_outcome = "token_rejected"
+                    else:
+                        self._wb_session_counters["ip_rejected"] += 1
+                        self._wb_last_md_outcome = "ip_rejected"
+                    self._append_wb_recent_md_event_locked(
+                        event="webull_verify_md",
+                        reason=reason,
+                        http_status=http_st,
+                        error_code=clean_ec,
+                        body_shape=body_shape,
+                        token_state=tok_state,
+                        candidate_syms=("SPY",),
+                    )
+                if res.get("latch_eligible") and res.get("latch_identity"):
+                    self._latch_md_broker(
+                        "WEBULL",
+                        identity_hash=str(res["latch_identity"]),
+                        latch_kind=str(res.get("latch_kind") or ("token_401" if is_tok else "entitlement")),
+                        reason=reason,
+                        subtitle=str(res.get("subtitle") or ""),
+                        auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
+                        emit_diag=False,
+                        http_status=http_st,
+                        error_code=clean_ec,
+                        body_shape=body_shape,
+                        candidate_syms=("SPY",),
+                    )
+                v_det = {
+                    "broker": "webull",
+                    "status": "token_or_ip_rejected",
+                    "reason": reason,
+                    "http_status": http_st,
+                    "bars_returned": 0,
+                }
+                if clean_ec:
+                    v_det["error_code"] = clean_ec
+                self.diagnostics.record("WARN", "broker_setup", "webull_verify_md", v_det)
+                if is_tok:
+                    badge_t = "2FA Token Rejected"
+                    msg_t = (
+                        f"Webull rejected the 2FA access token (HTTP {http_st or 401}). "
+                        "Refresh your Webull 2FA session in PnL Enforcer, then click Verify Chart Data (SPY) again."
+                    )
+                else:
+                    badge_t = "IP Whitelist Rejected"
+                    msg_t = (
+                        f"Webull rejected your current public IP address (HTTP {http_st or 403}). "
+                        "In webull.com/developer/center -> Access Credentials -> API Keys, update your IP Whitelist "
+                        "(or leave unrestricted on dynamic residential IPs), then re-verify."
+                    )
+                return 200, {
+                    "ok": False,
+                    "status": "token_or_ip_rejected",
+                    "badge": badge_t,
+                    "probe_date_et": probe_date_et,
+                    "bars_returned": 0,
+                    "reason": reason,
+                    "http_status": http_st,
+                    "error_code": clean_ec,
+                    "message": msg_t,
+                }
+
+            if reason in ("webull_marketdata_error", "webull_unrecognized_payload", "symbol_not_found") or http_st >= 500:
+                with self._md_lock:
+                    if http_st >= 500:
+                        self._wb_session_counters["http_5xx"] += 1
+                        self._wb_last_md_outcome = "http_5xx"
+                    else:
+                        self._wb_session_counters["unknown_md_error"] += 1
+                        self._wb_last_md_outcome = "unknown_md_error"
+                    self._append_wb_recent_md_event_locked(
+                        event="webull_verify_md",
+                        reason=reason,
+                        http_status=http_st,
+                        error_code=clean_ec,
+                        body_shape=body_shape,
+                        token_state=tok_state,
+                        candidate_syms=verify_cand_syms,
+                    )
+                v_det = {
+                    "broker": "webull",
+                    "status": "vendor_or_payload_error",
+                    "reason": reason,
+                    "http_status": http_st,
+                    "bars_returned": 0,
+                }
+                if clean_ec:
+                    v_det["error_code"] = clean_ec
+                self.diagnostics.record("WARN", "broker_setup", "webull_verify_md", v_det)
+                code_part = f", {clean_ec}" if clean_ec else ""
+                clock_note = " Also confirm your Windows system clock is synced accurately." if http_st == 401 else ""
+                return 200, {
+                    "ok": False,
+                    "status": "vendor_or_payload_error",
+                    "badge": "Webull API Error",
+                    "probe_date_et": probe_date_et,
+                    "bars_returned": 0,
+                    "reason": reason,
+                    "http_status": http_st,
+                    "error_code": clean_ec,
+                    "message": (
+                        f"Webull market-data probe returned HTTP {http_st}{code_part} ({reason}). "
+                        "Confirm Market Data is checked on your live API key and free Nasdaq Basic Non-Display is claimed "
+                        f"under Overview -> Advanced Quotes -> Market Data (?mode=openApi).{clock_note} "
+                        "If this persists, click Send Sanitized Debug Packet under Settings -> General."
+                    ),
+                }
+
+            if reason == "enforcer_live_paused":
+                with self._md_lock:
+                    self._wb_session_counters["enforcer_live_aborts"] += 1
+                    self._wb_last_md_outcome = "enforcer_live_paused"
+                    self._append_wb_recent_md_event_locked(
+                        event="webull_verify_md",
+                        reason="enforcer_live_paused",
+                        http_status=0,
+                        error_code="",
+                        body_shape="",
+                        token_state=tok_state,
+                        candidate_syms=("SPY",),
+                    )
+                return 200, {
+                    "ok": False,
+                    "status": "enforcer_live_paused",
+                    "badge": "Paused (Enforcer Live)",
+                    "probe_date_et": probe_date_et,
+                    "bars_returned": 0,
+                    "reason": reason,
+                    "http_status": 0,
+                    "message": (
+                        "Paused while PnL Enforcer is open so Webull market-data requests never compete with live execution. "
+                        "Close PnL Enforcer after the bell and click Verify Chart Data (SPY) again."
+                    ),
+                }
+
+            if reason == "rate_limited" or http_st == 429:
+                raw_ra = res.get("retry_after_sec")
+                cd_s = max(30.0, float(raw_ra)) if isinstance(raw_ra, (int, float)) else 30.0
+                with self._md_lock:
+                    self._wb_session_counters["rate_limit_429_retries"] += 1
+                    self._wb_last_md_outcome = "rate_limited"
+                    self._append_wb_recent_md_event_locked(
+                        event="webull_verify_md",
+                        reason="rate_limited",
+                        http_status=429,
+                        error_code=clean_ec,
+                        body_shape=body_shape,
+                        token_state=tok_state,
+                        candidate_syms=("SPY",),
+                    )
+                self._latch_md_broker(
+                    "WEBULL",
+                    identity_hash="",
+                    latch_kind="rate_limit",
+                    reason="rate_limited",
+                    subtitle="Webull market-data rate limited (HTTP 429).",
+                    cooldown_sec=cd_s,
+                    emit_diag=False,
+                    http_status=429,
+                    error_code=clean_ec,
+                    body_shape=body_shape,
+                    candidate_syms=("SPY",),
+                )
+                return 200, {
+                    "ok": False,
+                    "status": "rate_limited",
+                    "badge": "Rate Limited",
+                    "probe_date_et": probe_date_et,
+                    "bars_returned": 0,
+                    "reason": "rate_limited",
+                    "http_status": 429,
+                    "retry_after_sec": int(math.ceil(cd_s)),
+                    "message": f"Webull market-data rate limit reached (HTTP 429) — wait ~{int(math.ceil(cd_s))}s and try again.",
+                }
+
+            if reason in ("not_configured", "missing_config"):
+                return 200, {
+                    "ok": False,
+                    "status": "not_configured",
+                    "badge": "Not Configured",
+                    "probe_date_et": probe_date_et,
+                    "bars_returned": 0,
+                    "reason": reason,
+                    "http_status": 0,
+                    "message": "Save your Webull OpenAPI App Key & Secret first, then click Verify Chart Data (SPY).",
+                }
+
+            if reason == "all_accounts_disabled":
+                return 200, {
+                    "ok": False,
+                    "status": "all_accounts_disabled",
+                    "badge": "Accounts Disabled",
+                    "probe_date_et": probe_date_et,
+                    "bars_returned": 0,
+                    "reason": reason,
+                    "http_status": 0,
+                    "message": "All discovered Webull accounts are unchecked for sync — enable at least one Webull account and retry.",
+                }
+
+            if reason in ("invalid_credentials_format", "config_unreadable"):
+                with self._md_lock:
+                    self._append_wb_recent_md_event_locked(
+                        event="webull_verify_md",
+                        reason=reason,
+                        http_status=0,
+                        error_code="",
+                        body_shape="",
+                        token_state=tok_state,
+                        candidate_syms=verify_cand_syms,
+                    )
+                self.diagnostics.record(
+                    "WARN",
+                    "broker_setup",
+                    "webull_verify_md",
+                    {
+                        "broker": "webull",
+                        "status": reason,
+                        "reason": reason,
+                        "http_status": 0,
+                        "bars_returned": 0,
+                    },
+                )
+                return 200, {
+                    "ok": False,
+                    "status": reason,
+                    "badge": "Invalid Webull Config",
+                    "probe_date_et": probe_date_et,
+                    "bars_returned": 0,
+                    "reason": reason,
+                    "http_status": 0,
+                    "message": str(
+                        res.get("subtitle")
+                        or "Webull API key/secret format is invalid or config file could not be read — re-save your Webull keys."
+                    ),
+                }
+
+            with self._md_lock:
+                self._append_wb_recent_md_event_locked(
+                    event="webull_verify_md",
+                    reason=reason if _SUPPORT_CODE_RE.fullmatch(reason) else "network_error",
+                    http_status=http_st,
+                    error_code=clean_ec,
+                    body_shape=body_shape,
+                    token_state=tok_state,
+                    candidate_syms=verify_cand_syms,
+                )
+            self.diagnostics.record(
+                "WARN",
+                "broker_setup",
+                "webull_verify_md",
+                {
+                    "broker": "webull",
+                    "status": "network_error",
+                    "reason": reason if _SUPPORT_CODE_RE.fullmatch(reason) else "network_error",
+                    "http_status": http_st,
+                    "bars_returned": 0,
+                },
+            )
+            return 200, {
+                "ok": False,
+                "status": "network_error",
+                "badge": "Network Error",
+                "probe_date_et": probe_date_et,
+                "bars_returned": 0,
+                "reason": reason,
+                "http_status": http_st,
+                "message": "Could not reach Webull market-data API (network error) — check your connection and try again.",
+            }
         finally:
             self._chart_fetch_lock.release()
 
@@ -13891,6 +15142,8 @@ def make_request_handler(ctx: JournalAppContext):
 
                                 if res.get("ok"):
                                     any_ok = True
+                                    if b_name == "WEBULL" and len(res.get("synced_accounts") or []) > 0:
+                                        ctx.db.record_webull_trading_sync_ok()
                                     msgs.append(str(res.get("message") or f"{b_name} synced."))
                                     ctx.record_sync_outcome_throttled(
                                         broker=b_name,
@@ -14626,6 +15879,20 @@ def make_request_handler(ctx: JournalAppContext):
                     )
                     self._send_json(200, snap_imp)
 
+                elif path == "/api/webull/verify-marketdata":
+                    if body:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "code": "invalid_request",
+                                "error": "No request body parameters are accepted by /api/webull/verify-marketdata.",
+                            },
+                        )
+                        return
+                    st_v, pay_v = ctx.verify_webull_marketdata()
+                    self._send_json(st_v, pay_v)
+
                 else:
                     self._send_json(404, {"ok": False, "error": f"Unknown POST endpoint: {path}"})
             except ValueError as ve:
@@ -14981,6 +16248,7 @@ def make_request_handler(ctx: JournalAppContext):
                     ctx._pending_oauth = None
                     ctx.reload_adapters()
                     ctx.clear_sync_cooldown()
+                    ctx._reset_webull_md_runtime_state(clear_wire_memo=True)
                     snap = ctx.build_settings_snapshot()
                 msg = (
                     "Linked to PnL Enforcer credentials (config read-only; lock-coordinated Schwab token refresh)."
@@ -15435,6 +16703,7 @@ def make_request_handler(ctx: JournalAppContext):
                     )
                     ctx.reload_adapters()
                     ctx.clear_sync_cooldown("WEBULL")
+                    ctx._reset_webull_md_runtime_state(clear_wire_memo=True)
                     if len(cached_entries) == 1:
                         self._maybe_rekey_single_webull_default(cached_entries[0]["account"])
                     snap = ctx.build_settings_snapshot()
@@ -15485,6 +16754,7 @@ def make_request_handler(ctx: JournalAppContext):
                             extra_forbidden=ctx.forbidden_enforcer_paths,
                         )
                     ctx.reload_adapters()
+                    ctx._reset_webull_md_runtime_state(clear_wire_memo=True)
                     snap = ctx.build_settings_snapshot()
                 self._send_json(
                     200,
@@ -20835,6 +22105,24 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         Currently linked read-only to PnL Enforcer's Webull credentials. Turn off <strong>Use PnL Enforcer Credentials</strong> above if you prefer to configure standalone Webull OpenAPI keys in <code>~/.pnl_journal/pnl_journal_config.json</code>.
       </div>
 
+      <details id="wbSetupGuideDetails" style="background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:10px 12px;margin-bottom:12px;">
+        <summary id="wbSetupGuideSummary" style="cursor:pointer;font-size:12px;font-weight:700;color:var(--accent-sky);user-select:none;">Webull OpenAPI Setup Guide (Live Mode &amp; Free 1m Charts)</summary>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.55;margin-top:8px;display:flex;flex-direction:column;gap:7px;">
+          <div>
+            <strong style="color:var(--text-primary);">1. Create Live OpenAPI Keys (<code>Access Credentials &rarr; API Keys</code>):</strong>
+            At <code>webull.com/developer/center</code>, confirm the top-left console toggle is set to <strong><code>live</code></strong> (not <code>paperTrade</code>), wait for API Application approval, check <strong>both <code>Market Data</code> and <code>Trading</code></strong> under <strong>API Permissions</strong>, and verify IP Whitelist settings (leave unrestricted on dynamic residential IPs, or include your current public IP).
+          </div>
+          <div>
+            <strong style="color:var(--text-primary);">2. Claim Free <code>Nasdaq Basic Non-Display</code> (Required for 1m Charts):</strong>
+            Open <strong><code>Overview &rarr; Advanced Quotes &rarr; Market Data</code></strong> (<code>webull.com/developer/center/mall?mode=openApi</code>), find <strong><code>Nasdaq Basic Non-Display</code></strong>, and claim <strong><code>Free Authorized</code></strong> <em>(Webull Desktop/Mobile app quote subscriptions are separate from OpenAPI, so <code>Nasdaq Basic Non-Display</code> must be claimed specifically on this <code>?mode=openApi</code> page)</em>. Without this feed, trade sync works while 1m charts fail or return 0 bars <em>(Webull sets a 1-year expiration &mdash; re-claim annually if charts stop loading)</em>.
+          </div>
+          <div>
+            <strong style="color:var(--text-primary);">3. Skip Paid Add-Ons (<code>OPRA</code> / <code>Totalview</code> Not Needed):</strong>
+            PnL Journal plots equity/ETF option trades directly onto the <strong>underlying</strong> stock/ETF 1m candles (<code>Underlying: SPY</code>, etc.), so free <code>Nasdaq Basic Non-Display</code> powers both stock/ETF and option trade charts &mdash; paid add-ons like <code>OPRA Real-Time Non-Display</code> ($4.99/mo) and <code>Nasdaq Totalview Non-Display</code> ($135/mo) are not used <em>(cash-index tickers like <code>$SPX</code> are not served by Webull's stock/ETF bar endpoint; use Schwab sync or CSV import)</em>.
+          </div>
+        </div>
+      </details>
+
       <div id="wbStandaloneFormWrap">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
           <div>
@@ -20851,6 +22139,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button class="btn" id="wbSaveDiscoverBtn" type="button">Save &amp; Discover Accounts</button>
         </div>
       </div>
+
+      <div id="wbVerifyMdRow" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px;">
+        <button class="btn btn-subtle" id="wbVerifyMdBtn" type="button">Verify Chart Data (SPY)</button>
+        <span style="font-size:11.5px;color:var(--text-muted);">Checks 1m market-data entitlement (<code>Nasdaq Basic Non-Display</code>) without changing trades.</span>
+      </div>
+      <div id="wbVerifyMdResultBox" style="display:none;background:#0d1520;border:1px solid var(--border-subtle);border-radius:8px;padding:9px 11px;margin-bottom:10px;font-size:12px;line-height:1.45;"></div>
 
       <div id="wbAccountsWrap" style="display:none;margin-bottom:10px;">
         <div class="ctrl-label">Discovered Webull Accounts</div>
@@ -22962,6 +24256,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       "wbAppKeyInput",
       "wbAppSecretInput",
       "wbSaveDiscoverBtn",
+      "wbVerifyMdBtn",
       "wbDisconnectBtn",
       "aiReviewEnabledChk",
       "aiMaskDollarsChk",
@@ -26427,13 +27722,33 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         : "Wheel to zoom \u00b7 Drag plot or axes \u00b7 Click marker to spotlight";
     }
 
+    function renderSubHintEl(subHintEl, overlayMode) {
+      if (!subHintEl) return;
+      const d = ctrl.data;
+      const hasBars = Boolean(d && Array.isArray(d.bars) && d.bars.length > 0);
+      const hasWbSetupHint = Boolean(d && d.md_setup_hint && !hasBars);
+      const hintTxt = (overlayMode === "none") ? getChartInteractionHint() : "";
+      subHintEl.textContent = hintTxt;
+      if (hasWbSetupHint && typeof document !== "undefined" && typeof document.createElement === "function" && typeof subHintEl.appendChild === "function") {
+        const wbLinkBtn = document.createElement("button");
+        wbLinkBtn.type = "button";
+        wbLinkBtn.className = "tk-chart-pill";
+        wbLinkBtn.setAttribute("data-act", "open_webull_setup");
+        wbLinkBtn.style.marginLeft = hintTxt ? "8px" : "0";
+        wbLinkBtn.style.padding = "1px 7px";
+        wbLinkBtn.style.fontSize = "10.5px";
+        wbLinkBtn.textContent = "Webull Setup \u2192";
+        subHintEl.appendChild(wbLinkBtn);
+      }
+    }
+
     function syncPointerTypeHint(pointerType) {
       const norm = (pointerType === "touch") ? "touch" : "mouse";
       if (ctrl.lastPointerType === norm) return;
       ctrl.lastPointerType = norm;
       const subHintEl = ctrl.hostEl ? ctrl.hostEl.querySelector('[data-role="subHint"]') : null;
       if (subHintEl && subHintEl.textContent) {
-        subHintEl.textContent = getChartInteractionHint();
+        renderSubHintEl(subHintEl, ctrl.lastOverlayMode || "none");
       }
     }
 
@@ -26786,13 +28101,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           msgText = "Execution Timeline · " + ((d.fills || []).length) + " fills across " + tkTrades.length + (tkTrades.length === 1 ? " trade" : " trades");
         }
       }
+      ctrl.lastOverlayMode = overlayMode;
       subMsgEl.className = "tk-chart-sub-msg" + (toneCls ? (" " + toneCls) : "");
       subMsgEl.textContent = msgText;
-      if (subHintEl) {
-        subHintEl.textContent = overlayMode === "none"
-          ? getChartInteractionHint()
-          : "";
-      }
+      renderSubHintEl(subHintEl, overlayMode);
       syncIndTrayValues();
     }
 
@@ -26920,6 +28232,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ctrl.statusOverride = "CSV import canceled — prices did not align with trade-day fills.";
         ctrl.statusTone = "warn";
         renderToolbarAndSubtitle();
+      } else if (act === "open_webull_setup") {
+        openSettingsModal("webull");
       } else if (act === "import_csv") {
         if (ctrl.fileInput) {
           ctrl.fileInput.value = "";
@@ -26931,7 +28245,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     function wireToolbarDelegation() {
       const tbEl = ctrl.hostEl.querySelector('[data-role="toolbar"]');
       const ovEl = ctrl.overlayEl;
-      [tbEl, ovEl].forEach(function(barEl) {
+      const subEl = ctrl.hostEl.querySelector('[data-role="subtitle"]');
+      [tbEl, ovEl, subEl].forEach(function(barEl) {
         if (!barEl) return;
         barEl.addEventListener("click", function(ev) {
           const btn = ev.target.closest("button[data-act]");
@@ -35260,6 +36575,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("wbEnforcerLinkedNote").style.display = isLinked ? "block" : "none";
     document.getElementById("wbStandaloneFormWrap").style.display = isLinked ? "none" : "block";
 
+    const wbGuideEl = document.getElementById("wbSetupGuideDetails");
+    if (wbGuideEl && wbGuideEl.dataset.userToggled !== "1") {
+      const shouldOpenWbGuide = Boolean(!wbSt.ready || !wb.md_verified_for_current_creds);
+      if (shouldOpenWbGuide) {
+        wbGuideEl.setAttribute("open", "");
+      } else {
+        wbGuideEl.removeAttribute("open");
+      }
+    }
+
     const wbKeyIn = document.getElementById("wbAppKeyInput");
     const wbSecIn = document.getElementById("wbAppSecretInput");
     if (wbKeyIn) {
@@ -35947,6 +37272,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("scRedirectInput").value = "";
     document.getElementById("wbAppKeyInput").value = "";
     document.getElementById("wbAppSecretInput").value = "";
+    const wbResBoxOpen = document.getElementById("wbVerifyMdResultBox");
+    if (wbResBoxOpen) {
+      wbResBoxOpen.style.display = "none";
+      wbResBoxOpen.textContent = "";
+    }
     const aiKeyIn = document.getElementById("aiCloudApiKeyInput");
     if (aiKeyIn) aiKeyIn.value = "";
     scrubBackupPassphraseInputs(true);
@@ -36037,6 +37367,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     setSettingsModalMsg("Updating credential source...", "");
     try {
       const res = await apiCall("/api/settings/mode", "POST", { use_enforcer_credentials: desired });
+      clearWebullVerifyMdResult();
       applySettingsSnapshotToModal(res.settings);
       setSettingsModalMsg(res.message || "Updated credential mode.", "ok");
       await reloadBootstrapMeta(false);
@@ -36153,6 +37484,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
       document.getElementById("wbAppKeyInput").value = "";
       document.getElementById("wbAppSecretInput").value = "";
+      clearWebullVerifyMdResult();
       applySettingsSnapshotToModal(res.settings);
       setSettingsModalMsg(res.message || "Webull connected!", "ok");
       await reloadBootstrapMeta(false);
@@ -36164,12 +37496,91 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   });
 
+  function clearWebullVerifyMdResult() {
+    const box = document.getElementById("wbVerifyMdResultBox");
+    if (!box) return;
+    box.style.display = "none";
+    box.textContent = "";
+  }
+
+  function renderWebullVerifyMdResult(badgeText, tone, messageText) {
+    const box = document.getElementById("wbVerifyMdResultBox");
+    if (!box) return;
+    box.textContent = "";
+    box.style.display = "flex";
+    box.style.alignItems = "flex-start";
+    box.style.gap = "9px";
+    const badge = document.createElement("span");
+    badge.className = "settings-badge" + (tone === "ok" ? " ok" : (tone === "warn" ? " warn" : ""));
+    badge.style.flexShrink = "0";
+    badge.textContent = badgeText || "Status";
+    const msg = document.createElement("span");
+    msg.style.color = "var(--text-secondary)";
+    msg.style.flex = "1";
+    msg.textContent = messageText || "";
+    box.appendChild(badge);
+    box.appendChild(msg);
+  }
+
+  const wbGuideSummaryEl = document.getElementById("wbSetupGuideSummary");
+  if (wbGuideSummaryEl) {
+    wbGuideSummaryEl.addEventListener("click", function() {
+      const det = document.getElementById("wbSetupGuideDetails");
+      if (det) det.dataset.userToggled = "1";
+    });
+  }
+
+  document.getElementById("wbVerifyMdBtn").addEventListener("click", async function() {
+    if (state.isRemoteSession) return;
+    const isLinked = Boolean(
+      state.settingsSnap && state.settingsSnap.enforcer_detected && state.settingsSnap.use_enforcer_credentials
+    );
+    const typedKey = String((document.getElementById("wbAppKeyInput") || {}).value || "").trim();
+    const typedSec = String((document.getElementById("wbAppSecretInput") || {}).value || "").trim();
+    if (!isLinked && (typedKey || typedSec)) {
+      renderWebullVerifyMdResult(
+        "Unsaved Keys",
+        "warn",
+        "Click 'Save & Discover Accounts' first to save your typed Webull keys, then click 'Verify Chart Data (SPY)'."
+      );
+      return;
+    }
+    const btn = document.getElementById("wbVerifyMdBtn");
+    const origLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Verifying SPY 1m...";
+    renderWebullVerifyMdResult("Checking...", "", "Probing Webull 1m market-data entitlement with SPY...");
+    try {
+      const res = await apiCall("/api/webull/verify-marketdata", "POST", {});
+      const isOk = Boolean(res && res.status === "verified");
+      renderWebullVerifyMdResult(
+        (res && res.badge) || (isOk ? "Market Data Verified" : "Check Needed"),
+        isOk ? "ok" : "warn",
+        (res && res.message) || (isOk ? "Webull 1m market data verified." : "Webull 1m market data could not be verified.")
+      );
+      try {
+        const sRes = await apiCall("/api/settings", "GET");
+        if (sRes && sRes.settings) {
+          applySettingsSnapshotToModal(sRes.settings);
+        }
+      } catch (_) {}
+    } catch (e) {
+      if (!e || !e.isOffline) {
+        renderWebullVerifyMdResult("Error", "warn", (e && e.message) || "Failed to verify Webull chart data.");
+      }
+    } finally {
+      btn.textContent = origLabel;
+      btn.disabled = Boolean(state.isRemoteSession);
+    }
+  });
+
   document.getElementById("wbDisconnectBtn").addEventListener("click", async function() {
     if (state.isRemoteSession) return;
     const btn = document.getElementById("wbDisconnectBtn");
     btn.disabled = true;
     try {
       const res = await apiCall("/api/settings/webull/disconnect", "POST", {});
+      clearWebullVerifyMdResult();
       applySettingsSnapshotToModal(res.settings);
       setSettingsModalMsg(res.message || "Disconnected Webull.", "ok");
       await reloadBootstrapMeta(false);

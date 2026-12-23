@@ -2044,6 +2044,44 @@ def et_date_utc_bounds(trade_date_et: str) -> Tuple[int, int, int]:
     )
 
 
+def _now_et_from_utc_opt(now_utc: Optional[dt.datetime] = None) -> dt.datetime:
+    if now_utc is None:
+        naive_u = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    elif now_utc.tzinfo is not None:
+        naive_u = now_utc.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    else:
+        naive_u = now_utc
+    return utc_naive_to_et(naive_u)
+
+
+def is_completed_rth_session_et(trade_date_et: str, now_utc: Optional[dt.datetime] = None) -> bool:
+    """Returns True iff `trade_date_et` (`YYYY-MM-DD`) is a non-weekend, non-NYSE-holiday
+    trading session whose RTH close (`16:05 ET` safety buffer) has elapsed."""
+    d = dt.date.fromisoformat(str(trade_date_et or "").strip())
+    if d.weekday() >= 5 or get_nyse_holiday(d) is not None:
+        return False
+    now_et = _now_et_from_utc_opt(now_utc)
+    today_et = now_et.date()
+    if d < today_et:
+        return True
+    if d == today_et:
+        return (now_et.hour, now_et.minute) >= (16, 5)
+    return False
+
+
+def resolve_latest_completed_rth_date_et(now_utc: Optional[dt.datetime] = None) -> str:
+    """Returns the most recent completed non-weekend, non-NYSE-holiday session date (`YYYY-MM-DD`, ET).
+    Uses `today_et` iff `(now_et.hour, now_et.minute) >= (16, 5)`, else steps back starting from yesterday."""
+    now_et = _now_et_from_utc_opt(now_utc)
+    today_et = now_et.date()
+    cand = today_et if (now_et.hour, now_et.minute) >= (16, 5) else (today_et - dt.timedelta(days=1))
+    for _ in range(14):
+        if cand.weekday() < 5 and get_nyse_holiday(cand) is None:
+            return cand.isoformat()
+        cand -= dt.timedelta(days=1)
+    return cand.isoformat()
+
+
 def normalize_chart_symbol(raw_sym: Any) -> str:
     """Normalizes a chart symbol (equity/ETF or canonical option contract string)."""
     if not isinstance(raw_sym, str):
@@ -20363,6 +20401,335 @@ class JournalDB:
             finally:
                 conn.close()
 
+    @staticmethod
+    def _parse_meta_iso_utc_aware(raw_ts: Any) -> Optional[dt.datetime]:
+        s = str(raw_ts or "").strip()
+        if not s:
+            return None
+        try:
+            norm = (s[:-1] + "+00:00") if s.endswith("Z") else s
+            parsed = dt.datetime.fromisoformat(norm)
+            if parsed.tzinfo is None:
+                return parsed.replace(tzinfo=dt.timezone.utc)
+            return parsed.astimezone(dt.timezone.utc)
+        except Exception:
+            return None
+
+    def get_webull_md_cred_state(self, cred_tag: str) -> Dict[str, Any]:
+        """Pure read-only lookup of Webull market-data verification history for `cred_tag`
+        from `journal_meta['webull_md_state_v1']`."""
+        default_state: Dict[str, Any] = {
+            "verified": False,
+            "first_ok_utc": None,
+            "last_ok_utc": None,
+        }
+        tag = str(cred_tag or "").strip().lower()
+        if not tag or len(tag) > 64:
+            return default_state
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_md_state_v1'"
+            ).fetchone()
+            if row is None or not row["meta_value"]:
+                return default_state
+            doc = json.loads(str(row["meta_value"]))
+            by_cred = doc.get("by_cred") if isinstance(doc, dict) else None
+            rec = by_cred.get(tag) if isinstance(by_cred, dict) else None
+            if not isinstance(rec, dict):
+                return default_state
+            first_s = str(rec.get("first_ok_utc") or "").strip() or None
+            last_s = str(rec.get("last_ok_utc") or "").strip() or None
+            return {
+                "verified": bool(rec.get("verified") is True),
+                "first_ok_utc": first_s,
+                "last_ok_utc": last_s,
+            }
+        except (sqlite3.OperationalError, ValueError, TypeError):
+            return default_state
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def record_webull_md_nonempty_ok(
+        self,
+        cred_tag: str,
+        ts_utc: Optional[str] = None,
+        min_update_interval_sec: int = 3600,
+        *,
+        force_roll_if_renewal_window: bool = False,
+    ) -> None:
+        """Records a non-empty Webull market-data bar response for `cred_tag` in
+        `journal_meta['webull_md_state_v1']` (pruned to max 4 most-recently-updated tags).
+        Rolls `first_ok_utc` when absent, recovering from unentitled, >370d past Year-1, or
+        >=360d with `force_roll_if_renewal_window=True`. Best-effort on DB busy/lock."""
+        tag = str(cred_tag or "").strip().lower()
+        if not tag or len(tag) > 64:
+            return
+        eff_dt = self._parse_meta_iso_utc_aware(ts_utc) if ts_utc else None
+        if eff_dt is None:
+            eff_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        else:
+            eff_dt = eff_dt.replace(microsecond=0)
+        eff_ts_utc = eff_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _eval_transition(prev_rec: Any) -> Tuple[bool, bool, str]:
+            """Returns `(skip_write, should_roll_first_ok, next_first_ok_utc)`."""
+            if not isinstance(prev_rec, dict):
+                return False, True, eff_ts_utc
+            prev_verified = bool(prev_rec.get("verified") is True)
+            prev_first_s = str(prev_rec.get("first_ok_utc") or "").strip()
+            prev_first_dt = self._parse_meta_iso_utc_aware(prev_first_s)
+            prev_last_dt = self._parse_meta_iso_utc_aware(prev_rec.get("last_ok_utc"))
+
+            should_roll = False
+            if prev_first_dt is None:
+                should_roll = True
+            elif not prev_verified:
+                should_roll = True
+            else:
+                age_sec = (eff_dt - prev_first_dt).total_seconds()
+                if age_sec > 370 * 86400:
+                    should_roll = True
+                elif force_roll_if_renewal_window and age_sec >= 360 * 86400:
+                    should_roll = True
+
+            if (
+                prev_verified
+                and not should_roll
+                and prev_last_dt is not None
+                and (eff_dt - prev_last_dt).total_seconds() < float(max(0, int(min_update_interval_sec)))
+            ):
+                return True, False, prev_first_s
+
+            next_first = eff_ts_utc if should_roll else prev_first_s
+            return False, should_roll, next_first
+
+        # Fast lock-free read-only pre-check to skip write_lock + BEGIN IMMEDIATE on 1-hour throttled hot hits
+        pre_state = self.get_webull_md_cred_state(tag)
+        if pre_state["verified"]:
+            pre_skip, _, _ = _eval_transition(pre_state)
+            if pre_skip:
+                return
+
+        if not self._write_lock.acquire(timeout=2.0):
+            return
+        try:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._connect()
+                conn.execute("PRAGMA busy_timeout = 2000;")
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_md_state_v1'"
+                ).fetchone()
+                by_cred: Dict[str, Dict[str, Any]] = {}
+                if row is not None and row["meta_value"]:
+                    try:
+                        parsed_doc = json.loads(str(row["meta_value"]))
+                        raw_map = parsed_doc.get("by_cred") if isinstance(parsed_doc, dict) else None
+                        if isinstance(raw_map, dict):
+                            for k_c, v_c in raw_map.items():
+                                ks = str(k_c or "").strip().lower()
+                                if ks and len(ks) <= 64 and isinstance(v_c, dict):
+                                    by_cred[ks] = dict(v_c)
+                    except (ValueError, TypeError):
+                        by_cred = {}
+
+                skip_w, _roll, next_first = _eval_transition(by_cred.get(tag))
+                if skip_w:
+                    conn.execute("COMMIT;")
+                    return
+
+                by_cred[tag] = {
+                    "first_ok_utc": next_first,
+                    "last_ok_utc": eff_ts_utc,
+                    "verified": True,
+                }
+                if len(by_cred) > 4:
+                    def _sort_key(item: Tuple[str, Dict[str, Any]]) -> Tuple[float, str]:
+                        d_parsed = self._parse_meta_iso_utc_aware(item[1].get("last_ok_utc"))
+                        return (d_parsed.timestamp() if d_parsed is not None else 0.0, item[0])
+
+                    top_items = sorted(by_cred.items(), key=_sort_key, reverse=True)[:4]
+                    by_cred = dict(top_items)
+
+                payload_s = json.dumps({"by_cred": by_cred}, separators=(",", ":"))
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                    VALUES ('webull_md_state_v1', ?, ?)
+                    """,
+                    (payload_s, eff_ts_utc),
+                )
+                conn.execute("COMMIT;")
+            except (sqlite3.OperationalError, JournalDBBusyError):
+                try:
+                    if conn is not None and conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+            except Exception:
+                try:
+                    if conn is not None and conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                if conn is not None:
+                    conn.close()
+        finally:
+            self._write_lock.release()
+
+    def mark_webull_md_unentitled(self, cred_tag: str) -> None:
+        """Flips `verified = False` for `cred_tag` in `webull_md_state_v1` while preserving
+        `first_ok_utc` and `last_ok_utc` for renewal diagnostics. Best-effort on DB busy."""
+        tag = str(cred_tag or "").strip().lower()
+        if not tag or len(tag) > 64:
+            return
+        if not self._write_lock.acquire(timeout=2.0):
+            return
+        try:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._connect()
+                conn.execute("PRAGMA busy_timeout = 2000;")
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_md_state_v1'"
+                ).fetchone()
+                if row is None or not row["meta_value"]:
+                    conn.execute("COMMIT;")
+                    return
+                try:
+                    parsed_doc = json.loads(str(row["meta_value"]))
+                except (ValueError, TypeError):
+                    conn.execute("COMMIT;")
+                    return
+                raw_map = parsed_doc.get("by_cred") if isinstance(parsed_doc, dict) else None
+                if not isinstance(raw_map, dict):
+                    conn.execute("COMMIT;")
+                    return
+                cur_rec = raw_map.get(tag)
+                if not isinstance(cur_rec, dict) or cur_rec.get("verified") is not True:
+                    conn.execute("COMMIT;")
+                    return
+                by_cred = {
+                    str(k_c).strip().lower(): dict(v_c)
+                    for k_c, v_c in raw_map.items()
+                    if str(k_c or "").strip() and isinstance(v_c, dict)
+                }
+                by_cred[tag]["verified"] = False
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                    VALUES ('webull_md_state_v1', ?, ?)
+                    """,
+                    (json.dumps({"by_cred": by_cred}, separators=(",", ":")), now_utc_iso()),
+                )
+                conn.execute("COMMIT;")
+            except (sqlite3.OperationalError, JournalDBBusyError):
+                try:
+                    if conn is not None and conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+            finally:
+                if conn is not None:
+                    conn.close()
+        finally:
+            self._write_lock.release()
+
+    def record_webull_trading_sync_ok(self, ts_utc: Optional[str] = None) -> None:
+        """Persists the latest successful Webull trading sync timestamp in `journal_meta`."""
+        eff_dt = self._parse_meta_iso_utc_aware(ts_utc) if ts_utc else None
+        if eff_dt is None:
+            eff_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        else:
+            eff_dt = eff_dt.replace(microsecond=0)
+        eff_ts_utc = eff_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not self._write_lock.acquire(timeout=2.0):
+            return
+        try:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._connect()
+                conn.execute("PRAGMA busy_timeout = 2000;")
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                    VALUES ('webull_trading_sync_last_ok_utc', ?, ?)
+                    """,
+                    (eff_ts_utc, eff_ts_utc),
+                )
+                conn.execute("COMMIT;")
+            except (sqlite3.OperationalError, JournalDBBusyError):
+                try:
+                    if conn is not None and conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+            finally:
+                if conn is not None:
+                    conn.close()
+        finally:
+            self._write_lock.release()
+
+    def get_webull_trading_sync_last_ok_utc(self) -> Optional[str]:
+        """Pure read-only lookup of the latest successful Webull trading sync UTC timestamp.
+        Falls back read-only to `broker_sync_watermarks_v1` (`WEBULL_*`) or `import_log`."""
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_trading_sync_last_ok_utc'"
+            ).fetchone()
+            if row is not None:
+                val = str(row["meta_value"] or "").strip()
+                if val:
+                    return val
+
+            wm_row = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'broker_sync_watermarks_v1'"
+            ).fetchone()
+            if wm_row is not None and wm_row["meta_value"]:
+                try:
+                    wm_doc = json.loads(str(wm_row["meta_value"]))
+                except (ValueError, TypeError):
+                    wm_doc = None
+                if isinstance(wm_doc, dict):
+                    best_ts = ""
+                    best_ep = -1.0
+                    for acct_k, acct_v in wm_doc.items():
+                        if not str(acct_k or "").upper().startswith("WEBULL_"):
+                            continue
+                        if not isinstance(acct_v, dict):
+                            continue
+                        cand_s = str(acct_v.get("clean_through_ts_utc") or "").strip()
+                        cand_dt = self._parse_meta_iso_utc_aware(cand_s)
+                        if cand_dt is not None and cand_dt.timestamp() > best_ep:
+                            best_ep = cand_dt.timestamp()
+                            best_ts = cand_s
+                    if best_ts:
+                        return best_ts
+
+            imp_row = conn.execute(
+                "SELECT MAX(imported_at_utc) AS mx FROM import_log WHERE source = 'webull_api'"
+            ).fetchone()
+            if imp_row is not None:
+                imp_s = str(imp_row["mx"] or "").strip()
+                if imp_s:
+                    return imp_s
+            return None
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+
     def create_backup_file(self, dest_path: str, **kwargs: Any) -> Dict[str, Any]:
         """Convenience wrapper around `write_journal_backup_file(self, dest_path, **kwargs)`."""
         return write_journal_backup_file(self, dest_path, **kwargs)
@@ -21273,7 +21640,7 @@ def write_journal_backup_file(
                         ).fetchone()
                         if has_jmeta:
                             snap_conn.execute(
-                                "DELETE FROM journal_meta WHERE meta_key IN ('support_tester_id', 'support_tester_id_source')"
+                                "DELETE FROM journal_meta WHERE meta_key IN ('support_tester_id', 'support_tester_id_source', 'webull_md_state_v1')"
                             )
                     snap_conn.execute("COMMIT;")
                 except Exception:

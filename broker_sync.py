@@ -579,6 +579,16 @@ def is_valid_webull_credential(clean_val: Any) -> bool:
     )
 
 
+def compute_webull_md_cred_tag(app_key: Any, app_secret: Any) -> str:
+    """Computes a mode-independent 24-hex SHA-256 tag identifying a valid Webull OpenAPI
+    `(app_key, app_secret)` pair so verification survives Standalone <-> Enforcer Link toggles."""
+    ak = sanitize_webull_credential(app_key)
+    as_ = sanitize_webull_credential(app_secret)
+    if not (is_valid_webull_credential(ak) and is_valid_webull_credential(as_)):
+        return ""
+    return hashlib.sha256(f"pnl_journal_wb_md_v1|{ak}|{as_}".encode("utf-8")).hexdigest()[:24]
+
+
 def _canonical_lock_key(path: str) -> str:
     return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
@@ -1695,6 +1705,13 @@ def resolve_broker_mode(
         allow_shared_schwab_refresh = False
         mode_label = "standalone" if broker_sync_configured else "csv_only"
 
+    active_wb_dict = e_wb if use_enforcer else j_wb
+    active_webull_md_cred_tag = compute_webull_md_cred_tag(
+        active_wb_dict.get("app_key"),
+        active_wb_dict.get("app_secret"),
+    )
+    active_webull_configured = bool(has_enforcer_wb if use_enforcer else has_standalone_wb)
+
     return {
         "mode": mode_label,
         "enforcer_detected": enforcer_detected,
@@ -1711,6 +1728,8 @@ def resolve_broker_mode(
         "enforcer_token_path": e_tok,
         "journal_config_error": journal_config_error,
         "enforcer_schwab_app_key": enforcer_schwab_app_key,
+        "active_webull_md_cred_tag": active_webull_md_cred_tag,
+        "active_webull_configured": active_webull_configured,
         "standalone_schwab": {
             "has_app_key": bool(j_sc_key),
             "app_key_masked": mask_key_tail(j_sc_key),
@@ -6588,6 +6607,24 @@ def _evict_webull_wire_memo(sym_key: str) -> None:
         _WEBULL_SYMBOL_WIRE_MEMO.pop(sym_key, None)
 
 
+def _clear_webull_wire_memo() -> None:
+    with _WEBULL_SYMBOL_WIRE_MEMO_LOCK:
+        _WEBULL_SYMBOL_WIRE_MEMO.clear()
+
+
+WEBULL_MD_SETUP_HINT = (
+    "If no Webull charts load on any ticker, verify 'Market Data' is checked on your API key "
+    "and free 'Nasdaq Basic Non-Display' is claimed in Webull Developer Console (live) -> "
+    "Overview -> Advanced Quotes -> Market Data (OpenAPI quotes are separate from Desktop/Mobile app subscriptions)."
+)
+
+WEBULL_MD_RENEWAL_HINT = (
+    "Your free 'Nasdaq Basic Non-Display' authorization may have reached Webull's 1-year expiration — "
+    "re-claim it in Webull Developer Console (live) -> Overview -> Advanced Quotes -> Market Data "
+    "(and confirm 'Market Data' is checked on your API key)."
+)
+
+
 def _classify_webull_md_failure(
     st_code: int,
     payload: Any,
@@ -7325,6 +7362,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         meta_out: Optional[Dict[str, Any]] = None,
         retry_transient: bool = False,
         abort_on_enforcer_live: bool = False,
+        on_http_dispatch_fn: Optional[Callable[[], None]] = None,
     ) -> Tuple[int, Any]:
         if meta_out is not None:
             meta_out.clear()
@@ -7366,8 +7404,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         for attempt in range(max_attempts):
             if attempt > 0:
                 self._sleep_fn(0.55)
-                if abort_on_enforcer_live and self._is_enforcer_open():
-                    raise _WebullEnforcerLiveAbort("PnL Enforcer became active before Webull transient retry.")
+            if abort_on_enforcer_live and self._is_enforcer_open():
+                raise _WebullEnforcerLiveAbort("PnL Enforcer became active before Webull HTTP dispatch.")
 
             # Rebuild signed HMAC headers inside each attempt so attempt 2 gets a fresh timestamp & nonce
             headers = build_webull_signed_headers(
@@ -7380,6 +7418,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 body_bytes=body_bytes,
             )
             sent_has_tok = bool(headers.get("x-access-token"))
+
+            if callable(on_http_dispatch_fn):
+                on_http_dispatch_fn()
 
             mock_fn = (
                 (self._http_post_fn if self._http_post_fn is not None else self._http_get_fn)
@@ -7574,6 +7615,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         meta_out: Optional[Dict[str, Any]] = None,
         retry_transient: bool = False,
         abort_on_enforcer_live: bool = False,
+        on_http_dispatch_fn: Optional[Callable[[], None]] = None,
     ) -> Tuple[int, Any]:
         return self._http_request_signed(
             uri_path,
@@ -7587,6 +7629,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             meta_out=meta_out,
             retry_transient=retry_transient,
             abort_on_enforcer_live=abort_on_enforcer_live,
+            on_http_dispatch_fn=on_http_dispatch_fn,
         )
 
     def _http_request_with_token_retry(
@@ -7605,6 +7648,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         meta_out: Optional[Dict[str, Any]] = None,
         retry_transient: bool = False,
         abort_on_enforcer_live: bool = False,
+        on_http_dispatch_fn: Optional[Callable[[], None]] = None,
     ) -> Tuple[int, Any]:
         """Executes a signed Webull GET/POST with optional `x-access-token` and performs a strictly
         bounded paced recovery once per sync/discovery call on HTTP 401 token errors:
@@ -7636,6 +7680,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 meta_out=m_out,
                 retry_transient=retry_transient,
                 abort_on_enforcer_live=abort_on_enforcer_live,
+                on_http_dispatch_fn=on_http_dispatch_fn,
             )
 
         sent_tok = str(token_ctx.get("token") or "")
@@ -7775,6 +7820,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         meta_out: Optional[Dict[str, Any]] = None,
         retry_transient: bool = False,
         abort_on_enforcer_live: bool = False,
+        on_http_dispatch_fn: Optional[Callable[[], None]] = None,
     ) -> Tuple[int, Any]:
         return self._http_request_with_token_retry(
             uri_path,
@@ -7790,6 +7836,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             meta_out=meta_out,
             retry_transient=retry_transient,
             abort_on_enforcer_live=abort_on_enforcer_live,
+            on_http_dispatch_fn=on_http_dispatch_fn,
         )
 
     def _discover_accounts_readonly(
@@ -9910,6 +9957,12 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         start_date_et: Optional[str] = None,
         symbol_candidates: Optional[Sequence[str]] = None,
         probe_budget: Optional[List[int]] = None,
+        bar_count: Optional[int] = None,
+        max_pages: int = 3,
+        categories: Optional[Sequence[str]] = None,
+        end_utc_override: Optional[int] = None,
+        on_http_dispatch_fn: Optional[Callable[[], None]] = None,
+        accept_any_entitled_bar: bool = False,
     ) -> Dict[str, Any]:
         """Fetches intraday (`1m`, `5m`, or `15m`) US equity/ETF bars via Webull OpenAPI v3
         read-only batch query `POST /market-data/stocks/bars/list`.
@@ -9932,7 +9985,13 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         iv_min = int(interval_min)
         if iv_min not in (1, 5, 15):
             raise ValueError(f"Unsupported Webull bar interval_min={interval_min!r} (expected 1, 5, or 15).")
-        wb_timespan, bar_count_limit = {1: ("M1", 1200), 5: ("M5", 1200), 15: ("M15", 1200)}[iv_min]
+        wb_timespan, default_bar_count_limit = {1: ("M1", 1200), 5: ("M5", 1200), 15: ("M15", 1200)}[iv_min]
+        bar_count_limit = (
+            max(1, min(1200, int(bar_count)))
+            if bar_count is not None
+            else default_bar_count_limit
+        )
+        eff_max_pages = max(1, min(3, int(max_pages)))
         step_sec = iv_min * 60
         if self._is_enforcer_open():
             return {
@@ -10051,11 +10110,26 @@ class WebullSyncAdapter(BrokerSyncAdapter):
 
         app_key: str = creds["app_key"]
         app_secret: str = creds["app_secret"]
+        md_cred_tag = compute_webull_md_cred_tag(app_key, app_secret)
         cfg_disp: str = str(creds.get("config_display") or self._config_display_label())
         key_masked: str = mask_key_tail(app_key)
         extra_secrets: List[str] = [app_key, app_secret]
         token_ctx = self._init_token_context(app_key, extra_secrets)
+        with self._diag_meta_lock:
+            self._last_diag_meta["token_state"] = str(token_ctx.get("state") or "none")
+            if token_ctx.get("sdk_status"):
+                self._last_diag_meta["token_sdk_status"] = str(token_ctx["sdk_status"])
         ent_hash, _tok_401_hash = self.get_marketdata_latch_identities()
+
+        def _finalize_res(res_d: Dict[str, Any]) -> Dict[str, Any]:
+            tok_st_final = str(token_ctx.get("state") or "none")
+            with self._diag_meta_lock:
+                self._last_diag_meta["token_state"] = tok_st_final
+                if token_ctx.get("sdk_status"):
+                    self._last_diag_meta["token_sdk_status"] = str(token_ctx["sdk_status"])
+            res_d["md_cred_tag"] = md_cred_tag
+            res_d.setdefault("token_state", tok_st_final)
+            return res_d
 
         # Build ordered `(wire_sym, category)` probes (`US_STOCK` first, then `US_ETF`, then share-class fallback)
         wire_syms: List[str] = []
@@ -10071,9 +10145,18 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             else:
                 wire_syms = [sym]
 
+        eff_categories: List[str] = []
+        if categories:
+            for raw_cat in categories:
+                c_up = str(raw_cat or "").strip().upper()
+                if c_up and c_up not in eff_categories:
+                    eff_categories.append(c_up)
+        if not eff_categories:
+            eff_categories = ["US_STOCK", "US_ETF"]
+
         candidate_pairs: List[Tuple[str, str]] = []
         for ws in wire_syms:
-            for cat in ("US_STOCK", "US_ETF"):
+            for cat in eff_categories:
                 if (ws, cat) not in candidate_pairs:
                     candidate_pairs.append((ws, cat))
 
@@ -10093,11 +10176,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         def _spend_unproductive(cost: int = 1) -> None:
             budget_box[0] = max(0, int(budget_box[0]) - max(1, int(cost)))
 
-        max_pages = 3
         now_sec = int(time.time())
-        anchor_historical = bool(end_utc_excl <= now_sec)
+        anchor_historical = bool(end_utc_override is not None or end_utc_excl <= now_sec)
         should_pace = (not self._has_mock_transport()) or (self._sleep_fn is not time.sleep)
         day_bars_by_ts: Dict[int, Dict[str, Any]] = {}
+        any_entitled_bars_by_ts: Dict[int, Dict[str, Any]] = {}
         lookback_bars_by_ts: Dict[int, Dict[str, Any]] = {}
         global_oldest_ts_sec: Optional[int] = None
         last_page_len = 0
@@ -10121,7 +10204,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 if should_pace:
                     self._sleep_fn(0.45)
                 if self._is_enforcer_open():
-                    return {
+                    return _finalize_res({
                         "ok": False,
                         "entitlement_ok": False,
                         "broker": self.broker_name,
@@ -10137,19 +10220,19 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         "latch_identity": "",
                         "retry_after_sec": None,
                         "subtitle": "Webull 1m bars paused while PnL Enforcer is live — showing Execution Map.",
-                    }
+                    })
 
             prev_oldest_us: Optional[int] = None
             next_end_time_ms: Optional[int] = None
             probe_got_bars = False
             probe_continue_next_pair = False
 
-            for page_idx in range(max_pages):
+            for page_idx in range(eff_max_pages):
                 if page_idx > 0:
                     if should_pace:
                         self._sleep_fn(0.45)
                     if self._is_enforcer_open():
-                        return {
+                        return _finalize_res({
                             "ok": False,
                             "entitlement_ok": False,
                             "broker": self.broker_name,
@@ -10165,7 +10248,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             "latch_identity": "",
                             "retry_after_sec": None,
                             "subtitle": "Webull 1m bars paused while PnL Enforcer is live — showing Execution Map.",
-                        }
+                        })
 
                 body_params: Dict[str, Any] = {
                     "symbols": [wire_sym],
@@ -10175,7 +10258,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     "trading_sessions": "PRE,RTH,ATH",
                 }
                 if page_idx == 0:
-                    if anchor_historical:
+                    if end_utc_override is not None:
+                        body_params["end_time"] = int(end_utc_override) * 1000
+                    elif anchor_historical:
                         body_params["end_time"] = int(end_utc_excl * 1000 - 1)
                 elif next_end_time_ms is not None:
                     body_params["end_time"] = int(next_end_time_ms)
@@ -10198,9 +10283,10 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         meta_out=req_meta,
                         retry_transient=True,
                         abort_on_enforcer_live=True,
+                        on_http_dispatch_fn=on_http_dispatch_fn,
                     )
                 except _WebullEnforcerLiveAbort:
-                    return {
+                    return _finalize_res({
                         "ok": False,
                         "entitlement_ok": False,
                         "broker": self.broker_name,
@@ -10216,11 +10302,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         "latch_identity": "",
                         "retry_after_sec": None,
                         "subtitle": "Webull 1m bars paused while PnL Enforcer is live — showing Execution Map.",
-                    }
+                    })
                 except Exception as exc:
                     err_detail = str(req_meta.get("error_detail") or _is_transient_transport_exc(exc)[1])
                     tot_r = total_trans_retries + int(req_meta.get("transient_retries") or 0)
-                    return {
+                    return _finalize_res({
                         "ok": False,
                         "entitlement_ok": False,
                         "broker": self.broker_name,
@@ -10240,7 +10326,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         "latch_identity": "",
                         "retry_after_sec": None,
                         "subtitle": f"Webull market-data network error ({_format_transport_exc(exc, extra_secrets)}) — click Retry 1m Fetch or use Import 1m CSV.",
-                    }
+                    })
                 delta_retry_gets = int(token_ctx.get("retry_gets") or 0) - prev_retry_gets
                 if delta_retry_gets > 0:
                     _spend_unproductive(delta_retry_gets)
@@ -10251,7 +10337,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 if st_code == 429:
                     ra_s = req_meta.get("retry_after_sec")
                     ra_note = f" (retry in ~{int(round(ra_s))}s)" if isinstance(ra_s, (int, float)) else ""
-                    return {
+                    return _finalize_res({
                         "ok": False,
                         "entitlement_ok": False,
                         "broker": self.broker_name,
@@ -10268,7 +10354,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         "latch_identity": "",
                         "retry_after_sec": ra_s,
                         "subtitle": f"Webull market-data rate limit reached (HTTP 429){ra_note} — showing Execution Map.",
-                    }
+                    })
 
                 raw_bars: Optional[List[Any]] = None
                 unpack_kind = "ok"
@@ -10280,7 +10366,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     last_body_shape = shape_code
                     if unpack_kind == "unrecognized":
                         _spend_unproductive(1)
-                        return {
+                        return _finalize_res({
                             "ok": False,
                             "entitlement_ok": True,
                             "broker": self.broker_name,
@@ -10303,7 +10389,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 "Webull returned an unrecognized market-data payload format — "
                                 "click Retry 1m Fetch or use Import CSV."
                             ),
-                        }
+                        })
 
                 if st_code != 200 or unpack_kind == "business_error":
                     err_payload_for_cls = (
@@ -10374,12 +10460,12 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 detail_s = f" (HTTP {st_code}, {err_c_s})" if err_c_s else f" (HTTP {st_code})"
                             sub_txt = (
                                 f"Webull OpenAPI market data not enabled{detail_s}{key_tag} — "
-                                "in webull.com/developer/center: (1) API Keys -> Edit -> check Market Data alongside Trading, "
-                                "and (2) Advanced Quotes (Open API mode, not Terminal) -> authorize free Nasdaq Basic Non-Display. "
+                                "in webull.com/developer/center (live mode): (1) Access Credentials -> API Keys -> check Market Data alongside Trading, "
+                                "and (2) Overview -> Advanced Quotes -> Market Data (?mode=openApi) -> claim free Nasdaq Basic Non-Display. "
                                 "Trade Sync still works; or use Import CSV."
                             )
                             l_id = ent_hash
-                        return {
+                        return _finalize_res({
                             "ok": False,
                             "entitlement_ok": False,
                             "broker": self.broker_name,
@@ -10399,7 +10485,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             "retry_after_sec": None,
                             "auth_diagnostics": auth_diag,
                             "subtitle": sub_txt,
-                        }
+                        })
 
                     # Bucket 4: unknown_non_latching
                     _spend_unproductive(1)
@@ -10452,7 +10538,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         last_bucket4_failure = b4_res
                         probe_continue_next_pair = True
                         break
-                    return b4_res
+                    return _finalize_res(b4_res)
 
                 assert raw_bars is not None
                 saw_entitled_200 = True
@@ -10471,7 +10557,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         if should_pace:
                             self._sleep_fn(0.45)
                         if self._is_enforcer_open():
-                            return {
+                            return _finalize_res({
                                 "ok": False,
                                 "entitlement_ok": False,
                                 "broker": self.broker_name,
@@ -10487,7 +10573,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 "latch_identity": "",
                                 "retry_after_sec": None,
                                 "subtitle": "Webull 1m bars paused while PnL Enforcer is live — showing Execution Map.",
-                            }
+                            })
                         ex_body: Dict[str, Any] = {
                             "symbols": [wire_sym],
                             "category": wire_cat,
@@ -10512,9 +10598,10 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 meta_out=ex_meta,
                                 retry_transient=True,
                                 abort_on_enforcer_live=True,
+                                on_http_dispatch_fn=on_http_dispatch_fn,
                             )
                         except _WebullEnforcerLiveAbort:
-                            return {
+                            return _finalize_res({
                                 "ok": False,
                                 "entitlement_ok": False,
                                 "broker": self.broker_name,
@@ -10530,11 +10617,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 "latch_identity": "",
                                 "retry_after_sec": None,
                                 "subtitle": "Webull 1m bars paused while PnL Enforcer is live — showing Execution Map.",
-                            }
+                            })
                         except Exception as exc:
                             err_detail = str(ex_meta.get("error_detail") or _is_transient_transport_exc(exc)[1])
                             tot_r = total_trans_retries + int(ex_meta.get("transient_retries") or 0)
-                            return {
+                            return _finalize_res({
                                 "ok": False,
                                 "entitlement_ok": False,
                                 "broker": self.broker_name,
@@ -10554,7 +10641,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 "latch_identity": "",
                                 "retry_after_sec": None,
                                 "subtitle": f"Webull market-data network error ({_format_transport_exc(exc, extra_secrets)}) — click Retry 1m Fetch or use Import 1m CSV.",
-                            }
+                            })
                         delta_ex_retry = int(token_ctx.get("retry_gets") or 0) - prev_ex_retry
                         if delta_ex_retry > 0:
                             _spend_unproductive(delta_ex_retry)
@@ -10564,7 +10651,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         if ex_st == 429:
                             ra_s = ex_meta.get("retry_after_sec")
                             ra_note = f" (retry in ~{int(round(ra_s))}s)" if isinstance(ra_s, (int, float)) else ""
-                            return {
+                            return _finalize_res({
                                 "ok": False,
                                 "entitlement_ok": False,
                                 "broker": self.broker_name,
@@ -10581,18 +10668,53 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 "latch_identity": "",
                                 "retry_after_sec": ra_s,
                                 "subtitle": f"Webull market-data rate limit reached (HTTP 429){ra_note} — showing Execution Map.",
-                            }
+                            })
                         ex_hit = False
+                        ex_bars_parsed: List[Any] = []
                         if ex_st == 200:
                             ex_bars, ex_kind, _ex_err, _ex_shape = _extract_webull_bars_from_payload(
                                 ex_pay, wire_sym, extra_secrets
                             )
                             if ex_kind == "ok" and ex_bars:
                                 ex_hit = True
+                                ex_bars_parsed = ex_bars
                         if ex_hit:
                             # Productive existence hit: 0 additional budget charge; memoize and stop sibling probes
                             _set_webull_wire_memo(sym, wire_sym, wire_cat)
                             confirmed_category = True
+                            if accept_any_entitled_bar:
+                                for ex_item in ex_bars_parsed:
+                                    if not isinstance(ex_item, dict):
+                                        continue
+                                    ex_raw_t = None
+                                    for tk in _WEBULL_BAR_TIME_KEYS:
+                                        cand_t = ex_item.get(tk)
+                                        if cand_t is not None and str(cand_t).strip():
+                                            ex_raw_t = cand_t
+                                            break
+                                    if ex_raw_t is None:
+                                        continue
+                                    try:
+                                        _, _, _, ex_ep_us = _parse_webull_api_timestamp(ex_raw_t)
+                                        ex_ts = (int(ex_ep_us // 1_000_000) // 60) * 60
+                                        eo, eh, el, ec = float(ex_item["open"]), float(ex_item["high"]), float(ex_item["low"]), float(ex_item["close"])
+                                        ev = float(ex_item.get("volume") or 0.0)
+                                    except (KeyError, TypeError, ValueError):
+                                        continue
+                                    if not (math.isfinite(eo) and math.isfinite(eh) and math.isfinite(el) and math.isfinite(ec)):
+                                        continue
+                                    if eo <= 0.0 or eh <= 0.0 or el <= 0.0 or ec <= 0.0:
+                                        continue
+                                    if not math.isfinite(ev) or ev < 0.0:
+                                        ev = 0.0
+                                    any_entitled_bars_by_ts[ex_ts] = {
+                                        "bar_ts_utc": ex_ts,
+                                        "open": eo,
+                                        "high": max(eh, eo, ec, el),
+                                        "low": min(el, eo, ec, eh),
+                                        "close": ec,
+                                        "volume": ev,
+                                    }
                             probe_continue_next_pair = False
                             break
                         _spend_unproductive(1)
@@ -10636,7 +10758,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     bar_ts = (ts_sec // 60) * 60
                     if start_utc <= bar_ts < end_utc_excl and iv_min > 1:
                         if (ts_sec % 60) != 0 or (bar_ts % step_sec) != 0:
-                            return {
+                            return _finalize_res({
                                 "ok": False,
                                 "entitlement_ok": True,
                                 "broker": self.broker_name,
@@ -10657,7 +10779,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 "subtitle": (
                                     f"Webull returned misaligned {iv_min}m bar timestamps — skipped to prevent chart corruption."
                                 ),
-                            }
+                            })
                     raw_time_str = str(raw_t).strip()
                     bar_dict = {
                         "bar_ts_utc": bar_ts,
@@ -10675,6 +10797,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             "raw_time": raw_time_str,
                         }
                     )
+                    if accept_any_entitled_bar:
+                        any_entitled_bars_by_ts[bar_ts] = bar_dict
                     if start_utc <= bar_ts < end_utc_excl:
                         day_bars_by_ts[bar_ts] = bar_dict
                     if has_lookback_window and win_start_utc <= bar_ts < end_utc_excl:
@@ -10684,7 +10808,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 if not parsed_page:
                     if page_idx == 0 and last_page_len > 0:
                         _spend_unproductive(1)
-                        return {
+                        return _finalize_res({
                             "ok": False,
                             "entitlement_ok": True,
                             "broker": self.broker_name,
@@ -10707,7 +10831,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                                 "Webull returned an unrecognized market-data payload format — "
                                 "click Retry 1m Fetch or use Import CSV."
                             ),
-                        }
+                        })
                     break
 
                 if page_idx == 0:
@@ -10736,12 +10860,14 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 break
 
         day_bars = [day_bars_by_ts[k] for k in sorted(day_bars_by_ts.keys())]
+        if accept_any_entitled_bar and not day_bars and any_entitled_bars_by_ts:
+            day_bars = [any_entitled_bars_by_ts[k] for k in sorted(any_entitled_bars_by_ts.keys())]
         lookback_bars = [lookback_bars_by_ts[k] for k in sorted(lookback_bars_by_ts.keys())] if has_lookback_window else []
 
         if not day_bars:
             if anchor_historical and global_oldest_ts_sec is not None and global_oldest_ts_sec >= end_utc_excl:
                 _spend_unproductive(1)
-                return {
+                return _finalize_res({
                     "ok": False,
                     "entitlement_ok": True,
                     "broker": self.broker_name,
@@ -10764,10 +10890,10 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         f"Webull ignored historical end_time filter for {iv_min}m bars — "
                         "click Retry or use Import CSV (1m/5m/15m) to load historical candles."
                     ),
-                }
+                })
             if (not anchor_historical) and global_oldest_ts_sec is not None and global_oldest_ts_sec >= end_utc_excl:
                 _spend_unproductive(1)
-                return {
+                return _finalize_res({
                     "ok": True,
                     "entitlement_ok": True,
                     "broker": self.broker_name,
@@ -10789,14 +10915,14 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         f"Date is older than Webull's recent {iv_min}m bar window — "
                         "use Import CSV (1m/5m/15m) to load historical candles."
                     ),
-                }
+                })
             if not saw_entitled_200 and last_bucket4_failure is not None:
                 last_bucket4_failure["transient_retries"] = total_trans_retries
                 if first_trans_err and not last_bucket4_failure.get("first_transient_error"):
                     last_bucket4_failure["first_transient_error"] = first_trans_err
-                return last_bucket4_failure
+                return _finalize_res(last_bucket4_failure)
             if not saw_entitled_200 and last_miss_http_status:
-                return {
+                return _finalize_res({
                     "ok": False,
                     "entitlement_ok": True,
                     "broker": self.broker_name,
@@ -10817,11 +10943,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     "latch_identity": "",
                     "retry_after_sec": None,
                     "subtitle": "Webull market-data could not resolve symbol — use Import CSV (1m/5m/15m) to load candles.",
-                }
+                })
             if anchor_historical and confirmed_category and global_oldest_ts_sec is None:
                 age_days_approx = max(0, (now_sec - start_utc) // 86400)
                 if (iv_min == 1 and age_days_approx >= 50) or age_days_approx >= 170:
-                    return {
+                    return _finalize_res({
                         "ok": True,
                         "entitlement_ok": True,
                         "broker": self.broker_name,
@@ -10843,19 +10969,20 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             f"Date is older than Webull's recent {iv_min}m bar window — "
                             "use Import CSV (1m/5m/15m) to load historical candles."
                         ),
-                    }
-            return {
+                    })
+            return _finalize_res({
                 "ok": True,
                 "entitlement_ok": True,
                 "broker": self.broker_name,
                 "bar_interval_min": iv_min,
                 "http_status": 200,
                 "reason": "no_bars_returned",
+                "body_shape": last_body_shape,
                 "transient_retries": total_trans_retries,
                 "first_transient_error": first_trans_err,
                 "enforcer_running": False,
                 "bars": [],
-                "lookback_bars": [],
+                "lookback_bars": lookback_bars,
                 "incomplete_prior_dates": [],
                 "is_complete": False,
                 "latch_eligible": False,
@@ -10863,7 +10990,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 "latch_identity": "",
                 "retry_after_sec": None,
                 "subtitle": f"No {iv_min}m bars returned by Webull for this date — use Import CSV (1m/5m/15m) to load candles.",
-            }
+            })
 
         incomplete_prior_dates: List[str] = []
         if has_lookback_window and lookback_bars and last_page_len >= bar_count_limit and global_oldest_ts_sec is not None:
@@ -10890,13 +11017,14 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 or (last_page_len < bar_count_limit and not near_retention_edge)
             )
         )
-        return {
+        return _finalize_res({
             "ok": True,
             "entitlement_ok": True,
             "broker": self.broker_name,
             "bar_interval_min": iv_min,
             "http_status": 200,
             "reason": "ok",
+            "body_shape": last_body_shape,
             "transient_retries": total_trans_retries,
             "first_transient_error": first_trans_err,
             "enforcer_running": False,
@@ -10910,7 +11038,40 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             "latch_identity": "",
             "retry_after_sec": None,
             "subtitle": "",
-        }
+        })
+
+    def probe_marketdata_entitlement(
+        self,
+        trade_date_et: str,
+        *,
+        symbol: str = "SPY",
+        disabled_accounts: Optional[Iterable[str]] = None,
+        known_accounts: Optional[Iterable[str]] = None,
+        on_http_dispatch_fn: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        """Dedicated single-page read-only entitlement probe (`SPY`, `US_ETF` first, `count="5"`,
+        `max_pages=1`) anchored to `16:00 ET` of `trade_date_et`. Guarantees 1 HTTP request in the
+        normal `SPY` (`US_ETF`) case (at most 2 on Bucket 2 fallback, or 3 if silent 0-bar rescue
+        probes `US_ETF` then `US_STOCK`), live PnL Enforcer abort before dispatch, and zero SQLite
+        `ohlcv_days` writes."""
+        d = dt.date.fromisoformat(str(trade_date_et or "").strip())
+        rth_close_u = et_naive_to_utc(dt.datetime(d.year, d.month, d.day, 16, 0, 0))
+        rth_close_utc = int(rth_close_u.replace(tzinfo=dt.timezone.utc).timestamp())
+        return self.fetch_intraday_1m_bars(
+            symbol,
+            d.isoformat(),
+            manual=True,
+            disabled_accounts=disabled_accounts,
+            known_accounts=known_accounts,
+            interval_min=1,
+            bar_count=5,
+            max_pages=1,
+            categories=("US_ETF", "US_STOCK"),
+            end_utc_override=rth_close_utc,
+            probe_budget=[3],
+            on_http_dispatch_fn=on_http_dispatch_fn,
+            accept_any_entitled_bar=True,
+        )
 
 
 def _extract_webull_container_key_or_cursor(ord_obj: Dict[str, Any], for_cursor: bool = False) -> str:

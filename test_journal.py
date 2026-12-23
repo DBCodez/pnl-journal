@@ -33671,6 +33671,1215 @@ class TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2(SandboxedJournalTestC
         self.assertIn("PHASE2_BOLD_NOTES_OK", res.stdout)
 
 
+class TestWebullMarketDataSetupVerifyAndSupportDiagnostics(SandboxedJournalTestCase):
+    """Tier A verification suite for Webull OpenAPI Setup UX, silent 0-bar & renewal
+    blind-spot detection, manual `POST /api/webull/verify-marketdata` SPY entitlement probe,
+    sanitized `webull_diagnostics` Support Bundle block, and `#spaneWebull` / README guides."""
+
+    @staticmethod
+    def _mk_exec(
+        *,
+        exec_id: str,
+        account: str,
+        symbol: str,
+        exec_time_et: str,
+        side: str,
+        qty: str,
+        price: str,
+        source_seq: int,
+    ) -> dict:
+        date_et = exec_time_et[:10]
+        utc_iso = journal_db.et_str_to_utc_iso(exec_time_et)
+        return {
+            "account": account,
+            "symbol": symbol,
+            "underlying": symbol,
+            "asset_type": "EQUITY",
+            "multiplier": "1",
+            "side": side,
+            "pos_effect": "TO OPEN" if side == "BUY" else "TO CLOSE",
+            "qty": Decimal(qty),
+            "price": Decimal(price),
+            "commission": Decimal("0.00"),
+            "fees": Decimal("0.00"),
+            "fees_status": "final",
+            "exec_time_utc": utc_iso,
+            "exec_time_et": exec_time_et,
+            "trade_date_et": date_et,
+            "source": "webull_api",
+            "source_key": f"wb_md_test|{exec_id}|{source_seq}",
+            "raw_ref": exec_id,
+        }
+
+    @staticmethod
+    def _recent_completed_rth_dates(count: int = 4) -> list[str]:
+        latest = dt.date.fromisoformat(journal_db.resolve_latest_completed_rth_date_et())
+        out: list[str] = []
+        cand = latest
+        for _ in range(40):
+            if cand.weekday() < 5 and journal_db.get_nyse_holiday(cand) is None:
+                out.append(cand.isoformat())
+                if len(out) >= count:
+                    break
+            cand -= dt.timedelta(days=1)
+        return out
+
+    @staticmethod
+    def _http_post_json(
+        port: int,
+        path: str,
+        payload: dict,
+        csrf: str,
+        *,
+        extra_headers: dict | None = None,
+    ) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+        try:
+            body_b = json.dumps(payload).encode("utf-8")
+            hdrs = {
+                "Host": f"127.0.0.1:{port}",
+                "Origin": f"http://127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-Journal-Token": csrf,
+                "Content-Length": str(len(body_b)),
+            }
+            if extra_headers:
+                hdrs.update(extra_headers)
+            conn.request("POST", path, body=body_b, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), json.loads(raw)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _http_get_json(port: int, path: str) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+        try:
+            conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), json.loads(raw)
+        finally:
+            conn.close()
+
+    def test_completed_rth_session_helpers_and_mode_independent_cred_tag(self) -> None:
+        # 1. Completed RTH session checks: weekend, NYSE holidays, pre/post 16:05 ET, and 13:00 ET half-day
+        # 2026-12-23 is Wednesday (EST = UTC-5): 21:04 UTC = 16:04 ET, 21:05 UTC = 16:05 ET
+        now_pre = dt.datetime(2026, 12, 23, 21, 4, 0, tzinfo=dt.timezone.utc)
+        now_post = dt.datetime(2026, 12, 23, 21, 5, 0, tzinfo=dt.timezone.utc)
+        self.assertFalse(journal_db.is_completed_rth_session_et("2026-12-19", now_utc=now_post))  # Saturday
+        self.assertFalse(journal_db.is_completed_rth_session_et("2026-12-20", now_utc=now_post))  # Sunday
+        self.assertFalse(journal_db.is_completed_rth_session_et("2026-12-25", now_utc=dt.datetime(2026, 12, 28, 22, 0, tzinfo=dt.timezone.utc)))  # Christmas
+        self.assertFalse(journal_db.is_completed_rth_session_et("2026-01-19", now_utc=dt.datetime(2026, 1, 21, 22, 0, tzinfo=dt.timezone.utc)))  # MLK Day
+        self.assertFalse(journal_db.is_completed_rth_session_et("2026-12-23", now_utc=now_pre))
+        self.assertTrue(journal_db.is_completed_rth_session_et("2026-12-23", now_utc=now_post))
+        self.assertTrue(journal_db.is_completed_rth_session_et("2026-12-22", now_utc=now_pre))
+        # 2026-12-24 (Christmas Eve 13:00 ET half-day): still non-holiday trading day; completed at >=16:05 ET
+        self.assertFalse(
+            journal_db.is_completed_rth_session_et(
+                "2026-12-24", now_utc=dt.datetime(2026, 12, 24, 18, 30, 0, tzinfo=dt.timezone.utc)
+            )
+        )
+        self.assertTrue(
+            journal_db.is_completed_rth_session_et(
+                "2026-12-24", now_utc=dt.datetime(2026, 12, 24, 21, 6, 0, tzinfo=dt.timezone.utc)
+            )
+        )
+
+        # resolve_latest_completed_rth_date_et skips weekends and NYSE holidays cleanly
+        self.assertEqual(journal_db.resolve_latest_completed_rth_date_et(now_utc=now_pre), "2026-12-22")
+        self.assertEqual(journal_db.resolve_latest_completed_rth_date_et(now_utc=now_post), "2026-12-23")
+        # Saturday after Christmas Friday (2026-12-25) -> resolves to Thursday 2026-12-24 half-day
+        self.assertEqual(
+            journal_db.resolve_latest_completed_rth_date_et(
+                now_utc=dt.datetime(2026, 12, 26, 17, 0, 0, tzinfo=dt.timezone.utc)
+            ),
+            "2026-12-24",
+        )
+        # Tuesday morning after MLK Monday (2026-01-19) -> resolves to Friday 2026-01-16
+        self.assertEqual(
+            journal_db.resolve_latest_completed_rth_date_et(
+                now_utc=dt.datetime(2026, 1, 20, 15, 0, 0, tzinfo=dt.timezone.utc)
+            ),
+            "2026-01-16",
+        )
+
+        # Summer EDT (UTC-4) 16:04 vs 16:05 ET boundary (2026-07-15 Wednesday: 20:04 UTC = 16:04 EDT, 20:05 UTC = 16:05 EDT)
+        now_edt_pre = dt.datetime(2026, 7, 15, 20, 4, 0, tzinfo=dt.timezone.utc)
+        now_edt_post = dt.datetime(2026, 7, 15, 20, 5, 0, tzinfo=dt.timezone.utc)
+        self.assertFalse(journal_db.is_completed_rth_session_et("2026-07-15", now_utc=now_edt_pre))
+        self.assertTrue(journal_db.is_completed_rth_session_et("2026-07-15", now_utc=now_edt_post))
+        self.assertEqual(journal_db.resolve_latest_completed_rth_date_et(now_utc=now_edt_pre), "2026-07-14")
+        self.assertEqual(journal_db.resolve_latest_completed_rth_date_et(now_utc=now_edt_post), "2026-07-15")
+
+        # 2. Mode-independent cred_tag across Standalone <-> Enforcer Link toggles
+        tag_direct = broker_sync.compute_webull_md_cred_tag(" \ufeffWB_KEY_MODE1 ", "WB_SEC_MODE1\u200b")
+        self.assertEqual(len(tag_direct), 24)
+        self.assertEqual(tag_direct, broker_sync.compute_webull_md_cred_tag("WB_KEY_MODE1", "WB_SEC_MODE1"))
+        self.assertEqual(broker_sync.compute_webull_md_cred_tag("", "WB_SEC_MODE1"), "")
+        self.assertEqual(broker_sync.compute_webull_md_cred_tag("BAD KEY SPACE", "WB_SEC_MODE1"), "")
+
+        j_cfg = self.tmp_path / "j_mode_tag.json"
+        e_cfg = self.tmp_path / "e_mode_tag.json"
+        e_cfg.write_text(
+            json.dumps({"brokers": {"WEBULL": {"app_key": "WB_KEY_MODE1", "app_secret": "WB_SEC_MODE1"}}}),
+            encoding="utf-8",
+        )
+        j_cfg.write_text(
+            json.dumps(
+                {
+                    "use_enforcer_credentials": False,
+                    "brokers": {"WEBULL": {"app_key": "WB_KEY_MODE1", "app_secret": "WB_SEC_MODE1"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        m_standalone = broker_sync.resolve_broker_mode(
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(self.tmp_path / "j_tok_none.json"),
+            enforcer_config_path=str(e_cfg),
+            enforcer_token_path=str(self.tmp_path / "e_tok_none.json"),
+        )
+        j_cfg.write_text(
+            json.dumps(
+                {
+                    "use_enforcer_credentials": True,
+                    "brokers": {"WEBULL": {"app_key": "WB_KEY_MODE1", "app_secret": "WB_SEC_MODE1"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        m_enforcer = broker_sync.resolve_broker_mode(
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(self.tmp_path / "j_tok_none.json"),
+            enforcer_config_path=str(e_cfg),
+            enforcer_token_path=str(self.tmp_path / "e_tok_none.json"),
+        )
+        self.assertEqual(m_standalone["active_webull_md_cred_tag"], tag_direct)
+        self.assertEqual(m_enforcer["active_webull_md_cred_tag"], tag_direct)
+        self.assertTrue(m_standalone["active_webull_configured"])
+        self.assertTrue(m_enforcer["active_webull_configured"])
+
+        # 3. `webull_md_state_v1` LRU pruning (max 4), 1-hour write throttle, mark_unentitled, & Year-2 rollover
+        t0 = "2025-12-01T15:00:00Z"
+        self.db.record_webull_md_nonempty_ok(tag_direct, ts_utc=t0, min_update_interval_sec=3600)
+        st0 = self.db.get_webull_md_cred_state(tag_direct)
+        self.assertTrue(st0["verified"])
+        self.assertEqual(st0["first_ok_utc"], t0)
+        self.assertEqual(st0["last_ok_utc"], t0)
+
+        # Within 1 hour -> throttled (no update)
+        self.db.record_webull_md_nonempty_ok(tag_direct, ts_utc="2025-12-01T15:20:00Z", min_update_interval_sec=3600)
+        self.assertEqual(self.db.get_webull_md_cred_state(tag_direct)["last_ok_utc"], t0)
+
+        # Past 1 hour & <=370d (370d minus 10m) -> updates last_ok_utc, keeps first_ok_utc
+        self.db.record_webull_md_nonempty_ok(tag_direct, ts_utc="2026-12-06T14:50:00Z", min_update_interval_sec=3600)
+        st1 = self.db.get_webull_md_cred_state(tag_direct)
+        self.assertEqual(st1["first_ok_utc"], t0)
+        self.assertEqual(st1["last_ok_utc"], "2026-12-06T14:50:00Z")
+
+        # >370 days past first_ok_utc (370d + 5m) MUST roll first_ok_utc even within <3600s of last_ok_utc!
+        self.db.record_webull_md_nonempty_ok(tag_direct, ts_utc="2026-12-06T15:05:00Z", min_update_interval_sec=3600)
+        st2 = self.db.get_webull_md_cred_state(tag_direct)
+        self.assertEqual(st2["first_ok_utc"], "2026-12-06T15:05:00Z")
+        self.assertEqual(st2["last_ok_utc"], "2026-12-06T15:05:00Z")
+
+        # mark_webull_md_unentitled flips verified=False while preserving timestamps; next ok rolls first_ok_utc
+        self.db.mark_webull_md_unentitled(tag_direct)
+        st_un = self.db.get_webull_md_cred_state(tag_direct)
+        self.assertFalse(st_un["verified"])
+        self.assertEqual(st_un["first_ok_utc"], "2026-12-06T15:05:00Z")
+        self.assertEqual(st_un["last_ok_utc"], "2026-12-06T15:05:00Z")
+
+        self.db.record_webull_md_nonempty_ok(tag_direct, ts_utc="2026-12-06T15:15:00Z", min_update_interval_sec=3600)
+        st_rec = self.db.get_webull_md_cred_state(tag_direct)
+        self.assertTrue(st_rec["verified"])
+        self.assertEqual(st_rec["first_ok_utc"], "2026-12-06T15:15:00Z")
+
+        # Max 4 LRU pruning
+        for idx in range(5):
+            t_i = f"2026-12-{10 + idx:02d}T16:00:00Z"
+            self.db.record_webull_md_nonempty_ok(f"tag_lru_{idx:016d}", ts_utc=t_i, min_update_interval_sec=0)
+        conn = self.db._connect()
+        try:
+            raw_m = conn.execute(
+                "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_md_state_v1'"
+            ).fetchone()["meta_value"]
+        finally:
+            conn.close()
+        by_cred = json.loads(raw_m)["by_cred"]
+        self.assertEqual(len(by_cred), 4)
+        self.assertNotIn(tag_direct, by_cred)
+        self.assertNotIn("tag_lru_0000000000000000", by_cred)
+        self.assertIn("tag_lru_0000000000000004", by_cred)
+
+        # 4. `.pnlbak` secret-stripped export deletes `webull_md_state_v1`; `include_secrets=True` preserves it
+        bak_no_sec = self.tmp_path / "wb_md_no_secrets.pnlbak"
+        journal_db.write_journal_backup_file(
+            self.db,
+            str(bak_no_sec),
+            journal_config_path=str(j_cfg),
+            include_secrets=False,
+        )
+        stg_no_dir = self.tmp_path / "stg_no"
+        stg_no = journal_db.stage_journal_backup_restore(str(bak_no_sec), str(stg_no_dir))
+        try:
+            c_no = sqlite3.connect(stg_no["staged_db_path"])
+            try:
+                r_no = c_no.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_md_state_v1'"
+                ).fetchone()
+            finally:
+                c_no.close()
+            self.assertIsNone(r_no)
+        finally:
+            shutil.rmtree(stg_no_dir, ignore_errors=True)
+
+        bak_with_sec = self.tmp_path / "wb_md_with_secrets.pnlbak"
+        journal_db.write_journal_backup_file(
+            self.db,
+            str(bak_with_sec),
+            journal_config_path=str(j_cfg),
+            passphrase="TestBackupPassphrase2026!",
+            include_secrets=True,
+        )
+        stg_yes_dir = self.tmp_path / "stg_yes"
+        stg_yes = journal_db.stage_journal_backup_restore(
+            str(bak_with_sec),
+            str(stg_yes_dir),
+            passphrase="TestBackupPassphrase2026!",
+        )
+        try:
+            c_yes = sqlite3.connect(stg_yes["staged_db_path"])
+            try:
+                r_yes = c_yes.execute(
+                    "SELECT meta_value FROM journal_meta WHERE meta_key = 'webull_md_state_v1'"
+                ).fetchone()
+            finally:
+                c_yes.close()
+            self.assertIsNotNone(r_yes)
+            self.assertIn("tag_lru_0000000000000004", str(r_yes[0]))
+        finally:
+            shutil.rmtree(stg_yes_dir, ignore_errors=True)
+
+    def test_verify_marketdata_endpoint_single_page_spy_probe_guards_and_badges(self) -> None:
+        probe_date = journal_db.resolve_latest_completed_rth_date_et()
+        rth_close_u = int(
+            journal_db.et_naive_to_utc(dt.datetime.fromisoformat(f"{probe_date}T16:00:00"))
+            .replace(tzinfo=dt.timezone.utc)
+            .timestamp()
+        )
+        sample_bars = [
+            {
+                "time": str(rth_close_u - (60 * (5 - i))),
+                "open": "590.10",
+                "high": "590.50",
+                "low": "589.90",
+                "close": "590.40",
+                "volume": "12000",
+            }
+            for i in range(5)
+        ]
+
+        j_cfg = self.tmp_path / "wb_verify_j_cfg.json"
+        j_cfg.write_text(
+            json.dumps(
+                {
+                    "allow_tailscale_serve": True,
+                    "use_enforcer_credentials": False,
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "WB_VERIFY_KEY_1234",
+                            "app_secret": "WB_VERIFY_SEC_5678",
+                            "cached_accounts": [{"id": "acc_1", "account": "WEBULL_11223344", "label": "Webull Margin"}],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cred_tag = broker_sync.compute_webull_md_cred_tag("WB_VERIFY_KEY_1234", "WB_VERIFY_SEC_5678")
+
+        http_calls: list[tuple[str, dict]] = []
+        mode_box = {"mode": "ok_5bars", "enforcer_open": False}
+
+        def _mock_wb_http(uri: str, payload: dict, _hdrs: dict):
+            http_calls.append((uri, copy.deepcopy(payload)))
+            m = mode_box["mode"]
+            if m == "ok_5bars":
+                return 200, {"result": [{"symbol": "SPY", "bars": sample_bars}]}
+            if m == "ok_endtime_ignored":
+                future_ts = str(rth_close_u + 86400 * 3)
+                return 200, {
+                    "result": [
+                        {
+                            "symbol": "SPY",
+                            "bars": [{"time": future_ts, "open": "591", "high": "592", "low": "590", "close": "591.5", "volume": "100"}],
+                        }
+                    ]
+                }
+            if m == "zero_bars":
+                return 200, {"result": []}
+            if m == "bucket3_403":
+                return 403, {"error_code": "NO_QUOTE_PERMISSION", "message": "Market data entitlement required"}
+            if m == "bucket1_token":
+                return 401, {"error_code": "INVALID_ACCESS_TOKEN", "message": "Invalid access token"}
+            if m == "bucket1_ip":
+                return 403, {"error_code": "IP_NOT_IN_WHITELIST", "message": "IP whitelist rejected"}
+            if m == "bucket4_404":
+                return 404, {"error_code": "ROUTE_NOT_FOUND", "message": "Not found"}
+            if m == "unrecognized_200":
+                return 200, {"weird_envelope": 12345}
+            if m == "sym_miss":
+                return 400, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found"}
+            return 500, {"error_code": "INTERNAL_ERR", "message": "boom"}
+
+        broker_sync._clear_webull_wire_memo()
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            config_path=str(self.tmp_path / "missing_enf_v.json"),
+            token_path=str(self.tmp_path / "missing_enf_v_tok.json"),
+            diagnostics_path=str(self.tmp_path / "verify_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "verify_bugs.json"),
+            sync_cooldown_sec=0.0,
+        )
+        ctx.webull_adapter = WebullSyncAdapter(
+            config_path=str(j_cfg),
+            standalone_mode=True,
+            http_get_fn=_mock_wb_http,
+            enforcer_running_fn=lambda: mode_box["enforcer_open"],
+            sleep_fn=lambda _s: None,
+        )
+        # Keep reload_adapters from overwriting our injected mock adapter
+        orig_ensure = ctx.ensure_adapters_current
+        ctx.ensure_adapters_current = lambda: None  # type: ignore[method-assign]
+        port = ctx.bound_port
+        csrf = ctx.csrf_token
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Seed unrelated Webull empty memo + entitlement latch before probe
+            ctx._set_md_empty_memo("WEBULL", "AAPL", probe_date)
+            ctx._latch_md_broker(
+                "WEBULL",
+                identity_hash="stale_id",
+                latch_kind="entitlement",
+                reason="webull_marketdata_unentitled",
+                subtitle="stale",
+                emit_diag=False,
+            )
+
+            # 1. Happy path: 1 single HTTP POST (`SPY`, `US_ETF`, `count="5"`), 0 SQLite ohlcv_days rows,
+            #    verifies cred_tag, clears ALL Webull empty memos and latches!
+            st1, d1 = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st1, 200)
+            self.assertTrue(d1["ok"])
+            self.assertEqual(d1["status"], "verified")
+            self.assertEqual(d1["badge"], "Market Data Verified")
+            self.assertEqual(d1["bars_returned"], 5)
+            self.assertEqual(len(http_calls), 1)
+            self.assertEqual(http_calls[0][0], "/market-data/stocks/bars/list")
+            self.assertEqual(http_calls[0][1]["symbols"], ["SPY"])
+            self.assertEqual(http_calls[0][1]["category"], "US_ETF")
+            self.assertEqual(http_calls[0][1]["count"], "5")
+            self.assertEqual(http_calls[0][1]["end_time"], rth_close_u * 1000)
+            self.assertTrue(self.db.get_webull_md_cred_state(cred_tag)["verified"])
+            self.assertIsNone(ctx._get_active_md_latch("WEBULL"))
+            self.assertFalse(ctx._is_md_empty_memo_active("WEBULL", "AAPL", probe_date, required_interval=1))
+            conn = self.db._connect()
+            try:
+                ohlcv_cnt = conn.execute("SELECT COUNT(*) FROM ohlcv_days").fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(ohlcv_cnt, 0)
+
+            # 2. accept_any_entitled_bar=True passes even if Webull ignores end_time
+            mode_box["mode"] = "ok_endtime_ignored"
+            st_ign, d_ign = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st_ign, 200)
+            self.assertEqual(d_ign["status"], "verified")
+
+            # 3. 0-bar SPY response -> unentitled_or_zero_bars
+            mode_box["mode"] = "zero_bars"
+            st_z, d_z = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st_z, 200)
+            self.assertFalse(d_z["ok"])
+            self.assertEqual(d_z["status"], "unentitled_or_zero_bars")
+            self.assertEqual(d_z["badge"], "Market Data Not Enabled")
+
+            # 4. Bucket 3 403 NO_QUOTE_PERMISSION -> marks unentitled, latches Webull
+            mode_box["mode"] = "bucket3_403"
+            st_b3, d_b3 = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st_b3, 200)
+            self.assertEqual(d_b3["status"], "unentitled_or_zero_bars")
+            self.assertEqual(d_b3["badge"], "Market Data Not Enabled")
+            self.assertFalse(self.db.get_webull_md_cred_state(cred_tag)["verified"])
+            self.assertIsNotNone(ctx._get_active_md_latch("WEBULL"))
+
+            # 5. Bucket 1 token_401 & ip_whitelist
+            mode_box["mode"] = "bucket1_token"
+            st_tok, d_tok = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st_tok, 200)
+            self.assertEqual(d_tok["status"], "token_or_ip_rejected")
+            self.assertEqual(d_tok["badge"], "2FA Token Rejected")
+
+            mode_box["mode"] = "bucket1_ip"
+            st_ip, d_ip = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st_ip, 200)
+            self.assertEqual(d_ip["status"], "token_or_ip_rejected")
+            self.assertEqual(d_ip["badge"], "IP Whitelist Rejected")
+
+            # 6. Bucket 4 404 & HTTP 200 unrecognized payload
+            mode_box["mode"] = "bucket4_404"
+            st_404, d_404 = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st_404, 200)
+            self.assertEqual(d_404["status"], "vendor_or_payload_error")
+            self.assertEqual(d_404["badge"], "Webull API Error")
+
+            mode_box["mode"] = "unrecognized_200"
+            st_unr, d_unr = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st_unr, 200)
+            self.assertEqual(d_unr["status"], "vendor_or_payload_error")
+            self.assertEqual(d_unr["badge"], "Webull API Error")
+
+            # 6b. Audit MEDIUM #1: symbol_not_found -> vendor_or_payload_error (never misclassified as network_error)
+            with ctx._wb_md_quota_lock:
+                ctx._wb_md_req_mono.clear()
+            mode_box["mode"] = "sym_miss"
+            st_sm, d_sm = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st_sm, 200)
+            self.assertEqual(d_sm["status"], "vendor_or_payload_error")
+            self.assertEqual(d_sm["badge"], "Webull API Error")
+
+            # 7. Audit HIGH #1: Active entitlement latch MUST survive an enforcer_live_paused abort!
+            ctx._latch_md_broker(
+                "WEBULL",
+                identity_hash=ctx.webull_adapter.get_marketdata_latch_identities()[0],
+                latch_kind="entitlement",
+                reason="webull_marketdata_unentitled",
+                subtitle="entitlement missing",
+                emit_diag=False,
+            )
+            with ctx._wb_md_quota_lock:
+                ctx._wb_md_req_mono.clear()
+            mode_box["enforcer_open"] = True
+            st_enf, d_enf = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertEqual(st_enf, 200)
+            self.assertEqual(d_enf["status"], "enforcer_live_paused")
+            self.assertIsNotNone(ctx._get_active_md_latch("WEBULL"))
+            mode_box["enforcer_open"] = False
+
+            # 7b. Audit HIGH #2: 3s debounce with sync_cooldown_sec > 0 (and cold-boot time.monotonic() < 3.0 must NOT false-debounce first click!)
+            ctx.sync_cooldown_sec = 10.0
+            try:
+                with ctx._wb_md_quota_lock:
+                    ctx._wb_md_req_mono.clear()
+                    ctx._wb_verify_last_mono = None
+                mode_box["mode"] = "ok_5bars"
+                with unittest.mock.patch("journal_server.time.monotonic", return_value=1.0):
+                    st_cb, d_cb = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+                self.assertEqual(st_cb, 200)
+                self.assertEqual(d_cb["status"], "verified")
+                # Immediate second click 0.5s later MUST debounce fail-fast
+                with unittest.mock.patch("journal_server.time.monotonic", return_value=1.5):
+                    st_db, d_db = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+                self.assertEqual(st_db, 200)
+                self.assertEqual(d_db["status"], "rate_limited")
+                self.assertGreaterEqual(int(d_db.get("retry_after_sec") or 0), 1)
+            finally:
+                ctx.sync_cooldown_sec = 0.0
+                with ctx._wb_md_quota_lock:
+                    ctx._wb_verify_last_mono = None
+
+            # 8. Active sync job yield (`sync_running`)
+            with ctx.jobs._lock:
+                ctx.jobs._state["running"] = True
+            try:
+                st_sync, d_sync = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+                self.assertEqual(st_sync, 200)
+                self.assertEqual(d_sync["status"], "sync_running")
+            finally:
+                with ctx.jobs._lock:
+                    ctx.jobs._state["running"] = False
+
+            # 9. Sliding-window 9-per-31s quota fail-fast (no sleep!)
+            now_m = time.monotonic()
+            with ctx._wb_md_quota_lock:
+                ctx._wb_md_req_mono.clear()
+                for _ in range(9):
+                    ctx._wb_md_req_mono.append(now_m)
+            t0_q = time.monotonic()
+            st_rl, d_rl = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+            self.assertLess(time.monotonic() - t0_q, 1.5)
+            self.assertEqual(st_rl, 200)
+            self.assertEqual(d_rl["status"], "rate_limited")
+            self.assertGreaterEqual(int(d_rl.get("retry_after_sec") or 0), 1)
+            with ctx._wb_md_quota_lock:
+                ctx._wb_md_req_mono.clear()
+
+            # 10. Non-empty request body rejected with 400
+            st_bad, d_bad = self._http_post_json(
+                port, "/api/webull/verify-marketdata", {"app_key": "SHOULD_REJECT"}, csrf
+            )
+            self.assertEqual(st_bad, 400)
+            self.assertFalse(d_bad["ok"])
+
+            # 11. Maintenance / update mode rejected with 409
+            self.assertTrue(ctx.jobs.begin_maintenance("backup_test")[0])
+            try:
+                st_m, d_m = self._http_post_json(port, "/api/webull/verify-marketdata", {}, csrf)
+                self.assertEqual(st_m, 409)
+                self.assertEqual(d_m.get("code"), "server_busy")
+            finally:
+                ctx.jobs.finish_maintenance()
+
+            # 12. Tailscale remote session blocked with 403 host_only_action
+            st_ts, d_ts = self._http_post_json(
+                port,
+                "/api/webull/verify-marketdata",
+                {},
+                csrf,
+                extra_headers={
+                    "X-Forwarded-Host": "desk.tail123.ts.net",
+                    "X-Forwarded-Proto": "https",
+                    "Origin": "https://desk.tail123.ts.net",
+                },
+            )
+            self.assertEqual(st_ts, 403)
+            self.assertEqual(d_ts.get("code"), "host_only_action")
+        finally:
+            ctx.ensure_adapters_current = orig_ensure
+            srv.shutdown()
+            srv.server_close()
+
+    def test_silent_200_zero_bars_streak_bucket4_360d_renewal_and_live_recovery(self) -> None:
+        rth_dates = self._recent_completed_rth_dates(3)
+        d0, d1, d2 = rth_dates[0], rth_dates[1], rth_dates[2]
+        old_date = (dt.date.fromisoformat(d0) - dt.timedelta(days=55)).isoformat()
+        # Find a recent Saturday
+        sat_d = dt.date.fromisoformat(d0)
+        while sat_d.weekday() != 5:
+            sat_d -= dt.timedelta(days=1)
+        wknd_date = sat_d.isoformat()
+
+        execs = []
+        seq = 1
+        for sym, d_et in (
+            ("TICKA", d0),
+            ("TICKB", d1),
+            ("TICKC", d2),
+            ("TICKOLD", old_date),
+            ("TICKWK", wknd_date),
+        ):
+            execs.append(
+                self._mk_exec(
+                    exec_id=f"{sym}_b", account="WEBULL_303", symbol=sym, exec_time_et=f"{d_et} 09:40:00",
+                    side="BUY", qty="100", price="50.00", source_seq=seq,
+                )
+            )
+            seq += 1
+            execs.append(
+                self._mk_exec(
+                    exec_id=f"{sym}_s", account="WEBULL_303", symbol=sym, exec_time_et=f"{d_et} 09:45:00",
+                    side="SELL", qty="100", price="51.00", source_seq=seq,
+                )
+            )
+            seq += 1
+        self.db.ingest_executions(execs)
+        self.db.rebuild_trades()
+
+        j_cfg = self.tmp_path / "wb_blindspot_j_cfg.json"
+        j_cfg.write_text(
+            json.dumps(
+                {
+                    "auto_fetch_chart_bars": True,
+                    "use_enforcer_credentials": False,
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "WB_BLIND_KEY_1",
+                            "app_secret": "WB_BLIND_SEC_1",
+                            "cached_accounts": [{"id": "acc1", "account": "WEBULL_303", "label": "Webull"}],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cred_tag = broker_sync.compute_webull_md_cred_tag("WB_BLIND_KEY_1", "WB_BLIND_SEC_1")
+        scenario = {"mode": "zero"}
+
+        d0_bar_ts = int(
+            journal_db.et_naive_to_utc(dt.datetime.fromisoformat(f"{d0}T09:40:00"))
+            .replace(tzinfo=dt.timezone.utc)
+            .timestamp()
+        )
+        prior_bar_ts = int(
+            journal_db.et_naive_to_utc(dt.datetime.fromisoformat(f"{d2}T09:40:00"))
+            .replace(tzinfo=dt.timezone.utc)
+            .timestamp()
+        )
+
+        def _mock_wb_http(_uri: str, payload: dict, _hdrs: dict):
+            m = scenario["mode"]
+            sym_q = (payload.get("symbols") or ["TICKA"])[0]
+            if m == "zero":
+                return 200, {"result": []}
+            if m == "lookback_only":
+                return 200, {
+                    "result": [
+                        {
+                            "symbol": sym_q,
+                            "bars": [
+                                {"time": str(prior_bar_ts), "open": "49", "high": "50", "low": "48.5", "close": "49.5", "volume": "500"}
+                            ],
+                        }
+                    ]
+                }
+            if m == "bucket4":
+                return 404, {"error_code": "ROUTE_NOT_FOUND", "message": "not found"}
+            if m == "bars_ok":
+                return 200, {
+                    "result": [
+                        {
+                            "symbol": sym_q,
+                            "bars": [
+                                {"time": str(d0_bar_ts), "open": "50.0", "high": "51.2", "low": "49.8", "close": "51.0", "volume": "900"}
+                            ],
+                        }
+                    ]
+                }
+            return 200, {"result": []}
+
+        ad_wb = WebullSyncAdapter(
+            config_path=str(j_cfg),
+            standalone_mode=True,
+            http_get_fn=_mock_wb_http,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        ad_sc_none = SchwabSyncAdapter(
+            token_path=str(self.tmp_path / "missing_sc_bs.json"),
+            config_path=str(self.tmp_path / "missing_sc_bs_cfg.json"),
+            owns_token=True,
+            enforcer_running_fn=lambda: False,
+        )
+        ctx = journal_server.JournalAppContext(
+            db=self.db,
+            schwab_adapter=ad_sc_none,
+            webull_adapter=ad_wb,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(self.tmp_path / "missing_sc_bs.json"),
+            config_path=str(self.tmp_path / "missing_enf_bs.json"),
+            token_path=str(self.tmp_path / "missing_enf_bs_tok.json"),
+            diagnostics_path=str(self.tmp_path / "bs_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "bs_bugs.json"),
+            sync_cooldown_sec=0.0,
+        )
+        ctx.ensure_adapters_current = lambda: None  # type: ignore[method-assign]
+
+        # 1. Unverified creds + silent HTTP 200 0 bars -> appends WEBULL_MD_SETUP_HINT & emits WARN
+        st_u, doc_u = ctx.fetch_chart_bars_coordinated("TICKA", d0, manual=True)
+        self.assertEqual(st_u, 200)
+        self.assertEqual(doc_u["md_setup_hint"], broker_sync.WEBULL_MD_SETUP_HINT)
+        self.assertIn("Nasdaq Basic Non-Display", doc_u["subtitle"])
+        # Persists across subsequent offline GET snapshot re-render!
+        snap_u = ctx.get_chart_bars_snapshot("TICKA", d0)
+        self.assertTrue(snap_u["empty_bars_cached"])
+        self.assertEqual(snap_u["md_setup_hint"], broker_sync.WEBULL_MD_SETUP_HINT)
+        self.assertTrue(snap_u["subtitle"].startswith("No intraday bars returned by broker for this session"))
+        self.assertIn("Nasdaq Basic Non-Display", snap_u["subtitle"])
+
+        raw_evs, _, _ = ctx.diagnostics.read_recent_events()
+        zero_warns = [e for e in raw_evs if e.get("event") == "marketdata_zero_bars_unverified"]
+        self.assertEqual(len(zero_warns), 1)
+        self.assertFalse(zero_warns[0]["detail"]["md_verified"])
+        self.assertEqual(zero_warns[0]["detail"]["consecutive_zero_rth_pairs"], 1)
+
+        # 2. Previously verified creds (30d old): 1-2 isolated 0-bar pairs, >45d date, weekend, & non-empty lookback suppress hint;
+        #    3rd distinct recent completed RTH 0-bar pair triggers WEBULL_MD_RENEWAL_HINT!
+        ctx._reset_webull_md_runtime_state(clear_wire_memo=True, clear_counters=True)
+        d_30d_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.record_webull_md_nonempty_ok(cred_tag, ts_utc=d_30d_ago, min_update_interval_sec=0)
+
+        # >45d date and weekend do NOT increment streak or append hint
+        _, doc_old = ctx.fetch_chart_bars_coordinated("TICKOLD", old_date, manual=True)
+        self.assertEqual(doc_old.get("md_setup_hint", ""), "")
+        _, doc_wk = ctx.fetch_chart_bars_coordinated("TICKWK", wknd_date, manual=True)
+        self.assertEqual(doc_wk.get("md_setup_hint", ""), "")
+        self.assertEqual(len(ctx._wb_consecutive_rth_zero_pairs), 0)
+
+        # Non-empty lookback_bars proves market data works -> suppresses hint and clears streak
+        scenario["mode"] = "lookback_only"
+        _, doc_lb = ctx.fetch_chart_bars_coordinated("TICKA", d0, manual=True)
+        self.assertEqual(doc_lb.get("md_setup_hint", ""), "")
+        self.assertEqual(len(ctx._wb_consecutive_rth_zero_pairs), 0)
+
+        # 1st & 2nd distinct RTH zero-bar pairs: suppressed
+        scenario["mode"] = "zero"
+        ctx._reset_webull_md_runtime_state(clear_wire_memo=False, clear_counters=False)
+        _, doc_z1 = ctx.fetch_chart_bars_coordinated("TICKA", d0, manual=True)
+        self.assertEqual(doc_z1.get("md_setup_hint", ""), "")
+        _, doc_z2 = ctx.fetch_chart_bars_coordinated("TICKB", d1, manual=True)
+        self.assertEqual(doc_z2.get("md_setup_hint", ""), "")
+        self.assertEqual(len(ctx._wb_consecutive_rth_zero_pairs), 2)
+
+        # 3rd distinct RTH zero-bar pair -> surfaces WEBULL_MD_RENEWAL_HINT + emits WARN
+        _, doc_z3 = ctx.fetch_chart_bars_coordinated("TICKC", d2, manual=True)
+        self.assertEqual(doc_z3["md_setup_hint"], broker_sync.WEBULL_MD_RENEWAL_HINT)
+        self.assertIn("1-year expiration", doc_z3["subtitle"])
+        self.assertEqual(len(ctx._wb_consecutive_rth_zero_pairs), 3)
+
+        # 3. Bucket 4 error when first_ok_utc is 365d old -> surfaces WEBULL_MD_RENEWAL_HINT
+        d_365d_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=365)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        d_5m_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = self.db._connect()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_md_state_v1', ?, ?)",
+                (
+                    json.dumps({"by_cred": {cred_tag: {"first_ok_utc": d_365d_ago, "last_ok_utc": d_5m_ago, "verified": True}}}),
+                    d_5m_ago,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        scenario["mode"] = "bucket4"
+        _, doc_b4 = ctx.fetch_chart_bars_coordinated("TICKA", d0, manual=True)
+        self.assertEqual(doc_b4["md_setup_hint"], broker_sync.WEBULL_MD_RENEWAL_HINT)
+        self.assertIn("1-year expiration", doc_b4["subtitle"])
+
+        # 4. Year-2 silent-expiry recovery: recovering with >0 bars after >=3 RTH zero-bar streak
+        #    while first_ok_utc is 365d old (and last_ok_utc is only 5m ago!) rolls first_ok_utc -> now,
+        #    so a subsequent Bucket 4 error NO LONGER reports Year-1 expiry!
+        self.assertGreaterEqual(len(ctx._wb_consecutive_rth_zero_pairs), 3)
+        broker_sync._set_webull_wire_memo("TICKA", "TICKA", "US_STOCK")
+        ctx._set_md_empty_memo("WEBULL", "TICKA", d0)
+        ctx._latch_md_broker(
+            "WEBULL",
+            identity_hash="old_ent_id",
+            latch_kind="entitlement",
+            reason="webull_marketdata_unentitled",
+            subtitle="old",
+            emit_diag=False,
+        )
+        scenario["mode"] = "bars_ok"
+        st_rec, doc_rec = ctx.fetch_chart_bars_coordinated("TICKA", d0, manual=True)
+        self.assertEqual(st_rec, 200)
+        self.assertTrue(doc_rec["fetched"])
+        self.assertEqual(len(doc_rec["bars"]), 1)
+        # Manual retry preserved _WEBULL_SYMBOL_WIRE_MEMO!
+        self.assertEqual(broker_sync._get_webull_wire_memo("TICKA"), ("TICKA", "US_STOCK"))
+        # first_ok_utc rolled forward past Year-1!
+        st_after_roll = self.db.get_webull_md_cred_state(cred_tag)
+        self.assertTrue(st_after_roll["verified"])
+        self.assertNotEqual(st_after_roll["first_ok_utc"], d_365d_ago)
+        self.assertEqual(len(ctx._wb_consecutive_rth_zero_pairs), 0)
+
+        # Subsequent Bucket 4 on TICKB must NOT show Year-1 renewal hint anymore
+        scenario["mode"] = "bucket4"
+        _, doc_b4_y2 = ctx.fetch_chart_bars_coordinated("TICKB", d1, manual=True)
+        self.assertEqual(doc_b4_y2.get("md_setup_hint", ""), "")
+
+        # Also verify Year-2 rollover via `verify_webull_marketdata()` when first_ok_utc is 365d old & last_ok_utc is 5m ago
+        conn = self.db._connect()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('webull_md_state_v1', ?, ?)",
+                (
+                    json.dumps({"by_cred": {cred_tag: {"first_ok_utc": d_365d_ago, "last_ok_utc": d_5m_ago, "verified": True}}}),
+                    d_5m_ago,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with ctx._wb_md_quota_lock:
+            ctx._wb_md_req_mono.clear()
+        scenario["mode"] = "bars_ok"
+        st_vr, d_vr = ctx.verify_webull_marketdata()
+        self.assertEqual(st_vr, 200)
+        self.assertEqual(d_vr["status"], "verified")
+        self.assertNotEqual(self.db.get_webull_md_cred_state(cred_tag)["first_ok_utc"], d_365d_ago)
+
+        # 5. Unified reset clears wire memo too (used by /api/settings/webull/save & /api/settings/mode)
+        self.assertIsNotNone(broker_sync._get_webull_wire_memo("TICKA"))
+        ctx._reset_webull_md_runtime_state(clear_wire_memo=True)
+        self.assertIsNone(broker_sync._get_webull_wire_memo("TICKA"))
+
+    def test_support_bundle_webull_diagnostics_zero_redaction_tripwire_zero_token_io_and_48kb_cap(self) -> None:
+        rth_d = self._recent_completed_rth_dates(1)[0]
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    exec_id="z_b", account="WEBULL_887766", symbol="ZORRO", exec_time_et=f"{rth_d} 09:35:00",
+                    side="BUY", qty="10", price="12.00", source_seq=1,
+                ),
+                self._mk_exec(
+                    exec_id="z_s", account="WEBULL_887766", symbol="ZORRO", exec_time_et=f"{rth_d} 09:40:00",
+                    side="SELL", qty="10", price="12.50", source_seq=2,
+                ),
+                self._mk_exec(
+                    exec_id="ok_b", account="WEBULL_887766", symbol="OK", exec_time_et=f"{rth_d} 10:00:00",
+                    side="BUY", qty="10", price="20.00", source_seq=3,
+                ),
+                self._mk_exec(
+                    exec_id="ok_s", account="WEBULL_887766", symbol="OK", exec_time_et=f"{rth_d} 10:05:00",
+                    side="SELL", qty="10", price="20.50", source_seq=4,
+                ),
+            ]
+        )
+        self.db.rebuild_trades()
+        self.db.record_webull_trading_sync_ok("2026-12-23T18:40:00Z")
+
+        enf_dir = self.tmp_path / ".pnl_enforcer"
+        enf_conf_dir = enf_dir / "conf"
+        enf_conf_dir.mkdir(parents=True, exist_ok=True)
+        enf_tok_path = enf_conf_dir / "token.txt"
+        enf_tok_path.write_text("SECRET_2FA_TOKEN_DO_NOT_READ_999999", encoding="utf-8")
+        enf_cfg = enf_dir / "enforcer_config.json"
+        enf_cfg.write_text(
+            json.dumps(
+                {
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "WB_CANARY_KEY_TAIL9876",
+                            "app_secret": "WB_CANARY_SEC_ABCD1234",
+                            "cached_accounts": [{"id": "acc88", "account": "WEBULL_887766", "label": "Webull Margin"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        j_cfg = self.tmp_path / "wb_diag_j_cfg.json"
+        j_cfg.write_text(json.dumps({"use_enforcer_credentials": True, "auto_fetch_chart_bars": True}), encoding="utf-8")
+
+        scenario = {"mode": "latch_403"}
+
+        def _mock_wb_http(_uri: str, _payload: dict, _hdrs: dict):
+            m = scenario["mode"]
+            if m == "latch_403":
+                return 403, {"error_code": "ERR_ZORRO_DENIED", "message": "Market data permission denied for ZORRO"}
+            if m == "zero":
+                return 200, {"result": []}
+            if m == "token_401":
+                return 401, {"error_code": "INVALID_ACCESS_TOKEN", "message": "Invalid access token"}
+            if m == "b4_500":
+                return 500, {"error_code": "VENDOR_DOWN", "message": "Internal error"}
+            if m == "bars_ok":
+                ts_u = int(
+                    journal_db.et_naive_to_utc(dt.datetime.fromisoformat(f"{rth_d}T09:35:00"))
+                    .replace(tzinfo=dt.timezone.utc)
+                    .timestamp()
+                )
+                return 200, {
+                    "result": [
+                        {"symbol": "ZORRO", "bars": [{"time": str(ts_u), "open": "12", "high": "13", "low": "11.5", "close": "12.5", "volume": "500"}]}
+                    ]
+                }
+            return 200, {"result": []}
+
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            config_path=str(enf_cfg),
+            token_path=str(self.tmp_path / "missing_sc_diag.json"),
+            diagnostics_path=str(self.tmp_path / "wb_diag_bundle.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "wb_diag_bugs.json"),
+            sync_cooldown_sec=0.0,
+        )
+        ctx.webull_adapter = WebullSyncAdapter(
+            config_path=str(enf_cfg),
+            standalone_mode=False,
+            webull_token_path=str(enf_tok_path),
+            http_get_fn=_mock_wb_http,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        # Prime in-memory diag meta so enforcer_linked_2fa can reflect cached token_state without reading token.txt
+        with ctx.webull_adapter._diag_meta_lock:
+            ctx.webull_adapter._last_diag_meta.update({"ready": True, "status": "ready", "token_state": "ok", "account_count": 1})
+        ctx.ensure_adapters_current = lambda: None  # type: ignore[method-assign]
+        sent_packets: list[dict] = []
+        ctx._support_packet_post_fn = lambda payload_b, tester_tag: (
+            sent_packets.append(json.loads(payload_b.decode("utf-8")))
+            or {"ok": True, "http_code": 200, "reference_id": tester_tag, "filename": "packet_wb_diag.json"}
+        )
+
+        # Trigger ticker-contaminated Bucket 3 403 (`ERR_ZORRO_DENIED`)
+        ctx.fetch_chart_bars_coordinated("ZORRO", rth_d, manual=True)
+
+        port = ctx.bound_port
+        csrf = ctx.csrf_token
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Guard: zero `open()` calls on `token.txt` during bundle build & send!
+            import builtins
+
+            token_opens: list[str] = []
+            orig_open = builtins.open
+
+            def _guarded_open(file, *args, **kwargs):
+                try:
+                    p_str = os.fspath(file) if not isinstance(file, int) else ""
+                except TypeError:
+                    p_str = ""
+                if isinstance(p_str, str) and os.path.basename(p_str).lower() == "token.txt":
+                    token_opens.append(p_str)
+                return orig_open(file, *args, **kwargs)
+
+            with unittest.mock.patch("builtins.open", side_effect=_guarded_open):
+                st_b, res_b = self._http_post_json(port, "/api/diagnostics/bundle", {"user_note": ""}, csrf)
+                self.assertEqual(st_b, 200)
+                self.assertTrue(res_b["ok"])
+                self.assertEqual(res_b["redaction_count"], 0, msg=res_b.get("pretty_json"))
+                st_s, res_s = self._http_post_json(
+                    port,
+                    "/api/support/send-bundle",
+                    {"user_note": "", "preview_hash": res_b["packet_preview_hash"]},
+                    csrf,
+                )
+                self.assertEqual(st_s, 200)
+                self.assertTrue(res_s["ok"])
+
+            self.assertEqual(token_opens, [], f"Support bundle MUST never open token.txt: {token_opens}")
+            self.assertEqual(len(sent_packets), 1)
+            journal_server._assert_safe_support_packet_envelope(sent_packets[0])
+
+            pretty = res_b["pretty_json"]
+            for forbidden in (
+                "ZORRO",
+                "WEBULL_887766",
+                "TAIL9876",
+                "WB_CANARY_KEY_TAIL9876",
+                "WB_CANARY_SEC_ABCD1234",
+                "SECRET_2FA_TOKEN_DO_NOT_READ_999999",
+            ):
+                self.assertNotIn(forbidden, pretty)
+
+            wd = res_b["bundle"]["webull_diagnostics"]
+            self.assertTrue(wd["configured"])
+            self.assertTrue(wd["enforcer_linked_2fa"])
+            self.assertEqual(wd["trading_sync_last_ok_utc"], "2026-12-23T18:40:00Z")
+            self.assertFalse(wd["md_verified_for_current_creds"])
+            self.assertTrue(wd["circuit_breaker_state"]["latched"])
+            self.assertEqual(wd["circuit_breaker_state"]["reason"], "webull_marketdata_unentitled")
+            self.assertEqual(wd["circuit_breaker_state"]["http_status"], 403)
+            # Ticker-contaminated ERR_ZORRO_DENIED MUST be dropped to ""
+            self.assertEqual(wd["circuit_breaker_state"]["error_code"], "")
+            self.assertEqual(wd["session_counters"]["marketdata_unentitled"], 1)
+            self.assertEqual(wd["inferred_hint"], "likely_unclaimed_or_expired_nasdaq_basic")
+            self.assertTrue(len(wd["recent_md_events"]) >= 1)
+            self.assertEqual(wd["recent_md_events"][-1]["error_code"], "")
+
+            # Verify deterministic `inferred_hint` state transitions:
+            # (a) token_401 -> token_or_ip_rejected
+            scenario["mode"] = "token_401"
+            ctx.fetch_chart_bars_coordinated("ZORRO", rth_d, manual=True)
+            self.assertEqual(
+                ctx.build_sanitized_support_bundle("")["bundle"]["webull_diagnostics"]["inferred_hint"],
+                "token_or_ip_rejected",
+            )
+            # (b) unverified zero bars -> unverified_zero_bars
+            ctx._reset_webull_md_runtime_state(clear_wire_memo=True, clear_counters=True)
+            scenario["mode"] = "zero"
+            ctx.fetch_chart_bars_coordinated("ZORRO", rth_d, manual=True)
+            b_zero = ctx.build_sanitized_support_bundle("")
+            self.assertEqual(b_zero["redaction_count"], 0)
+            self.assertEqual(b_zero["bundle"]["webull_diagnostics"]["inferred_hint"], "unverified_zero_bars")
+            # (c) unclassified vendor 5xx error -> unclassified_vendor_error
+            ctx._reset_webull_md_runtime_state(clear_wire_memo=True, clear_counters=True)
+            scenario["mode"] = "b4_500"
+            ctx.fetch_chart_bars_coordinated("ZORRO", rth_d, manual=True)
+            self.assertEqual(
+                ctx.build_sanitized_support_bundle("")["bundle"]["webull_diagnostics"]["inferred_hint"],
+                "unclassified_vendor_error",
+            )
+            # (d) recovery with bars_ok -> immediately transitions back to "ok" (never sticky on morning error!)
+            scenario["mode"] = "bars_ok"
+            ctx.fetch_chart_bars_coordinated("ZORRO", rth_d, manual=True)
+            b_ok = ctx.build_sanitized_support_bundle("")
+            self.assertEqual(b_ok["redaction_count"], 0)
+            self.assertEqual(b_ok["bundle"]["webull_diagnostics"]["inferred_hint"], "ok")
+            self.assertTrue(b_ok["bundle"]["webull_diagnostics"]["md_verified_for_current_creds"])
+
+            # (e) unverified_not_probed on fresh unverified creds + Audit HIGH #3 / Tier-1 backfill check
+            ctx._reset_webull_md_runtime_state(clear_wire_memo=True, clear_counters=True)
+            conn = self.db._connect()
+            try:
+                conn.execute("DELETE FROM journal_meta WHERE meta_key = 'webull_md_state_v1'")
+                conn.commit()
+            finally:
+                conn.close()
+            b_unp = ctx.build_sanitized_support_bundle("")
+            self.assertEqual(b_unp["bundle"]["webull_diagnostics"]["inferred_hint"], "unverified_not_probed")
+            # Even with empty in-memory `_wb_recent_md_events`, Tier-1 JSONL backfills Webull events cleanly
+            self.assertGreaterEqual(len(b_unp["bundle"]["webull_diagnostics"]["recent_md_events"]), 1)
+
+            # Audit HIGH #3: verify_webull_marketdata receiving ticker-contaminated ERR_ZORRO_DENIED
+            # must NOT leak ZORRO into recent_diagnostic_events OR summary.last_warn_or_error!
+            scenario["mode"] = "latch_403"
+            st_vz, d_vz = ctx.verify_webull_marketdata()
+            self.assertEqual(st_vz, 200)
+            self.assertEqual(d_vz["status"], "unentitled_or_zero_bars")
+            self.assertEqual(d_vz["error_code"], "")
+            b_vz = ctx.build_sanitized_support_bundle("")
+            self.assertEqual(b_vz["redaction_count"], 0)
+            self.assertNotIn("ZORRO", b_vz["pretty_json"])
+            self.assertNotIn("zorro", b_vz["pretty_json"])
+
+            # Also verify late-imported ticker scrubbed inside `_sanitize_support_bundle_event` itself!
+            raw_late_ev = {
+                "ts_utc": "2026-12-23T19:00:00Z",
+                "pid": 1,
+                "version": journal_server.APP_VERSION,
+                "level": "WARN",
+                "category": "broker_setup",
+                "event": "webull_verify_md",
+                "detail": {"broker": "webull", "status": "vendor_or_payload_error", "error_code": "err_zorro_denied"},
+            }
+            sev_late, red_late = journal_server._sanitize_support_bundle_event(raw_late_ev, {}, (), ("ZORRO",))
+            self.assertIsNotNone(sev_late)
+            assert sev_late is not None
+            self.assertNotIn("error_code", sev_late.get("detail") or {})
+            self.assertEqual(red_late, 1)
+
+            # (f) 48 KB size cap trimming trims `recent_md_events` cleanly to <= 3 entries without corrupting JSON
+            with ctx._md_lock:
+                ctx._wb_recent_md_events.clear()
+                for idx_e in range(10):
+                    ctx._append_wb_recent_md_event_locked(
+                        event="marketdata_fetch_issue",
+                        reason="webull_marketdata_error",
+                        http_status=500,
+                        error_code=f"err_code_{idx_e}",
+                        body_shape="json_dict",
+                        token_state="none",
+                    )
+            with unittest.mock.patch.object(journal_server, "MAX_SUPPORT_BUNDLE_BYTES", 3500):
+                b_cap = ctx.build_sanitized_support_bundle("")
+            self.assertTrue(b_cap["truncated"])
+            self.assertLessEqual(len(b_cap["bundle"]["webull_diagnostics"]["recent_md_events"]), 3)
+            # JSON parses cleanly
+            self.assertIsInstance(json.loads(b_cap["pretty_json"]), dict)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_spane_webull_dom_callout_verify_button_js_and_readme_setup_section(self) -> None:
+        html_src = journal_server.DASHBOARD_HTML_TEMPLATE
+        idx_pane = html_src.index('id="spaneWebull"')
+        idx_gen = html_src.index('id="spaneGeneral"', idx_pane)
+        pane_html = html_src[idx_pane:idx_gen]
+
+        # 1. Collapsible setup guide placed ABOVE #wbStandaloneFormWrap so both modes see it
+        self.assertIn('id="wbSetupGuideDetails"', pane_html)
+        self.assertLess(pane_html.index('id="wbSetupGuideDetails"'), pane_html.index('id="wbStandaloneFormWrap"'))
+        for needle in (
+            "webull.com/developer/center",
+            "live",
+            "paperTrade",
+            "Access Credentials",
+            "Market Data",
+            "Trading",
+            "Advanced Quotes",
+            "?mode=openApi",
+            "Nasdaq Basic Non-Display",
+            "Desktop/Mobile app quote subscriptions are separate from OpenAPI",
+            "OPRA Real-Time Non-Display",
+            "Totalview",
+        ):
+            self.assertIn(needle, pane_html, f"Missing expected setup guide copy: {needle!r}")
+
+        # 2. Verify Chart Data (SPY) button & result box accessible in both Standalone and Enforcer Link modes,
+        #    and listed in hostOnlyIds for Tailscale remote blocking
+        self.assertIn('id="wbVerifyMdBtn"', pane_html)
+        self.assertIn('id="wbVerifyMdResultBox"', pane_html)
+        self.assertGreater(pane_html.index('id="wbVerifyMdBtn"'), pane_html.index('id="wbSaveDiscoverBtn"'))
+        self.assertIn('"wbVerifyMdBtn"', html_src)
+        idx_ho = html_src.index("const hostOnlyIds = [")
+        idx_ho_end = html_src.index("];", idx_ho)
+        self.assertIn('"wbVerifyMdBtn"', html_src[idx_ho:idx_ho_end])
+
+        # 3. Chart subtitle Webull Setup link wiring
+        self.assertIn('data-act", "open_webull_setup"', html_src)
+        self.assertIn('act === "open_webull_setup"', html_src)
+        self.assertIn('openSettingsModal("webull")', html_src)
+
+        # 4. README.md Webull OpenAPI Setup section & anchor link
+        readme_path = pathlib.Path(__file__).resolve().parent / "README.md"
+        readme_txt = readme_path.read_text(encoding="utf-8")
+        self.assertIn("### Webull OpenAPI Setup (Trade Sync & 1m Execution Charts)", readme_txt)
+        self.assertIn("#webull-openapi-setup-trade-sync--1m-execution-charts", readme_txt)
+        for r_needle in (
+            "webull.com/developer/center/mall?mode=openApi",
+            "Nasdaq Basic Non-Display",
+            "Desktop/Mobile app quote subscriptions are separate from OpenAPI",
+            "OPRA Real-Time Non-Display",
+            "Verify Chart Data (SPY)",
+        ):
+            self.assertIn(r_needle, readme_txt, f"Missing expected README Webull guidance: {r_needle!r}")
+
+        # 5. Node.js full syntax check & targeted JS helper verification
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+        m_sc = re.search(r"<script>(.*)</script>", html_src, flags=re.DOTALL)
+        self.assertIsNotNone(m_sc)
+        assert m_sc is not None
+        js_code = m_sc.group(1)
+
+        js_chk_path = self.tmp_path / "full_index_check.js"
+        js_chk_path.write_text(js_code, encoding="utf-8")
+        chk_res = subprocess.run(
+            [node_bin, "--check", str(js_chk_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(chk_res.returncode, 0, msg=f"INDEX_HTML JS syntax error:\n{chk_res.stderr}")
+
+        # Verify renderWebullVerifyMdResult builds pure DOM nodes (never innerHTML)
+        idx_fn = js_code.index("function renderWebullVerifyMdResult(")
+        idx_fn_end = js_code.index("\n  }", idx_fn) + 4
+        fn_render_verify = js_code[idx_fn:idx_fn_end]
+        harness = (
+            "const assert = require('assert');\n"
+            "function mkEl(tag) {\n"
+            "  return {\n"
+            "    tagName: tag.toUpperCase(), style: {}, children: [], className: '', _text: '',\n"
+            "    get textContent() { return this.children.length ? this.children.map(c => c.textContent).join('') : this._text; },\n"
+            "    set textContent(v) { this.children = []; this._text = String(v == null ? '' : v); },\n"
+            "    set innerHTML(_v) { throw new Error('innerHTML forbidden'); },\n"
+            "    appendChild(c) { this.children.push(c); return c; }\n"
+            "  };\n"
+            "}\n"
+            "const box = mkEl('div');\n"
+            "const document = { getElementById: (id) => (id === 'wbVerifyMdResultBox' ? box : null), createElement: mkEl };\n"
+            + fn_render_verify
+            + "\n"
+            "renderWebullVerifyMdResult('Market Data Verified', 'ok', 'Loaded 5 SPY candles <script>x</script>');\n"
+            "assert.strictEqual(box.style.display, 'flex');\n"
+            "assert.strictEqual(box.children.length, 2);\n"
+            "assert.strictEqual(box.children[0].className, 'settings-badge ok');\n"
+            "assert.strictEqual(box.children[0].textContent, 'Market Data Verified');\n"
+            "assert.strictEqual(box.children[1].textContent, 'Loaded 5 SPY candles <script>x</script>');\n"
+            "console.log('WB_VERIFY_UI_DOM_OK');\n"
+        )
+        res_n = _run_node_harness(node_bin, self.tmp_path, "wb_verify_ui_harness.js", harness)
+        self.assertEqual(res_n.returncode, 0, msg=f"WB Verify UI harness failed:\n{res_n.stdout}\n{res_n.stderr}")
+        self.assertIn("WB_VERIFY_UI_DOM_OK", res_n.stdout)
+
+
 def _iter_suite_tests(suite: unittest.TestSuite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
