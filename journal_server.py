@@ -310,6 +310,7 @@ try:
         AI_PROMPT_SCHEMA_VERSION,
         ALLOWED_AI_PROVIDERS,
         ALLOWED_AI_SOURCES,
+        ALLOWED_CHART_TZ_MODES,
         ALLOWED_TRACK_STATES,
         BackupValidationError,
         CHART_LOOKBACK_CAL_DAYS,
@@ -11687,6 +11688,7 @@ class JournalAppContext:
                 accepted_rev.reverse()
                 prior_sessions = accepted_rev
 
+        sess_start_utc, sess_end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
         return {
             "ok": True,
             "symbol": sym,
@@ -11703,6 +11705,8 @@ class JournalAppContext:
                 "trade_summaries": {},
             },
             "date": trade_date_et,
+            "session_start_ts_utc": sess_start_utc,
+            "session_end_ts_utc": sess_end_utc_excl,
             "traded": session_ctx["traded"],
             "asset_type": session_ctx["asset_type"],
             "is_today": is_today,
@@ -16094,6 +16098,7 @@ def make_request_handler(ctx: JournalAppContext):
                     return
 
             validated_chart_prefs: Optional[Dict[str, Any]] = None
+            raw_cp_has_tz = isinstance(body.get("chart_prefs"), dict) and ("tz_mode" in body["chart_prefs"])
             if "chart_prefs" in body:
                 try:
                     validated_chart_prefs = normalize_chart_prefs(body["chart_prefs"], strict=True)
@@ -16126,7 +16131,13 @@ def make_request_handler(ctx: JournalAppContext):
                 if "skipped_release_version" in body:
                     doc["skipped_release_version"] = str(body["skipped_release_version"]).strip().lstrip("vV")
                 if validated_chart_prefs is not None:
-                    doc["chart_prefs"] = validated_chart_prefs
+                    cp_to_save = dict(validated_chart_prefs)
+                    if not raw_cp_has_tz and isinstance(doc.get("chart_prefs"), dict):
+                        raw_existing_tz = doc["chart_prefs"].get("tz_mode")
+                        existing_tz = raw_existing_tz.strip().lower() if isinstance(raw_existing_tz, str) else ""
+                        if existing_tz in ALLOWED_CHART_TZ_MODES:
+                            cp_to_save["tz_mode"] = existing_tz
+                    doc["chart_prefs"] = cp_to_save
                 if validated_disabled_list is not None or validated_delta is not None:
                     before_set = set(normalize_disabled_sync_accounts(doc.get("disabled_sync_accounts")))
                     if validated_disabled_list is not None:
@@ -21541,9 +21552,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="stat-strip" id="dayStatStrip"></div>
 
     <div class="card">
-      <div class="sec-title">
-        <span>Intraday Cumulative Realized P&amp;L (ET)</span>
-        <span class="num" style="font-size:12px;color:var(--text-muted);" id="dayCurveCaption"></span>
+      <div class="sec-title" style="flex-wrap:wrap;gap:8px;">
+        <span id="dayCurveSecTitle">Intraday Cumulative Realized P&amp;L (ET)</span>
+        <div style="display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span class="num" style="font-size:12px;color:var(--text-muted);" id="dayCurveCaption"></span>
+          <div class="tk-chart-grp" id="dayTzToggleWrap" role="group" aria-label="Session timestamp display timezone">
+            <button type="button" class="tk-chart-pill active" id="dayTzEtBtn" data-tz-mode="et" aria-pressed="true" title="Display chart &amp; session timestamps in US Market Time (Eastern Time)">ET</button>
+            <button type="button" class="tk-chart-pill" id="dayTzLocalBtn" data-tz-mode="local" aria-pressed="false" title="Display chart &amp; session timestamps in Browser Local Time">Local</button>
+          </div>
+        </div>
       </div>
       <div class="chart-wrap" id="dayChartWrap">
         <div class="chart-tooltip" id="dayChartTip"></div>
@@ -21716,8 +21733,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               <th style="width:28px;"></th>
               <th>Symbol</th>
               <th>Side</th>
-              <th>Entry (ET)</th>
-              <th>Exit (ET)</th>
+              <th id="dayTradesEntryTh">Entry (ET)</th>
+              <th id="dayTradesExitTh">Exit (ET)</th>
               <th class="r">Hold</th>
               <th class="r" id="dayTradesQtyTh">Shares</th>
               <th class="r">Avg Entry</th>
@@ -21746,7 +21763,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             <tr>
               <th>Symbol</th>
               <th>Side</th>
-              <th>Opened (ET)</th>
+              <th id="dayOpenPositionsOpenedTh">Opened (ET)</th>
               <th class="r" id="dayOpenPositionsQtyTh">Open Shares</th>
               <th class="r">Avg Entry</th>
               <th>Tracking</th>
@@ -21771,8 +21788,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               <tr>
                 <th>Symbol</th>
                 <th>Side</th>
-                <th>Entry (ET)</th>
-                <th>Exit (ET)</th>
+                <th id="dayExcludedEntryTh">Entry (ET)</th>
+                <th id="dayExcludedExitTh">Exit (ET)</th>
                 <th class="r" id="dayExcludedTradesQtyTh">Shares</th>
                 <th class="r">Excluded P&amp;L</th>
                 <th>Reason</th>
@@ -22960,12 +22977,105 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   ];
   const CHART_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
+  function _pad2Tz(n) {
+    return (n < 10 ? "0" : "") + n;
+  }
+
+  function fmtLocalHmFromTs(tsSec) {
+    const dt = new Date(Number(tsSec) * 1000);
+    return _pad2Tz(dt.getHours()) + ":" + _pad2Tz(dt.getMinutes());
+  }
+
+  function fmtLocalMmDdFromTs(tsSec) {
+    const dt = new Date(Number(tsSec) * 1000);
+    return _pad2Tz(dt.getMonth() + 1) + "/" + _pad2Tz(dt.getDate());
+  }
+
+  function fmtLocalHmsFromTs(tsSec) {
+    const dt = new Date(Number(tsSec) * 1000);
+    return _pad2Tz(dt.getHours()) + ":" + _pad2Tz(dt.getMinutes()) + ":" + _pad2Tz(dt.getSeconds());
+  }
+
+  function fmtLocalYmdFromTs(tsSec) {
+    const dt = new Date(Number(tsSec) * 1000);
+    return dt.getFullYear() + "-" + _pad2Tz(dt.getMonth() + 1) + "-" + _pad2Tz(dt.getDate());
+  }
+
+  function fmtLocalYmdHmsFromTs(tsSec) {
+    const dt = new Date(Number(tsSec) * 1000);
+    return dt.getFullYear() + "-" + _pad2Tz(dt.getMonth() + 1) + "-" + _pad2Tz(dt.getDate())
+      + " " + _pad2Tz(dt.getHours()) + ":" + _pad2Tz(dt.getMinutes()) + ":" + _pad2Tz(dt.getSeconds());
+  }
+
+  function mapExecSecToUtc(chartData, tSec) {
+    const start = Number(chartData && chartData.session_start_ts_utc);
+    const end = Number(chartData && chartData.session_end_ts_utc);
+    if (!Number.isFinite(start) || start <= 0) return null;
+    const s = Math.round(Number(tSec) || 0);
+    const span = (Number.isFinite(end) && end > start) ? (end - start) : 86400;
+    if (span === 86400 || s < 7200) return start + s;
+    if (span === 82800) return s < 10800 ? (start + 7200) : (start + s - 3600);
+    if (span === 90000) return start + s + 3600;
+    return start + s;
+  }
+
+  let _cachedLocalDtfDefault = undefined;
+  let _cachedLocalDtfUs = undefined;
+  const _localTzLabelCache = new Map();
+
+  function _extractShortTzPart(dtf, dateObj) {
+    if (!dtf || typeof dtf.formatToParts !== "function") return "";
+    try {
+      const parts = dtf.formatToParts(dateObj);
+      for (let i = 0; i < parts.length; i += 1) {
+        if (parts[i] && parts[i].type === "timeZoneName") {
+          const val = String(parts[i].value || "").trim();
+          if (val && !/^(?:GMT|UTC)[+\-\u2212]/i.test(val)) return val;
+        }
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function getLocalTzLabelForEpoch(tsSec) {
+    const ts = Number(tsSec);
+    if (!Number.isFinite(ts) || ts <= 0) return "Local";
+    const tzBucket = Math.floor(ts / 1800);
+    const cached = _localTzLabelCache.get(tzBucket);
+    if (cached !== undefined) return cached;
+    if (_cachedLocalDtfDefault === undefined) {
+      try { _cachedLocalDtfDefault = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }); }
+      catch (_) { _cachedLocalDtfDefault = null; }
+    }
+    if (_cachedLocalDtfUs === undefined) {
+      try { _cachedLocalDtfUs = new Intl.DateTimeFormat("en-US", { timeZoneName: "short" }); }
+      catch (_) { _cachedLocalDtfUs = null; }
+    }
+    const dateObj = new Date(ts * 1000);
+    let lbl = _extractShortTzPart(_cachedLocalDtfDefault, dateObj);
+    if (!lbl) lbl = _extractShortTzPart(_cachedLocalDtfUs, dateObj);
+    if (!lbl) lbl = "Local";
+    if (_localTzLabelCache.size >= 64) {
+      const oldestKey = _localTzLabelCache.keys().next().value;
+      if (oldestKey !== undefined) _localTzLabelCache.delete(oldestKey);
+    }
+    _localTzLabelCache.set(tzBucket, lbl);
+    return lbl;
+  }
+
+  function getEffectiveTzMode() {
+    return (typeof state !== "undefined" && state.dayChartPrefs && state.dayChartPrefs.tzMode === "local")
+      ? "local"
+      : "et";
+  }
+
   function cloneDefaultDayChartPrefs() {
     return {
       timeframe: 1,
       heightPx: 440,
       vwapMode: "ext",
       vwapColor: "#fbbf24",
+      tzMode: "et",
       slots: DEFAULT_CHART_INDICATOR_SLOTS.map(function(s) {
         return { type: s.type, period: s.period, color: s.color, enabled: s.enabled, mult: s.mult };
       })
@@ -22984,6 +23094,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (rawVm === "ext" || rawVm === "rth" || rawVm === "off") def.vwapMode = rawVm;
     const rawVc = raw.vwap_color !== undefined ? raw.vwap_color : raw.vwapColor;
     if (typeof rawVc === "string" && CHART_HEX_COLOR_RE.test(rawVc)) def.vwapColor = rawVc.toLowerCase();
+    const rawTz = raw.tz_mode !== undefined ? raw.tz_mode : raw.tzMode;
+    if (typeof rawTz === "string") {
+      const tzLow = rawTz.trim().toLowerCase();
+      if (tzLow === "local" || tzLow === "et") def.tzMode = tzLow;
+    }
 
     if (Array.isArray(raw.slots)) {
       const nextSlots = [];
@@ -23025,6 +23140,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       height_px: p.heightPx,
       vwap_mode: p.vwapMode,
       vwap_color: p.vwapColor,
+      tz_mode: p.tzMode === "local" ? "local" : "et",
       slots: p.slots.map(function(s) {
         return {
           type: s.type,
@@ -23149,22 +23265,29 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const prevJson = JSON.stringify(serializeChartPrefsForServer(state.dayChartPrefs));
       const prevTf = state.dayChartPrefs.timeframe;
       const prevHp = state.dayChartPrefs.heightPx;
+      const prevTz = state.dayChartPrefs.tzMode;
       const nextPrefs = normalizeClientDayChartPrefs(bootChartPrefs);
       const nextJson = JSON.stringify(serializeChartPrefsForServer(nextPrefs));
       state.dayChartPrefs = nextPrefs;
       try {
         safeStorageSet(DAY_CHART_PREFS_STORAGE_KEY, nextJson);
       } catch (_) {}
-      if (nextJson !== prevJson && typeof dayChartRegistry !== "undefined" && dayChartRegistry && dayChartRegistry.size > 0) {
+      if (nextJson !== prevJson) {
         const tfChanged = nextPrefs.timeframe !== prevTf;
         const hpChanged = nextPrefs.heightPx !== prevHp;
-        dayChartRegistry.forEach(function(otherCtrl) {
-          if (!otherCtrl || otherCtrl.destroyed) return;
-          if (hpChanged && typeof otherCtrl.applyHeight === "function") otherCtrl.applyHeight();
-          if (typeof otherCtrl.onPrefsChanged === "function") {
-            otherCtrl.onPrefsChanged(tfChanged, { indicatorsChanged: true });
-          }
-        });
+        const tzChanged = nextPrefs.tzMode !== prevTz;
+        if (typeof dayChartRegistry !== "undefined" && dayChartRegistry && dayChartRegistry.size > 0) {
+          dayChartRegistry.forEach(function(otherCtrl) {
+            if (!otherCtrl || otherCtrl.destroyed) return;
+            if (hpChanged && typeof otherCtrl.applyHeight === "function") otherCtrl.applyHeight();
+            if (typeof otherCtrl.onPrefsChanged === "function") {
+              otherCtrl.onPrefsChanged(tfChanged, { indicatorsChanged: true, tzChanged: tzChanged });
+            }
+          });
+        }
+        if (tzChanged && typeof applyDayTzModeDomSync === "function") {
+          applyDayTzModeDomSync();
+        }
       }
     } else if (isChartPrefsDirty()) {
       scheduleChartPrefsBackendSync();
@@ -23293,20 +23416,27 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     try {
       const parsed = JSON.parse(ev.newValue);
       const nextPrefs = normalizeClientDayChartPrefs(parsed);
+      if (parsed && typeof parsed === "object" && parsed.tz_mode === undefined && parsed.tzMode === undefined) {
+        nextPrefs.tzMode = state.dayChartPrefs.tzMode;
+      }
       const prevJson = JSON.stringify(serializeChartPrefsForServer(state.dayChartPrefs));
       const nextJson = JSON.stringify(serializeChartPrefsForServer(nextPrefs));
       if (nextJson === prevJson) return;
       const tfChanged = nextPrefs.timeframe !== state.dayChartPrefs.timeframe;
       const hpChanged = nextPrefs.heightPx !== state.dayChartPrefs.heightPx;
+      const tzChanged = nextPrefs.tzMode !== state.dayChartPrefs.tzMode;
       state.dayChartPrefs = nextPrefs;
       if (typeof dayChartRegistry !== "undefined" && dayChartRegistry) {
         dayChartRegistry.forEach(function(otherCtrl) {
           if (!otherCtrl || otherCtrl.destroyed) return;
           if (hpChanged && typeof otherCtrl.applyHeight === "function") otherCtrl.applyHeight();
           if (typeof otherCtrl.onPrefsChanged === "function") {
-            otherCtrl.onPrefsChanged(tfChanged, { indicatorsChanged: true });
+            otherCtrl.onPrefsChanged(tfChanged, { indicatorsChanged: true, tzChanged: tzChanged });
           }
         });
+      }
+      if (tzChanged && typeof applyDayTzModeDomSync === "function") {
+        applyDayTzModeDomSync();
       }
     } catch (_) {}
   });
@@ -23346,6 +23476,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     allowTailscaleServe: false,
     isRemoteSession: Boolean(IS_REMOTE_SESSION),
     openDayFillsByDate: new Map(),
+    currentDayDetailData: null,
     currentDayExpandableSymbols: [],
     currentDayTradesBySymbol: new Map(),
     symbol: "",
@@ -23672,12 +23803,156 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     return h + "h " + remM + "m";
   }
 
-  function fmtDayTime(etStr, sessionDate) {
+  function resolveDayLocalTzLabel(dayData) {
+    const dd = dayData || (typeof state !== "undefined" ? state.currentDayDetailData : null);
+    let refTs = null;
+    if (dd && Number.isFinite(Number(dd.session_start_ts_utc)) && Number(dd.session_start_ts_utc) > 0) {
+      refTs = Number(dd.session_start_ts_utc) + 43200;
+    } else if (dd && Array.isArray(dd.trades) && dd.trades.length > 0 && Number.isFinite(Number(dd.trades[0].entry_ts_utc)) && Number(dd.trades[0].entry_ts_utc) > 0) {
+      refTs = Number(dd.trades[0].entry_ts_utc);
+    } else if (dd && Array.isArray(dd.open_positions) && dd.open_positions.length > 0 && Number.isFinite(Number(dd.open_positions[0].entry_ts_utc)) && Number(dd.open_positions[0].entry_ts_utc) > 0) {
+      refTs = Number(dd.open_positions[0].entry_ts_utc);
+    } else if (dd && Array.isArray(dd.excluded_trades) && dd.excluded_trades.length > 0 && Number.isFinite(Number(dd.excluded_trades[0].entry_ts_utc)) && Number(dd.excluded_trades[0].entry_ts_utc) > 0) {
+      refTs = Number(dd.excluded_trades[0].entry_ts_utc);
+    } else {
+      const selDate = (dd && dd.date) || (typeof state !== "undefined" && state.selectedDate) || "";
+      const p = parseIsoDateParts(selDate);
+      if (p) {
+        refTs = Math.floor(Date.UTC(p.y, p.m - 1, p.d, 17, 0, 0) / 1000);
+      }
+    }
+    return refTs !== null ? getLocalTzLabelForEpoch(refTs) : "Local";
+  }
+
+  function resolveDaySessionTzLabel(dayData) {
+    if (getEffectiveTzMode() !== "local") return "ET";
+    return resolveDayLocalTzLabel(dayData);
+  }
+
+  function fmtDayTime(etStr, sessionDate, tsUtcOpt) {
     if (!etStr) return "OPEN";
+    if (getEffectiveTzMode() === "local") {
+      const ts = (tsUtcOpt !== null && tsUtcOpt !== undefined && tsUtcOpt !== "") ? Number(tsUtcOpt) : NaN;
+      if (Number.isFinite(ts) && ts > 0) {
+        const localYmd = fmtLocalYmdFromTs(ts);
+        const localHms = fmtLocalHmsFromTs(ts);
+        if ((sessionDate && localYmd !== sessionDate) || (sessionDate && etStr.slice(0, 10) !== sessionDate)) {
+          return localYmd.slice(5) + " " + localHms;
+        }
+        return localHms;
+      }
+      return (sessionDate && etStr.slice(0, 10) !== sessionDate ? etStr.slice(5) : etStr.slice(11)) + " ET";
+    }
     if (sessionDate && etStr.slice(0, 10) !== sessionDate) {
       return etStr.slice(5);
     }
     return etStr.slice(11);
+  }
+
+  function fmtExecFullTime(etStr, tsUtcOpt) {
+    const rawEt = String(etStr || "");
+    if (!rawEt) return "";
+    if (getEffectiveTzMode() === "local") {
+      const ts = (tsUtcOpt !== null && tsUtcOpt !== undefined && tsUtcOpt !== "") ? Number(tsUtcOpt) : NaN;
+      if (Number.isFinite(ts) && ts > 0) {
+        return fmtLocalYmdHmsFromTs(ts);
+      }
+      return rawEt + " ET";
+    }
+    return rawEt;
+  }
+
+  function fmtCurvePointTime(pt, sessionDate) {
+    if (!pt) return "";
+    if (getEffectiveTzMode() === "local") {
+      const ts = (pt.ts_utc !== null && pt.ts_utc !== undefined && pt.ts_utc !== "") ? Number(pt.ts_utc) : NaN;
+      if (Number.isFinite(ts) && ts > 0) {
+        const localYmd = fmtLocalYmdFromTs(ts);
+        const localHms = fmtLocalHmsFromTs(ts);
+        if (sessionDate && localYmd !== sessionDate) {
+          return localYmd.slice(5) + " " + localHms;
+        }
+        return localHms;
+      }
+      return String(pt.time || "") + " ET";
+    }
+    return String(pt.time || "");
+  }
+
+  function applyDayTzModeDomSync(opts) {
+    const o = opts || {};
+    const isLocal = getEffectiveTzMode() === "local";
+    const dd = (typeof state !== "undefined") ? state.currentDayDetailData : null;
+    const tzLbl = resolveDaySessionTzLabel(dd);
+    const localTzHint = resolveDayLocalTzLabel(dd);
+
+    const etBtn = document.getElementById("dayTzEtBtn");
+    const locBtn = document.getElementById("dayTzLocalBtn");
+    if (etBtn) {
+      etBtn.classList.toggle("active", !isLocal);
+      etBtn.setAttribute("aria-pressed", !isLocal ? "true" : "false");
+    }
+    if (locBtn) {
+      locBtn.classList.toggle("active", isLocal);
+      locBtn.setAttribute("aria-pressed", isLocal ? "true" : "false");
+      locBtn.title = "Display chart & session timestamps in Browser Local Time (" + localTzHint + ") — RTH shading & VWAP stay anchored to 09:30–16:00 ET";
+    }
+
+    const curveTitleEl = document.getElementById("dayCurveSecTitle");
+    if (curveTitleEl) curveTitleEl.textContent = "Intraday Cumulative Realized P&L (" + tzLbl + ")";
+    const trEntryTh = document.getElementById("dayTradesEntryTh");
+    if (trEntryTh) trEntryTh.textContent = "Entry (" + tzLbl + ")";
+    const trExitTh = document.getElementById("dayTradesExitTh");
+    if (trExitTh) trExitTh.textContent = "Exit (" + tzLbl + ")";
+    const opOpenedTh = document.getElementById("dayOpenPositionsOpenedTh");
+    if (opOpenedTh) opOpenedTh.textContent = "Opened (" + tzLbl + ")";
+    const exEntryTh = document.getElementById("dayExcludedEntryTh");
+    if (exEntryTh) exEntryTh.textContent = "Entry (" + tzLbl + ")";
+    const exExitTh = document.getElementById("dayExcludedExitTh");
+    if (exExitTh) exExitTh.textContent = "Exit (" + tzLbl + ")";
+
+    const viewDayEl = document.getElementById("viewDay");
+    if (viewDayEl && typeof viewDayEl.querySelectorAll === "function") {
+      viewDayEl.querySelectorAll("[data-tz-subhdr]").forEach(function(th) {
+        const base = th.getAttribute("data-tz-subhdr") || "";
+        if (base) th.textContent = base + " (" + tzLbl + ")";
+      });
+      if (!o.skipCells) {
+        viewDayEl.querySelectorAll("[data-tz-cell]").forEach(function(td) {
+          const kind = td.getAttribute("data-tz-cell");
+          const etRaw = td.getAttribute("data-et") || "";
+          const tsRaw = td.getAttribute("data-ts-utc") || "";
+          const tsNum = tsRaw !== "" ? Number(tsRaw) : null;
+          if (kind === "day") {
+            const sessDate = td.getAttribute("data-session-date") || "";
+            td.textContent = fmtDayTime(etRaw, sessDate, tsNum);
+          } else if (kind === "exec") {
+            td.textContent = fmtExecFullTime(etRaw, tsNum);
+          }
+        });
+      }
+    }
+
+    if (!o.skipCurve && dd && typeof renderIntradayCurve === "function") {
+      renderIntradayCurve(dd.intraday_curve || []);
+    }
+  }
+
+  function setDayTzMode(nextMode) {
+    const norm = (String(nextMode || "").trim().toLowerCase() === "local") ? "local" : "et";
+    if (!state.dayChartPrefs) state.dayChartPrefs = cloneDefaultDayChartPrefs();
+    if (state.dayChartPrefs.tzMode === norm) return;
+    state.dayChartPrefs.tzMode = norm;
+    saveDayChartPrefs({ syncBackend: true });
+    if (typeof dayChartRegistry !== "undefined" && dayChartRegistry) {
+      dayChartRegistry.forEach(function(otherCtrl) {
+        if (!otherCtrl || otherCtrl.destroyed) return;
+        if (typeof otherCtrl.onPrefsChanged === "function") {
+          otherCtrl.onPrefsChanged(false, { tzChanged: true });
+        }
+      });
+    }
+    applyDayTzModeDomSync();
   }
 
   function pnlClass(val) {
@@ -27204,6 +27479,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         let rthV = 0;
         for (let bi = 0; bi < barsArr.length; bi += 1) {
           const b = barsArr[bi];
+          const rawTs = isTuple ? Number(b[0]) : Number(b.ts);
           const minEt = isTuple ? Number(b[1]) : Number(b.min_et);
           const oVal = isTuple ? Number(b[2]) : Number(b.o);
           const hVal = isTuple ? Number(b[3]) : Number(b.h);
@@ -27235,15 +27511,20 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
           const minOfDay = Math.floor(minEt / tf) * tf;
           const bMin = dayOffset * 1440 + minOfDay;
+          const bucketTsUtc = (Number.isFinite(rawTs) && rawTs > 0) ? (rawTs - (minEt - minOfDay) * 60) : null;
           let sl = bucketMap.get(bMin);
           if (!sl) {
+            const etLbl = formatMinEtLabel(minOfDay);
             sl = {
               bMin: bMin,
               minOfDay: minOfDay,
               dayOffset: dayOffset,
               dateEt: dateEt,
               mmdd: mmdd,
-              tEt: formatMinEtLabel(minOfDay),
+              tEt: etLbl,
+              tsUtc: bucketTsUtc,
+              tLocal: bucketTsUtc !== null ? fmtLocalHmFromTs(bucketTsUtc) : etLbl,
+              mmddLocal: bucketTsUtc !== null ? fmtLocalMmDdFromTs(bucketTsUtc) : mmdd,
               hasOhlc: true,
               o: oVal,
               h: hVal,
@@ -27259,6 +27540,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             };
             bucketMap.set(bMin, sl);
           } else {
+            if (sl.tsUtc === null && bucketTsUtc !== null) {
+              sl.tsUtc = bucketTsUtc;
+              sl.tLocal = fmtLocalHmFromTs(bucketTsUtc);
+              sl.mmddLocal = fmtLocalMmDdFromTs(bucketTsUtc);
+            }
             if (hVal > sl.h) sl.h = hVal;
             if (lVal < sl.l) sl.l = lVal;
             sl.c = cVal;
@@ -27352,13 +27638,23 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const bMin = minOfDay;
         let sl = bucketMap.get(bMin);
         if (!sl) {
+          const mappedSyn = mapExecSecToUtc(d, minOfDay * 60);
+          const synTs = mappedSyn !== null
+            ? mappedSyn
+            : ((Number.isFinite(Number(f.exec_ts_utc)) && Number(f.exec_ts_utc) > 0)
+                ? (Number(f.exec_ts_utc) - ((Number(f.min_et) - minOfDay) * 60 + Number(f.sec_et || 0)))
+                : null);
+          const etLbl = formatMinEtLabel(minOfDay);
           sl = {
             bMin: bMin,
             minOfDay: minOfDay,
             dayOffset: 0,
             dateEt: targetDateEt,
             mmdd: targetMmdd,
-            tEt: formatMinEtLabel(minOfDay),
+            tEt: etLbl,
+            tsUtc: synTs,
+            tLocal: synTs !== null ? fmtLocalHmFromTs(synTs) : etLbl,
+            mmddLocal: synTs !== null ? fmtLocalMmDdFromTs(synTs) : targetMmdd,
             hasOhlc: false,
             o: null,
             h: null,
@@ -27447,6 +27743,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         barScope: effBarScope,
         showAllUnderlying: useAllUnderlying,
         tf: tf,
+        targetMmddLocal: targetMmdd,
         slots: slots,
         ohlcSlots: ohlcSlots,
         slotIndexByMin: slotIndexByMin,
@@ -27827,6 +28124,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const spotKey = (spot && spot.tradeId) ? (spot.tradeId + ":" + (spot.zoomToTrade ? "1" : "0")) : "";
       const hasMultiDay = Boolean(comp && comp.sessionRanges && comp.sessionRanges.length > 1);
       const isCfgOpen = Boolean(state.openIndConfigChartKey === vpKey);
+      const isLocalTz = (prefs.tzMode === "local");
+      let chartRefTs = null;
+      if (d && Number.isFinite(Number(d.session_start_ts_utc)) && Number(d.session_start_ts_utc) > 0) {
+        chartRefTs = Number(d.session_start_ts_utc) + 43200;
+      } else if (d && Array.isArray(d.bars) && d.bars.length > 0 && Number.isFinite(Number(d.bars[0].ts)) && Number(d.bars[0].ts) > 0) {
+        chartRefTs = Number(d.bars[0].ts);
+      } else if (d && Array.isArray(d.fills) && d.fills.length > 0 && Number.isFinite(Number(d.fills[0].exec_ts_utc)) && Number(d.fills[0].exec_ts_utc) > 0) {
+        chartRefTs = Number(d.fills[0].exec_ts_utc);
+      }
+      const chartTzShortLbl = chartRefTs !== null ? getLocalTzLabelForEpoch(chartRefTs) : "Local";
       const slotsSig = (prefs.slots || []).map(function(s) {
         return [s.type, s.period, s.color, s.enabled ? "1" : "0", s.mult].join(":");
       }).join(",");
@@ -27848,6 +28155,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         prefs.timeframe,
         prefs.vwapMode,
         prefs.vwapColor || "#fbbf24",
+        prefs.tzMode || "et",
+        chartTzShortLbl,
         slotsSig,
         ctrl.scopePreset,
         ctrl.clusterIdx,
@@ -27899,7 +28208,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             leftHtml += '<button type="button" class="tk-chart-pill' + (vOn ? ' vwap-on' : '') + '" data-act="vwap" title="Toggle Session VWAP (resets each trading day)"' + vStyle + '>'
               + '<span class="tk-ind-dot" style="background:' + esc(vCol) + ';"></span>VWAP</button>';
             if (vOn) {
-              leftHtml += '<button type="button" class="tk-chart-pill" data-act="vwap_anchor" title="Switch VWAP anchor: Extended hours vs RTH (09:30 ET)">' + (prefs.vwapMode === "rth" ? "RTH" : "Ext") + '</button>';
+              const rthStartUtcV = isLocalTz ? mapExecSecToUtc(d, 570 * 60) : null;
+              const vwapAnchorTitle = rthStartUtcV !== null
+                ? ("Switch VWAP anchor: Extended hours vs RTH (09:30 ET · " + fmtLocalHmFromTs(rthStartUtcV) + " " + getLocalTzLabelForEpoch(rthStartUtcV) + ")")
+                : "Switch VWAP anchor: Extended hours vs RTH (09:30 ET)";
+              leftHtml += '<button type="button" class="tk-chart-pill" data-act="vwap_anchor" title="' + esc(vwapAnchorTitle) + '">' + (prefs.vwapMode === "rth" ? "RTH" : "Ext") + '</button>';
             }
           }
           (prefs.slots || []).forEach(function(sl, sIdx) {
@@ -27945,7 +28258,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               midHtml += '<span style="font-size:10.5px;color:var(--text-muted);padding:0 2px;" class="num">' + (ctrl.clusterIdx + 1) + '/' + nClusters + '</span>';
               midHtml += '<button type="button" class="tk-chart-pill" data-act="cluster_next" title="Next trade cluster">&rsaquo;</button>';
             }
-            midHtml += '<button type="button" class="tk-chart-pill' + (ctrl.scopePreset === "rth" ? ' active' : '') + '" data-act="preset" data-val="rth" title="Regular Trading Hours (09:30–16:00 ET)">RTH</button>';
+            const rthStartUtcP = isLocalTz ? mapExecSecToUtc(d, 570 * 60) : null;
+            const rthEndUtcP = isLocalTz ? mapExecSecToUtc(d, 960 * 60) : null;
+            const rthPresetTitle = (rthStartUtcP !== null && rthEndUtcP !== null)
+              ? ("Regular Trading Hours (09:30–16:00 ET · " + fmtLocalHmFromTs(rthStartUtcP) + "–" + fmtLocalHmFromTs(rthEndUtcP) + " " + getLocalTzLabelForEpoch(rthStartUtcP) + ")")
+              : "Regular Trading Hours (09:30–16:00 ET)";
+            midHtml += '<button type="button" class="tk-chart-pill' + (ctrl.scopePreset === "rth" ? ' active' : '') + '" data-act="preset" data-val="rth" title="' + esc(rthPresetTitle) + '">RTH</button>';
             midHtml += '<button type="button" class="tk-chart-pill' + (ctrl.scopePreset === "full" ? ' active' : '') + '" data-act="preset" data-val="full" title="Full trade-day session (extended + RTH)">Full</button>';
             if (hasMultiDay) {
               midHtml += '<button type="button" class="tk-chart-pill' + (ctrl.scopePreset === "3d" ? ' active' : '') + '" data-act="preset" data-val="3d" title="Last 3 cached trading sessions (pan left for full context)">3D</button>';
@@ -27977,6 +28295,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         midHtml += '</div>';
 
         let rightHtml = '<div class="tk-chart-grp">';
+        rightHtml += '<button type="button" class="tk-chart-pill' + (isLocalTz ? '' : ' active') + '" data-act="set_tz_mode" data-val="et" title="Display chart &amp; session timestamps in US Market Time (Eastern Time)">ET</button>';
+        rightHtml += '<button type="button" class="tk-chart-pill' + (isLocalTz ? ' active' : '') + '" data-act="set_tz_mode" data-val="local" title="Display chart &amp; session timestamps in Browser Local Time (' + esc(chartTzShortLbl) + ') — RTH shading &amp; VWAP stay anchored to 09:30–16:00 ET">Local</button>';
+        rightHtml += '<span class="tk-chart-sep"></span>';
         if (canFetch || manualFetchPaused) {
           const alCls = autoOn ? (autoEligible ? " autoload-on" : " autoload-paused") : "";
           const alTxt = autoOn ? (autoEligible ? "Auto-Load: ON" : "Auto-Load: ON · paused") : "Auto-Load: OFF";
@@ -28140,6 +28461,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         dayChartRegistry.forEach(function(otherCtrl) {
           if (otherCtrl && !otherCtrl.destroyed && typeof otherCtrl.redraw === "function") otherCtrl.redraw();
         });
+      } else if (act === "set_tz_mode") {
+        if (typeof setDayTzMode === "function") {
+          setDayTzMode(val);
+        }
       } else if (act === "preset") {
         const pVal = String(val || "trades");
         const sp = getSpotlightState();
@@ -29428,6 +29753,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const underName = (d.instrument_spec && (d.instrument_spec.is_index ? d.instrument_spec.cache_symbol : d.instrument_spec.display_underlying))
           || hitMarker.underlying || d.bar_symbol || ctrl.sym;
 
+        const mHasLocal = (
+          state.dayChartPrefs && state.dayChartPrefs.tzMode === "local"
+          && Number.isFinite(Number(hitMarker.exec_ts_utc))
+          && Number(hitMarker.exec_ts_utc) > 0
+        );
+        const mTimeWithTz = mHasLocal
+          ? (fmtLocalHmsFromTs(hitMarker.exec_ts_utc) + " " + getLocalTzLabelForEpoch(hitMarker.exec_ts_utc))
+          : (hitMarker.time_et + " ET");
+
         let html = "";
         if (isOptM) {
           const isCall = (hitMarker.right === "C" || hitMarker.putCall === "CALL");
@@ -29452,10 +29786,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (isUnderCandle) {
             const line2 = hitMarker.isManualExpiry
               ? ("Expired Worthless @ $0.00 · RTH Close " + fmtPrice(hitMarker.plotPrice))
-              : (hitMarker.time_et + " ET · Underlying " + underName + " " + fmtPrice(hitMarker.plotPrice) + (hitMarker.isOpen ? " · Open" : ""));
+              : (mTimeWithTz + " · Underlying " + underName + " " + fmtPrice(hitMarker.plotPrice) + (hitMarker.isOpen ? " · Open" : ""));
             html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(line2) + '</div>';
           } else {
-            html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(hitMarker.time_et + " ET") + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+            html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(mTimeWithTz) + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
           }
         } else {
           const fCol = isBuy ? "#00e599" : "#ff4d6d";
@@ -29465,7 +29799,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             + esc(sharePrefix + fmtShares(hitMarker.totalQty) + " @ " + fmtPrice(hitMarker.price))
             + (hitMarker.fillCount > 1 ? (' <span style="color:var(--accent-sky);">(&times;' + esc(hitMarker.fillCount) + ' fills)</span>') : '')
             + '</div>'
-            + '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(hitMarker.time_et + " ET") + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+            + '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(mTimeWithTz) + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
         }
 
         if (hitMarker.tradeIds && hitMarker.tradeIds.length) {
@@ -29514,6 +29848,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       const comp = ctrl.computed;
       const prefs = state.dayChartPrefs;
+      const dCur = ctrl.data || {};
+      const isLocalTz = (prefs.tzMode === "local");
       const isCandle = comp.mode === "candles";
       const padL = 10;
       const padR = 60;
@@ -29755,7 +30091,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         const isMultiDayVis = Boolean(
           slots[firstVis] && slots[lastVis]
-          && (slots[firstVis].dayOffset < 0 || slots[firstVis].dateEt !== slots[lastVis].dateEt)
+          && (
+            slots[firstVis].dayOffset < 0
+            || slots[firstVis].dateEt !== slots[lastVis].dateEt
+            || (isLocalTz && slots[firstVis].mmddLocal !== slots[lastVis].mmddLocal)
+          )
         );
         const targetTimeTicks = Math.max(3, Math.floor(plotW / (isMultiDayVis ? 118 : 88)));
         const tickEvery = Math.max(1, Math.ceil(visCount / targetTimeTicks));
@@ -29771,7 +30111,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.lineTo(Math.round(xx) + 0.5, padT + totalPlotH);
           ctx.stroke();
           ctx.fillStyle = "#7c8fa6";
-          const tickLbl = isMultiDayVis ? (slots[i].mmdd + " " + slots[i].tEt) : slots[i].tEt;
+          const tickTime = isLocalTz ? slots[i].tLocal : slots[i].tEt;
+          const tickDate = isLocalTz ? slots[i].mmddLocal : slots[i].mmdd;
+          const tickLbl = isMultiDayVis ? (tickDate + " " + tickTime) : tickTime;
           ctx.fillText(tickLbl, xx, padT + totalPlotH + 5);
         }
         if (comp.tf === 1 && stepX >= 120) {
@@ -29783,7 +30125,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               const qx = slotLeft + q * stepX;
               if (qx < padL + 16 || qx > padL + plotW - 16) return;
               if (qi === 1) return;
-              ctx.fillText(qi === 0 ? ":15" : ":45", qx, padT + totalPlotH + 6);
+              const subSec = qi === 0 ? 15 : 45;
+              const subLbl = (isLocalTz && slots[i].tsUtc !== null && Number.isFinite(slots[i].tsUtc))
+                ? (":" + _pad2Tz(((slots[i].tsUtc + subSec) % 60 + 60) % 60))
+                : (qi === 0 ? ":15" : ":45");
+              ctx.fillText(subLbl, qx, padT + totalPlotH + 6);
             });
           }
         }
@@ -30306,8 +30652,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             ? (maxP - ((ctrl.hoverY - padT) / Math.max(1, priceH)) * (maxP - minP))
             : null;
           const xLbl = hitMarker
-            ? hitMarker.time_et
-            : (hudSlot ? (hudSlot.dayOffset !== 0 ? (hudSlot.mmdd + " " + hudSlot.tEt) : hudSlot.tEt) : "");
+            ? ((isLocalTz && Number.isFinite(Number(hitMarker.exec_ts_utc)) && Number(hitMarker.exec_ts_utc) > 0)
+                ? fmtLocalHmsFromTs(hitMarker.exec_ts_utc)
+                : hitMarker.time_et)
+            : (hudSlot
+                ? (isLocalTz
+                    ? ((hudSlot.dayOffset !== 0 || isMultiDayVis) ? (hudSlot.mmddLocal + " " + hudSlot.tLocal) : hudSlot.tLocal)
+                    : (hudSlot.dayOffset !== 0 ? (hudSlot.mmdd + " " + hudSlot.tEt) : hudSlot.tEt))
+                : "");
           const yLbl = hPrice !== null ? fmtAxisPrice(hPrice) : "";
           drawCrosshairAxisPills(ctx, g, hx, hy, xLbl, yLbl);
         } else {
@@ -30331,7 +30683,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
         }
 
-        const dCur = ctrl.data || {};
         const hudTitle = (dCur.is_option_underlying_chart && dCur.instrument_spec && dCur.instrument_spec.display_underlying)
           ? ((dCur.instrument_spec.is_index ? dCur.instrument_spec.cache_symbol : dCur.instrument_spec.display_underlying) + " (Underlying) · " + comp.tf + "m")
           : (ctrl.sym + " · " + comp.tf + "m");
@@ -30339,9 +30690,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const hudRow2 = [];
         if (hudSlot) {
           const sessTag = hudSlot.minOfDay < 570 ? "PRE" : (hudSlot.minOfDay >= 960 ? "AH" : "RTH");
-          const timeLbl = hudSlot.dayOffset !== 0
-            ? (hudSlot.mmdd + " " + hudSlot.tEt + " ET (" + sessTag + ")")
-            : (hudSlot.tEt + " ET (" + sessTag + ")");
+          let timeLbl;
+          if (isLocalTz && hudSlot.tsUtc !== null && Number.isFinite(hudSlot.tsUtc)) {
+            const tzLbl = getLocalTzLabelForEpoch(hudSlot.tsUtc);
+            const showDate = (hudSlot.dayOffset !== 0 || (comp.targetMmddLocal && hudSlot.mmddLocal !== comp.targetMmddLocal));
+            timeLbl = (showDate ? (hudSlot.mmddLocal + " ") : "") + hudSlot.tLocal + " " + tzLbl + " (" + sessTag + ")";
+          } else {
+            timeLbl = hudSlot.dayOffset !== 0
+              ? (hudSlot.mmdd + " " + hudSlot.tEt + " ET (" + sessTag + ")")
+              : (hudSlot.tEt + " ET (" + sessTag + ")");
+          }
           hudRow1.push({ text: timeLbl, color: "#94a3b8", gap: 12 });
           if (hudSlot.hasOhlc) {
             const barCol = hudSlot.c >= hudSlot.o ? "#34d399" : "#f87171";
@@ -30509,7 +30867,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.lineTo(Math.round(xx) + 0.5, padT + priceH);
           ctx.stroke();
           ctx.fillStyle = "#7c8fa6";
-          ctx.fillText(secStep < 60 ? fmtSecEtFull(tSec) : formatMinEtLabel(Math.floor(tSec / 60)), xx, padT + priceH + 5);
+          const tUtc = isLocalTz ? mapExecSecToUtc(dCur, tSec) : null;
+          const eTickLbl = tUtc !== null
+            ? (secStep < 60 ? fmtLocalHmsFromTs(tUtc) : fmtLocalHmFromTs(tUtc))
+            : (secStep < 60 ? fmtSecEtFull(tSec) : formatMinEtLabel(Math.floor(tSec / 60)));
+          ctx.fillText(eTickLbl, xx, padT + priceH + 5);
         }
 
         ctx.save();
@@ -30654,13 +31016,26 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.lineTo(padL + plotW, hy);
           ctx.stroke();
           ctx.restore();
-          drawCrosshairAxisPills(ctx, g, hx, hy, hitMarker ? hitMarker.time_et : fmtSecEtFull(hSec), fmtAxisPrice(hPrice));
+          const eCrossLbl = hitMarker
+            ? ((isLocalTz && Number.isFinite(Number(hitMarker.exec_ts_utc)) && Number(hitMarker.exec_ts_utc) > 0)
+                ? fmtLocalHmsFromTs(hitMarker.exec_ts_utc)
+                : hitMarker.time_et)
+            : (function() {
+                const hUtc = isLocalTz ? mapExecSecToUtc(dCur, hSec) : null;
+                return hUtc !== null ? fmtLocalHmsFromTs(hUtc) : fmtSecEtFull(hSec);
+              })();
+          drawCrosshairAxisPills(ctx, g, hx, hy, eCrossLbl, fmtAxisPrice(hPrice));
         }
         updateMarkerPopover(hitMarker);
 
+        const vStartUtc = isLocalTz ? mapExecSecToUtc(dCur, vStart) : null;
+        const vEndUtc = isLocalTz ? mapExecSecToUtc(dCur, vEnd) : null;
+        const execHudRangeLbl = (vStartUtc !== null && vEndUtc !== null)
+          ? (fmtLocalHmsFromTs(vStartUtc) + " – " + fmtLocalHmsFromTs(vEndUtc) + " " + getLocalTzLabelForEpoch(vStartUtc))
+          : (fmtSecEtFull(vStart) + " – " + fmtSecEtFull(vEnd) + " ET");
         drawHudStrip(ctx, g, [
           { text: ctrl.sym + " · Execution Timeline", color: "#7dd3fc", gap: 12 },
-          { text: fmtSecEtFull(vStart) + " – " + fmtSecEtFull(vEnd) + " ET", color: "#94a3b8", gap: 12 },
+          { text: execHudRangeLbl, color: "#94a3b8", gap: 12 },
           { text: laidOut.length + (laidOut.length === 1 ? " fill" : " fills") + " · " + tkTrades.length + (tkTrades.length === 1 ? " trade" : " trades"), color: "#cbd5e1", gap: 10 }
         ]);
 
@@ -30929,6 +31304,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     ctrl.onPrefsChanged = function(tfChanged, opts) {
       if (ctrl.destroyed) return;
       const o = opts || {};
+      ctrl.hoveredMarkerKey = null;
+      if (ctrl.tip && ctrl.hoverX === null) {
+        ctrl.tip.style.display = "none";
+      }
       if (tfChanged) {
         let prevRange = null;
         if (ctrl.computed && ctrl.computed.mode === "candles" && ctrl.scopePreset === "custom") {
@@ -31203,6 +31582,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const data = await apiCall("/api/day/" + encodeURIComponent(dateStr) + "?" + q, "GET");
     if (seq !== state.navActionSeq) return false;
     state.selectedDate = data.date;
+    state.currentDayDetailData = data;
+    const activeDayTzLbl = resolveDaySessionTzLabel(data);
+    applyDayTzModeDomSync({ skipCells: true, skipCurve: true });
 
     document.getElementById("dayTitle").textContent = "Session Review — " + data.date + " (" + (state.pnlMode === "gross" ? "Gross" : "Net") + ")";
 
@@ -31339,8 +31721,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const isSpotRow = Boolean(spotTid && spotTid === tr.trade_id);
           return '<tr class="tk-sub-trade-row' + (isSpotRow ? ' spotlight' : '') + '" data-tid="' + esc(tr.trade_id) + '" data-tk-idx="' + idx + '" data-sym="' + esc(tk.symbol) + '" tabindex="0" aria-selected="' + (isSpotRow ? 'true' : 'false') + '"' + rowTitle + '>'
             + '<td><span class="side-pill ' + sideCls + '">' + esc(tr.side) + '</span>' + partialBadge + noteDot + '</td>'
-            + '<td class="num">' + esc(fmtDayTime(tr.entry_time_et, data.date)) + '</td>'
-            + '<td class="num">' + esc(tr.exit_time_et ? fmtDayTime(tr.exit_time_et, data.date) : "OPEN") + '</td>'
+            + '<td class="num" data-tz-cell="day" data-et="' + esc(tr.entry_time_et || "") + '" data-ts-utc="' + esc(tr.entry_ts_utc !== null && tr.entry_ts_utc !== undefined ? tr.entry_ts_utc : "") + '" data-session-date="' + esc(data.date || "") + '">' + esc(fmtDayTime(tr.entry_time_et, data.date, tr.entry_ts_utc)) + '</td>'
+            + '<td class="num" data-tz-cell="day" data-et="' + esc(tr.exit_time_et || "") + '" data-ts-utc="' + esc(tr.exit_time_et && tr.exit_ts_utc !== null && tr.exit_ts_utc !== undefined ? tr.exit_ts_utc : "") + '" data-session-date="' + esc(data.date || "") + '">' + esc(tr.exit_time_et ? fmtDayTime(tr.exit_time_et, data.date, tr.exit_ts_utc) : "OPEN") + '</td>'
             + '<td class="r num tk-sub-col-hold">' + esc(fmtHold(tr.hold_seconds)) + '</td>'
             + '<td class="r num">' + esc(fmtShares(tr.day_closed_shares)) + '</td>'
             + '<td class="r num">' + esc(fmtPrice(tr.avg_entry)) + '</td>'
@@ -31358,8 +31740,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           + multiAcctCaption
           + '<table class="tk-sub-table"><thead><tr>'
           + '<th>Side</th>'
-          + '<th>Entry</th>'
-          + '<th>Exit</th>'
+          + '<th data-tz-subhdr="Entry">Entry (' + esc(activeDayTzLbl) + ')</th>'
+          + '<th data-tz-subhdr="Exit">Exit (' + esc(activeDayTzLbl) + ')</th>'
           + '<th class="r tk-sub-col-hold">Hold</th>'
           + '<th class="r">' + esc(tkQtyHdr) + '</th>'
           + '<th class="r">Avg Entry</th>'
@@ -31486,8 +31868,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                   + '<td class="chev" style="color:var(--accent-sky);font-weight:700;">' + (isFillOpen ? '&#9662;' : '&#9656;') + '</td>'
                   + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tr.symbol) + partialBadge + noteDot + '</td>'
                   + '<td><span class="side-pill ' + sideCls + '">' + esc(tr.side) + '</span></td>'
-                  + '<td class="num">' + esc(fmtDayTime(tr.entry_time_et, data.date)) + '</td>'
-                  + '<td class="num">' + esc(tr.exit_time_et ? fmtDayTime(tr.exit_time_et, data.date) : "OPEN") + '</td>'
+                  + '<td class="num" data-tz-cell="day" data-et="' + esc(tr.entry_time_et || "") + '" data-ts-utc="' + esc(tr.entry_ts_utc !== null && tr.entry_ts_utc !== undefined ? tr.entry_ts_utc : "") + '" data-session-date="' + esc(data.date || "") + '">' + esc(fmtDayTime(tr.entry_time_et, data.date, tr.entry_ts_utc)) + '</td>'
+                  + '<td class="num" data-tz-cell="day" data-et="' + esc(tr.exit_time_et || "") + '" data-ts-utc="' + esc(tr.exit_time_et && tr.exit_ts_utc !== null && tr.exit_ts_utc !== undefined ? tr.exit_ts_utc : "") + '" data-session-date="' + esc(data.date || "") + '">' + esc(tr.exit_time_et ? fmtDayTime(tr.exit_time_et, data.date, tr.exit_ts_utc) : "OPEN") + '</td>'
                   + '<td class="r num">' + esc(fmtHold(tr.hold_seconds)) + '</td>'
                   + '<td class="r num">' + esc(fmtShares(tr.day_closed_shares)) + '</td>'
                   + '<td class="r num">' + esc(fmtPrice(tr.avg_entry)) + '</td>'
@@ -31504,7 +31886,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             : esc(ex.fees_status === "unavailable" ? "N/A (Webull)" : ex.fees_status);
           return '<tr>'
                + '<td>' + esc(ex.leg_role) + '</td>'
-               + '<td class="num">' + esc(ex.exec_time_et) + '</td>'
+               + '<td class="num" data-tz-cell="exec" data-et="' + esc(ex.exec_time_et || "") + '" data-ts-utc="' + esc(ex.exec_ts_utc !== null && ex.exec_ts_utc !== undefined ? ex.exec_ts_utc : "") + '">' + esc(fmtExecFullTime(ex.exec_time_et, ex.exec_ts_utc)) + '</td>'
                + '<td>' + esc(ex.side) + '</td>'
                + '<td>' + esc(ex.pos_effect) + '</td>'
                + '<td class="r num">' + esc(fmtShares(ex.matched_qty)) + '</td>'
@@ -31561,7 +31943,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                   + '<span style="font-size:11.5px;font-weight:700;color:var(--accent-sky);">Underlying Executions (' + esc((tr.executions || []).length) + ' fills — ' + esc(tr.account || "") + ')</span>'
                   + undoExpBtnHtml
                   + '</div>'
-                  + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th><th>Exec Time (ET)</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Broker Alloc Fees</th><th>Fee Status</th></tr></thead>'
+                  + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th><th data-tz-subhdr="Exec Time">Exec Time (' + esc(activeDayTzLbl) + ')</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Broker Alloc Fees</th><th>Fee Status</th></tr></thead>'
                   + '<tbody>' + fillsRows + '</tbody></table>'
                   + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
                   + '<input type="text" class="note-field tr-tags-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;width:210px;padding:6px 9px;" placeholder="Trade tags (comma-sep)" value="' + esc(dispTrTags) + '">'
@@ -31977,7 +32359,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       let rowHtml = '<tr>'
         + '<td style="font-weight:700;color:var(--text-primary);">' + esc(op.symbol) + swTag + expTag + flipTag + '</td>'
         + '<td><span class="side-pill ' + sideCls + '">' + esc(op.side) + '</span></td>'
-        + '<td class="num">' + esc(fmtDayTime(op.entry_time_et, sessionDate)) + '</td>'
+        + '<td class="num" data-tz-cell="day" data-et="' + esc(op.entry_time_et || "") + '" data-ts-utc="' + esc(op.entry_ts_utc !== null && op.entry_ts_utc !== undefined ? op.entry_ts_utc : "") + '" data-session-date="' + esc(sessionDate || "") + '">' + esc(fmtDayTime(op.entry_time_et, sessionDate, op.entry_ts_utc)) + '</td>'
         + '<td class="r num">' + esc(fmtShares(op.open_shares)) + '</td>'
         + '<td class="r num">' + esc(fmtPrice(op.avg_entry)) + '</td>'
         + '<td>' + statusBadge + '</td>'
@@ -32067,8 +32449,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return '<tr>'
         + '<td style="font-weight:700;color:var(--text-secondary);">' + esc(et.symbol) + '</td>'
         + '<td><span class="side-pill ' + sideCls + '">' + esc(et.side) + '</span></td>'
-        + '<td class="num">' + esc(fmtDayTime(et.entry_time_et, sessionDate)) + '</td>'
-        + '<td class="num">' + esc(et.exit_time_et ? fmtDayTime(et.exit_time_et, sessionDate) : "OPEN") + '</td>'
+        + '<td class="num" data-tz-cell="day" data-et="' + esc(et.entry_time_et || "") + '" data-ts-utc="' + esc(et.entry_ts_utc !== null && et.entry_ts_utc !== undefined ? et.entry_ts_utc : "") + '" data-session-date="' + esc(sessionDate || "") + '">' + esc(fmtDayTime(et.entry_time_et, sessionDate, et.entry_ts_utc)) + '</td>'
+        + '<td class="num" data-tz-cell="day" data-et="' + esc(et.exit_time_et || "") + '" data-ts-utc="' + esc(et.exit_time_et && et.exit_ts_utc !== null && et.exit_ts_utc !== undefined ? et.exit_ts_utc : "") + '" data-session-date="' + esc(sessionDate || "") + '">' + esc(et.exit_time_et ? fmtDayTime(et.exit_time_et, sessionDate, et.exit_ts_utc) : "OPEN") + '</td>'
         + '<td class="r num">' + esc(fmtShares(et.day_closed_shares)) + '</td>'
         + '<td class="r num ' + pnlClass(et.display_pnl) + '">' + esc(fmtMoney(et.display_pnl, true)) + '</td>'
         + '<td><span class="settings-badge warn">' + esc(formatExcludeReasonLabel(et.exclude_reason)) + '</span></td>'
@@ -32191,11 +32573,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                   + '<text x="' + (padL - 8) + '" y="' + (Number(yy) + 4) + '" fill="#7c8fa6" font-size="11" font-family="Consolas, monospace" text-anchor="end">' + esc(fmtMoney(yv, false)) + '</text>';
     });
 
+    const curveDayData = (typeof state !== "undefined" && state) ? state.currentDayDetailData : null;
+    const curveSessionDate = (curveDayData && curveDayData.date) || ((typeof state !== "undefined" && state && state.selectedDate) || "");
+    const activeCurveTzLbl = (typeof resolveDaySessionTzLabel === "function") ? resolveDaySessionTzLabel(curveDayData) : "ET";
+    const fmtCurvePt = function(pt) {
+      return (typeof fmtCurvePointTime === "function") ? fmtCurvePointTime(pt, curveSessionDate) : String((pt && pt.time) || "");
+    };
+
     let xTicksHtml = "";
     const step = Math.max(1, Math.floor((points.length - 1) / 5));
     for (let i = 0; i < points.length; i += step) {
       const xx = xAt(i).toFixed(1);
-      xTicksHtml += '<text x="' + xx + '" y="' + (H - 7) + '" fill="#7c8fa6" font-size="11" font-family="Consolas, monospace" text-anchor="middle">' + esc(points[i].time) + '</text>';
+      const anchor = (i === points.length - 1 || Number(xx) > W - 52) ? "end" : "middle";
+      xTicksHtml += '<text x="' + xx + '" y="' + (H - 7) + '" fill="#7c8fa6" font-size="11" font-family="Consolas, monospace" text-anchor="' + anchor + '">' + esc(fmtCurvePt(points[i])) + '</text>';
     }
 
     const circlesHtml = points.map(function(p, i) {
@@ -32224,9 +32614,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const idx = Math.round(ratio * (points.length - 1));
       const pt = points[idx];
       if (!pt) return;
-      tip.textContent = pt.time + " ET  |  Cum: " + fmtMoney(pt.pnl, true) + "  (Δ " + fmtMoney(pt.delta, true) + ")";
+      const ptTimeStr = fmtCurvePt(pt);
+      const tipTimeLabel = (ptTimeStr.slice(-3) === " ET") ? ptTimeStr : (ptTimeStr + " " + activeCurveTzLbl);
+      tip.textContent = tipTimeLabel + "  |  Cum: " + fmtMoney(pt.pnl, true) + "  (Δ " + fmtMoney(pt.delta, true) + ")";
       tip.style.display = "block";
-      tip.style.left = Math.min(rect.width - 220, Math.max(8, ev.clientX - rect.left + 12)) + "px";
+      tip.style.left = Math.min(Math.max(8, rect.width - Math.max(240, (tip.offsetWidth || 240) + 12)), Math.max(8, ev.clientX - rect.left + 12)) + "px";
       tip.style.top = Math.max(6, ev.clientY - rect.top - 28) + "px";
     });
     svgEl.addEventListener("mouseleave", function() { tip.style.display = "none"; });
@@ -34235,6 +34627,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     });
   });
+
+  document.getElementById("dayTzEtBtn").addEventListener("click", function() {
+    setDayTzMode("et");
+  });
+  document.getElementById("dayTzLocalBtn").addEventListener("click", function() {
+    setDayTzMode("local");
+  });
+  applyDayTzModeDomSync({ skipCells: true, skipCurve: true });
 
   // One-time delegated listeners for Session Review Tickers Traded inline expansion & Fills jump
   document.getElementById("dayTickersExpandAllBtn").addEventListener("click", function() {

@@ -2044,6 +2044,46 @@ def et_date_utc_bounds(trade_date_et: str) -> Tuple[int, int, int]:
     )
 
 
+def _epoch_sec_or_none(utc_iso: Any, et_fallback: Any = None) -> Optional[int]:
+    """Never-throw UTC epoch seconds parser from `utc_iso` with optional `YYYY-MM-DD HH:MM:SS` ET fallback."""
+    s = str(utc_iso).strip() if utc_iso is not None else ""
+    if s:
+        if len(s) == 20 and s[10] == "T" and s.endswith("Z"):
+            try:
+                return int(
+                    dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ")
+                    .replace(tzinfo=dt.timezone.utc)
+                    .timestamp()
+                )
+            except Exception:
+                pass
+        try:
+            if s.endswith("Z"):
+                s_norm = s[:-1] + "+00:00"
+            elif re.search(r"[+-]\d{4}$", s):
+                s_norm = s[:-5] + s[-5:-2] + ":" + s[-2:]
+            else:
+                s_norm = s
+            parsed = dt.datetime.fromisoformat(s_norm)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return int(parsed.timestamp())
+        except Exception:
+            pass
+    et_s = str(et_fallback).strip() if et_fallback is not None else ""
+    if et_s:
+        try:
+            utc_s = et_str_to_utc_iso(et_s)
+            return int(
+                dt.datetime.strptime(utc_s, "%Y-%m-%dT%H:%M:%SZ")
+                .replace(tzinfo=dt.timezone.utc)
+                .timestamp()
+            )
+        except Exception:
+            return None
+    return None
+
+
 def _now_et_from_utc_opt(now_utc: Optional[dt.datetime] = None) -> dt.datetime:
     if now_utc is None:
         naive_u = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
@@ -3266,9 +3306,10 @@ CHART_INDICATOR_SLOT_COUNT = 8
 CHART_LOOKBACK_CAL_DAYS = 16
 ALLOWED_CHART_TIMEFRAMES = frozenset({1, 5, 15})
 ALLOWED_CHART_VWAP_MODES = frozenset({"ext", "rth", "off"})
+ALLOWED_CHART_TZ_MODES = frozenset({"et", "local"})
 ALLOWED_CHART_IND_TYPES = frozenset({"NONE", "EMA", "SMA", "WMA", "RMA", "BB"})
 _CHART_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-_CHART_PREFS_TOP_KEYS = frozenset({"timeframe", "height_px", "vwap_mode", "vwap_color", "slots"})
+_CHART_PREFS_TOP_KEYS = frozenset({"timeframe", "height_px", "vwap_mode", "vwap_color", "tz_mode", "slots"})
 _CHART_PREFS_SLOT_KEYS = frozenset({"type", "period", "color", "enabled", "mult"})
 
 DEFAULT_CHART_INDICATOR_SLOTS: Tuple[Dict[str, Any], ...] = (
@@ -3287,13 +3328,14 @@ DEFAULT_CHART_PREFS: Dict[str, Any] = {
     "height_px": 440,
     "vwap_mode": "ext",
     "vwap_color": "#fbbf24",
+    "tz_mode": "et",
     "slots": [dict(s) for s in DEFAULT_CHART_INDICATOR_SLOTS],
 }
 
 
 def normalize_chart_prefs(raw: Any, *, strict: bool = False) -> Optional[Dict[str, Any]]:
     """Validates and normalizes `chart_prefs` (`timeframe`, `height_px`, `vwap_mode`,
-    `vwap_color`, and 8 configurable indicator `slots`).
+    `vwap_color`, `tz_mode`, and 8 configurable indicator `slots`).
     - `strict=True`: rejects non-dicts, unknown top-level/slot keys, missing required fields,
       or out-of-range/wrong-type values with `ValueError` (used by `POST /api/settings/preferences`).
     - `strict=False`: returns `None` if `not isinstance(raw, dict)`; otherwise repairs invalid
@@ -3325,6 +3367,14 @@ def normalize_chart_prefs(raw: Any, *, strict: bool = False) -> Optional[Dict[st
         if not isinstance(vc_v, str) or not _CHART_HEX_COLOR_RE.fullmatch(vc_v):
             raise ValueError("Expected 6-digit hex color for 'vwap_color'.")
         vc_norm = vc_v.lower()
+
+        if "tz_mode" in raw:
+            tz_v = raw["tz_mode"]
+            if not isinstance(tz_v, str) or tz_v not in ALLOWED_CHART_TZ_MODES:
+                raise ValueError("Expected 'tz_mode' in {'et', 'local'}.")
+            tz_norm = tz_v
+        else:
+            tz_norm = "et"
 
         raw_slots = raw.get("slots")
         if not isinstance(raw_slots, list) or len(raw_slots) != CHART_INDICATOR_SLOT_COUNT:
@@ -3380,6 +3430,7 @@ def normalize_chart_prefs(raw: Any, *, strict: bool = False) -> Optional[Dict[st
             "height_px": hp_v,
             "vwap_mode": vm_v,
             "vwap_color": vc_norm,
+            "tz_mode": tz_norm,
             "slots": norm_slots,
         }
 
@@ -3399,6 +3450,10 @@ def normalize_chart_prefs(raw: Any, *, strict: bool = False) -> Optional[Dict[st
         if (isinstance(vc_raw, str) and _CHART_HEX_COLOR_RE.fullmatch(vc_raw))
         else DEFAULT_CHART_PREFS["vwap_color"]
     )
+
+    tz_raw = raw.get("tz_mode")
+    tz_cand = tz_raw.strip().lower() if isinstance(tz_raw, str) else ""
+    tz_out = tz_cand if tz_cand in ALLOWED_CHART_TZ_MODES else DEFAULT_CHART_PREFS["tz_mode"]
 
     raw_slots_l = raw.get("slots") if isinstance(raw.get("slots"), list) else []
     slots_out: List[Dict[str, Any]] = []
@@ -3446,6 +3501,7 @@ def normalize_chart_prefs(raw: Any, *, strict: bool = False) -> Optional[Dict[st
         "height_px": hp_out,
         "vwap_mode": vm_out,
         "vwap_color": vc_out,
+        "tz_mode": tz_out,
         "slots": slots_out,
     }
 
@@ -13891,7 +13947,8 @@ class JournalDB:
                 SELECT match_id, trade_id, account, symbol, underlying, asset_type, side,
                        open_exec_id, close_exec_id, matched_qty, entry_price, exit_price,
                        entry_time_et, close_time_et, entry_date_et, close_date_et,
-                       gross_pnl, commissions, fees, net_pnl, fees_status
+                       gross_pnl, commissions, fees, net_pnl, fees_status,
+                       (SELECT ec.exec_time_utc FROM executions ec WHERE ec.exec_id = lot_matches.close_exec_id) AS close_time_utc
                   FROM lot_matches
                  WHERE is_excluded = 0
                    AND close_date_et = ?
@@ -13904,7 +13961,8 @@ class JournalDB:
             excl_lot_rows = conn.execute(
                 f"""
                 SELECT match_id, trade_id, account, symbol, underlying, asset_type, side,
-                       matched_qty, close_time_et, gross_pnl, commissions, fees, net_pnl
+                       matched_qty, close_time_et, gross_pnl, commissions, fees, net_pnl,
+                       (SELECT ec.exec_time_utc FROM executions ec WHERE ec.exec_id = lot_matches.close_exec_id) AS close_time_utc
                   FROM lot_matches
                  WHERE is_excluded = 1
                    AND close_date_et = ?
@@ -13955,7 +14013,7 @@ class JournalDB:
                     f"""
                     SELECT te.trade_id, te.exec_id, te.leg_role, te.matched_qty, te.price, te.exec_time_et,
                            te.side, te.pos_effect, te.allocated_commission, te.allocated_fees, te.fees_status,
-                           e.source AS exec_source, e.price AS raw_exec_price,
+                           e.source AS exec_source, e.price AS raw_exec_price, e.exec_time_utc AS raw_exec_time_utc,
                            EXISTS (
                                SELECT 1 FROM exec_aliases aa
                                 WHERE aa.exec_id = te.exec_id AND aa.source = 'webull_api'
@@ -13990,6 +14048,7 @@ class JournalDB:
                             "matched_qty": round(float(te["matched_qty"]), 4),
                             "price": round(float(te["price"]), 10),
                             "exec_time_et": te["exec_time_et"],
+                            "exec_ts_utc": _epoch_sec_or_none(te["raw_exec_time_utc"], te["exec_time_et"]),
                             "side": te["side"],
                             "pos_effect": te["pos_effect"] or "",
                             "commission": round(float(te["allocated_commission"]), 4),
@@ -14066,6 +14125,7 @@ class JournalDB:
 
         # Build intraday cumulative realized P&L curve (grouped by close_time_et)
         curve_by_ts: "collections.OrderedDict[str, Decimal]" = collections.OrderedDict()
+        curve_ts_utc_by_t: Dict[str, Optional[int]] = {}
         per_trade_day_rollup: Dict[str, Dict[str, Any]] = {}
         ticker_rollup: Dict[str, Dict[str, Any]] = {}
 
@@ -14089,8 +14149,11 @@ class JournalDB:
             day_net += n_d
             day_volume += vol_d
 
+            lr_close_ts = _epoch_sec_or_none(lr["close_time_utc"], lr["close_time_et"])
             t_only = lr["close_time_et"].split(" ")[1] if " " in lr["close_time_et"] else lr["close_time_et"]
             curve_by_ts[t_only] = curve_by_ts.get(t_only, DEC_ZERO) + active_d
+            if t_only not in curve_ts_utc_by_t or (curve_ts_utc_by_t[t_only] is None and lr_close_ts is not None):
+                curve_ts_utc_by_t[t_only] = lr_close_ts
 
             tid = lr["trade_id"]
             if tid not in per_trade_day_rollup:
@@ -14102,6 +14165,7 @@ class JournalDB:
                     "day_closed_shares": DEC_ZERO,
                     "first_close_et": lr["close_time_et"],
                     "last_close_et": lr["close_time_et"],
+                    "last_close_ts_utc": lr_close_ts,
                 }
             tr_r = per_trade_day_rollup[tid]
             tr_r["day_gross_pnl"] += g_d
@@ -14110,6 +14174,7 @@ class JournalDB:
             tr_r["day_net_pnl"] += n_d
             tr_r["day_closed_shares"] += Decimal(str(lr["matched_qty"]))
             tr_r["last_close_et"] = lr["close_time_et"]
+            tr_r["last_close_ts_utc"] = lr_close_ts
 
             sym_k = lr["symbol"]
             if sym_k not in ticker_rollup:
@@ -14136,12 +14201,13 @@ class JournalDB:
         running_cum = DEC_ZERO
         if curve_by_ts:
             first_ts = next(iter(curve_by_ts.keys()))
-            intraday_curve.append({"time": first_ts, "pnl": 0.0, "delta": 0.0})
+            intraday_curve.append({"time": first_ts, "ts_utc": curve_ts_utc_by_t.get(first_ts), "pnl": 0.0, "delta": 0.0})
             for ts_s, delta_d in curve_by_ts.items():
                 running_cum += delta_d
                 intraday_curve.append(
                     {
                         "time": ts_s,
+                        "ts_utc": curve_ts_utc_by_t.get(ts_s),
                         "pnl": round(float(running_cum), 2),
                         "delta": round(float(delta_d), 2),
                     }
@@ -14205,6 +14271,12 @@ class JournalDB:
                     "side": tr["side"],
                     "entry_time_et": tr["entry_time_et"],
                     "exit_time_et": tr["exit_time_et"] or day_r["last_close_et"],
+                    "entry_ts_utc": _epoch_sec_or_none(tr["entry_time_utc"], tr["entry_time_et"]),
+                    "exit_ts_utc": (
+                        _epoch_sec_or_none(tr["exit_time_utc"], tr["exit_time_et"])
+                        if tr["exit_time_et"]
+                        else day_r.get("last_close_ts_utc")
+                    ),
                     "hold_seconds": tr["hold_seconds"],
                     "total_shares": round(float(tr["total_shares"]), 4),
                     "day_closed_shares": round(float(day_r["day_closed_shares"]), 4),
@@ -14279,18 +14351,21 @@ class JournalDB:
         excl_rollup: Dict[str, Dict[str, Any]] = {}
         for elr in excl_lot_rows:
             etid = str(elr["trade_id"])
+            elr_close_ts = _epoch_sec_or_none(elr["close_time_utc"], elr["close_time_et"])
             if etid not in excl_rollup:
                 excl_rollup[etid] = {
                     "gross": DEC_ZERO,
                     "net": DEC_ZERO,
                     "shares": DEC_ZERO,
                     "last_close_et": str(elr["close_time_et"]),
+                    "last_close_ts_utc": elr_close_ts,
                 }
             er = excl_rollup[etid]
             er["gross"] += Decimal(str(elr["gross_pnl"]))
             er["net"] += Decimal(str(elr["net_pnl"]))
             er["shares"] += Decimal(str(elr["matched_qty"]))
             er["last_close_et"] = str(elr["close_time_et"])
+            er["last_close_ts_utc"] = elr_close_ts
 
         excluded_trades_out: List[Dict[str, Any]] = []
         for etid, er in excl_rollup.items():
@@ -14310,6 +14385,12 @@ class JournalDB:
                     "side": str(etr["side"]),
                     "entry_time_et": str(etr["entry_time_et"]),
                     "exit_time_et": str(etr["exit_time_et"] or er["last_close_et"]),
+                    "entry_ts_utc": _epoch_sec_or_none(etr["entry_time_utc"], etr["entry_time_et"]),
+                    "exit_ts_utc": (
+                        _epoch_sec_or_none(etr["exit_time_utc"], etr["exit_time_et"])
+                        if etr["exit_time_et"]
+                        else er.get("last_close_ts_utc")
+                    ),
                     "day_closed_shares": round(float(er["shares"]), 4),
                     "total_shares": round(float(etr["total_shares"]), 4),
                     "avg_entry": round(float(etr["avg_entry"]), 6),
@@ -14364,6 +14445,8 @@ class JournalDB:
                     "multiplier": float(o_mult_d),
                     "side": o_side_s,
                     "entry_time_et": str(otr["entry_time_et"]),
+                    "entry_ts_utc": _epoch_sec_or_none(otr["entry_time_utc"], otr["entry_time_et"]),
+                    "exit_ts_utc": None,
                     "entry_date_et": str(otr["entry_date_et"]),
                     "total_shares": round(float(otr["total_shares"]), 4),
                     "open_shares": round(float(otr["open_shares"]), 4),
@@ -14385,8 +14468,14 @@ class JournalDB:
             day_hol = get_nyse_holiday(dt.date.fromisoformat(str(trade_date_et or "")))
         except ValueError:
             day_hol = None
+        try:
+            sess_start_utc, sess_end_utc_excl, _ = et_date_utc_bounds(trade_date_et)
+        except ValueError:
+            sess_start_utc, sess_end_utc_excl = None, None
         return {
             "date": trade_date_et,
+            "session_start_ts_utc": sess_start_utc,
+            "session_end_ts_utc": sess_end_utc_excl,
             "pnl_mode": "gross" if pnl_col == "gross_pnl" else "net",
             "has_webull_2dp_api_only_fills": has_webull_2dp_api_only_fills,
             "nyse_holiday": day_hol["name"] if day_hol else None,
@@ -14484,7 +14573,9 @@ class JournalDB:
                        e.symbol, e.underlying, e.source,
                        e.exec_time_utc, e.exec_time_et, e.side, e.pos_effect, e.account,
                        e.asset_type, t.status AS trade_status, t.side AS trade_side,
-                       t.entry_date_et, t.trade_date_et AS close_date_et,
+                       t.entry_date_et, t.entry_time_utc AS trade_entry_time_utc,
+                       t.entry_time_et AS trade_entry_time_et,
+                       t.trade_date_et AS close_date_et,
                        t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
                        t.is_excluded, t.exclude_reason,
                        COALESCE(ov.track_state, 'default') AS track_state
@@ -14510,7 +14601,10 @@ class JournalDB:
                        lm.entry_time_et, lm.close_time_et, lm.entry_date_et, lm.close_date_et,
                        lm.gross_pnl, lm.net_pnl,
                        t.status AS trade_status, t.side AS trade_side,
-                       t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares
+                       t.entry_time_utc AS trade_entry_time_utc,
+                       t.entry_time_et AS trade_entry_time_et,
+                       t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
+                       (SELECT eo.exec_time_utc FROM executions eo WHERE eo.exec_id = lm.open_exec_id) AS lot_open_time_utc
                   FROM lot_matches lm
                   JOIN trades t ON t.trade_id = lm.trade_id
                  WHERE lm.is_excluded = 0
@@ -14535,7 +14629,7 @@ class JournalDB:
         trade_meta: Dict[str, Dict[str, Any]] = {}
         day_entries_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
         day_exits_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
-        earliest_lot_entry_by_tid: Dict[str, Tuple[str, str]] = {}
+        earliest_lot_entry_by_tid: Dict[str, Tuple[str, str, Optional[str]]] = {}
 
         def _parse_et_min_sec(et_str_val: str) -> Tuple[int, int, int, int, int]:
             t_p = et_str_val.split(" ")[1] if " " in et_str_val else et_str_val
@@ -14632,6 +14726,8 @@ class JournalDB:
                     "side": str(r["trade_side"]),
                     "status": str(r["trade_status"]),
                     "entry_date_et": str(r["entry_date_et"]),
+                    "entry_time_utc": str(r["trade_entry_time_utc"] or "").strip() or None,
+                    "entry_time_et": str(r["trade_entry_time_et"] or "").strip() or None,
                     "avg_entry": float(r["avg_entry"]),
                     "hold_seconds": r["hold_seconds"],
                     "day_pnl": DEC_ZERO,
@@ -14652,10 +14748,11 @@ class JournalDB:
                 asset_types_seen.add(atype)
             lr_ent_d = str(lr["entry_date_et"] or "").strip()
             lr_ent_t = str(lr["entry_time_et"] or "").strip()
+            lr_open_utc = str(lr["lot_open_time_utc"] or "").strip() or None
             if lr_ent_d and lr_ent_t:
                 prev_e = earliest_lot_entry_by_tid.get(tid)
-                if prev_e is None or (lr_ent_d, lr_ent_t) < prev_e:
-                    earliest_lot_entry_by_tid[tid] = (lr_ent_d, lr_ent_t)
+                if prev_e is None or (lr_ent_d, lr_ent_t) < (prev_e[0], prev_e[1]):
+                    earliest_lot_entry_by_tid[tid] = (lr_ent_d, lr_ent_t, lr_open_utc)
             if tid not in trade_meta:
                 trade_meta[tid] = {
                     "trade_id": tid,
@@ -14665,6 +14762,8 @@ class JournalDB:
                     "side": str(lr["trade_side"]),
                     "status": str(lr["trade_status"]),
                     "entry_date_et": str(lr["entry_date_et"]),
+                    "entry_time_utc": str(lr["trade_entry_time_utc"] or "").strip() or None,
+                    "entry_time_et": str(lr["trade_entry_time_et"] or "").strip() or None,
                     "avg_entry": float(lr["avg_entry"]),
                     "hold_seconds": lr["hold_seconds"],
                     "day_pnl": DEC_ZERO,
@@ -14672,6 +14771,10 @@ class JournalDB:
                     "has_day_lots": False,
                 }
             tm = trade_meta[tid]
+            if not tm.get("entry_time_utc") and lr["trade_entry_time_utc"]:
+                tm["entry_time_utc"] = str(lr["trade_entry_time_utc"]).strip() or None
+            if not tm.get("entry_time_et") and lr["trade_entry_time_et"]:
+                tm["entry_time_et"] = str(lr["trade_entry_time_et"]).strip() or None
             tm["has_day_lots"] = True
             tm["day_pnl"] += Decimal(str(lr[pnl_col]))
             tm["day_closed_shares"] += Decimal(str(lr["matched_qty"]))
@@ -14715,14 +14818,18 @@ class JournalDB:
 
             carried_entry_date_et: Optional[str] = None
             carried_entry_min_et: Optional[int] = None
+            carried_entry_ts_utc: Optional[int] = None
             if carried_in:
                 lot_ent = earliest_lot_entry_by_tid.get(tid)
                 if lot_ent is not None:
                     carried_entry_date_et = lot_ent[0]
                     _, _, _, c_min, _ = _parse_et_min_sec(lot_ent[1])
                     carried_entry_min_et = c_min
+                    lot_et_full = f"{lot_ent[0]} {lot_ent[1]}" if " " not in lot_ent[1] else lot_ent[1]
+                    carried_entry_ts_utc = _epoch_sec_or_none(lot_ent[2], lot_et_full)
                 else:
                     carried_entry_date_et = tm["entry_date_et"] or None
+                    carried_entry_ts_utc = _epoch_sec_or_none(tm.get("entry_time_utc"), tm.get("entry_time_et"))
 
             trade_bridges.append(
                 {
@@ -14736,6 +14843,7 @@ class JournalDB:
                     "carried_in": carried_in,
                     "carried_entry_date_et": carried_entry_date_et,
                     "carried_entry_min_et": carried_entry_min_et,
+                    "carried_entry_ts_utc": carried_entry_ts_utc,
                     "still_open_or_future_exit": still_open_or_future,
                     "has_day_lots": tm["has_day_lots"],
                     "entry_price": round(float(ent_price), 6),
@@ -14905,7 +15013,9 @@ class JournalDB:
                            e.symbol, e.underlying, e.source,
                            e.exec_time_utc, e.exec_time_et, e.side, e.pos_effect, e.account,
                            e.asset_type, t.status AS trade_status, t.side AS trade_side,
-                           t.entry_date_et, t.trade_date_et AS close_date_et,
+                           t.entry_date_et, t.entry_time_utc AS trade_entry_time_utc,
+                           t.entry_time_et AS trade_entry_time_et,
+                           t.trade_date_et AS close_date_et,
                            t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
                            COALESCE(ov.track_state, 'default') AS track_state
                       FROM trade_executions te
@@ -14929,7 +15039,10 @@ class JournalDB:
                            lm.entry_time_et, lm.close_time_et, lm.entry_date_et, lm.close_date_et,
                            lm.gross_pnl, lm.net_pnl,
                            t.status AS trade_status, t.side AS trade_side,
-                           t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares
+                           t.entry_time_utc AS trade_entry_time_utc,
+                           t.entry_time_et AS trade_entry_time_et,
+                           t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
+                           (SELECT eo.exec_time_utc FROM executions eo WHERE eo.exec_id = lm.open_exec_id) AS lot_open_time_utc
                       FROM lot_matches lm
                       JOIN trades t ON t.trade_id = lm.trade_id
                      WHERE lm.is_excluded = 0
@@ -15018,7 +15131,7 @@ class JournalDB:
         sib_trade_meta: Dict[str, Dict[str, Any]] = {}
         sib_entries_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
         sib_exits_by_tid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
-        sib_earliest_lot: Dict[str, Tuple[str, str]] = {}
+        sib_earliest_lot: Dict[str, Tuple[str, str, Optional[str]]] = {}
         sib_symbols_set: set[str] = set()
 
         for r in filt_execs:
@@ -15084,6 +15197,8 @@ class JournalDB:
                     "side": str(r["trade_side"]),
                     "status": str(r["trade_status"]),
                     "entry_date_et": str(r["entry_date_et"]),
+                    "entry_time_utc": str(r["trade_entry_time_utc"] or "").strip() or None,
+                    "entry_time_et": str(r["trade_entry_time_et"] or "").strip() or None,
                     "avg_entry": float(r["avg_entry"]),
                     "hold_seconds": r["hold_seconds"],
                     "day_pnl": DEC_ZERO,
@@ -15104,10 +15219,11 @@ class JournalDB:
             sib_symbols_set.add(r_sym)
             lr_ed = str(lr["entry_date_et"] or "").strip()
             lr_et = str(lr["entry_time_et"] or "").strip()
+            lr_open_utc = str(lr["lot_open_time_utc"] or "").strip() or None
             if lr_ed and lr_et:
                 prev_le = sib_earliest_lot.get(tid)
-                if prev_le is None or (lr_ed, lr_et) < prev_le:
-                    sib_earliest_lot[tid] = (lr_ed, lr_et)
+                if prev_le is None or (lr_ed, lr_et) < (prev_le[0], prev_le[1]):
+                    sib_earliest_lot[tid] = (lr_ed, lr_et, lr_open_utc)
             if tid not in sib_trade_meta:
                 sib_trade_meta[tid] = {
                     "trade_id": tid,
@@ -15118,6 +15234,8 @@ class JournalDB:
                     "side": str(lr["trade_side"]),
                     "status": str(lr["trade_status"]),
                     "entry_date_et": str(lr["entry_date_et"]),
+                    "entry_time_utc": str(lr["trade_entry_time_utc"] or "").strip() or None,
+                    "entry_time_et": str(lr["trade_entry_time_et"] or "").strip() or None,
                     "avg_entry": float(lr["avg_entry"]),
                     "hold_seconds": lr["hold_seconds"],
                     "day_pnl": DEC_ZERO,
@@ -15126,6 +15244,10 @@ class JournalDB:
                     "is_primary_symbol": is_prim,
                 }
             tm = sib_trade_meta[tid]
+            if not tm.get("entry_time_utc") and lr["trade_entry_time_utc"]:
+                tm["entry_time_utc"] = str(lr["trade_entry_time_utc"]).strip() or None
+            if not tm.get("entry_time_et") and lr["trade_entry_time_et"]:
+                tm["entry_time_et"] = str(lr["trade_entry_time_et"]).strip() or None
             tm["has_day_lots"] = True
             tm["day_pnl"] += Decimal(str(lr[pnl_col]))
             tm["day_closed_shares"] += Decimal(str(lr["matched_qty"]))
@@ -15180,6 +15302,7 @@ class JournalDB:
 
                 c_ed: Optional[str] = None
                 c_emin: Optional[int] = None
+                c_ets_utc: Optional[int] = None
                 if c_in:
                     le = sib_earliest_lot.get(tid)
                     if le is not None:
@@ -15189,8 +15312,11 @@ class JournalDB:
                         hh_v = int(t_b[0]) if len(t_b) >= 1 and t_b[0].isdigit() else 9
                         mm_v = int(t_b[1]) if len(t_b) >= 2 and t_b[1].isdigit() else 30
                         c_emin = max(0, min(1439, hh_v * 60 + mm_v))
+                        le_et_full = f"{le[0]} {le[1]}" if " " not in le[1] else le[1]
+                        c_ets_utc = _epoch_sec_or_none(le[2], le_et_full)
                     else:
                         c_ed = tm["entry_date_et"] or None
+                        c_ets_utc = _epoch_sec_or_none(tm.get("entry_time_utc"), tm.get("entry_time_et"))
 
                 sib_bridges.append(
                     {
@@ -15205,6 +15331,7 @@ class JournalDB:
                         "carried_in": c_in,
                         "carried_entry_date_et": c_ed,
                         "carried_entry_min_et": c_emin,
+                        "carried_entry_ts_utc": c_ets_utc,
                         "still_open_or_future_exit": still_op,
                         "has_day_lots": tm["has_day_lots"],
                         "entry_price": round(float(ep), 6),

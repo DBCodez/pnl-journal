@@ -17602,6 +17602,7 @@ class TestIntradayExecutionCharts(unittest.TestCase):
                 "function getEffectiveChartHeightPx(",
                 "function formatIsoMmDd(",
                 "function fmtCompactStrike(",
+                "function pickNiceSecStep(",
                 "function buildAggregatedMarkersForFills(",
                 "function computeIndicatorsOnComputed(",
                 "function createIntradayTickerChart(",
@@ -34878,6 +34879,931 @@ class TestWebullMarketDataSetupVerifyAndSupportDiagnostics(SandboxedJournalTestC
         res_n = _run_node_harness(node_bin, self.tmp_path, "wb_verify_ui_harness.js", harness)
         self.assertEqual(res_n.returncode, 0, msg=f"WB Verify UI harness failed:\n{res_n.stdout}\n{res_n.stderr}")
         self.assertIn("WB_VERIFY_UI_DOM_OK", res_n.stdout)
+
+
+class TestMarketVsLocalTimezoneDisplayToggle(SandboxedJournalTestCase):
+    """Verifies Market Time (`ET`, default) vs. Browser Local Time (`Local`) display toggle (`tz_mode`):
+    schema/persistence, stale-tab preservation, wire UTC epoch parity across ingestion sources & DST,
+    and non-ET Node.js canvas + DOM rendering under America/Chicago and Asia/Dubai."""
+
+    @staticmethod
+    def _extract_js_fn(src: str, sig: str) -> str:
+        idx = src.index(sig)
+        brace_start = src.index("{", idx)
+        depth = 0
+        i = brace_start
+        in_str: Optional[str] = None
+        esc_next = False
+        in_sl = False
+        in_ml = False
+        while i < len(src):
+            ch = src[i]
+            nxt = src[i + 1] if i + 1 < len(src) else ""
+            if in_sl:
+                if ch == "\n":
+                    in_sl = False
+            elif in_ml:
+                if ch == "*" and nxt == "/":
+                    in_ml = False
+                    i += 1
+            elif in_str:
+                if esc_next:
+                    esc_next = False
+                elif ch == "\\":
+                    esc_next = True
+                elif ch == in_str:
+                    in_str = None
+            else:
+                if ch == "/" and nxt == "/":
+                    in_sl = True
+                    i += 1
+                elif ch == "/" and nxt == "*":
+                    in_ml = True
+                    i += 1
+                elif ch in ('"', "'", "`"):
+                    in_str = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[idx : i + 1]
+            i += 1
+        raise AssertionError(f"Could not extract {sig}")
+
+    def test_tz_mode_prefs_validation_stale_tab_preservation_bootstrap_and_pnlbak(self) -> None:
+        import journal_db as jdb
+
+        # 1. Defaults & strict/lenient validation
+        self.assertEqual(jdb.DEFAULT_CHART_PREFS["tz_mode"], "et")
+        self.assertIn("tz_mode", jdb._CHART_PREFS_TOP_KEYS)
+
+        cp_local = copy.deepcopy(jdb.DEFAULT_CHART_PREFS)
+        cp_local["tz_mode"] = "local"
+        norm_local = jdb.normalize_chart_prefs(cp_local, strict=True)
+        assert norm_local is not None
+        self.assertEqual(norm_local["tz_mode"], "local")
+
+        cp_et = copy.deepcopy(jdb.DEFAULT_CHART_PREFS)
+        cp_et["tz_mode"] = "et"
+        norm_et = jdb.normalize_chart_prefs(cp_et, strict=True)
+        assert norm_et is not None
+        self.assertEqual(norm_et["tz_mode"], "et")
+
+        # Omitted tz_mode in strict mode defaults to "et" (allows pre-reload tabs without 400)
+        cp_omitted = copy.deepcopy(jdb.DEFAULT_CHART_PREFS)
+        cp_omitted.pop("tz_mode", None)
+        norm_omitted = jdb.normalize_chart_prefs(cp_omitted, strict=True)
+        assert norm_omitted is not None
+        self.assertEqual(norm_omitted["tz_mode"], "et")
+
+        for bad_tz in ("utc", "EST", "LOCAL", 123, True, None):
+            bad_cp = copy.deepcopy(jdb.DEFAULT_CHART_PREFS)
+            bad_cp["tz_mode"] = bad_tz
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for tz_mode={bad_tz!r}"):
+                jdb.normalize_chart_prefs(bad_cp, strict=True)
+
+        # Lenient mode trims/lowercases and repairs invalid values to "et"
+        repaired_loc = jdb.normalize_chart_prefs({"tz_mode": "  LOCAL "}, strict=False)
+        assert repaired_loc is not None
+        self.assertEqual(repaired_loc["tz_mode"], "local")
+        for bad_tz in ("utc", "EST", 123, True, None):
+            repaired_bad = jdb.normalize_chart_prefs({"tz_mode": bad_tz}, strict=False)
+            assert repaired_bad is not None
+            self.assertEqual(repaired_bad["tz_mode"], "et")
+
+        # 2. Live HTTP persistence, 400 rejection with zero disk write, and B3 stale-tab preservation
+        j_cfg = self.tmp_path / "tz_prefs_cfg.json"
+        j_tok = self.tmp_path / "tz_prefs_tok.json"
+        e_cfg = self.tmp_path / "tz_missing_enforcer_cfg.json"
+        e_tok = self.tmp_path / "tz_missing_enforcer_tok.json"
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(e_cfg),
+            token_path=str(e_tok),
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(j_tok),
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base_url = f"http://127.0.0.1:{ctx.bound_port}"
+
+            def _get_json(path_s: str) -> Dict[str, Any]:
+                req = urllib.request.Request(
+                    f"{base_url}{path_s}",
+                    method="GET",
+                    headers={"X-Journal-Token": ctx.csrf_token},
+                )
+                with opener.open(req, timeout=5.0) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            def _post_pref(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+                req = urllib.request.Request(
+                    f"{base_url}/api/settings/preferences",
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json", "X-Journal-Token": ctx.csrf_token},
+                )
+                try:
+                    with opener.open(req, timeout=5.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as he:
+                    return he.code, json.loads(he.read().decode("utf-8"))
+
+            boot0 = _get_json("/api/bootstrap")
+            self.assertIsNone(boot0["chart_prefs"])
+            self.assertFalse(j_cfg.exists())
+
+            for bad_tz in ("utc", "EST", 123, True, None):
+                bad_cp = copy.deepcopy(jdb.DEFAULT_CHART_PREFS)
+                bad_cp["tz_mode"] = bad_tz
+                st_b, _ = _post_pref({"chart_prefs": bad_cp})
+                self.assertEqual(st_b, 400)
+                self.assertFalse(j_cfg.exists(), "Invalid tz_mode POST must not create config file")
+
+            # Save tz_mode = "local"
+            st1, p1 = _post_pref({"chart_prefs": cp_local})
+            self.assertEqual(st1, 200)
+            self.assertEqual(p1["preferences"]["chart_prefs"]["tz_mode"], "local")
+            self.assertEqual(_get_json("/api/bootstrap")["chart_prefs"]["tz_mode"], "local")
+
+            # Stale pre-reload tab omits tz_mode while changing timeframe -> preserves saved "local"
+            stale_cp = copy.deepcopy(jdb.DEFAULT_CHART_PREFS)
+            stale_cp.pop("tz_mode", None)
+            stale_cp["timeframe"] = 5
+            st2, p2 = _post_pref({"chart_prefs": stale_cp})
+            self.assertEqual(st2, 200)
+            self.assertEqual(p2["preferences"]["chart_prefs"]["timeframe"], 5)
+            self.assertEqual(p2["preferences"]["chart_prefs"]["tz_mode"], "local")
+            self.assertEqual(_get_json("/api/bootstrap")["chart_prefs"]["tz_mode"], "local")
+
+            # Explicit switch back to "et"
+            st3, p3 = _post_pref({"chart_prefs": cp_et})
+            self.assertEqual(st3, 200)
+            self.assertEqual(p3["preferences"]["chart_prefs"]["tz_mode"], "et")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3.0)
+
+        # 3. `.pnlbak` backup/restore round-trip preserving "tz_mode": "local"
+        bak_src = self.tmp_path / "tz_bak_src"
+        bak_src.mkdir()
+        bak_db = jdb.JournalDB(str(bak_src / "pnl_journal.db"))
+        bak_cfg = bak_src / "pnl_journal_config.json"
+        bak_cfg.write_text(json.dumps({"schema_version": 1, "chart_prefs": cp_local}), encoding="utf-8")
+        bak_file = self.tmp_path / "tz_roundtrip.pnlbak"
+        jdb.write_journal_backup_file(
+            bak_db,
+            str(bak_file),
+            journal_config_path=str(bak_cfg),
+            app_version="2.10.0",
+            include_secrets=False,
+        )
+        stage_dir = self.tmp_path / "tz_bak_stage"
+        stage_dir.mkdir()
+        staged = jdb.stage_journal_backup_restore(str(bak_file), str(stage_dir), target_page_size=4096)
+        merged, _ = jdb.sanitize_and_merge_restored_config(
+            staged["staged_config_doc"],
+            config_present=staged["config_present"],
+            includes_secrets=False,
+            existing_local_doc={},
+        )
+        assert merged is not None
+        self.assertEqual(merged["chart_prefs"]["tz_mode"], "local")
+
+        # Corrupt tz_mode in backup is repaired cleanly to "et"
+        corrupt_doc = {"schema_version": 1, "chart_prefs": dict(cp_local, tz_mode="invalid_tz")}
+        merged_fix, _ = jdb.sanitize_and_merge_restored_config(
+            corrupt_doc,
+            config_present=True,
+            includes_secrets=False,
+            existing_local_doc={},
+        )
+        assert merged_fix is not None
+        self.assertEqual(merged_fix["chart_prefs"]["tz_mode"], "et")
+
+    def test_wire_utc_epochs_parity_across_sources_dst_and_carried_trades(self) -> None:
+        import journal_db as jdb
+
+        # 1. `_epoch_sec_or_none` direct safety checks (valid UTC, offset, ET fallback, gap, corrupt)
+        ts_est = jdb._epoch_sec_or_none("2026-12-15T14:30:00Z")
+        self.assertEqual(ts_est, int(dt.datetime(2026, 12, 15, 14, 30, 0, tzinfo=dt.timezone.utc).timestamp()))
+        self.assertEqual(jdb._epoch_sec_or_none("2026-12-15T14:30:00+0000"), ts_est)
+        self.assertEqual(jdb._epoch_sec_or_none(None, "2026-12-15 09:30:00"), ts_est)
+        self.assertIsNone(jdb._epoch_sec_or_none(None, "2026-03-08 02:30:00"))  # nonexistent spring-forward gap
+        self.assertIsNone(jdb._epoch_sec_or_none("not-a-timestamp", "also-bad"))
+
+        db = jdb.JournalDB(self.db_path)
+
+        def _mk_exec(
+            eid: str,
+            acct: str,
+            sym: str,
+            und: str,
+            atype: str,
+            side: str,
+            pos_eff: str,
+            qty: float,
+            price: float,
+            et_str: str,
+            source: str,
+            mult: float = 1.0,
+        ) -> Dict[str, Any]:
+            utc_s = jdb.et_str_to_utc_iso(et_str)
+            return {
+                "exec_id": eid,
+                "account": acct,
+                "symbol": sym,
+                "underlying": und,
+                "asset_type": atype,
+                "multiplier": Decimal(str(mult)),
+                "side": side,
+                "pos_effect": pos_eff,
+                "qty": Decimal(str(qty)),
+                "price": Decimal(str(price)),
+                "exec_time_utc": utc_s,
+                "exec_time_et": et_str,
+                "trade_date_et": et_str[:10],
+                "commission": Decimal("0.50"),
+                "fees": Decimal("0.05"),
+                "fees_status": "final",
+                "source": source,
+                "source_key": f"{source}|{eid}",
+                "source_seq": 0,
+            }
+
+        seeded_execs = [
+            # EST (2026-12-15) across schwab_api, webull_api, tos_csv, webull_csv
+            _mk_exec("e_sc_1", "SCHWAB_1", "NVDA", "NVDA", "EQUITY", "BUY", "TO OPEN", 100, 140.0, "2026-12-15 09:31:15", "schwab_api"),
+            _mk_exec("e_sc_2", "SCHWAB_1", "NVDA", "NVDA", "EQUITY", "SELL", "TO CLOSE", 100, 141.5, "2026-12-15 09:42:25", "schwab_api"),
+            _mk_exec("e_wb_1", "WEBULL_1", "AAPL", "AAPL", "EQUITY", "BUY", "TO OPEN", 50, 220.0, "2026-12-15 10:05:00", "webull_api"),
+            _mk_exec("e_wb_2", "WEBULL_1", "AAPL", "AAPL", "EQUITY", "SELL", "TO CLOSE", 50, 221.0, "2026-12-15 10:15:30", "webull_csv"),
+            _mk_exec("e_tos_1", "SCHWAB_1", "MSFT", "MSFT", "EQUITY", "BUY", "TO OPEN", 20, 410.0, "2026-12-15 11:00:10", "tos_csv"),
+            _mk_exec("e_tos_2", "SCHWAB_1", "MSFT", "MSFT", "EQUITY", "SELL", "TO CLOSE", 20, 409.0, "2026-12-15 11:12:45", "tos_csv"),
+            # Carried-in multi-day partial close on NVDA sibling option + manual_expiry option
+            _mk_exec("e_car_1", "SCHWAB_1", "NVDA 261218C140", "NVDA", "OPTION", "BUY", "TO OPEN", 4, 2.50, "2026-12-14 15:30:00", "schwab_api", mult=100.0),
+            _mk_exec("e_car_2", "SCHWAB_1", "NVDA 261218C140", "NVDA", "OPTION", "SELL", "TO CLOSE", 2, 3.10, "2026-12-15 09:45:10", "schwab_api", mult=100.0),
+            # Manual expiry option on 2026-12-15
+            _mk_exec("e_exp_1", "WEBULL_1", "SPY 261215C600", "SPY", "OPTION", "BUY", "TO OPEN", 1, 1.20, "2026-12-15 09:35:00", "webull_api", mult=100.0),
+            _mk_exec("e_exp_2", "WEBULL_1", "SPY 261215C600", "SPY", "OPTION", "SELL", "TO CLOSE", 1, 0.00, "2026-12-15 16:00:00", "manual_expiry", mult=100.0),
+            # Excluded swing trade (opened prior day, closed 2026-12-15)
+            _mk_exec("e_sw_1", "SCHWAB_1", "TSLA", "TSLA", "EQUITY", "BUY", "TO OPEN", 10, 300.0, "2026-12-14 14:20:00", "schwab_api"),
+            _mk_exec("e_sw_2", "SCHWAB_1", "TSLA", "TSLA", "EQUITY", "SELL", "TO CLOSE", 10, 310.0, "2026-12-15 10:30:00", "schwab_api"),
+            # Still-open position opened on 2026-12-15
+            _mk_exec("e_op_1", "SCHWAB_1", "AMD", "AMD", "EQUITY", "BUY", "TO OPEN", 30, 130.0, "2026-12-15 15:50:00", "schwab_api"),
+            # EDT (2026-07-15) trade
+            _mk_exec("e_jul_1", "SCHWAB_1", "NVDA", "NVDA", "EQUITY", "BUY", "TO OPEN", 50, 120.0, "2026-07-15 09:32:00", "schwab_api"),
+            _mk_exec("e_jul_2", "SCHWAB_1", "NVDA", "NVDA", "EQUITY", "SELL", "TO CLOSE", 50, 121.0, "2026-07-15 09:50:15", "schwab_api"),
+        ]
+        db.ingest_executions(seeded_execs)
+
+        # Mark TSLA trade as manual_ignore so `excluded_trades` is populated
+        d_pre = db.get_day_detail("2026-12-15")
+        tsla_tr = next(tr for tr in d_pre["trades"] if tr["symbol"] == "TSLA")
+        db.save_trade_override(tsla_tr["trade_id"], track_state="ignored")
+
+        # Seed cached 1m bars on 2026-12-15 and 5m bars on 2026-07-15
+        su_dec, _, _ = jdb.et_date_utc_bounds("2026-12-15")
+        su_prev, _, _ = jdb.et_date_utc_bounds("2026-12-14")
+        su_jul, _, _ = jdb.et_date_utc_bounds("2026-07-15")
+        db.upsert_ohlcv_day_bars(
+            "NVDA",
+            "2026-12-14",
+            [{"bar_ts_utc": su_prev + 930 * 60, "open": 139.0, "high": 139.5, "low": 138.8, "close": 139.2, "volume": 1000}],
+            source="schwab_api",
+            is_complete=True,
+        )
+        db.upsert_ohlcv_day_bars(
+            "NVDA",
+            "2026-12-15",
+            [{"bar_ts_utc": su_dec + (570 + i) * 60, "open": 140.0, "high": 141.8, "low": 139.8, "close": 141.0, "volume": 2000} for i in range(20)],
+            source="schwab_api",
+            is_complete=True,
+        )
+        db.upsert_ohlcv_day_bars(
+            "NVDA",
+            "2026-07-15",
+            [{"bar_ts_utc": su_jul + (570 + i * 5) * 60, "open": 120.0, "high": 121.5, "low": 119.5, "close": 121.0, "volume": 5000} for i in range(6)],
+            source="schwab_api",
+            is_complete=True,
+            bar_interval_min=5,
+        )
+
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(self.tmp_path / "m_ecfg.json"),
+            token_path=str(self.tmp_path / "m_etok.json"),
+            journal_config_path=str(self.tmp_path / "m_jcfg.json"),
+            journal_token_path=str(self.tmp_path / "m_jtok.json"),
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base_url = f"http://127.0.0.1:{ctx.bound_port}"
+
+            def _get(path_s: str) -> Dict[str, Any]:
+                req = urllib.request.Request(f"{base_url}{path_s}", headers={"X-Journal-Token": ctx.csrf_token})
+                with opener.open(req, timeout=5.0) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            def _ts_to_et_full(ts_u: int) -> str:
+                naive_u = dt.datetime.fromtimestamp(ts_u, tz=dt.timezone.utc).replace(tzinfo=None)
+                return jdb.utc_naive_to_et(naive_u).strftime("%Y-%m-%d %H:%M:%S")
+
+            # Verify DST span bounds on standard, spring-forward (23h), and fall-back (25h) dates
+            for d_s, exp_span in (
+                ("2026-12-15", 86400),
+                ("2026-07-15", 86400),
+                ("2026-03-08", 82800),
+                ("2026-11-01", 90000),
+            ):
+                exp_s, exp_e, _ = jdb.et_date_utc_bounds(d_s)
+                self.assertEqual(exp_e - exp_s, exp_span)
+                dd = _get(f"/api/day/{d_s}")
+                self.assertEqual(dd["session_start_ts_utc"], exp_s)
+                self.assertEqual(dd["session_end_ts_utc"], exp_e)
+                cb = _get(f"/api/chart-bars?symbol=NVDA&date={d_s}")
+                self.assertEqual(cb["session_start_ts_utc"], exp_s)
+                self.assertEqual(cb["session_end_ts_utc"], exp_e)
+
+            # Verify full epoch parity on EST & EDT day details
+            for d_s in ("2026-12-15", "2026-07-15"):
+                dd = _get(f"/api/day/{d_s}")
+                self.assertGreater(len(dd["trades"]), 0)
+                self.assertGreater(len(dd["intraday_curve"]), 1)
+                for pt in dd["intraday_curve"]:
+                    self.assertIsInstance(pt["ts_utc"], int)
+                    self.assertEqual(_ts_to_et_full(pt["ts_utc"])[11:], pt["time"])
+                for tr in dd["trades"]:
+                    self.assertIsInstance(tr["entry_ts_utc"], int)
+                    self.assertEqual(_ts_to_et_full(tr["entry_ts_utc"]), tr["entry_time_et"])
+                    self.assertIsInstance(tr["exit_ts_utc"], int)
+                    self.assertEqual(_ts_to_et_full(tr["exit_ts_utc"]), tr["exit_time_et"])
+                    for ex in tr["executions"]:
+                        self.assertIsInstance(ex["exec_ts_utc"], int)
+                        self.assertEqual(_ts_to_et_full(ex["exec_ts_utc"]), ex["exec_time_et"])
+
+            dd_dec = _get("/api/day/2026-12-15")
+            self.assertGreater(len(dd_dec["excluded_trades"]), 0)
+            for etr in dd_dec["excluded_trades"]:
+                self.assertIsInstance(etr["entry_ts_utc"], int)
+                self.assertEqual(_ts_to_et_full(etr["entry_ts_utc"]), etr["entry_time_et"])
+                self.assertIsInstance(etr["exit_ts_utc"], int)
+                self.assertEqual(_ts_to_et_full(etr["exit_ts_utc"]), etr["exit_time_et"])
+
+            self.assertGreater(len(dd_dec["open_positions"]), 0)
+            for op in dd_dec["open_positions"]:
+                self.assertIsInstance(op["entry_ts_utc"], int)
+                self.assertEqual(_ts_to_et_full(op["entry_ts_utc"]), op["entry_time_et"])
+                self.assertIsNone(op["exit_ts_utc"])
+
+            # Verify carried_entry_ts_utc on primary AND sibling_overlay trade_bridges, plus fill epoch parity
+            cb_opt = _get("/api/chart-bars?symbol=NVDA%20261218C140&date=2026-12-15")
+            exp_carry_utc = jdb._epoch_sec_or_none(None, "2026-12-14 15:30:00")
+            car_brs = [b for b in cb_opt["trade_bridges"] if b["carried_in"]]
+            self.assertEqual(len(car_brs), 1)
+            self.assertEqual(car_brs[0]["carried_entry_ts_utc"], exp_carry_utc)
+
+            sib_brs = cb_opt["underlying_overlay"]["trade_bridges"]
+            sib_car = [b for b in sib_brs if b["carried_in"]]
+            sib_non = [b for b in sib_brs if not b["carried_in"]]
+            self.assertEqual(len(sib_car), 1)
+            self.assertEqual(sib_car[0]["carried_entry_ts_utc"], exp_carry_utc)
+            self.assertGreater(len(sib_non), 0)
+            for nb in sib_non:
+                self.assertIsNone(nb["carried_entry_ts_utc"])
+
+            # Fill epoch formula parity on standard 86400s day
+            for cb_sym, cb_d in (("NVDA", "2026-12-15"), ("NVDA", "2026-07-15"), ("SPY 261215C600", "2026-12-15")):
+                cb_p = _get(f"/api/chart-bars?symbol={urllib.parse.quote(cb_sym)}&date={cb_d}")
+                for f in cb_p["fills"]:
+                    self.assertEqual(
+                        cb_p["session_start_ts_utc"] + f["min_et"] * 60 + f["sec_et"],
+                        f["exec_ts_utc"],
+                    )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3.0)
+
+    def test_node_non_et_canvas_and_dom_timezone_toggle_chicago_dubai_and_unicode_minus(self) -> None:
+        html_s = journal_server.DASHBOARD_HTML_TEMPLATE
+        m_sc = re.search(r"<script>(.*)</script>", html_s, flags=re.DOTALL)
+        self.assertIsNotNone(m_sc)
+        assert m_sc is not None
+        js_code = m_sc.group(1)
+
+        # Static HTML ID parity & required tz toggle markers
+        html_ids = set(re.findall(r'\bid="([^"]+)"', html_s))
+        js_ids = set(re.findall(r'document\.getElementById\("([^"]+)"\)', js_code))
+        self.assertEqual(js_ids - html_ids, set())
+        for req_id in (
+            "dayCurveSecTitle",
+            "dayTzToggleWrap",
+            "dayTzEtBtn",
+            "dayTzLocalBtn",
+            "dayTradesEntryTh",
+            "dayTradesExitTh",
+            "dayOpenPositionsOpenedTh",
+            "dayExcludedEntryTh",
+            "dayExcludedExitTh",
+        ):
+            self.assertIn(req_id, html_ids)
+        self.assertIn(r"/^(?:GMT|UTC)[+\-\u2212]/i", js_code)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        # Full syntax check
+        js_chk = self.tmp_path / "tz_dashboard_syntax.js"
+        js_chk.write_text(js_code, encoding="utf-8")
+        chk = subprocess.run([node_bin, "--check", str(js_chk)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(chk.returncode, 0, msg=f"JS syntax error:\n{chk.stderr}")
+
+        consts_start = js_code.index("const CHART_IND_TYPES =")
+        consts_end = js_code.index("function cloneDefaultDayChartPrefs()")
+        consts_js = js_code[consts_start:consts_end]
+
+        m_curve = re.search(
+            r"(let intradayCurveGradSeq = 0;[\s\S]*?function renderIntradayCurve\(points\)[\s\S]*?tip\.style\.display = \"none\"; \}\);\s*\})",
+            js_code,
+        )
+        self.assertIsNotNone(m_curve)
+        assert m_curve is not None
+        curve_js = m_curve.group(1)
+
+        storage_js = self._extract_js_fn(js_code, 'window.addEventListener("storage",') + ");"
+
+        fns_js = "\n\n".join(
+            self._extract_js_fn(js_code, sig)
+            for sig in (
+                "function cloneDefaultDayChartPrefs(",
+                "function normalizeClientDayChartPrefs(",
+                "function serializeChartPrefsForServer(",
+                "function hydrateChartPrefsFromBootstrap(",
+                "function parseIsoDateParts(",
+                "function resolveDayLocalTzLabel(",
+                "function resolveDaySessionTzLabel(",
+                "function fmtDayTime(",
+                "function fmtExecFullTime(",
+                "function fmtCurvePointTime(",
+                "function applyDayTzModeDomSync(",
+                "function setDayTzMode(",
+                "function getEffectiveChartHeightPx(",
+                "function formatIsoMmDd(",
+                "function fmtCompactStrike(",
+                "function pickNiceSecStep(",
+                "function buildAggregatedMarkersForFills(",
+                "function computeIndicatorsOnComputed(",
+                "function createIntradayTickerChart(",
+            )
+        )
+
+        # 1. America/Chicago harness (Dec CST & Jul CDT, canvas candles + 5m sparse + zoomed :15/:45 + exec_map + all 3 popover branches + DOM sync)
+        chicago_harness = (
+            "const assert = require('assert');\n"
+            "assert.strictEqual(new Date('2026-12-15T14:30:00Z').getTimezoneOffset(), 360, 'Expected America/Chicago CST offset 360');\n"
+            "assert.strictEqual(new Date('2026-07-15T13:30:00Z').getTimezoneOffset(), 300, 'Expected America/Chicago CDT offset 300');\n"
+            + consts_js + "\n"
+            "const DAY_CHART_PREFS_STORAGE_KEY = 'pj_day_chart_prefs_v2';\n"
+            "const storageMap = new Map();\n"
+            "function safeStorageGet(k, fb) { return storageMap.has(k) ? storageMap.get(k) : fb; }\n"
+            "function safeStorageSet(k, v) { storageMap.set(k, String(v)); }\n"
+            "function isChartPrefsDirty() { return false; }\n"
+            "function scheduleChartPrefsBackendSync() {}\n"
+            "let savePrefsCalls = 0;\n"
+            "function saveDayChartPrefs() { savePrefsCalls += 1; }\n"
+            "class FakeClassList {\n"
+            "  constructor() { this.s = new Set(); }\n"
+            "  add(c) { this.s.add(c); }\n"
+            "  remove(c) { this.s.delete(c); }\n"
+            "  contains(c) { return this.s.has(c); }\n"
+            "  toggle(c, f) { const on = (f === undefined) ? !this.s.has(c) : Boolean(f); if (on) this.s.add(c); else this.s.delete(c); return on; }\n"
+            "}\n"
+            "function makeMockCtx() {\n"
+            "  const log = { texts: [], fillRects: [] };\n"
+            "  return {\n"
+            "    _log: log, fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1, font: '', textAlign: 'left', textBaseline: 'top',\n"
+            "    setTransform() {}, clearRect() { log.texts = []; log.fillRects = []; }, save() {}, restore() {}, beginPath() {}, closePath() {}, clip() {}, rect() {}, arc() {}, setLineDash() {},\n"
+            "    moveTo() {}, lineTo() {}, fill() {}, stroke() {}, strokeRect() {}, strokeText() {},\n"
+            "    fillRect(x, y, w, h) { log.fillRects.push({ x, y, w, h, style: this.fillStyle }); },\n"
+            "    fillText(t, x, y) { log.texts.push({ text: String(t), x, y, style: this.fillStyle }); },\n"
+            "    measureText(t) { return { width: String(t).length * 6.5 }; },\n"
+            "  };\n"
+            "}\n"
+            "class FakeDomNode {\n"
+            "  constructor(role, attrs) {\n"
+            "    this.role = role || ''; this.style = { display: '' }; this.className = ''; this.textContent = ''; this.innerHTML = ''; this.title = ''; this.value = '';\n"
+            "    this.offsetWidth = 240; this.classList = new FakeClassList(); this._listeners = new Map(); this.captured = new Set();\n"
+            "    this.attrs = Object.assign({}, attrs || {}); this.clientWidth = 900; this.clientHeight = 440; this.width = 0; this.height = 0; this._children = [];\n"
+            "    this._ctx = role === 'canvas' ? makeMockCtx() : null;\n"
+            "  }\n"
+            "  getAttribute(k) { return this.attrs[k] !== undefined ? String(this.attrs[k]) : null; }\n"
+            "  setAttribute(k, v) { this.attrs[k] = String(v); }\n"
+            "  getContext() { return this._ctx; }\n"
+            "  addEventListener(t, fn) { if (!this._listeners.has(t)) this._listeners.set(t, []); this._listeners.get(t).push(fn); }\n"
+            "  removeEventListener(t, fn) { const a = this._listeners.get(t); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } }\n"
+            "  dispatch(t, ev) { const a = (this._listeners.get(t) || []).slice(); a.forEach(fn => fn(ev)); }\n"
+            "  setPointerCapture(id) { this.captured.add(id); }\n"
+            "  hasPointerCapture(id) { return this.captured.has(id); }\n"
+            "  releasePointerCapture(id) { this.captured.delete(id); }\n"
+            "  getBoundingClientRect() { return { left: 0, top: 0, width: 900, height: 440 }; }\n"
+            "  contains(target) { return target === this || this._children.includes(target); }\n"
+            "  querySelector(sel) { return this._roles && this._roles[sel] ? this._roles[sel] : null; }\n"
+            "  querySelectorAll(sel) { return this._qAll && this._qAll[sel] ? this._qAll[sel] : []; }\n"
+            "}\n"
+            "const winNode = new FakeDomNode('window');\n"
+            "const docNode = new FakeDomNode('document');\n"
+            "const domById = {\n"
+            "  dayTzEtBtn: new FakeDomNode('btn'),\n"
+            "  dayTzLocalBtn: new FakeDomNode('btn'),\n"
+            "  dayCurveSecTitle: new FakeDomNode('span'),\n"
+            "  dayCurveCaption: new FakeDomNode('span'),\n"
+            "  dayChartTip: new FakeDomNode('div'),\n"
+            "  daySvgHost: new FakeDomNode('div'),\n"
+            "  dayCurveSvg: new FakeDomNode('svg'),\n"
+            "  dayTradesEntryTh: new FakeDomNode('th'),\n"
+            "  dayTradesExitTh: new FakeDomNode('th'),\n"
+            "  dayOpenPositionsOpenedTh: new FakeDomNode('th'),\n"
+            "  dayExcludedEntryTh: new FakeDomNode('th'),\n"
+            "  dayExcludedExitTh: new FakeDomNode('th'),\n"
+            "  viewDay: new FakeDomNode('section'),\n"
+            "};\n"
+            "const window = {\n"
+            "  innerWidth: 1280, innerHeight: 900, devicePixelRatio: 1,\n"
+            "  matchMedia: () => ({ matches: false }),\n"
+            "  addEventListener: (t, fn) => winNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => winNode.removeEventListener(t, fn),\n"
+            "  requestAnimationFrame: (fn) => { fn(); return 0; }, cancelAnimationFrame: () => {},\n"
+            "};\n"
+            "const document = {\n"
+            "  addEventListener: (t, fn) => docNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => docNode.removeEventListener(t, fn),\n"
+            "  getElementById: (id) => domById[id] || null,\n"
+            "};\n"
+            "let lastAnyScrollMs = 0; let autoLoadToggleInFlight = false;\n"
+            "const dayChartRegistry = new Map(); const spotMaps = new Map();\n"
+            "function getBoundedSpotlightMap(d, create) { if (!spotMaps.has(d) && create) spotMaps.set(d, new Map()); return spotMaps.get(d) || new Map(); }\n"
+            "function syncSubTableSpotlightClasses() {}\n"
+            "function scrollSubTableRowIntoViewLocal() {}\n"
+            "function appendPriceFilterToParams() {}\n"
+            "function assignPriceFilterToBody(b) { return b; }\n"
+            "function readBlobAsBase64() { return Promise.resolve(''); }\n"
+            "function hexToRgba(h, a) { return 'rgba(56,189,248,' + a + ')'; }\n"
+            "function fmtShares(v) { return String(v || 0); }\n"
+            "function fmtMoney(v, sign) { const n = Number(v || 0); return (sign && n > 0 ? '+' : '') + '$' + n.toFixed(2); }\n"
+            "function fmtPrice(v) { return '$' + Number(v || 0).toFixed(2); }\n"
+            "function fmtAxisPrice(v) { return '$' + Number(v || 0).toFixed(2); }\n"
+            "function fmtHold(s) { return String(s || 0) + 's'; }\n"
+            "function fmtCompactVol(v) { return String(v || 0); }\n"
+            "function fmtSecEtFull(s) { const si = Math.max(0, Math.round(Number(s) || 0)); const hh = Math.floor(si / 3600); const mm = Math.floor((si % 3600) / 60); const ss = si % 60; return String(hh).padStart(2,'0')+':'+String(mm).padStart(2,'0')+':'+String(ss).padStart(2,'0'); }\n"
+            "function formatMinEtLabel(m) { return String(Math.floor(m / 60)).padStart(2,'0')+':'+String(m % 60).padStart(2,'0'); }\n"
+            "function pnlClass(v) { return Number(v || 0) >= 0 ? 'pos' : 'neg'; }\n"
+            "function computeNiceTicks(lo, hi, n) { const step = (hi - lo) / Math.max(1, n); const ticks = []; for (let k = 0; k <= n; k++) ticks.push(lo + k * step); return { ticks }; }\n"
+            "function traceRoundRect() {}\n"
+            "function positionAnchoredMarkerTooltip(w, tip) { tip.style.display = 'block'; }\n"
+            "function esc(s) { return String(s == null ? '' : s); }\n"
+            "const state = {\n"
+            "  accountFilter: 'ALL', pnlMode: 'net', navActionSeq: 1, openIndConfigChartKey: null,\n"
+            "  selectedDate: '2026-12-15', currentDayDetailData: null,\n"
+            "  dayChartPrefs: null, dayChartViewports: new Map(),\n"
+            "  currentDayTradesBySymbol: new Map([\n"
+            "    ['NVDA', [{ trade_id: 't_eq', side: 'Long', hold_seconds: 600, display_pnl: 150, day_closed_shares: 100 }]],\n"
+            "    ['SPY 261215C600', [{ trade_id: 't_opt', side: 'Long', hold_seconds: 300, display_pnl: 200, day_closed_shares: 1 }]],\n"
+            "  ]),\n"
+            "  autoFetchChartBars: false,\n"
+            "};\n"
+            "const apiPayloads = new Map();\n"
+            "const apiCalls = [];\n"
+            "async function apiCall(url, method, body) {\n"
+            "  apiCalls.push({ url, method: method || 'GET', body });\n"
+            "  const m = url.match(/symbol=([^&]+)/);\n"
+            "  const sym = m ? decodeURIComponent(m[1]).replace(/\\+/g, ' ') : '';\n"
+            "  return apiPayloads.get(sym);\n"
+            "}\n"
+            + fns_js + "\n"
+            + curve_js + "\n"
+            + storage_js + "\n"
+            "// 1. Unicode minus U+2212 and GMT/UTC offset filter unit checks\n"
+            "const fakeDtf = (val) => ({ formatToParts: () => [{ type: 'timeZoneName', value: val }] });\n"
+            "assert.strictEqual(_extractShortTzPart(fakeDtf('UTC\\u22125'), new Date()), '');\n"
+            "assert.strictEqual(_extractShortTzPart(fakeDtf('GMT\\u221205:00'), new Date()), '');\n"
+            "assert.strictEqual(_extractShortTzPart(fakeDtf('GMT-5'), new Date()), '');\n"
+            "assert.strictEqual(_extractShortTzPart(fakeDtf('GMT+4'), new Date()), '');\n"
+            "assert.strictEqual(_extractShortTzPart(fakeDtf('GMT'), new Date()), 'GMT');\n"
+            "assert.strictEqual(_extractShortTzPart(fakeDtf('UTC'), new Date()), 'UTC');\n"
+            "assert.strictEqual(_extractShortTzPart(fakeDtf('CST'), new Date()), 'CST');\n"
+            "assert.strictEqual(_extractShortTzPart(fakeDtf('BST'), new Date()), 'BST');\n"
+            "// 2. mapExecSecToUtc parity across standard (86400), spring-forward (82800), fall-back (90000)\n"
+            "const DEC_START = Math.floor(Date.UTC(2026, 11, 15, 5, 0, 0) / 1000);\n"
+            "const JUL_START = Math.floor(Date.UTC(2026, 6, 15, 4, 0, 0) / 1000);\n"
+            "const SPR_START = Math.floor(Date.UTC(2026, 2, 8, 5, 0, 0) / 1000);\n"
+            "const FAL_START = Math.floor(Date.UTC(2026, 10, 1, 4, 0, 0) / 1000);\n"
+            "assert.strictEqual(mapExecSecToUtc({ session_start_ts_utc: DEC_START, session_end_ts_utc: DEC_START + 86400 }, 570 * 60), Math.floor(Date.UTC(2026, 11, 15, 14, 30, 0) / 1000));\n"
+            "assert.strictEqual(mapExecSecToUtc({ session_start_ts_utc: SPR_START, session_end_ts_utc: SPR_START + 82800 }, 570 * 60), Math.floor(Date.UTC(2026, 2, 8, 13, 30, 0) / 1000));\n"
+            "assert.strictEqual(mapExecSecToUtc({ session_start_ts_utc: SPR_START, session_end_ts_utc: SPR_START + 82800 }, 150 * 60), SPR_START + 7200);\n"
+            "assert.strictEqual(mapExecSecToUtc({ session_start_ts_utc: FAL_START, session_end_ts_utc: FAL_START + 90000 }, 570 * 60), Math.floor(Date.UTC(2026, 10, 1, 14, 30, 0) / 1000));\n"
+            "assert.strictEqual(mapExecSecToUtc({ session_start_ts_utc: FAL_START, session_end_ts_utc: FAL_START + 90000 }, 90 * 60), FAL_START + 90 * 60);\n"
+            "function makeHost() {\n"
+            "  const host = new FakeDomNode('host');\n"
+            "  const toolbar = new FakeDomNode('toolbar'); const indTray = new FakeDomNode('indTray');\n"
+            "  const subMsg = new FakeDomNode('subMsg'); const subHint = new FakeDomNode('subHint');\n"
+            "  const wrap = new FakeDomNode('wrap'); const cvs = new FakeDomNode('canvas');\n"
+            "  const overlay = new FakeDomNode('overlay'); const tip = new FakeDomNode('tip');\n"
+            "  const grip = new FakeDomNode('grip'); const csvInput = new FakeDomNode('csvInput');\n"
+            "  wrap._children.push(cvs, overlay, tip);\n"
+            "  host._roles = {\n"
+            "    '[data-role=\"toolbar\"]': toolbar, '[data-role=\"indTray\"]': indTray,\n"
+            "    '[data-role=\"subMsg\"]': subMsg, '[data-role=\"subHint\"]': subHint,\n"
+            "    '[data-role=\"wrap\"]': wrap, '[data-role=\"canvas\"]': cvs,\n"
+            "    '[data-role=\"overlay\"]': overlay, '[data-role=\"tip\"]': tip,\n"
+            "    '[data-role=\"grip\"]': grip, '[data-role=\"csvInput\"]': csvInput\n"
+            "  };\n"
+            "  return { host, toolbar, cvs, tip };\n"
+            "}\n"
+            "(async () => {\n"
+            "  state.dayChartPrefs = cloneDefaultDayChartPrefs();\n"
+            "  assert.strictEqual(state.dayChartPrefs.tzMode, 'et');\n"
+            "  // Seed Day-Detail DOM nodes across all 5 table surfaces + draft fee input\n"
+            "  const subHdrEntry = new FakeDomNode('th', { 'data-tz-subhdr': 'Entry' });\n"
+            "  const subHdrExit = new FakeDomNode('th', { 'data-tz-subhdr': 'Exit' });\n"
+            "  const fillsHdrExec = new FakeDomNode('th', { 'data-tz-subhdr': 'Exec Time' });\n"
+            "  const ts0930 = Math.floor(Date.UTC(2026, 11, 15, 14, 30, 0) / 1000);\n"
+            "  const ts094225 = Math.floor(Date.UTC(2026, 11, 15, 14, 42, 25) / 1000);\n"
+            "  const tsCarryPrev = Math.floor(Date.UTC(2026, 11, 14, 20, 30, 0) / 1000);\n"
+            "  const tdSubEnt = new FakeDomNode('td', { 'data-tz-cell': 'day', 'data-et': '2026-12-15 09:30:00', 'data-ts-utc': String(ts0930), 'data-session-date': '2026-12-15' });\n"
+            "  const tdSubExt = new FakeDomNode('td', { 'data-tz-cell': 'day', 'data-et': '2026-12-15 09:42:25', 'data-ts-utc': String(ts094225), 'data-session-date': '2026-12-15' });\n"
+            "  const tdMainOpen = new FakeDomNode('td', { 'data-tz-cell': 'day', 'data-et': '', 'data-ts-utc': '', 'data-session-date': '2026-12-15' });\n"
+            "  const tdOpenPos = new FakeDomNode('td', { 'data-tz-cell': 'day', 'data-et': '2026-12-14 15:30:00', 'data-ts-utc': String(tsCarryPrev), 'data-session-date': '2026-12-15' });\n"
+            "  const tdExclMissTs = new FakeDomNode('td', { 'data-tz-cell': 'day', 'data-et': '2026-12-15 10:15:00', 'data-ts-utc': '', 'data-session-date': '2026-12-15' });\n"
+            "  const tdRawExec = new FakeDomNode('td', { 'data-tz-cell': 'exec', 'data-et': '2026-12-15 09:42:25', 'data-ts-utc': String(ts094225) });\n"
+            "  const draftFeeInput = new FakeDomNode('input'); draftFeeInput.value = '4.25';\n"
+            "  domById.viewDay._qAll = {\n"
+            "    '[data-tz-subhdr]': [subHdrEntry, subHdrExit, fillsHdrExec],\n"
+            "    '[data-tz-cell]': [tdSubEnt, tdSubExt, tdMainOpen, tdOpenPos, tdExclMissTs, tdRawExec],\n"
+            "  };\n"
+            "  state.currentDayDetailData = {\n"
+            "    date: '2026-12-15',\n"
+            "    session_start_ts_utc: DEC_START,\n"
+            "    session_end_ts_utc: DEC_START + 86400,\n"
+            "    intraday_curve: [\n"
+            "      { time: '09:30:00', ts_utc: ts0930, pnl: 0, delta: 0 },\n"
+            "      { time: '09:42:25', ts_utc: ts094225, pnl: 150, delta: 150 },\n"
+            "    ],\n"
+            "  };\n"
+            "  // Verify default ET mode DOM sync\n"
+            "  applyDayTzModeDomSync();\n"
+            "  assert.strictEqual(domById.dayCurveSecTitle.textContent, 'Intraday Cumulative Realized P&L (ET)');\n"
+            "  assert.strictEqual(domById.dayTradesEntryTh.textContent, 'Entry (ET)');\n"
+            "  assert.strictEqual(domById.dayOpenPositionsOpenedTh.textContent, 'Opened (ET)');\n"
+            "  assert.strictEqual(subHdrEntry.textContent, 'Entry (ET)');\n"
+            "  assert.strictEqual(subHdrExit.textContent, 'Exit (ET)');\n"
+            "  assert.strictEqual(fillsHdrExec.textContent, 'Exec Time (ET)');\n"
+            "  assert.strictEqual(tdSubEnt.textContent, '09:30:00');\n"
+            "  assert.strictEqual(tdSubExt.textContent, '09:42:25');\n"
+            "  assert.strictEqual(tdMainOpen.textContent, 'OPEN');\n"
+            "  assert.strictEqual(tdOpenPos.textContent, '12-14 15:30:00');\n"
+            "  assert.strictEqual(tdRawExec.textContent, '2026-12-15 09:42:25');\n"
+            "  assert(domById.daySvgHost.innerHTML.includes('>09:30:00<'));\n"
+            "  assert(domById.daySvgHost.innerHTML.includes('>09:42:25<'));\n"
+            "  // Mount equity 1m candles chart (with pre-market min_et=569 and RTH 570..585)\n"
+            "  const eqBars = [];\n"
+            "  for (let m = 568; m <= 585; m++) {\n"
+            "    eqBars.push({ ts: DEC_START + m * 60, min_et: m, o: 140, h: 141, l: 139.5, c: 140.5, v: 2000 });\n"
+            "  }\n"
+            "  apiPayloads.set('NVDA', {\n"
+            "    ok: true, symbol: 'NVDA', bar_symbol: 'NVDA', bar_scope: 'underlying', date: '2026-12-15',\n"
+            "    session_start_ts_utc: DEC_START, session_end_ts_utc: DEC_START + 86400,\n"
+            "    bar_interval_min: 1, has_volume: true, bars: eqBars, prior_sessions: [],\n"
+            "    fills: [{ exec_id: 'f1', trade_id: 't_eq', symbol: 'NVDA', asset_type: 'EQUITY', side: 'BUY', leg_role: 'ENTRY', matched_qty: 100, price: 140.2, min_et: 582, sec_et: 25, time_et: '09:42:25', exec_ts_utc: ts094225 }],\n"
+            "    trade_bridges: [], can_fetch_api: false,\n"
+            "  });\n"
+            "  const eqH = makeHost();\n"
+            "  const eqCtrl = createIntradayTickerChart(eqH.host, 0, 'NVDA', '2026-12-15', 1);\n"
+            "  dayChartRegistry.set('NVDA', eqCtrl);\n"
+            "  await new Promise(r => setTimeout(r, 0));\n"
+            "  // Zoom to 4 bars so stepX > 120 and :15/:45 sub-minute ticks render\n"
+            "  eqCtrl.viewStart = 2; eqCtrl.viewEnd = 6; eqCtrl.redraw();\n"
+            "  let textsEt = eqH.cvs._ctx._log.texts.map(t => t.text);\n"
+            "  assert(textsEt.includes('09:30'), 'Expected 09:30 ET X-tick, got: ' + textsEt.join(','));\n"
+            "  assert(textsEt.includes(':15') && textsEt.includes(':45'), 'Expected :15/:45 ticks');\n"
+            "  assert(textsEt.some(t => t.includes('ET (RTH)')), 'Expected ET (RTH) HUD, got: ' + textsEt.join(','));\n"
+            "  // Hover directly over equity marker at 09:42:25 in ET mode\n"
+            "  eqCtrl.viewStart = 0; eqCtrl.viewEnd = eqCtrl.computed.slots.length; eqCtrl.redraw();\n"
+            "  const mEq = eqCtrl.hitMarkers[0];\n"
+            "  assert(mEq, 'Expected equity hitMarker');\n"
+            "  eqCtrl.hoverX = mEq.fx; eqCtrl.hoverY = mEq.fy; eqCtrl.redraw();\n"
+            "  assert(eqH.tip.innerHTML.includes('09:42:25 ET'), 'Expected ET popover: ' + eqH.tip.innerHTML);\n"
+            "  // Verify RTH VWAP anchor (slot minOfDay=569 has vwapRth===null, slot minOfDay=570 has vwapRth!==null)\n"
+            "  const sl569Before = eqCtrl.computed.slots.find(s => s.minOfDay === 569);\n"
+            "  const sl570Before = eqCtrl.computed.slots.find(s => s.minOfDay === 570);\n"
+            "  assert.strictEqual(sl569Before.vwapRth, null);\n"
+            "  assert.notStrictEqual(sl570Before.vwapRth, null);\n"
+            "  const callsBeforeToggle = apiCalls.length;\n"
+            "  // Toggle to Local mode!\n"
+            "  setDayTzMode('local');\n"
+            "  assert.strictEqual(apiCalls.length, callsBeforeToggle, 'setDayTzMode must make ZERO network requests');\n"
+            "  assert.strictEqual(eqCtrl.destroyed, false, 'Open chart must NOT be destroyed');\n"
+            "  assert.strictEqual(draftFeeInput.value, '4.25', 'Unsaved draft fee input must remain intact');\n"
+            "  // Verify popover invalidated hoveredMarkerKey and rebuilt with CST!\n"
+            "  assert(eqH.tip.innerHTML.includes('08:42:25 CST'), 'Expected CST popover after toggle: ' + eqH.tip.innerHTML);\n"
+            "  assert(!eqH.tip.innerHTML.includes('09:42:25 ET'), 'Stale ET popover must be replaced');\n"
+            "  // Verify crosshair X-axis pill & HUD in Local mode\n"
+            "  let textsLoc = eqH.cvs._ctx._log.texts.map(t => t.text);\n"
+            "  assert(textsLoc.includes('08:42:25'), 'Expected crosshair 08:42:25 pill, got: ' + textsLoc.join(','));\n"
+            "  assert(textsLoc.some(t => t.includes('08:42 CST (RTH)')), 'Expected 08:42 CST (RTH) HUD, got: ' + textsLoc.join(','));\n"
+            "  assert(eqH.toolbar.innerHTML.includes('08:30–15:00 CST'), 'Expected RTH tooltip local hours');\n"
+            "  assert(eqH.toolbar.innerHTML.includes('08:30 CST'), 'Expected VWAP tooltip local anchor');\n"
+            "  // Verify RTH shading (pre-market amber rect) and RTH VWAP stayed strictly anchored to 570 ET!\n"
+            "  assert.strictEqual(sl569Before.vwapRth, null);\n"
+            "  assert.notStrictEqual(sl570Before.vwapRth, null);\n"
+            "  assert(eqH.cvs._ctx._log.fillRects.some(r => r.style === 'rgba(251, 191, 36, 0.055)'), 'Pre-market ET shading preserved');\n"
+            "  // Verify zoomed 1m X-axis ticks + :15/:45\n"
+            "  eqCtrl.hoverX = null; eqCtrl.hoverY = null; eqCtrl.viewStart = 2; eqCtrl.viewEnd = 6; eqCtrl.redraw();\n"
+            "  textsLoc = eqH.cvs._ctx._log.texts.map(t => t.text);\n"
+            "  assert(textsLoc.includes('08:30'), 'Expected 08:30 local X-tick, got: ' + textsLoc.join(','));\n"
+            "  assert(textsLoc.includes(':15') && textsLoc.includes(':45'), 'Expected local :15/:45 ticks');\n"
+            "  // Verify all 5 Day-Detail table surfaces + headers + intraday curve updated in-place\n"
+            "  assert.strictEqual(domById.dayCurveSecTitle.textContent, 'Intraday Cumulative Realized P&L (CST)');\n"
+            "  assert.strictEqual(domById.dayTradesEntryTh.textContent, 'Entry (CST)');\n"
+            "  assert.strictEqual(domById.dayTradesExitTh.textContent, 'Exit (CST)');\n"
+            "  assert.strictEqual(domById.dayOpenPositionsOpenedTh.textContent, 'Opened (CST)');\n"
+            "  assert.strictEqual(domById.dayExcludedEntryTh.textContent, 'Entry (CST)');\n"
+            "  assert.strictEqual(domById.dayExcludedExitTh.textContent, 'Exit (CST)');\n"
+            "  assert.strictEqual(subHdrEntry.textContent, 'Entry (CST)');\n"
+            "  assert.strictEqual(subHdrExit.textContent, 'Exit (CST)');\n"
+            "  assert.strictEqual(fillsHdrExec.textContent, 'Exec Time (CST)');\n"
+            "  assert.strictEqual(tdSubEnt.textContent, '08:30:00');\n"
+            "  assert.strictEqual(tdSubExt.textContent, '08:42:25');\n"
+            "  assert.strictEqual(tdMainOpen.textContent, 'OPEN');\n"
+            "  assert.strictEqual(tdOpenPos.textContent, '12-14 14:30:00');\n"
+            "  assert.strictEqual(tdExclMissTs.textContent, '10:15:00 ET');\n"
+            "  assert.strictEqual(tdRawExec.textContent, '2026-12-15 08:42:25');\n"
+            "  assert(domById.daySvgHost.innerHTML.includes('>08:30:00<'));\n"
+            "  assert(domById.daySvgHost.innerHTML.includes('text-anchor=\"end\">08:42:25<'));\n"
+            "  // Trigger intraday curve hover tooltip\n"
+            "  domById.dayCurveSvg.dispatch('mousemove', { clientX: 880, clientY: 100 });\n"
+            "  assert(domById.dayChartTip.textContent.startsWith('08:42:25 CST  |  Cum:'), 'Unexpected curve tip: ' + domById.dayChartTip.textContent);\n"
+            "  // Sparse-first-bar 5m alignment (first bar in 09:30..09:34 bucket is min_et=572 -> bucketTsUtc aligns to 09:30 ET = 08:30 CST!)\n"
+            "  state.dayChartPrefs.timeframe = 5;\n"
+            "  apiPayloads.set('SPARSE5', {\n"
+            "    ok: true, symbol: 'SPARSE5', bar_symbol: 'SPARSE5', bar_scope: 'underlying', date: '2026-12-15',\n"
+            "    session_start_ts_utc: DEC_START, session_end_ts_utc: DEC_START + 86400,\n"
+            "    bar_interval_min: 1, has_volume: false,\n"
+            "    bars: [\n"
+            "      { ts: DEC_START + 572 * 60, min_et: 572, o: 10, h: 11, l: 9.5, c: 10.5, v: 0 },\n"
+            "      { ts: DEC_START + 577 * 60, min_et: 577, o: 10.5, h: 11.2, l: 10.2, c: 11.0, v: 0 },\n"
+            "    ],\n"
+            "    prior_sessions: [], fills: [], trade_bridges: [], can_fetch_api: false,\n"
+            "  });\n"
+            "  const spH = makeHost();\n"
+            "  const spCtrl = createIntradayTickerChart(spH.host, 1, 'SPARSE5', '2026-12-15', 1);\n"
+            "  await new Promise(r => setTimeout(r, 0));\n"
+            "  assert.strictEqual(spCtrl.computed.slots[0].tLocal, '08:30', '5m sparse-first-bar must bucket-floor to 08:30, not 08:32');\n"
+            "  assert.strictEqual(spCtrl.computed.slots[1].tLocal, '08:35');\n"
+            "  state.dayChartPrefs.timeframe = 1;\n"
+            "  // July CDT HUD check\n"
+            "  apiPayloads.set('JUL_SYM', {\n"
+            "    ok: true, symbol: 'JUL_SYM', bar_symbol: 'JUL_SYM', bar_scope: 'underlying', date: '2026-07-15',\n"
+            "    session_start_ts_utc: JUL_START, session_end_ts_utc: JUL_START + 86400,\n"
+            "    bar_interval_min: 1, has_volume: false,\n"
+            "    bars: [{ ts: JUL_START + 570 * 60, min_et: 570, o: 50, h: 51, l: 49, c: 50.5, v: 0 }],\n"
+            "    prior_sessions: [], fills: [], trade_bridges: [], can_fetch_api: false,\n"
+            "  });\n"
+            "  const julH = makeHost();\n"
+            "  createIntradayTickerChart(julH.host, 2, 'JUL_SYM', '2026-07-15', 1);\n"
+            "  await new Promise(r => setTimeout(r, 0));\n"
+            "  const julTexts = julH.cvs._ctx._log.texts.map(t => t.text);\n"
+            "  assert(julTexts.some(t => t.includes('08:30 CDT (RTH)')), 'Expected July 08:30 CDT (RTH) HUD, got: ' + julTexts.join(','));\n"
+            "  // Option on underlying candles (branch 1 + manual expiry untouched) AND contract/exec_map (branch 2)\n"
+            "  apiPayloads.set('SPY 261215C600', {\n"
+            "    ok: true, symbol: 'SPY 261215C600', bar_symbol: 'SPY', bar_scope: 'underlying', is_option_underlying_chart: true,\n"
+            "    instrument_spec: { is_option: true, resolvable: true, display_underlying: 'SPY', cache_symbol: 'SPY', is_index: false },\n"
+            "    date: '2026-12-15', session_start_ts_utc: DEC_START, session_end_ts_utc: DEC_START + 86400,\n"
+            "    bar_interval_min: 1, has_volume: false,\n"
+            "    bars: [\n"
+            "      { ts: DEC_START + 582 * 60, min_et: 582, o: 599, h: 600, l: 598, c: 599.5, v: 0 },\n"
+            "      { ts: DEC_START + 960 * 60, min_et: 960, o: 598, h: 599, l: 597, c: 598.2, v: 0 },\n"
+            "    ],\n"
+            "    prior_sessions: [],\n"
+            "    fills: [\n"
+            "      { exec_id: 'o1', trade_id: 't_opt', symbol: 'SPY 261215C600', underlying: 'SPY', asset_type: 'OPTION', side: 'BUY', pos_effect: 'TO OPEN', leg_role: 'ENTRY', matched_qty: 1, price: 1.5, min_et: 582, sec_et: 25, time_et: '09:42:25', exec_ts_utc: ts094225, right: 'C', put_call: 'CALL', contract_label: '600C 12/15' },\n"
+            "      { exec_id: 'o2', trade_id: 't_opt', symbol: 'SPY 261215C600', underlying: 'SPY', asset_type: 'OPTION', source: 'manual_expiry', side: 'SELL', pos_effect: 'TO CLOSE', leg_role: 'EXIT', matched_qty: 1, price: 0.0, min_et: 960, sec_et: 0, time_et: '16:00:00', exec_ts_utc: DEC_START + 960 * 60, right: 'C', put_call: 'CALL', contract_label: '600C 12/15' },\n"
+            "    ],\n"
+            "    trade_bridges: [], can_fetch_api: false,\n"
+            "  });\n"
+            "  const optH = makeHost();\n"
+            "  const optCtrl = createIntradayTickerChart(optH.host, 3, 'SPY 261215C600', '2026-12-15', 1);\n"
+            "  await new Promise(r => setTimeout(r, 0));\n"
+            "  optCtrl.viewStart = 0; optCtrl.viewEnd = optCtrl.computed.slots.length; optCtrl.redraw();\n"
+            "  const optM1 = optCtrl.hitMarkers.find(m => !m.isManualExpiry);\n"
+            "  const optMExp = optCtrl.hitMarkers.find(m => m.isManualExpiry);\n"
+            "  assert(optM1 && optMExp, 'Expected both regular option and manual_expiry hitMarkers');\n"
+            "  optCtrl.hoverX = optM1.fx; optCtrl.hoverY = optM1.fy; optCtrl.redraw();\n"
+            "  assert(optH.tip.innerHTML.includes('08:42:25 CST · Underlying SPY'), 'Expected branch-1 option CST popover: ' + optH.tip.innerHTML);\n"
+            "  optCtrl.hoverX = optMExp.fx; optCtrl.hoverY = optMExp.fy; optCtrl.redraw();\n"
+            "  assert(optH.tip.innerHTML.includes('Expired Worthless @ $0.00 · RTH Close'), 'Manual expiry line2 must stay unchanged: ' + optH.tip.innerHTML);\n"
+            "  // 0-bar exec_map mode + branch 2 option popover\n"
+            "  apiPayloads.set('EXEC_MAP_OPT', {\n"
+            "    ok: true, symbol: 'EXEC_MAP_OPT', bar_symbol: 'SPY', bar_scope: 'contract',\n"
+            "    date: '2026-12-15', session_start_ts_utc: DEC_START, session_end_ts_utc: DEC_START + 86400,\n"
+            "    bar_interval_min: 1, has_volume: false, bars: [], prior_sessions: [],\n"
+            "    fills: [\n"
+            "      { exec_id: 'em1', trade_id: 't_opt', symbol: 'SPY 261215C600', underlying: 'SPY', asset_type: 'OPTION', side: 'BUY', pos_effect: 'TO OPEN', leg_role: 'ENTRY', matched_qty: 1, price: 1.5, min_et: 570, sec_et: 0, time_et: '09:30:00', exec_ts_utc: ts0930, right: 'C', put_call: 'CALL', contract_label: '600C 12/15' },\n"
+            "      { exec_id: 'em2', trade_id: 't_opt', symbol: 'SPY 261215C600', underlying: 'SPY', asset_type: 'OPTION', side: 'SELL', pos_effect: 'TO CLOSE', leg_role: 'EXIT', matched_qty: 1, price: 2.0, min_et: 582, sec_et: 25, time_et: '09:42:25', exec_ts_utc: ts094225, right: 'C', put_call: 'CALL', contract_label: '600C 12/15' },\n"
+            "    ],\n"
+            "    trade_bridges: [], can_fetch_api: false,\n"
+            "  });\n"
+            "  const emH = makeHost();\n"
+            "  const emCtrl = createIntradayTickerChart(emH.host, 4, 'EXEC_MAP_OPT', '2026-12-15', 1);\n"
+            "  await new Promise(r => setTimeout(r, 0));\n"
+            "  emCtrl.viewStart = emCtrl.computed.panMinSec; emCtrl.viewEnd = emCtrl.computed.panMaxSec; emCtrl.redraw();\n"
+            "  const emM = emCtrl.hitMarkers[1];\n"
+            "  assert(emM, 'Expected exec_map hitMarker[1]');\n"
+            "  emCtrl.hoverX = emM.fx; emCtrl.hoverY = emM.fy; emCtrl.redraw();\n"
+            "  assert(emH.tip.innerHTML.includes('08:42:25 CST'), 'Expected branch-2 exec_map option CST popover: ' + emH.tip.innerHTML);\n"
+            "  const emTexts = emH.cvs._ctx._log.texts.map(t => t.text);\n"
+            "  assert(emTexts.some(t => t.includes('CST') && t.includes('–')), 'Expected exec_map HUD CST range, got: ' + emTexts.join(','));\n"
+            "  assert(emTexts.includes('08:42:25'), 'Expected exec_map crosshair 08:42:25, got: ' + emTexts.join(','));\n"
+            "  // Verify cross-tab storage event omitting tz_mode preserves current 'local' mode\n"
+            "  const staleStoragePayload = serializeChartPrefsForServer(state.dayChartPrefs);\n"
+            "  delete staleStoragePayload.tz_mode; staleStoragePayload.timeframe = 5;\n"
+            "  winNode.dispatch('storage', { key: DAY_CHART_PREFS_STORAGE_KEY, newValue: JSON.stringify(staleStoragePayload) });\n"
+            "  assert.strictEqual(state.dayChartPrefs.timeframe, 5);\n"
+            "  assert.strictEqual(state.dayChartPrefs.tzMode, 'local', 'Stale cross-tab storage payload omitting tz_mode must preserve local');\n"
+            "  // Verify cross-tab storage event switching tz_mode updates DOM even when dayChartRegistry is empty\n"
+            "  dayChartRegistry.clear();\n"
+            "  const etStoragePayload = Object.assign(serializeChartPrefsForServer(state.dayChartPrefs), { tz_mode: 'et' });\n"
+            "  winNode.dispatch('storage', { key: DAY_CHART_PREFS_STORAGE_KEY, newValue: JSON.stringify(etStoragePayload) });\n"
+            "  assert.strictEqual(state.dayChartPrefs.tzMode, 'et');\n"
+            "  assert.strictEqual(domById.dayTradesEntryTh.textContent, 'Entry (ET)');\n"
+            "  assert.strictEqual(tdSubEnt.textContent, '09:30:00');\n"
+            "  // Verify hydrateChartPrefsFromBootstrap updates DOM even when dayChartRegistry.size === 0\n"
+            "  hydrateChartPrefsFromBootstrap(Object.assign(serializeChartPrefsForServer(state.dayChartPrefs), { tz_mode: 'local' }));\n"
+            "  assert.strictEqual(state.dayChartPrefs.tzMode, 'local');\n"
+            "  assert.strictEqual(domById.dayTradesEntryTh.textContent, 'Entry (CST)');\n"
+            "  assert.strictEqual(tdSubEnt.textContent, '08:30:00');\n"
+            "  console.log('CHICAGO_TZ_HARNESS_OK');\n"
+            "})().catch(e => { console.error(e); process.exit(1); });\n"
+        )
+        env_chi = dict(os.environ)
+        env_chi["TZ"] = "America/Chicago"
+        chi_path = self.tmp_path / "tz_chicago_harness.js"
+        chi_path.write_text(chicago_harness, encoding="utf-8")
+        res_chi = subprocess.run([node_bin, str(chi_path)], env=env_chi, capture_output=True, text=True, timeout=20.0)
+        self.assertEqual(res_chi.returncode, 0, msg=f"America/Chicago harness failed:\n{res_chi.stdout}\n{res_chi.stderr}")
+        self.assertIn("CHICAGO_TZ_HARNESS_OK", res_chi.stdout)
+
+        # 2. Asia/Dubai harness (GMT+4 -> clean fallback to "Local", plus multi-day local-midnight date prefix)
+        dubai_harness = (
+            "const assert = require('assert');\n"
+            "assert.strictEqual(new Date('2026-12-15T14:30:00Z').getTimezoneOffset(), -240, 'Expected Asia/Dubai offset -240');\n"
+            + consts_js + "\n"
+            "const state = { selectedDate: '2026-12-15', currentDayDetailData: null, dayChartPrefs: { tzMode: 'local' } };\n"
+            + "\n\n".join(
+                self._extract_js_fn(js_code, sig)
+                for sig in (
+                    "function parseIsoDateParts(",
+                    "function resolveDayLocalTzLabel(",
+                    "function resolveDaySessionTzLabel(",
+                    "function fmtDayTime(",
+                    "function fmtCurvePointTime(",
+                )
+            )
+            + "\n"
+            "const DEC_START = Math.floor(Date.UTC(2026, 11, 15, 5, 0, 0) / 1000);\n"
+            "const ts0930Et = Math.floor(Date.UTC(2026, 11, 15, 14, 30, 0) / 1000); // 18:30 Dubai (12-15)\n"
+            "const ts1530Et = Math.floor(Date.UTC(2026, 11, 15, 20, 30, 0) / 1000); // 00:30 Dubai (12-16)\n"
+            "state.currentDayDetailData = { date: '2026-12-15', session_start_ts_utc: DEC_START, session_end_ts_utc: DEC_START + 86400 };\n"
+            "assert.strictEqual(getLocalTzLabelForEpoch(ts0930Et), 'Local', 'GMT+4 must fall back cleanly to Local');\n"
+            "assert.strictEqual(resolveDaySessionTzLabel(state.currentDayDetailData), 'Local');\n"
+            "assert.strictEqual(fmtLocalHmFromTs(ts0930Et), '18:30');\n"
+            "assert.strictEqual(fmtLocalMmDdFromTs(ts0930Et), '12/15');\n"
+            "assert.strictEqual(fmtLocalHmFromTs(ts1530Et), '00:30');\n"
+            "assert.strictEqual(fmtLocalMmDdFromTs(ts1530Et), '12/16');\n"
+            "assert.strictEqual(fmtDayTime('2026-12-15 09:30:00', '2026-12-15', ts0930Et), '18:30:00');\n"
+            "assert.strictEqual(fmtDayTime('2026-12-15 15:30:00', '2026-12-15', ts1530Et), '12-16 00:30:00');\n"
+            "assert.strictEqual(fmtCurvePointTime({ time: '15:30:00', ts_utc: ts1530Et }, '2026-12-15'), '12-16 00:30:00');\n"
+            "console.log('DUBAI_TZ_HARNESS_OK');\n"
+        )
+        env_dxb = dict(os.environ)
+        env_dxb["TZ"] = "Asia/Dubai"
+        dxb_path = self.tmp_path / "tz_dubai_harness.js"
+        dxb_path.write_text(dubai_harness, encoding="utf-8")
+        res_dxb = subprocess.run([node_bin, str(dxb_path)], env=env_dxb, capture_output=True, text=True, timeout=15.0)
+        self.assertEqual(res_dxb.returncode, 0, msg=f"Asia/Dubai harness failed:\n{res_dxb.stdout}\n{res_dxb.stderr}")
+        self.assertIn("DUBAI_TZ_HARNESS_OK", res_dxb.stdout)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):
