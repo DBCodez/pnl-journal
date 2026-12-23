@@ -9,7 +9,7 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
-## [Unreleased]
+## [2.9.3] - 2026-12-23
 
 ### Friendly Summary
 - **Market Time (`ET`) vs. Browser Local Time (`Local`) Display Toggle (`tz_mode`):** Session Review now includes synced **`ET` | `Local`** toggle pills on both the Intraday P&L curve header and every intraday execution chart toolbar. Defaulting to US Market Time (`ET`), toggling to **`Local`** instantaneously shifts chart X-axis ticks, crosshair pills, OHLCV HUDs, execution marker popovers, the Intraday Cumulative Realized P&L curve, and all five Session Review trade/fills/open/excluded tables into your browser's local timezone (e.g., `CST`/`CDT`, `PST`/`PDT`, or clean `Local` fallback for offset-only zones) with zero network refetches, zero open-chart resets, and zero loss of unsaved notes or fee edits — while keeping trade dates, RTH shading, VWAP anchors, and analytics strictly anchored to US Market Time (`ET`).
