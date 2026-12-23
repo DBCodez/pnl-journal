@@ -272,6 +272,7 @@ try:
         WebullSyncAdapter,
         _CONFIG_LOCK,
         _TS_MAGICDNS_HOST_RE,
+        _WEBULL_ERROR_CODE_RE,
         _assert_never_enforcer_path,
         _get_token_lock,
         _mask_account_label,
@@ -382,7 +383,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.9.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -5726,7 +5727,12 @@ _SUPPORT_SAFE_LOWER_ENUM_TOKENS = frozenset(
         "webull_cross_account_twin",
         "webull_lookback_exceeded",
         "webull_marketdata_unentitled",
+        "webull_marketdata_error",
+        "webull_unrecognized_payload",
+        "webull_endtime_ignored",
+        "webull_index_unsupported",
         "schwab_marketdata_unauthorized",
+        "schwab_entitlement",
         "webull_sync",
         "schwab_sync",
         "schwab_status",
@@ -5786,6 +5792,154 @@ def _scrub_support_acct_keys(text: str) -> Tuple[str, int]:
         return "[ACCT]"
 
     return _SUPPORT_ACCT_KEY_RE.sub(_repl, str(text or "")), hits
+
+
+def _sanitize_md_error_code(raw_code: Any, candidate_syms: Sequence[str] = ()) -> str:
+    """Validates a broker market-data error code against `_WEBULL_ERROR_CODE_RE`, lowercases
+    it to match `_SUPPORT_CODE_RE`, drops it if any `[._-]` token matches any queried symbol/root
+    (preventing ticker leaks), and verifies it will never trigger `_scrub_support_acct_keys`."""
+    raw_s = str(raw_code or "").strip()
+    if not raw_s or not _WEBULL_ERROR_CODE_RE.fullmatch(raw_s):
+        return ""
+    raw_up = raw_s.upper()
+    forbidden_syms: set[str] = set()
+    for cs in candidate_syms:
+        cs_u = str(cs or "").strip().upper().lstrip("$")
+        if not cs_u:
+            continue
+        forbidden_syms.add(cs_u)
+        compact = re.sub(r"[./\-\s]+", "", cs_u)
+        if compact:
+            forbidden_syms.add(compact)
+        for part in re.split(r"[._/\-\s]+", cs_u):
+            if len(part) >= 2:
+                forbidden_syms.add(part)
+    if forbidden_syms:
+        code_tokens = [t for t in re.split(r"[._-]+", raw_up) if t]
+        compact_code = re.sub(r"[._-]+", "", raw_up)
+        if (
+            raw_up in forbidden_syms
+            or compact_code in forbidden_syms
+            or any(tok in forbidden_syms for tok in code_tokens)
+        ):
+            return ""
+    low = raw_s.lower()
+    if not _SUPPORT_CODE_RE.fullmatch(low):
+        return ""
+    if _redact_sensitive(low) != low:
+        return ""
+    _, acct_hits = _scrub_support_acct_keys(low)
+    if acct_hits > 0:
+        return ""
+    return low
+
+
+def _map_md_error_detail_to_net_reason(raw_detail: Any) -> str:
+    """Maps a market-data transport `error_detail` tag into a strictly closed allowlisted
+    `net_reason` token so Support Bundle sanitization produces zero redactions."""
+    s = str(raw_detail or "").strip()
+    if not s or s.upper().startswith("HTTP_"):
+        return ""
+    low = s.lower()
+    if "timeout" in low or "winerror=10060" in low:
+        return "timeout"
+    if "gaierror" in low or "winerror=11001" in low or "winerror=11002" in low:
+        return "dns_failure"
+    if (
+        "reset" in low
+        or "aborted" in low
+        or "brokenpipe" in low
+        or "winerror=10054" in low
+        or "winerror=10053" in low
+    ):
+        return "conn_reset"
+    if "refused" in low or "winerror=10061" in low:
+        return "conn_refused"
+    if "ssl" in low or "cert" in low:
+        return "tls_error"
+    if (
+        "remotedisconnected" in low
+        or "badstatusline" in low
+        or "incompleteread" in low
+        or "httpexception" in low
+    ):
+        return "http_protocol"
+    if "unreachable" in low or "winerror=10065" in low:
+        return "unreachable"
+    return "other"
+
+
+def _build_chart_md_diag_detail(
+    *,
+    broker: str,
+    reason: str,
+    http_status: Optional[int] = None,
+    interval_min: Optional[int] = None,
+    auto: Optional[bool] = None,
+    latch_kind: str = "",
+    error_code: Any = "",
+    body_shape: Any = "",
+    error_detail: Any = "",
+    transient_retries: int = 0,
+    auth_diag: Optional[Dict[str, Any]] = None,
+    candidate_syms: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Builds a strictly allowlisted zero-redaction detail payload for `chart_bars` WARN events
+    using ONLY keys from `_SUPPORT_SCALAR_INT_BOOL_KEYS` and `_SUPPORT_CODE_KEYS`."""
+    out: Dict[str, Any] = {}
+
+    def _put_code(key: str, raw_val: Any) -> None:
+        if key not in _SUPPORT_CODE_KEYS:
+            return
+        vs = str(raw_val or "").strip().lower()
+        if not vs or not _SUPPORT_CODE_RE.fullmatch(vs):
+            return
+        if _redact_sensitive(vs) != vs:
+            return
+        _, acct_hits = _scrub_support_acct_keys(vs)
+        if acct_hits == 0:
+            out[key] = vs
+
+    _put_code("broker", broker)
+    _put_code("reason", reason)
+    if interval_min is not None:
+        out["interval_min"] = int(interval_min)
+    if http_status is not None:
+        out["http_status"] = int(http_status)
+    if auto is not None:
+        out["auto"] = bool(auto)
+    if latch_kind:
+        _put_code("latch_kind", latch_kind)
+
+    ad = auth_diag if isinstance(auth_diag, dict) else {}
+    raw_ec = error_code if str(error_code or "").strip() else ad.get("webull_error_code")
+    clean_ec = _sanitize_md_error_code(raw_ec, candidate_syms)
+    if clean_ec:
+        out["error_code"] = clean_ec
+
+    raw_bs = body_shape if str(body_shape or "").strip() else ad.get("body_shape")
+    if raw_bs:
+        _put_code("body_shape", raw_bs)
+
+    nr = _map_md_error_detail_to_net_reason(error_detail)
+    if nr:
+        _put_code("net_reason", nr)
+
+    if ad:
+        _put_code("failed_endpoint", ad.get("failed_endpoint"))
+        _put_code("api_version", ad.get("api_version"))
+        _put_code("token_state", ad.get("token_state"))
+        _put_code("token_sdk_status", ad.get("token_sdk_status"))
+        if isinstance(ad.get("sent_access_token"), bool):
+            out["sent_access_token"] = ad["sent_access_token"]
+        raw_skew = ad.get("clock_skew_sec")
+        if isinstance(raw_skew, int) and not isinstance(raw_skew, bool):
+            out["clock_skew_sec"] = int(raw_skew)
+
+    if int(transient_retries or 0) > 0:
+        out["transient_retries"] = int(transient_retries)
+
+    return out
 
 _SUPPORT_SCALAR_INT_BOOL_KEYS = frozenset(
     {
@@ -7603,6 +7757,8 @@ class JournalAppContext:
         self._md_circuit_breaker: Dict[str, Dict[str, Any]] = {}
         self._md_empty_memo: Dict[Tuple[str, str, str], float] = {}
         self._lookback_backfill_cooldown: Dict[Tuple[str, str], float] = {}
+        self._chart_md_diag_lock = threading.Lock()
+        self._chart_md_diag_last: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._shutdown_exec_lock = threading.Lock()
         self._shutdown_exec_started: bool = False
         self._note_rev_lock = threading.Lock()
@@ -7889,6 +8045,8 @@ class JournalAppContext:
                 self._lookback_backfill_cooldown.clear()
             with self._sync_diag_throttle_lock:
                 self._sync_diag_last_state.clear()
+            with self._chart_md_diag_lock:
+                self._chart_md_diag_last.clear()
             with self._support_packet_preview_lock:
                 self._support_packet_preview_slot = None
             with self._note_rev_lock:
@@ -9695,7 +9853,13 @@ class JournalAppContext:
                     "level": last_warn_ev.get("level"),
                     "category": last_warn_ev.get("category"),
                     "event": last_warn_ev.get("event"),
-                    "status": last_warn_det.get("status") or last_warn_det.get("error_code") or last_warn_det.get("exc_type") or "",
+                    "status": (
+                        last_warn_det.get("status")
+                        or last_warn_det.get("error_code")
+                        or last_warn_det.get("reason")
+                        or last_warn_det.get("exc_type")
+                        or ""
+                    ),
                 }
                 if last_warn_ev
                 else None
@@ -10271,6 +10435,75 @@ class JournalAppContext:
                 return None
         return rec
 
+    def _record_chart_md_diagnostic_throttled(
+        self,
+        level: str,
+        event: str,
+        detail: Dict[str, Any],
+        *,
+        throttle_key: Tuple[Any, ...],
+        cooldown_sec: float = 60.0,
+    ) -> bool:
+        """Records a strictly allowlisted `chart_bars` diagnostic event (default `WARN`) while
+        throttling identical repeats within `cooldown_sec` (bypassed on manual fetches whenever
+        state changed or after `cooldown_sec`)."""
+        emit_detail: Dict[str, Any] = {}
+        for k, v in (detail or {}).items():
+            ks = str(k or "").strip()
+            if ks in _SUPPORT_SCALAR_INT_BOOL_KEYS:
+                if isinstance(v, (bool, int, float)):
+                    emit_detail[ks] = v
+            elif ks in _SUPPORT_CODE_KEYS:
+                vs = str(v or "").strip().lower()
+                if (
+                    vs
+                    and _SUPPORT_CODE_RE.fullmatch(vs)
+                    and _redact_sensitive(vs) == vs
+                    and _scrub_support_acct_keys(vs)[1] == 0
+                ):
+                    emit_detail[ks] = vs
+
+        is_manual = emit_detail.get("auto") is False
+        state_sig = tuple(
+            sorted(
+                (k, v)
+                for k, v in emit_detail.items()
+                if k not in ("auto", "repeat_count", "prior_suppressed_count")
+            )
+        )
+        now_m = time.monotonic()
+        with self._chart_md_diag_lock:
+            if len(self._chart_md_diag_last) > 256:
+                stale_ks = [
+                    tk
+                    for tk, tv in self._chart_md_diag_last.items()
+                    if (now_m - float(tv.get("ts_mono") or 0.0)) >= max(1.0, float(cooldown_sec))
+                ]
+                for sk in stale_ks:
+                    self._chart_md_diag_last.pop(sk, None)
+                if len(self._chart_md_diag_last) > 256:
+                    self._chart_md_diag_last.clear()
+            prev = self._chart_md_diag_last.get(throttle_key)
+            if prev is not None:
+                elapsed = now_m - float(prev.get("ts_mono") or 0.0)
+                same_state = prev.get("state_sig") == state_sig
+                if elapsed < float(cooldown_sec) and (same_state or not is_manual):
+                    prev["suppressed"] = int(prev.get("suppressed") or 0) + 1
+                    return False
+                sup_n = int(prev.get("suppressed") or 0)
+                if sup_n > 0:
+                    if same_state:
+                        emit_detail["repeat_count"] = sup_n + 1
+                    else:
+                        emit_detail["prior_suppressed_count"] = sup_n
+            self._chart_md_diag_last[throttle_key] = {
+                "ts_mono": now_m,
+                "state_sig": state_sig,
+                "suppressed": 0,
+            }
+        self.diagnostics.record(str(level or "WARN").upper(), "chart_bars", event, emit_detail)
+        return True
+
     def _latch_md_broker(
         self,
         broker: str,
@@ -10281,6 +10514,13 @@ class JournalAppContext:
         subtitle: str,
         cooldown_sec: Optional[float] = None,
         auth_diag: Optional[Dict[str, Any]] = None,
+        emit_diag: bool = True,
+        http_status: Optional[int] = None,
+        interval_min: Optional[int] = None,
+        auto: Optional[bool] = None,
+        error_code: Any = "",
+        body_shape: Any = "",
+        candidate_syms: Sequence[str] = (),
     ) -> None:
         b_up = str(broker or "").strip().upper()
         now_m = time.monotonic()
@@ -10303,17 +10543,32 @@ class JournalAppContext:
                 "latched_at_mono": now_m,
                 "cooldown_until_mono": cd_until,
             }
-        if should_log:
-            meta_d: Dict[str, Any] = {
-                "broker": b_up,
-                "reason": reason,
-                "latch_kind": latch_kind,
-                "has_cooldown": cd_until is not None,
-            }
-            if isinstance(auth_diag, dict):
-                meta_d["auth_diagnostics"] = auth_diag
+        if should_log and emit_diag:
+            ev_name = "marketdata_rate_limited" if str(latch_kind or "").lower() == "rate_limit" else "marketdata_latched"
+            eff_st = http_status
+            if eff_st is None and isinstance(auth_diag, dict) and isinstance(auth_diag.get("http_status"), int):
+                eff_st = int(auth_diag["http_status"])
+            elif eff_st is None and ev_name == "marketdata_rate_limited":
+                eff_st = 429
+            meta_d = _build_chart_md_diag_detail(
+                broker=b_up,
+                reason=reason,
+                http_status=eff_st,
+                interval_min=interval_min,
+                auto=auto,
+                latch_kind=latch_kind,
+                error_code=error_code,
+                body_shape=body_shape,
+                auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
+                candidate_syms=candidate_syms,
+            )
             # Tier-1 local diagnostics ONLY — never pollute Tier-2 `bug_buffer` on broker market-data status
-            self.diagnostics.record("INFO", "chart_bars", "marketdata_circuit_breaker_latched", meta_d)
+            self._record_chart_md_diagnostic_throttled(
+                "WARN",
+                ev_name,
+                meta_d,
+                throttle_key=(ev_name, b_up.lower(), str(reason or "").lower(), int(eff_st or 0)),
+            )
 
     def _evict_md_latch(self, broker: str) -> None:
         b_up = str(broker or "").strip().upper()
@@ -10621,6 +10876,10 @@ class JournalAppContext:
                 reason="rate_limited",
                 subtitle=last_subtitle or "Schwab market-data rate limited (HTTP 429).",
                 cooldown_sec=cd_s,
+                http_status=429,
+                interval_min=existing_iv,
+                auto=not manual,
+                candidate_syms=(bar_sym, schwab_symbol or bar_sym),
             )
             self._set_lookback_backfill_cooldown(bar_sym, trade_date_et, max(120.0, cd_s))
         elif res.get("latch_eligible") and res.get("latch_identity"):
@@ -10631,6 +10890,12 @@ class JournalAppContext:
                 reason=last_reason,
                 subtitle=last_subtitle or "Schwab market-data unavailable.",
                 auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
+                http_status=int(res.get("http_status") or 0),
+                interval_min=existing_iv,
+                auto=not manual,
+                error_code=res.get("error_code") or "",
+                body_shape=res.get("body_shape") or "",
+                candidate_syms=(bar_sym, schwab_symbol or bar_sym),
             )
             self._set_lookback_backfill_cooldown(bar_sym, trade_date_et, 120.0)
         else:
@@ -11469,11 +11734,24 @@ class JournalAppContext:
                         )
                     auth_diag = res.pop("auth_diagnostics", None)
                     last_reason = str(res.get("reason") or "no_bars_returned")
+                    res_http_st = int(res.get("http_status") or 0)
                     if res.get("subtitle"):
                         last_subtitle = str(res["subtitle"])
+                    diag_cand_syms = tuple(
+                        s
+                        for s in (
+                            sym,
+                            bar_symbol,
+                            schwab_wire_sym,
+                            spec.get("display_underlying"),
+                            *(spec.get("reverse_underlying_aliases") or ()),
+                            *(webull_candidates or ()),
+                        )
+                        if s
+                    )
 
                     # Guard #1: Evict active broker latch on ANY valid non-error HTTP 200 (even 0 bars)
-                    if res.get("entitlement_ok") is True and int(res.get("http_status") or 0) == 200:
+                    if res.get("entitlement_ok") is True and res_http_st == 200:
                         self._evict_md_latch(b_tag)
                         trans_r = int(res.get("transient_retries") or 0)
                         if trans_r > 0:
@@ -11488,17 +11766,46 @@ class JournalAppContext:
                                     "first_error": str(res.get("first_transient_error") or ""),
                                 },
                             )
-                        if res.get("reason") == "misaligned_bars":
-                            non_latched_skipped_or_errored = True
-                            self.diagnostics.record(
-                                "INFO",
-                                "chart_bars",
-                                "marketdata_fetch_issue",
-                                {"broker": b_tag, "reason": "misaligned_bars", "interval_min": iv_min, "http_status": 200},
-                            )
-                            continue
                         if res.get("reason") == "symbol_not_found":
+                            miss_det = _build_chart_md_diag_detail(
+                                broker=b_tag,
+                                reason="symbol_not_found",
+                                http_status=200,
+                                interval_min=iv_min,
+                                auto=not manual,
+                                error_code=res.get("error_code") or "",
+                                body_shape=res.get("body_shape") or "",
+                                transient_retries=trans_r,
+                                candidate_syms=diag_cand_syms,
+                            )
+                            self._record_chart_md_diagnostic_throttled(
+                                "WARN",
+                                "marketdata_symbol_miss",
+                                miss_det,
+                                throttle_key=("marketdata_symbol_miss", b_tag.lower(), "symbol_not_found", 200),
+                            )
                             self._set_md_empty_memo(b_tag, bar_symbol, trade_date_et, max_probed_interval=15)
+                            continue
+                        if res.get("ok") is False:
+                            # Non-memoizing HTTP 200 errors (`misaligned_bars`, `webull_unrecognized_payload`, `webull_endtime_ignored`)
+                            non_latched_skipped_or_errored = True
+                            issue_200_det = _build_chart_md_diag_detail(
+                                broker=b_tag,
+                                reason=last_reason,
+                                http_status=200,
+                                interval_min=iv_min,
+                                auto=not manual,
+                                error_code=res.get("error_code") or "",
+                                body_shape=res.get("body_shape") or "",
+                                transient_retries=trans_r,
+                                candidate_syms=diag_cand_syms,
+                            )
+                            self._record_chart_md_diagnostic_throttled(
+                                "WARN",
+                                "marketdata_fetch_issue",
+                                issue_200_det,
+                                throttle_key=("marketdata_fetch_issue", b_tag.lower(), last_reason.lower(), 200),
+                            )
                             continue
 
                         max_probed_by_broker[b_tag] = max(max_probed_by_broker.get(b_tag, 0), iv_min)
@@ -11589,14 +11896,47 @@ class JournalAppContext:
                             definitive_empty_at_tier.append(b_tag)
                             continue
 
-                    if int(res.get("http_status") or 0) in (400, 404) or last_reason == "symbol_not_found":
+                    if last_reason == "symbol_not_found":
+                        miss_det = _build_chart_md_diag_detail(
+                            broker=b_tag,
+                            reason="symbol_not_found",
+                            http_status=res_http_st,
+                            interval_min=iv_min,
+                            auto=not manual,
+                            error_code=res.get("error_code") or "",
+                            body_shape=res.get("body_shape") or "",
+                            transient_retries=int(res.get("transient_retries") or 0),
+                            candidate_syms=diag_cand_syms,
+                        )
+                        self._record_chart_md_diagnostic_throttled(
+                            "WARN",
+                            "marketdata_symbol_miss",
+                            miss_det,
+                            throttle_key=("marketdata_symbol_miss", b_tag.lower(), "symbol_not_found", res_http_st),
+                        )
                         self._set_md_empty_memo(b_tag, bar_symbol, trade_date_et, max_probed_interval=15)
                         continue
 
-                    if int(res.get("http_status") or 0) == 429:
+                    if res_http_st == 429:
                         non_latched_skipped_or_errored = True
                         raw_ra = res.get("retry_after_sec")
                         cd_s = max(30.0, float(raw_ra)) if isinstance(raw_ra, (int, float)) else 30.0
+                        rl_det = _build_chart_md_diag_detail(
+                            broker=b_tag,
+                            reason="rate_limited",
+                            http_status=429,
+                            interval_min=iv_min,
+                            auto=not manual,
+                            latch_kind="rate_limit",
+                            transient_retries=int(res.get("transient_retries") or 0),
+                            candidate_syms=diag_cand_syms,
+                        )
+                        self._record_chart_md_diagnostic_throttled(
+                            "WARN",
+                            "marketdata_rate_limited",
+                            rl_det,
+                            throttle_key=("marketdata_rate_limited", b_tag.lower(), "rate_limited", 429),
+                        )
                         self._latch_md_broker(
                             b_tag,
                             identity_hash="",
@@ -11604,21 +11944,43 @@ class JournalAppContext:
                             reason="rate_limited",
                             subtitle=last_subtitle or f"{b_tag.title()} market-data rate limited (HTTP 429).",
                             cooldown_sec=cd_s,
+                            emit_diag=False,
                         )
                         continue
 
                     if res.get("latch_eligible") and res.get("latch_identity"):
+                        l_kind = str(res.get("latch_kind") or "entitlement")
+                        lat_det = _build_chart_md_diag_detail(
+                            broker=b_tag,
+                            reason=last_reason,
+                            http_status=res_http_st,
+                            interval_min=iv_min,
+                            auto=not manual,
+                            latch_kind=l_kind,
+                            error_code=res.get("error_code") or "",
+                            body_shape=res.get("body_shape") or "",
+                            transient_retries=int(res.get("transient_retries") or 0),
+                            auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
+                            candidate_syms=diag_cand_syms,
+                        )
+                        self._record_chart_md_diagnostic_throttled(
+                            "WARN",
+                            "marketdata_latched",
+                            lat_det,
+                            throttle_key=("marketdata_latched", b_tag.lower(), last_reason.lower(), res_http_st),
+                        )
                         self._latch_md_broker(
                             b_tag,
                             identity_hash=str(res["latch_identity"]),
-                            latch_kind=str(res.get("latch_kind") or "entitlement"),
+                            latch_kind=l_kind,
                             reason=last_reason,
                             subtitle=last_subtitle or f"{b_tag.title()} market-data unavailable.",
                             auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
+                            emit_diag=False,
                         )
                         continue
 
-                    # Any non-entitlement error/skip (network, 5xx, enforcer pause, expired token) blocks auto-descent
+                    # Any non-entitlement error/skip (network, 5xx, dead-route 404, enforcer pause, expired token) blocks auto-descent
                     non_latched_skipped_or_errored = True
                     if last_reason not in (
                         "enforcer_live_paused",
@@ -11626,22 +11988,29 @@ class JournalAppContext:
                         "not_configured",
                         "missing_token",
                         "webull_index_unsupported",
+                        "token_expired",
+                        "reauth_required",
+                        "all_accounts_disabled",
+                        "option_contract",
                     ):
-                        issue_det: Dict[str, Any] = {
-                            "broker": b_tag,
-                            "interval_min": iv_min,
-                            "reason": last_reason,
-                            "http_status": int(res.get("http_status") or 0),
-                        }
-                        if res.get("error_detail"):
-                            issue_det["error_detail"] = str(res["error_detail"])
-                        if int(res.get("transient_retries") or 0) > 0:
-                            issue_det["transient_retries"] = int(res["transient_retries"])
-                        self.diagnostics.record(
-                            "INFO",
-                            "chart_bars",
+                        issue_det = _build_chart_md_diag_detail(
+                            broker=b_tag,
+                            reason=last_reason,
+                            http_status=res_http_st,
+                            interval_min=iv_min,
+                            auto=not manual,
+                            error_code=res.get("error_code") or "",
+                            body_shape=res.get("body_shape") or "",
+                            error_detail=res.get("error_detail") or "",
+                            transient_retries=int(res.get("transient_retries") or 0),
+                            auth_diag=auth_diag if isinstance(auth_diag, dict) else None,
+                            candidate_syms=diag_cand_syms,
+                        )
+                        self._record_chart_md_diagnostic_throttled(
+                            "WARN",
                             "marketdata_fetch_issue",
                             issue_det,
+                            throttle_key=("marketdata_fetch_issue", b_tag.lower(), last_reason.lower(), res_http_st),
                         )
 
                 if saved_count > 0:

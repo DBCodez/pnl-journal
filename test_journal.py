@@ -6510,7 +6510,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.9.0")
+        self.assertEqual(APP_VERSION, "2.9.1")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -9260,6 +9260,295 @@ class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
         self.assertEqual(code_b, 0)
         self.assertTrue(closed_flag["closed"])
         self.assertIn("TimeoutError", msg_b)
+
+    def test_webull_post_v3_sdk304_signing_wire_loopback_and_allowlists(self) -> None:
+        """Verifies SDK 3.0.4 POST body SHA-256 HMAC signing, real loopback TCP wire framing
+        for POST /market-data/stocks/bars/list, strict per-verb allowlists, H4 failed_endpoint
+        preservation, and H3 POST 401 token-retry closure (POST 404 never masks 401)."""
+        import base64
+        import hashlib
+        import hmac
+        import urllib.parse
+        import broker_sync as bsync
+
+        # 1. Static per-verb allowlist invariants
+        self.assertEqual(
+            bsync._WEBULL_ALLOWED_POST_PATHS,
+            frozenset({"/market-data/stocks/bars/list"}),
+        )
+        self.assertNotIn("/market-data/stocks/bars/get", bsync._WEBULL_ALLOWED_GET_PATHS)
+        self.assertNotIn("/market-data/stocks/bars/get", bsync._WEBULL_ALLOWED_PATHS)
+        self.assertIn("/market-data/stocks/bars/list", bsync._WEBULL_ALLOWED_PATHS)
+
+        # 2. Byte-exact SDK 3.0.4 POST body signing + unsigned header invariants
+        body_dict = {
+            "symbols": ["JUNS"],
+            "category": "US_STOCK",
+            "timespan": "M1",
+            "count": "1200",
+            "trading_sessions": "PRE,RTH,ATH",
+        }
+        body_bytes = json.dumps(body_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ts_iso = "2026-12-07T15:30:00Z"
+        nonce_s = "11111111-2222-3333-4444-555555555555"
+        hdrs_post = build_webull_signed_headers(
+            uri_path="/market-data/stocks/bars/list",
+            query_params=None,
+            app_key="test_key_abc",
+            app_secret="test_secret_xyz",
+            api_version="v3",
+            timestamp_iso=ts_iso,
+            nonce=nonce_s,
+            body_bytes=body_bytes,
+        )
+        # Independently recompute SDK 3.0.4 signature from raw components
+        expected_body_hash = hashlib.sha256(body_bytes).hexdigest().upper()
+        expected_raw = (
+            "/market-data/stocks/bars/list&"
+            f"host=api.webull.com&x-app-key=test_key_abc&x-signature-algorithm=HMAC-SHA256"
+            f"&x-signature-nonce={nonce_s}&x-signature-version=1.0&x-timestamp={ts_iso}"
+            f"&{expected_body_hash}"
+        )
+        expected_sig = base64.b64encode(
+            hmac.new(
+                b"test_secret_xyz&",
+                urllib.parse.quote(expected_raw, safe="").encode("utf-8"),
+                hashlib.sha256,
+            ).digest()
+        ).decode("ascii")
+        self.assertEqual(hdrs_post["x-signature"], expected_sig)
+        self.assertEqual(hdrs_post["x-signature"], "BLwiXoG61GwmKzViUA+x7IUVQmeTg2wj6LVGQXshmDI=")
+        self.assertEqual(hdrs_post["x-version"], "v3")
+        self.assertNotIn("Content-Type", hdrs_post)
+        self.assertNotIn("Content-Length", hdrs_post)
+
+        # Unsigned x-version & x-access-token MUST NOT change x-signature; mutating body MUST change x-signature
+        hdrs_with_tok = build_webull_signed_headers(
+            uri_path="/market-data/stocks/bars/list",
+            query_params=None,
+            app_key="test_key_abc",
+            app_secret="test_secret_xyz",
+            api_version="v2",
+            timestamp_iso=ts_iso,
+            nonce=nonce_s,
+            access_token="VALID_TOK_1234567890ABCDEF",
+            body_bytes=body_bytes,
+        )
+        self.assertEqual(hdrs_with_tok["x-signature"], hdrs_post["x-signature"])
+        hdrs_diff_body = build_webull_signed_headers(
+            uri_path="/market-data/stocks/bars/list",
+            query_params=None,
+            app_key="test_key_abc",
+            app_secret="test_secret_xyz",
+            api_version="v3",
+            timestamp_iso=ts_iso,
+            nonce=nonce_s,
+            body_bytes=body_bytes + b" ",
+        )
+        self.assertNotEqual(hdrs_diff_body["x-signature"], hdrs_post["x-signature"])
+
+        # 3. Strict method & allowlist guards on _http_request_signed
+        cfg_file = self.tmp_path / "post_cfg.json"
+        self._write_cfg(cfg_file, "us.postkey123", "postsecret123", [])
+        wb_guard = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            standalone_mode=True,
+            http_post_fn=lambda u, b, h: (200, []),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(ValueError):
+            wb_guard._http_request_signed("/market-data/stocks/bars/get", {}, "k", "s", method="GET")
+        with self.assertRaises(ValueError):
+            wb_guard._http_request_signed("/trading/orders/place", None, "k", "s", method="POST", body_params={"a": 1})
+        with self.assertRaises(ValueError):
+            wb_guard._http_request_signed("/market-data/stocks/bars/list", {"foo": "bar"}, "k", "s", method="POST", body_params={"a": 1})
+        with self.assertRaises(ValueError):
+            wb_guard._http_request_signed("/market-data/stocks/bars/list", None, "k", "s", method="POST", body_params=None)
+        with self.assertRaises(ValueError):
+            wb_guard._http_request_signed("/trading/accounts/list", {}, "k", "s", method="GET", body_params={"a": 1})
+        with self.assertRaises(ValueError):
+            wb_guard._http_request_signed("/market-data/stocks/bars/list", None, "k", "s", method="DELETE", body_params={})
+
+        # 4. Real 127.0.0.1 loopback TCP wire-level POST test
+        captured_req: list[bytes] = []
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(5.0)
+        port = srv.getsockname()[1]
+
+        def serve_one_post() -> None:
+            try:
+                c_sock, _ = srv.accept()
+                try:
+                    c_sock.settimeout(3.0)
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        ch = c_sock.recv(4096)
+                        if not ch:
+                            break
+                        buf += ch
+                    head_b, rest_b = buf.split(b"\r\n\r\n", 1)
+                    cl = 0
+                    for ln in head_b.split(b"\r\n")[1:]:
+                        if ln.lower().startswith(b"content-length:"):
+                            cl = int(ln.split(b":", 1)[1].strip())
+                    while len(rest_b) < cl:
+                        ch = c_sock.recv(4096)
+                        if not ch:
+                            break
+                        rest_b += ch
+                    captured_req.append(head_b + b"\r\n\r\n" + rest_b)
+                    resp_body = b'{"result":[{"symbol":"JUNS","bars":[]}]}'
+                    c_sock.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                        + resp_body
+                    )
+                finally:
+                    c_sock.close()
+            finally:
+                srv.close()
+
+        th = threading.Thread(target=serve_one_post, daemon=True)
+        th.start()
+
+        tok_val = "postwiretoken0123456789abcdef01"
+        wb_wire = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            standalone_mode=True,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+            http_conn_factory=lambda host, p, timeout, ctx: http.client.HTTPConnection("127.0.0.1", port, timeout=5.0),
+        )
+        wire_meta: dict = {}
+        st_w, pay_w = wb_wire._http_request_signed(
+            "/market-data/stocks/bars/list",
+            None,
+            "us.postkey123",
+            "postsecret123",
+            api_version="v3",
+            method="POST",
+            body_params=body_dict,
+            access_token=tok_val,
+            meta_out=wire_meta,
+        )
+        th.join(timeout=5.0)
+        self.assertEqual(st_w, 200)
+        self.assertEqual(pay_w["result"][0]["symbol"], "JUNS")
+        self.assertEqual(wire_meta["method"], "POST")
+        self.assertEqual(wire_meta["uri_path"], "/market-data/stocks/bars/list")
+
+        raw_wire = captured_req[0]
+        hdr_block, sent_body = raw_wire.split(b"\r\n\r\n", 1)
+        hdr_lines = hdr_block.decode("ascii").split("\r\n")
+        self.assertEqual(hdr_lines[0], "POST /market-data/stocks/bars/list HTTP/1.1")
+        wire_hdr_map = {}
+        for ln in hdr_lines[1:]:
+            k_h, v_h = ln.split(":", 1)
+            wire_hdr_map[k_h] = v_h.strip()
+        self.assertEqual(wire_hdr_map.get("Content-Type"), "application/json")
+        self.assertEqual(wire_hdr_map.get("Content-Length"), str(len(sent_body)))
+        self.assertEqual(sent_body, body_bytes)
+        self.assertEqual(wire_hdr_map.get("x-access-token"), tok_val)
+        self.assertEqual(wire_hdr_map.get("x-version"), "v3")
+        # Re-verify wire x-signature against exact transmitted body bytes, nonce & timestamp
+        re_hdrs = build_webull_signed_headers(
+            "/market-data/stocks/bars/list",
+            None,
+            "us.postkey123",
+            "postsecret123",
+            api_version="v3",
+            timestamp_iso=wire_hdr_map["x-timestamp"],
+            nonce=wire_hdr_map["x-signature-nonce"],
+            body_bytes=sent_body,
+        )
+        self.assertEqual(wire_hdr_map["x-signature"], re_hdrs["x-signature"])
+
+        # 5. H4: _build_webull_auth_diagnostics preserves failed_endpoint for /market-data/stocks/bars/list
+        diag_h4 = bsync._build_webull_auth_diagnostics(
+            http_code=403,
+            payload={"error_code": "NO_QUOTE_PERMISSION", "message": "Subscribe"},
+            transport_meta=wire_meta,
+            standalone_mode=True,
+            app_key_masked="...1234",
+            config_display="~/.pnl_journal/pnl_journal_config.json",
+            token_info={"state": "ok", "sdk_status": "NORMAL", "allow_token": True},
+            dual_config_diverged=False,
+        )
+        self.assertEqual(diag_h4["failed_endpoint"], "/market-data/stocks/bars/list")
+
+        # 6. H3: POST 401 token-retry closure preserves method/body and NEVER lets POST 404 mask initial 401
+        tok_f = self.tmp_path / "h3_tok.txt"
+        tok_f.write_text("OLD_STALE_TOKEN_1234567890\n2099-01-01\nNORMAL\n", encoding="utf-8")
+        post_calls: list = []
+
+        def _post_401_then_404(uri: str, body: dict, hdrs: dict):
+            post_calls.append((uri, dict(body), hdrs.get("x-access-token")))
+            if hdrs.get("x-access-token"):
+                return 401, {"error_code": "INVALID_TOKEN", "message": "Token expired"}
+            return 404, {"error_code": "NOT_FOUND", "message": "Path not found"}
+
+        wb_h3 = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            standalone_mode=True,
+            webull_token_path=str(tok_f),
+            http_post_fn=_post_401_then_404,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        tctx = wb_h3._init_token_context("us.postkey123", ["us.postkey123", "postsecret123"])
+        m_h3: dict = {}
+        st_h3, pay_h3 = wb_h3._http_request_with_token_retry(
+            "/market-data/stocks/bars/list",
+            None,
+            "us.postkey123",
+            "postsecret123",
+            "v3",
+            tctx,
+            0.0,
+            ["us.postkey123", "postsecret123"],
+            method="POST",
+            body_params=body_dict,
+            meta_out=m_h3,
+        )
+        self.assertEqual(len(post_calls), 2)
+        self.assertEqual(post_calls[0][1], body_dict)
+        self.assertEqual(post_calls[1][1], body_dict)
+        self.assertEqual(st_h3, 401)
+        self.assertEqual(pay_h3["error_code"], "INVALID_TOKEN")
+        self.assertEqual(tctx["token"], "OLD_STALE_TOKEN_1234567890")
+        self.assertFalse(tctx.get("stale_ignored"))
+
+        # 7. Audit L6: Non-2FA key with stale token.txt probing US_STOCK (401 -> tokenless 400 SYMBOL_NOT_FOUND)
+        #    clears stale token so subsequent US_ETF probe succeeds without resending stale token!
+        bsync._evict_webull_wire_memo("QQQ")
+        etf_calls: list = []
+
+        def _stale_tok_etf_flow(_uri: str, body: dict, hdrs: dict):
+            etf_calls.append((body.get("category"), hdrs.get("x-access-token")))
+            if hdrs.get("x-access-token"):
+                return 401, {"error_code": "INVALID_TOKEN", "message": "Token expired"}
+            if body.get("category") == "US_STOCK":
+                return 400, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found in US_STOCK"}
+            return 200, {"result": [{"symbol": "QQQ", "bars": [{"time": "2026-12-18T15:00:00Z", "open": "500", "high": "501", "low": "499", "close": "500.5", "volume": "100"}]}]}
+
+        wb_l6 = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            standalone_mode=True,
+            webull_token_path=str(tok_f),
+            http_post_fn=_stale_tok_etf_flow,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_l6 = wb_l6.fetch_intraday_1m_bars("QQQ", "2026-12-18", manual=True)
+        self.assertTrue(res_l6["ok"])
+        self.assertEqual(len(res_l6["bars"]), 1)
+        self.assertEqual(
+            etf_calls,
+            [("US_STOCK", "OLD_STALE_TOKEN_1234567890"), ("US_STOCK", None), ("US_ETF", None)],
+        )
 
     def test_dual_path_token_ranking_shadowing_pending_promotion_and_alt_fallback(self) -> None:
         # 1. Positional line-0 check: leading blank line MUST NOT promote line 2
@@ -14034,17 +14323,18 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         self.assertEqual(ent_h1, ent_h2)
         self.assertNotEqual(tok_h1, tok_h2)
 
-        # 3. Dual ISO +0000 & epoch timestamps + verbatim min(epoch_us) last_time cursor on page 2 +
-        #    morning-truncation is_complete=False guard when full 1650 page cuts off mid-session!
-        s_utc, _, _ = jdb.et_date_utc_bounds("2026-12-08")
-        # Build 1650 bars on page 1 ending at Dec 8 15:00 ET (ascending order so result[-1] is NEWEST, NOT oldest!)
+        # 3. Dual ISO +0000 & epoch timestamps + ms end_time cursor on page 2 +
+        #    morning-truncation is_complete=False guard when full 1200 page cuts off mid-session!
+        s_utc, e_utc_excl, _ = jdb.et_date_utc_bounds("2026-12-08")
+        # Build 1200 bars on page 1 ending at Dec 8 15:00 ET (ascending order so result[-1] is NEWEST, NOT oldest!)
         p1_oldest_iso = "2026-12-08T20:00:00.000+0000"  # 15:00 ET
+        p1_oldest_ms = int(dt.datetime(2026, 12, 8, 20, 0, 0, tzinfo=dt.timezone.utc).timestamp() * 1000)
         p1_bars = [
             {"time": p1_oldest_iso, "open": "100.0", "high": "101.0", "low": "99.5", "close": "100.5", "volume": "1000"},
         ]
-        # Fill remaining 1649 bars on Dec 9 (adjacent day -> must be discarded!)
+        # Fill remaining 1199 bars across Dec 8 15:01..19:59 ET + Dec 9 (adjacent day -> must be discarded!)
         s_dec9, _, _ = jdb.et_date_utc_bounds("2026-12-09")
-        for i in range(1649):
+        for i in range(1199):
             p1_bars.append(
                 {
                     "time": str(s_dec9 + 9 * 3600 + i * 60),
@@ -14055,7 +14345,7 @@ class TestIntradayExecutionCharts(unittest.TestCase):
                     "volume": "500",
                 }
             )
-        # Page 2 returns 1650 bars still starting mid-day Dec 8 11:00 ET (never reached 00:00 ET -> is_complete MUST be False!)
+        # Page 2 returns 1200 bars still starting mid-day Dec 8 11:00 ET (never reached 00:00 ET -> is_complete MUST be False!)
         p2_bars = [
             {
                 "time": str(s_utc + 11 * 3600 + (i % 240) * 60) + ".0",
@@ -14065,22 +14355,27 @@ class TestIntradayExecutionCharts(unittest.TestCase):
                 "close": "99.5",
                 "volume": "800",
             }
-            for i in range(1650)
+            for i in range(1200)
         ]
         seen_params = []
 
-        def _wb_page_get(uri: str, params: dict, headers: dict):
-            self.assertEqual(uri, "/market-data/stocks/bars/get")
+        def _wb_page_post(uri: str, params: dict, headers: dict):
+            self.assertEqual(uri, "/market-data/stocks/bars/list")
+            self.assertEqual(params["symbols"], ["NVDA"])
+            self.assertEqual(params["timespan"], "M1")
+            self.assertEqual(params["count"], "1200")
+            self.assertNotIn("real_time_required", params)
+            self.assertNotIn("start_time", params)
             seen_params.append(dict(params))
-            if "last_time" not in params:
-                return 200, {"symbol": "NVDA", "result": p1_bars}
-            return 200, {"symbol": "NVDA", "result": p2_bars}
+            if len(seen_params) == 1:
+                return 200, {"result": [{"symbol": "NVDA", "bars": p1_bars}]}
+            return 200, [{"symbol": "NVDA", "result": p2_bars}]
 
         ad_pg = WebullSyncAdapter(
             config_path=str(cfg_path),
             standalone_mode=True,
             webull_token_path=str(tok_file),
-            http_get_fn=_wb_page_get,
+            http_get_fn=_wb_page_post,
             enforcer_running_fn=lambda: False,
             sleep_fn=lambda _s: None,
         )
@@ -14089,14 +14384,15 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         self.assertTrue(res_pg["entitlement_ok"])
         # max_pages = 3 with strict backward-progress guard: page 3 sees repeated p2_bars oldest timestamp and stops cleanly
         self.assertEqual(len(seen_params), 3)
-        # Verifies min(epoch_us) raw ISO +0000 string was sent verbatim as last_time (NOT result[-1]!)
-        self.assertEqual(seen_params[1]["last_time"], p1_oldest_iso)
+        # Page 1 anchored to end_utc_excl*1000-1; Page 2 advanced via (min_epoch_us // 1000) - 1!
+        self.assertEqual(seen_params[0]["end_time"], e_utc_excl * 1000 - 1)
+        self.assertEqual(seen_params[1]["end_time"], p1_oldest_ms - 1)
         # Adjacent Dec 9 bars were discarded
         self.assertTrue(all(s_utc <= b["bar_ts_utc"] < s_dec9 for b in res_pg["bars"]))
         # Mid-day page-2 cutoff MUST keep is_complete=False so missing morning is never frozen!
         self.assertFalse(res_pg["is_complete"])
 
-        # 4. Disguised HTTP 200 business-error envelope sets entitlement_ok=False + latch_eligible=True
+        # 4. Disguised HTTP 200 business-error envelope sets entitlement_ok=False + latch_eligible=True + Developer Console hint
         ad_biz = WebullSyncAdapter(
             config_path=str(cfg_path),
             standalone_mode=True,
@@ -14111,6 +14407,10 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         self.assertTrue(res_biz["latch_eligible"])
         self.assertEqual(res_biz["reason"], "webull_marketdata_unentitled")
         self.assertIn("ABCD", res_biz["subtitle"])
+        self.assertIn("webull.com/developer/center", res_biz["subtitle"])
+        self.assertIn("Market Data", res_biz["subtitle"])
+        self.assertIn("Advanced Quotes", res_biz["subtitle"])
+        self.assertIn("Nasdaq Basic Non-Display", res_biz["subtitle"])
 
     def test_http_chart_endpoints_consent_manual_unlatch_csv_cap_and_zero_bug_buffer(self) -> None:
         import journal_db as jdb
@@ -16460,10 +16760,9 @@ class TestIntradayExecutionCharts(unittest.TestCase):
             ]
         )
 
-        # Build 3 full pages of 1,650 1m bars on US_ETF spanning Dec 11 -> Dec 10 -> Dec 9 -> Dec 8 (cutting off at 07:15 ET on Dec 8!)
-        s_dec11, _, _ = jdb.et_date_utc_bounds("2026-12-11")
-        s_dec10, _, _ = jdb.et_date_utc_bounds("2026-12-10")
-        s_dec9, _, _ = jdb.et_date_utc_bounds("2026-12-09")
+        # Build full pages of 1,200 1m bars on US_ETF spanning Dec 10 -> Dec 9 -> Dec 8 (cutting off at 07:15 ET on Dec 8!)
+        s_dec10, e_dec10_excl, _ = jdb.et_date_utc_bounds("2026-12-10")
+        s_dec9, e_dec9_excl, _ = jdb.et_date_utc_bounds("2026-12-09")
         s_dec8, _, _ = jdb.et_date_utc_bounds("2026-12-08")
 
         def _mk_wb_bar(ts_s: int, px: float) -> dict:
@@ -16476,23 +16775,32 @@ class TestIntradayExecutionCharts(unittest.TestCase):
                 "volume": "15000",
             }
 
-        # Page 1: Dec 11 (newest) + afternoon Dec 10 down to 13:00 ET (1650 entries total)
-        p1_bars = [_mk_wb_bar(s_dec10 + 13 * 3600 + i * 60, 599.0) for i in range(180)]
-        p1_bars += [_mk_wb_bar(s_dec11 + 9 * 3600 + (i % 400) * 60, 601.0) for i in range(1650 - len(p1_bars))]
-        # Page 2: Dec 10 09:30..12:59 ET + afternoon Dec 9 (1650 entries total, oldest = Dec 9 12:00 ET)
-        p2_bars = [_mk_wb_bar(s_dec9 + 12 * 3600 + (i % 360) * 60, 596.0) for i in range(1440)]
-        p2_bars += [_mk_wb_bar(s_dec10 + 9 * 3600 + 30 * 60 + i * 60, 598.2) for i in range(210)]
-        # Page 3: Dec 9 morning + Dec 8 07:15..16:00 ET (1650 entries, full page cutting off at 07:15 ET on Dec 8!)
-        p3_bars = [_mk_wb_bar(s_dec8 + 7 * 3600 + 15 * 60 + (i % 525) * 60, 594.0) for i in range(1200)]
-        p3_bars += [_mk_wb_bar(s_dec9 + 9 * 3600 + (i % 180) * 60, 595.5) for i in range(450)]
-        self.assertEqual(len(p1_bars), 1650)
-        self.assertEqual(len(p2_bars), 1650)
-        self.assertEqual(len(p3_bars), 1650)
+        # For Dec 10 target (2 pages):
+        # Page 1: Dec 10 13:00..19:59 ET (1200 entries total, oldest = Dec 10 13:00 ET)
+        d10_p1_bars = [_mk_wb_bar(s_dec10 + 13 * 3600 + (i % 420) * 60, 599.0) for i in range(1200)]
+        # Page 2: Dec 10 09:30..12:59 ET + Dec 9 afternoon (1200 entries total, oldest = Dec 9 12:00 ET < s_dec10)
+        d10_p2_bars = [_mk_wb_bar(s_dec9 + 12 * 3600 + (i % 360) * 60, 596.0) for i in range(990)]
+        d10_p2_bars += [_mk_wb_bar(s_dec10 + 9 * 3600 + 30 * 60 + i * 60, 598.2) for i in range(210)]
+
+        # For Dec 9 target (3 full pages reaching Dec 8 07:15 ET cutoff!):
+        # Page 1: Dec 9 13:00..19:59 ET (1200 entries, oldest = Dec 9 13:00 ET)
+        d9_p1_bars = [_mk_wb_bar(s_dec9 + 13 * 3600 + (i % 420) * 60, 596.5) for i in range(1200)]
+        # Page 2: Dec 9 09:30..12:59 ET (1200 entries, oldest = Dec 9 09:30 ET — still >= s_dec9!)
+        d9_p2_bars = [_mk_wb_bar(s_dec9 + 9 * 3600 + 30 * 60 + (i % 210) * 60, 595.8) for i in range(1200)]
+        # Page 3: Dec 9 pre-market + Dec 8 07:15..16:00 ET (1200 entries, full page cutting off at 07:15 ET on Dec 8!)
+        d9_p3_bars = [_mk_wb_bar(s_dec8 + 7 * 3600 + 15 * 60 + (i % 525) * 60, 594.0) for i in range(900)]
+        d9_p3_bars += [_mk_wb_bar(s_dec9 + 4 * 3600 + (i % 300) * 60, 595.5) for i in range(300)]
+        self.assertEqual(len(d10_p1_bars), 1200)
+        self.assertEqual(len(d10_p2_bars), 1200)
+        self.assertEqual(len(d9_p3_bars), 1200)
 
         enf_open = {"live": True}
         wb_calls: list = []
 
         def _wb_http(uri: str, params: dict, hdrs: dict):
+            self.assertEqual(uri, "/market-data/stocks/bars/list")
+            self.assertEqual(params.get("symbols"), ["SPY"])
+            self.assertEqual(params.get("count"), "1200")
             wb_calls.append((uri, dict(params), dict(hdrs)))
             # Shared Enforcer read-only token MUST be attached
             self.assertEqual(hdrs.get("x-access-token"), "ENF_SHARED_TOKEN_ABCDEF123456")
@@ -16500,12 +16808,16 @@ class TestIntradayExecutionCharts(unittest.TestCase):
             if cat == "US_STOCK":
                 return 400, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found in US_STOCK"}
             self.assertEqual(cat, "US_ETF")
-            lt = params.get("last_time")
-            if not lt:
-                return 200, {"result": p1_bars}
-            if lt == str(s_dec10 + 13 * 3600):
-                return 200, {"result": p2_bars}
-            return 200, {"result": p3_bars}
+            et_ms = params.get("end_time")
+            if et_ms == e_dec10_excl * 1000 - 1:
+                return 200, {"result": [{"symbol": "SPY", "bars": d10_p1_bars}]}
+            if et_ms == (s_dec10 + 13 * 3600) * 1000 - 1:
+                return 200, {"result": [{"symbol": "SPY", "bars": d10_p2_bars}]}
+            if et_ms == e_dec9_excl * 1000 - 1:
+                return 200, {"result": [{"symbol": "SPY", "result": d9_p1_bars}]}
+            if et_ms == (s_dec9 + 13 * 3600) * 1000 - 1:
+                return 200, {"result": [{"symbol": "SPY", "result": d9_p2_bars}]}
+            return 200, [{"symbol": "SPY", "bars": d9_p3_bars}]
 
         ad_sc_none = SchwabSyncAdapter(
             token_path=str(self.tmp_path / "no_sc_tok.json"),
@@ -16679,7 +16991,7 @@ class TestIntradayExecutionCharts(unittest.TestCase):
             config_path=str(enf_cfg_path),
             standalone_mode=False,
             webull_token_path=str(enf_tok_path),
-            http_get_fn=lambda u, p, h: gh_intervals.append(p.get("interval")) or (200, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found"}),
+            http_get_fn=lambda u, p, h: gh_intervals.append(p.get("timespan")) or (200, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found"}),
             enforcer_running_fn=lambda: False,
             sleep_fn=lambda _s: None,
         )
@@ -16806,7 +17118,7 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         wb_idx_hits: list = []
         ad_wb_idx = WebullSyncAdapter(
             config_path=str(wb_cfg), standalone_mode=True,
-            http_get_fn=lambda u, p, h: wb_idx_hits.append((u, p)) or (200, {}),
+            http_get_fn=lambda u, p, h: wb_idx_hits.append((u, p)) or (200, {"result": []}),
             enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
         )
         ad_sc_none = SchwabSyncAdapter(
@@ -17456,6 +17768,416 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         self.assertEqual(run_opt.returncode, 0, msg=f"Option canvas JS harness failed:\nSTDOUT: {run_opt.stdout}\nSTDERR: {run_opt.stderr}")
         self.assertIn("OPTION_UNDERLYING_CANVAS_HARNESS_OK", run_opt.stdout)
 
+    def test_webull_tmac_repro_dead_route_404_and_v3_batch_envelopes(self) -> None:
+        """Reproduces T$MAC's exact JUNS equity + QQQ 261221P671 option failures:
+        dead-route 404 reports webull_marketdata_error with zero empty-bar memoization,
+        and real POST /market-data/stocks/bars/list batch/map/share-class envelopes load cleanly."""
+        import broker_sync as bsync
+        import journal_db as jdb
+        from journal_server import JournalAppContext
+
+        for sym_k in ("JUNS", "QQQ", "BRK.B"):
+            bsync._evict_webull_wire_memo(sym_k)
+
+        self.db.ingest_executions(
+            [
+                self._mk_exec(
+                    exec_id="tm_j1", account="WEBULL_11223344", symbol="JUNS",
+                    exec_time_et="2026-12-18 09:35:00", side="BUY", qty="500", price="2.10", source_seq=1,
+                ),
+                self._mk_exec(
+                    exec_id="tm_j2", account="WEBULL_11223344", symbol="JUNS",
+                    exec_time_et="2026-12-18 09:40:00", side="SELL", qty="500", price="2.25", source_seq=2,
+                ),
+                self._mk_exec(
+                    exec_id="tm_q1", account="WEBULL_11223344", symbol="QQQ 261221P671",
+                    underlying="QQQ", asset_type="OPTION", exec_time_et="2026-12-18 10:15:00",
+                    side="BUY", qty="2", price="1.90", pos_effect="TO OPEN", source_seq=3,
+                ),
+                self._mk_exec(
+                    exec_id="tm_q2", account="WEBULL_11223344", symbol="QQQ 261221P671",
+                    underlying="QQQ", asset_type="OPTION", exec_time_et="2026-12-18 10:25:00",
+                    side="SELL", qty="2", price="2.30", pos_effect="TO CLOSE", source_seq=4,
+                ),
+                self._mk_exec(
+                    exec_id="tm_b1", account="WEBULL_11223344", symbol="BRK.B",
+                    exec_time_et="2026-12-18 11:00:00", side="BUY", qty="10", price="450.00", source_seq=5,
+                ),
+            ]
+        )
+
+        wb_cfg = self.tmp_path / "tmac_wb_cfg.json"
+        wb_cfg.write_text(
+            json.dumps({"brokers": {"WEBULL": {"app_key": "WB_TMAC_K1", "app_secret": "WB_TMAC_S1"}}}),
+            encoding="utf-8",
+        )
+        j_cfg = self.tmp_path / "tmac_j_cfg.json"
+        j_cfg.write_text(json.dumps({"use_enforcer_credentials": False, "auto_fetch_chart_bars": True}), encoding="utf-8")
+        ad_sc_none = SchwabSyncAdapter(
+            token_path=str(self.tmp_path / "no_sc_tm.json"),
+            config_path=str(self.tmp_path / "no_sc_tm_cfg.json"),
+            owns_token=True,
+            enforcer_running_fn=lambda: False,
+        )
+
+        # 1. Dead-route 404 (both empty 404 and path-echo JSON 404) -> webull_marketdata_error, ZERO empty memo!
+        for mode_404 in ("empty_404", "path_echo_404"):
+            def _dead_404(_u, _p, _h, m=mode_404):
+                if m == "empty_404":
+                    return 404, None
+                return 404, {"code": "NOT_FOUND", "message": "Path /market-data/stocks/bars/get not found"}
+
+            ad_wb_404 = WebullSyncAdapter(
+                config_path=str(wb_cfg), standalone_mode=True, http_post_fn=_dead_404,
+                enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+            )
+            ctx_404 = JournalAppContext(
+                db=self.db, schwab_adapter=ad_sc_none, webull_adapter=ad_wb_404,
+                journal_config_path=str(j_cfg), journal_token_path=str(self.tmp_path / "no_sc_tm.json"),
+                diagnostics_path=str(self.tmp_path / f"tm_{mode_404}_d.jsonl"),
+                bug_buffer_path=str(self.tmp_path / f"tm_{mode_404}_b.json"),
+                sync_cooldown_sec=0.0,
+            )
+            st_404, pay_404 = ctx_404.fetch_chart_bars_coordinated("JUNS", "2026-12-18", manual=True)
+            self.assertEqual(st_404, 200)
+            self.assertFalse(pay_404["fetched"])
+            self.assertEqual(pay_404["reason"], "webull_marketdata_error")
+            self.assertFalse(pay_404["empty_bars_cached"])
+            self.assertIn("HTTP 404", pay_404["fetch_subtitle"])
+            self.assertFalse(ctx_404._is_md_empty_memo_active("WEBULL", "JUNS", "2026-12-18", required_interval=1))
+
+        # 2. Real POST /market-data/stocks/bars/list batch envelopes load 1m candles cleanly
+        s_d18, _, _ = jdb.et_date_utc_bounds("2026-12-18")
+        juns_bar = {
+            "timestring": "2026-12-18T14:35:00.000+0000",  # 09:35 ET
+            "open": "2.10", "high": "2.28", "low": "2.08", "close": "2.25", "volume": "120000",
+        }
+        qqq_bar = {
+            "time": str(s_d18 + 10 * 3600 + 15 * 60),
+            "open": "520.00", "high": "521.00", "low": "519.50", "close": "520.80", "volume": "90000",
+        }
+        brk_bar = {
+            "bar_time": str(s_d18 + 11 * 3600),
+            "open": "450.00", "high": "451.00", "low": "449.50", "close": "450.50", "volume": "5000",
+        }
+
+        def _batch_ok(uri: str, params: dict, _h: dict):
+            self.assertEqual(uri, "/market-data/stocks/bars/list")
+            sym0 = params["symbols"][0]
+            cat0 = params["category"]
+            if sym0 == "JUNS":
+                return 200, {"result": [{"symbol": "JUNS", "result": [juns_bar]}]}
+            if sym0 == "QQQ":
+                if cat0 == "US_STOCK":
+                    return 400, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found in US_STOCK"}
+                return 200, {"data": [{"symbol": "QQQ", "bars": [qqq_bar]}]}
+            if sym0 in ("BRK-B", "BRK.B"):
+                # Wire returns dash alias `BRK-B` inside batch list
+                return 200, {"result": [{"symbol": "BRK-B", "bars": [brk_bar]}]}
+            return 200, []
+
+        ad_wb_ok = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True, http_post_fn=_batch_ok,
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        ctx_ok = JournalAppContext(
+            db=self.db, schwab_adapter=ad_sc_none, webull_adapter=ad_wb_ok,
+            journal_config_path=str(j_cfg), journal_token_path=str(self.tmp_path / "no_sc_tm.json"),
+            diagnostics_path=str(self.tmp_path / "tm_ok_d.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "tm_ok_b.json"),
+            sync_cooldown_sec=0.0,
+        )
+        st_j, pay_j = ctx_ok.fetch_chart_bars_coordinated("JUNS", "2026-12-18", manual=True)
+        self.assertEqual(st_j, 200)
+        self.assertTrue(pay_j["fetched"])
+        self.assertEqual(len(pay_j["bars"]), 1)
+
+        st_q, pay_q = ctx_ok.fetch_chart_bars_coordinated("QQQ 261221P671", "2026-12-18", manual=True)
+        self.assertEqual(st_q, 200)
+        self.assertTrue(pay_q["fetched"])
+        self.assertEqual(pay_q["bar_symbol"], "QQQ")
+        self.assertEqual(len(pay_q["bars"]), 1)
+
+        st_b, pay_b = ctx_ok.fetch_chart_bars_coordinated("BRK.B", "2026-12-18", manual=True)
+        self.assertEqual(st_b, 200)
+        self.assertTrue(pay_b["fetched"])
+        self.assertEqual(len(pay_b["bars"]), 1)
+
+        # Bare top-level batch list & symbol-keyed dict map unwrapping
+        bars_bare, k_bare, _, sh_bare = bsync._extract_webull_bars_from_payload(
+            [{"symbol": "JUNS", "bars": [juns_bar]}], "JUNS"
+        )
+        self.assertEqual((k_bare, sh_bare, len(bars_bare or [])), ("ok", "batch_list", 1))
+        bars_map, k_map, _, sh_map = bsync._extract_webull_bars_from_payload(
+            {"data": {"JUNS": [juns_bar]}}, "JUNS"
+        )
+        self.assertEqual((k_map, sh_map, len(bars_map or [])), ("ok", "symbol_map", 1))
+        bars_mis, k_mis, _, sh_mis = bsync._extract_webull_bars_from_payload(
+            [{"symbol": "OTHER", "bars": [juns_bar]}], "JUNS"
+        )
+        self.assertEqual((k_mis, sh_mis, bars_mis), ("ok", "symbol_mismatch", []))
+
+    def test_webull_b2_historical_endtime_zero_bar_disambiguation_and_retention_edge(self) -> None:
+        """Verifies B2 historical 0-bar disambiguation: preserves good wire memos, runs a single
+        count='1' existence probe when unmemoized without starving 5m/15m, and avoids freezing
+        180-day retention-edge morning cutoffs as is_complete=True."""
+        import broker_sync as bsync
+        import journal_db as jdb
+
+        wb_cfg = self.tmp_path / "b2_wb_cfg.json"
+        wb_cfg.write_text(
+            json.dumps({"brokers": {"WEBULL": {"app_key": "WB_B2_K1", "app_secret": "WB_B2_S1"}}}),
+            encoding="utf-8",
+        )
+        old_date = (dt.date.today() - dt.timedelta(days=200)).isoformat()
+
+        # 1. Pre-memoized ("SPY", "US_ETF") on >180d date returning 0 bars:
+        #    MUST preserve memo, skip US_STOCK, spend only 1 budget, return webull_lookback_exceeded
+        bsync._set_webull_wire_memo("SPY", "SPY", "US_ETF")
+        calls_m: list = []
+        ad_m = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True,
+            http_post_fn=lambda u, p, h: calls_m.append(dict(p)) or (200, {"result": [{"symbol": "SPY", "bars": []}]}),
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        b_box_m = [4]
+        res_m = ad_m.fetch_intraday_1m_bars("SPY", old_date, manual=True, interval_min=1, probe_budget=b_box_m)
+        self.assertTrue(res_m["ok"])
+        self.assertEqual(res_m["reason"], "webull_lookback_exceeded")
+        self.assertEqual(len(calls_m), 1)
+        self.assertEqual(calls_m[0]["category"], "US_ETF")
+        self.assertIn("end_time", calls_m[0])
+        self.assertEqual(bsync._get_webull_wire_memo("SPY"), ("SPY", "US_ETF"))
+        self.assertEqual(b_box_m[0], 3)
+
+        # 2. Unmemoized SPY on >180d date: US_STOCK 400 miss (4->3), US_ETF anchored 0 (3->2) ->
+        #    count="1" existence probe hits (0 extra cost, budget stays 2!) -> 5m (2->1) -> 15m still runs!
+        bsync._evict_webull_wire_memo("SPY")
+        calls_u: list = []
+
+        def _unmemo_ladder(_u: str, p: dict, _h: dict):
+            calls_u.append(dict(p))
+            if p["category"] == "US_STOCK":
+                return 400, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found in US_STOCK"}
+            if p.get("count") == "1" and "end_time" not in p:
+                return 200, {"result": [{"symbol": "SPY", "bars": [{"time": str(int(time.time()) - 3600), "open": "590", "high": "591", "low": "589", "close": "590.5", "volume": "100"}]}]}
+            return 200, {"result": [{"symbol": "SPY", "bars": []}]}
+
+        ad_u = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True, http_post_fn=_unmemo_ladder,
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        b_box_u = [4]
+        r_1m = ad_u.fetch_intraday_1m_bars("SPY", old_date, manual=True, interval_min=1, probe_budget=b_box_u)
+        self.assertEqual(r_1m["reason"], "webull_lookback_exceeded")
+        self.assertEqual(bsync._get_webull_wire_memo("SPY"), ("SPY", "US_ETF"))
+        self.assertEqual(b_box_u[0], 2)  # 1m spent 1 on US_STOCK + 1 on US_ETF anchored empty; existence probe hit = 0 cost!
+        r_5m = ad_u.fetch_intraday_1m_bars("SPY", old_date, manual=True, interval_min=5, probe_budget=b_box_u)
+        self.assertEqual(r_5m["reason"], "webull_lookback_exceeded")
+        self.assertEqual(b_box_u[0], 1)  # 5m used memoized US_ETF, spent 1 -> 1 left for 15m!
+        r_15m = ad_u.fetch_intraday_1m_bars("SPY", old_date, manual=True, interval_min=15, probe_budget=b_box_u)
+        self.assertEqual(r_15m["reason"], "webull_lookback_exceeded")
+        self.assertEqual(b_box_u[0], 0)
+        self.assertEqual([c["timespan"] for c in calls_u], ["M1", "M1", "M1", "M5", "M15"])
+
+        # 3. 180-day retention-edge (~175d old): <1200 bars NOT reaching start_utc MUST stay is_complete=False;
+        #    reaching before start_utc allows is_complete=True!
+        edge_date = (dt.date.today() - dt.timedelta(days=175)).isoformat()
+        s_edge, _, _ = jdb.et_date_utc_bounds(edge_date)
+        edge_partial = [
+            {"time": str(s_edge + 11 * 3600 + i * 300), "open": "100", "high": "101", "low": "99", "close": "100.5", "volume": "50"}
+            for i in range(20)
+        ]
+        ad_edge_part = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True,
+            http_post_fn=lambda _u, _p, _h: (200, {"result": [{"symbol": "AAPL", "bars": edge_partial}]}),
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        res_ep = ad_edge_part.fetch_intraday_1m_bars("AAPL", edge_date, manual=True, interval_min=5)
+        self.assertTrue(res_ep["ok"])
+        self.assertFalse(res_ep["is_complete"])
+
+        edge_full = [{"time": str(s_edge - 3600), "open": "99", "high": "100", "low": "98", "close": "99.5", "volume": "50"}] + edge_partial
+        ad_edge_full = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True,
+            http_post_fn=lambda _u, _p, _h: (200, {"result": [{"symbol": "AAPL", "bars": edge_full}]}),
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        res_ef = ad_edge_full.fetch_intraday_1m_bars("AAPL", edge_date, manual=True, interval_min=5)
+        self.assertTrue(res_ef["ok"])
+        self.assertTrue(res_ef["is_complete"])
+
+    def test_webull_b3_b4_h1_h2_classifier_non_stranding_unrecognized_and_endtime_ignored(self) -> None:
+        """Verifies B3 non-stranding page-0 fallback + URL-path/param immunity, B4 unrecognized
+        payload non-memoization, H1 webull_endtime_ignored non-memoization, and H2 401
+        quote-subscription latch vs 401 bad-signature non-latch."""
+        import broker_sync as bsync
+        import journal_db as jdb
+        from journal_server import JournalAppContext
+
+        for sym_k in ("QQQ", "BADFMT", "IGNEND", "UNENT"):
+            bsync._evict_webull_wire_memo(sym_k)
+
+        wb_cfg = self.tmp_path / "b34_wb_cfg.json"
+        wb_cfg.write_text(
+            json.dumps({"brokers": {"WEBULL": {"app_key": "WB_B34_K999", "app_secret": "WB_B34_S999"}}}),
+            encoding="utf-8",
+        )
+        j_cfg = self.tmp_path / "b34_j_cfg.json"
+        j_cfg.write_text(json.dumps({"use_enforcer_credentials": False, "auto_fetch_chart_bars": True}), encoding="utf-8")
+        ad_sc_none = SchwabSyncAdapter(
+            token_path=str(self.tmp_path / "no_sc_b34.json"),
+            config_path=str(self.tmp_path / "no_sc_b34_cfg.json"),
+            owns_token=True,
+            enforcer_running_fn=lambda: False,
+        )
+
+        # 1. Classifier matrix: B3 URL-path-echo 404, param-name 400, H2 401 signature vs 401 quote subscription
+        c_path404 = bsync._classify_webull_md_failure(404, {"code": "NOT_FOUND", "message": "Path /market-data/stock/bars/get not found"})
+        self.assertEqual(c_path404["bucket"], "unknown_non_latching")
+        self.assertEqual(c_path404["reason"], "webull_marketdata_error")
+
+        c_param400 = bsync._classify_webull_md_failure(400, {"code": "INVALID_PARAM", "message": "Invalid count for stock bars"})
+        self.assertEqual(c_param400["bucket"], "unknown_non_latching")
+
+        c_401_sig = bsync._classify_webull_md_failure(401, {"error_code": "UNAUTHORIZED", "message": "Invalid signature"})
+        self.assertEqual(c_401_sig["bucket"], "unknown_non_latching")
+        self.assertFalse(c_401_sig["latch_eligible"])
+
+        c_401_sub_msg = bsync._classify_webull_md_failure(401, {"error_code": "UNAUTHORIZED", "message": "Please subscribe to market data"})
+        self.assertEqual(c_401_sub_msg["bucket"], "entitlement")
+        self.assertTrue(c_401_sub_msg["latch_eligible"])
+
+        c_401_sub_code = bsync._classify_webull_md_failure(401, {"error_code": "NOT_SUBSCRIBED", "message": "Denied"})
+        self.assertEqual(c_401_sub_code["bucket"], "entitlement")
+        self.assertTrue(c_401_sub_code["latch_eligible"])
+
+        c_400_perm = bsync._classify_webull_md_failure(400, {"error_code": "NO_QUOTE_PERMISSION", "message": "No permission"})
+        self.assertEqual(c_400_perm["bucket"], "entitlement")
+        self.assertTrue(c_400_perm["latch_eligible"])
+
+        # 2. B3 Non-stranding: US_STOCK structured JSON generic 400 -> tries US_ETF -> 200 succeeds!
+        s_d18, _, _ = jdb.et_date_utc_bounds("2026-12-18")
+        def _b3_non_strand(_u: str, p: dict, _h: dict):
+            if p["category"] == "US_STOCK":
+                return 400, {"error_code": "GENERIC_BAD_REQ", "message": "Invalid request"}
+            return 200, {"result": [{"symbol": "QQQ", "bars": [{"time": str(s_d18 + 10 * 3600), "open": "500", "high": "501", "low": "499", "close": "500.5", "volume": "100"}]}]}
+
+        ad_ns = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True, http_post_fn=_b3_non_strand,
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        res_ns = ad_ns.fetch_intraday_1m_bars("QQQ", "2026-12-18", manual=True)
+        self.assertTrue(res_ns["ok"])
+        self.assertEqual(len(res_ns["bars"]), 1)
+
+        # When US_STOCK hits Bucket 4 and US_ETF hits Bucket 2 -> returns Bucket 4 webull_marketdata_error (NOT symbol_not_found)!
+        bsync._evict_webull_wire_memo("QQQ")
+        def _b3_b4_then_b2(_u: str, p: dict, _h: dict):
+            if p["category"] == "US_STOCK":
+                return 400, {"error_code": "GENERIC_BAD_REQ", "message": "Invalid request"}
+            return 400, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found"}
+
+        ad_b4b2 = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True, http_post_fn=_b3_b4_then_b2,
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        res_b4b2 = ad_b4b2.fetch_intraday_1m_bars("QQQ", "2026-12-18", manual=True)
+        self.assertFalse(res_b4b2["ok"])
+        self.assertEqual(res_b4b2["reason"], "webull_marketdata_error")
+        self.assertEqual(res_b4b2["error_code"], "GENERIC_BAD_REQ")
+
+        # 3. B4 Unrecognized HTTP 200 payload & H1 webull_endtime_ignored: NEITHER memoizes empty bars!
+        self.db.ingest_executions(
+            [
+                self._mk_exec(exec_id="b4_e1", account="WEBULL_99887766", symbol="BADFMT", exec_time_et="2026-12-18 09:35:00", side="BUY", qty="10", price="5.00", source_seq=1),
+                self._mk_exec(exec_id="h1_e1", account="WEBULL_99887766", symbol="IGNEND", exec_time_et="2026-12-18 09:35:00", side="BUY", qty="10", price="5.00", source_seq=2),
+                self._mk_exec(exec_id="u_e1", account="WEBULL_99887766", symbol="UNENT", exec_time_et="2026-12-18 09:35:00", side="BUY", qty="10", price="5.00", source_seq=3),
+            ]
+        )
+        ad_b4 = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True,
+            http_post_fn=lambda _u, _p, _h: (200, {"unexpected_v9": {"foo": 1}}),
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        ctx_b4 = JournalAppContext(
+            db=self.db, schwab_adapter=ad_sc_none, webull_adapter=ad_b4,
+            journal_config_path=str(j_cfg), journal_token_path=str(self.tmp_path / "no_sc_b34.json"),
+            diagnostics_path=str(self.tmp_path / "b4_d.jsonl"), bug_buffer_path=str(self.tmp_path / "b4_b.json"),
+            sync_cooldown_sec=0.0,
+        )
+        st_b4, pay_b4 = ctx_b4.fetch_chart_bars_coordinated("BADFMT", "2026-12-18", manual=True)
+        self.assertEqual(st_b4, 200)
+        self.assertFalse(pay_b4["fetched"])
+        self.assertEqual(pay_b4["reason"], "webull_unrecognized_payload")
+        self.assertFalse(pay_b4["empty_bars_cached"])
+        self.assertFalse(ctx_b4._is_md_empty_memo_active("WEBULL", "BADFMT", "2026-12-18", required_interval=1))
+
+        # H1: Server ignores end_time and returns only bars >= end_utc_excl (today's bars)
+        s_d22, _, _ = jdb.et_date_utc_bounds("2026-12-22")
+        ad_h1 = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True,
+            http_post_fn=lambda _u, _p, _h: (200, {"result": [{"symbol": "IGNEND", "bars": [{"time": str(s_d22 + 10 * 3600), "open": "5", "high": "6", "low": "4", "close": "5.5", "volume": "10"}]}]}),
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        ctx_h1 = JournalAppContext(
+            db=self.db, schwab_adapter=ad_sc_none, webull_adapter=ad_h1,
+            journal_config_path=str(j_cfg), journal_token_path=str(self.tmp_path / "no_sc_b34.json"),
+            diagnostics_path=str(self.tmp_path / "h1_d.jsonl"), bug_buffer_path=str(self.tmp_path / "h1_b.json"),
+            sync_cooldown_sec=0.0,
+        )
+        st_h1, pay_h1 = ctx_h1.fetch_chart_bars_coordinated("IGNEND", "2026-12-18", manual=True)
+        self.assertEqual(st_h1, 200)
+        self.assertFalse(pay_h1["fetched"])
+        self.assertEqual(pay_h1["reason"], "webull_endtime_ignored")
+        self.assertFalse(pay_h1["empty_bars_cached"])
+        self.assertFalse(ctx_h1._is_md_empty_memo_active("WEBULL", "IGNEND", "2026-12-18", required_interval=1))
+
+        # 4. Per-item batch wrapper business error latches Bucket 3 with Developer Console copy
+        #    (including Audit H1 DTOs carrying empty `"bars": []` or `"bars": None`, plus top-level error + empty bars!)
+        for err_payload in (
+            {"result": [{"symbol": "UNENT", "error_code": "NO_QUOTE_PERMISSION", "message": "Subscribe"}]},
+            {"result": [{"symbol": "UNENT", "bars": [], "error_code": "NO_QUOTE_PERMISSION", "message": "Subscribe"}]},
+            {"result": [{"symbol": "UNENT", "bars": None, "error_code": "NO_QUOTE_PERMISSION", "message": "Subscribe"}]},
+            {"error_code": "NO_QUOTE_PERMISSION", "message": "Subscribe", "result": [{"symbol": "UNENT", "bars": []}]},
+            {"error_code": "NO_QUOTE_PERMISSION", "message": "Subscribe", "data": {"UNENT": []}},
+        ):
+            ad_unent = WebullSyncAdapter(
+                config_path=str(wb_cfg), standalone_mode=True,
+                http_post_fn=lambda _u, _p, _h, ep=err_payload: (200, ep),
+                enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+            )
+            res_unent = ad_unent.fetch_intraday_1m_bars("UNENT", "2026-12-18", manual=True)
+            self.assertFalse(res_unent["ok"])
+            self.assertTrue(res_unent["latch_eligible"])
+            self.assertEqual(res_unent["reason"], "webull_marketdata_unentitled")
+            self.assertIn("webull.com/developer/center", res_unent["subtitle"])
+            self.assertIn("Nasdaq Basic Non-Display", res_unent["subtitle"])
+
+        # 5. Audit M2 & M3: 2-level nested container unwraps cleanly, unknown list-dict / bad bar item keys -> unrecognized (never memoized!)
+        nested_bar = {"time": str(s_d18 + 10 * 3600), "open": "10", "high": "11", "low": "9", "close": "10.5", "volume": "50"}
+        bars_n2, k_n2, _, sh_n2 = bsync._extract_webull_bars_from_payload(
+            {"data": {"result": [{"symbol": "QQQ", "bars": [nested_bar]}]}}, "QQQ"
+        )
+        self.assertEqual((k_n2, sh_n2, len(bars_n2 or [])), ("ok", "batch_list", 1))
+        _, k_unk_d, _, sh_unk_d = bsync._extract_webull_bars_from_payload({"data": {"candles": []}}, "QQQ")
+        self.assertEqual((k_unk_d, sh_unk_d), ("unrecognized", "dict_unknown"))
+        _, k_bad_item, _, sh_bad_item = bsync._extract_webull_bars_from_payload(
+            {"result": [{"symbol": "QQQ", "bars": [{"o": "10", "c": "11", "t": "123"}]}]}, "QQQ"
+        )
+        self.assertEqual((k_bad_item, sh_bad_item), ("unrecognized", "list_unknown"))
+        # Malformed OHLCV values (open=0) on page 0 -> webull_unrecognized_payload, NOT memoized!
+        bsync._evict_webull_wire_memo("BADFMT")
+        ad_bad_val = WebullSyncAdapter(
+            config_path=str(wb_cfg), standalone_mode=True,
+            http_post_fn=lambda _u, _p, _h: (200, {"result": [{"symbol": "BADFMT", "bars": [{"time": str(s_d18 + 10 * 3600), "open": "0", "high": "0", "low": "0", "close": "0"}]}]}),
+            enforcer_running_fn=lambda: False, sleep_fn=lambda _s: None,
+        )
+        res_bv = ad_bad_val.fetch_intraday_1m_bars("BADFMT", "2026-12-18", manual=True)
+        self.assertFalse(res_bv["ok"])
+        self.assertEqual(res_bv["reason"], "webull_unrecognized_payload")
+        self.assertIsNone(bsync._get_webull_wire_memo("BADFMT"))
+
 
 class TestDiagnosticsSupportBundleAndOpenLogsFolder(SandboxedJournalTestCase):
     def test_tier1_recursive_json_traceback_tail_and_redact_sensitive_extensions(self) -> None:
@@ -18077,6 +18799,176 @@ class TestDiagnosticsSupportBundleAndOpenLogsFolder(SandboxedJournalTestCase):
         finally:
             srv_on.shutdown()
             srv_on.server_close()
+
+    def test_chart_md_warn_telemetry_zero_redaction_and_45_event_survival(self) -> None:
+        """Q4 Tripwire: Verifies all 4 chart_bars WARN events survive 45-event stratified Support
+        Bundle selection with total_redactions == 0, zero ticker/secret leaks, sanitized
+        error_code ticker stripping, net_reason mapping, and throttle + post-restore reset."""
+        import broker_sync as bsync
+        from journal_server import JournalAppContext, _sanitize_md_error_code
+
+        for sym_k in ("ZORRO", "JUNS"):
+            bsync._evict_webull_wire_memo(sym_k)
+
+        # Direct unit checks on _sanitize_md_error_code ticker-drop & redaction-safety guards (Audit L5)
+        self.assertEqual(_sanitize_md_error_code("NO_QUOTE_PERMISSION", ["ZORRO", "JUNS"]), "no_quote_permission")
+        self.assertEqual(_sanitize_md_error_code("ERR_ZORRO_MISSING", ["ZORRO"]), "")
+        self.assertEqual(_sanitize_md_error_code("JUNS.NOT_FOUND", ["JUNS"]), "")
+        self.assertEqual(_sanitize_md_error_code("BRKB_INVALID", ["BRK.B"]), "")
+        self.assertEqual(_sanitize_md_error_code("a1b2c3d4e5f60718293a4b5c6d7e8f90", []), "")
+        self.assertEqual(_sanitize_md_error_code("sk-proj-1234567890abcdef12345678", []), "")
+
+        # Seed traded symbols so verify_symbol_traded_on_date passes and tripwire checks tickers
+        self.db.ingest_executions(
+            executions=[
+                {
+                    "exec_id": "q4_e1", "source_key": "q4_sk_1", "account": "WEBULL_55667788",
+                    "exec_time_utc": "2026-12-18T14:35:00Z", "exec_time_et": "2026-12-18 09:35:00",
+                    "trade_date_et": "2026-12-18", "symbol": "ZORRO", "underlying": "ZORRO",
+                    "asset_type": "EQUITY", "multiplier": 1.0, "side": "BUY", "pos_effect": "TO OPEN",
+                    "qty": "100", "price": "15.00", "commission": "0", "fees": "0",
+                    "fees_status": "final", "source": "webull_api", "source_seq": 1,
+                },
+                {
+                    "exec_id": "q4_e2", "source_key": "q4_sk_2", "account": "WEBULL_55667788",
+                    "exec_time_utc": "2026-12-18T14:36:00Z", "exec_time_et": "2026-12-18 09:36:00",
+                    "trade_date_et": "2026-12-18", "symbol": "JUNS", "underlying": "JUNS",
+                    "asset_type": "EQUITY", "multiplier": 1.0, "side": "BUY", "pos_effect": "TO OPEN",
+                    "qty": "100", "price": "2.10", "commission": "0", "fees": "0",
+                    "fees_status": "final", "source": "webull_api", "source_seq": 2,
+                },
+            ],
+            source_label="webull_api",
+            target_ref="webull_sync_7d",
+        )
+
+        j_cfg = self.tmp_path / "q4_j_cfg.json"
+        wb_tok = self.tmp_path / "q4_wb_tok.txt"
+        j_cfg.write_text(
+            json.dumps(
+                {
+                    "use_enforcer_credentials": False,
+                    "auto_fetch_chart_bars": True,
+                    "brokers": {
+                        "WEBULL": {
+                            "app_key": "Q4_SECRET_KEY_TAIL7777",
+                            "app_secret": "Q4_SECRET_VAL_XYZ9999",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        wb_tok.write_text("Q4_ACCESS_TOKEN_SECRET_123456\n2099-01-01\nNORMAL\n", encoding="utf-8")
+
+        scenario = {"mode": "dead_404"}
+
+        def _wb_q4_post(_u: str, _p: dict, _h: dict):
+            m = scenario["mode"]
+            if m == "dead_404":
+                return 404, {"error_code": "ERR_ZORRO_BAD", "message": "Path /market-data/stocks/bars/get not found"}
+            if m == "unrec":
+                return 200, {"weird_shape": 1}
+            if m == "net_timeout":
+                raise TimeoutError("timed out")
+            if m == "sym_miss":
+                return 400, {"error_code": "SYMBOL_NOT_FOUND", "message": "Symbol not found"}
+            if m == "rate_429":
+                return 429, {"error_code": "TOO_MANY_REQUESTS", "message": "Slow down"}
+            return 403, {"error_code": "NO_QUOTE_PERMISSION", "message": "Subscribe"}
+
+        ad_sc_none = SchwabSyncAdapter(
+            token_path=str(self.tmp_path / "no_sc_q4.json"),
+            config_path=str(self.tmp_path / "no_sc_q4_cfg.json"),
+            owns_token=True,
+            enforcer_running_fn=lambda: False,
+        )
+        ad_wb = WebullSyncAdapter(
+            config_path=str(j_cfg),
+            standalone_mode=True,
+            webull_token_path=str(wb_tok),
+            http_post_fn=_wb_q4_post,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        ctx = JournalAppContext(
+            db=self.db,
+            schwab_adapter=ad_sc_none,
+            webull_adapter=ad_wb,
+            journal_config_path=str(j_cfg),
+            journal_token_path=str(self.tmp_path / "no_sc_q4.json"),
+            config_path=str(self.tmp_path / "no_enf_q4.json"),
+            token_path=str(self.tmp_path / "no_enf_q4_tok.json"),
+            diagnostics_path=str(self.tmp_path / "q4_diag.jsonl"),
+            bug_buffer_path=str(self.tmp_path / "q4_bugs.json"),
+            sync_cooldown_sec=0.0,
+        )
+
+        # Trigger all 4 WARN event types cleanly
+        scenario["mode"] = "dead_404"
+        ctx.fetch_chart_bars_coordinated("ZORRO", "2026-12-18", manual=True)
+        # Immediate identical manual repeat within 60s MUST be throttled
+        ctx.fetch_chart_bars_coordinated("ZORRO", "2026-12-18", manual=True)
+
+        scenario["mode"] = "unrec"
+        ctx.fetch_chart_bars_coordinated("ZORRO", "2026-12-18", manual=True)
+
+        scenario["mode"] = "net_timeout"
+        ctx.fetch_chart_bars_coordinated("ZORRO", "2026-12-18", manual=True)
+
+        scenario["mode"] = "sym_miss"
+        ctx.fetch_chart_bars_coordinated("JUNS", "2026-12-18", manual=True)
+
+        scenario["mode"] = "rate_429"
+        ctx.fetch_chart_bars_coordinated("ZORRO", "2026-12-18", manual=True)
+
+        # Clear 429 latch so we can trigger 403 entitlement latch too
+        ctx._evict_md_latch("WEBULL")
+        scenario["mode"] = "latch_403"
+        ctx.fetch_chart_bars_coordinated("ZORRO", "2026-12-18", manual=True)
+
+        # Flood 60 clean INFO events to prove WARN chart_bars events survive 45-event stratified selection!
+        for i in range(60):
+            ctx.diagnostics.record("INFO", "broker_sync", "sync_skipped", {"broker": "webull", "skip_reason": "cooldown", "auto": True})
+
+        bundle_res = ctx.build_sanitized_support_bundle("")
+        self.assertTrue(bundle_res["ok"])
+        self.assertEqual(bundle_res["redaction_count"], 0, msg=f"Unexpected redactions in bundle:\n{bundle_res['pretty_json']}")
+
+        pretty = bundle_res["pretty_json"]
+        for forbidden in ("ZORRO", "JUNS", "TAIL7777", "XYZ9999", "Q4_ACCESS_TOKEN_SECRET_123456", "WEBULL_55667788"):
+            self.assertNotIn(forbidden, pretty)
+
+        evs = bundle_res["bundle"]["recent_diagnostic_events"]
+        chart_warns = [e for e in evs if e.get("category") == "chart_bars" and e.get("level") == "WARN"]
+        ev_names = {e.get("event") for e in chart_warns}
+        self.assertEqual(
+            ev_names,
+            {"marketdata_latched", "marketdata_rate_limited", "marketdata_symbol_miss", "marketdata_fetch_issue"},
+        )
+        # Verify dead_404 event dropped ticker-containing ERR_ZORRO_BAD error_code and kept reason/http_status
+        ev_404 = next(e for e in chart_warns if e.get("event") == "marketdata_fetch_issue" and e.get("detail", {}).get("http_status") == 404)
+        self.assertEqual(ev_404["detail"]["reason"], "webull_marketdata_error")
+        self.assertNotIn("error_code", ev_404["detail"])
+        # Verify network_error mapped to closed net_reason="timeout"
+        ev_net = next(e for e in chart_warns if e.get("event") == "marketdata_fetch_issue" and e.get("detail", {}).get("reason") == "network_error")
+        self.assertEqual(ev_net["detail"]["net_reason"], "timeout")
+        # Verify symbol_miss preserved Audit M4 error_code & body_shape
+        ev_miss = next(e for e in chart_warns if e.get("event") == "marketdata_symbol_miss")
+        self.assertEqual(ev_miss["detail"]["error_code"], "symbol_not_found")
+        self.assertEqual(ev_miss["detail"]["body_shape"], "json_dict")
+        # Verify latched event preserved H4 failed_endpoint & token telemetry
+        ev_lat = next(e for e in chart_warns if e.get("event") == "marketdata_latched")
+        self.assertEqual(ev_lat["detail"]["failed_endpoint"], "/market-data/stocks/bars/list")
+        self.assertEqual(ev_lat["detail"]["api_version"], "v3")
+        self.assertEqual(ev_lat["detail"]["token_state"], "ok")
+        self.assertEqual(ev_lat["detail"]["error_code"], "no_quote_permission")
+        self.assertEqual(bundle_res["bundle"]["summary"]["last_warn_or_error"]["status"], "no_quote_permission")
+
+        # Verify reset_post_restore_runtime_state clears chart_md_diag throttle memory
+        self.assertTrue(bool(ctx._chart_md_diag_last))
+        ctx.reset_post_restore_runtime_state("epoch_q4_reset")
+        self.assertEqual(ctx._chart_md_diag_last, {})
 
 
 class TestChunkedAdaptiveBrokerSyncAndSelfHeal(SandboxedJournalTestCase):
