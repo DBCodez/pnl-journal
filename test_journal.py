@@ -6510,7 +6510,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.9.1")
+        self.assertEqual(APP_VERSION, "2.9.2")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -13176,6 +13176,104 @@ class TestDayTickersExpandableTrades(SandboxedJournalTestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+
+    def test_options_vs_shares_position_unit_labels_across_day_and_stats_js(self) -> None:
+        """Verifies option trades render 'Contracts' / 'Open Contracts' / 'Contract Volume' /
+        'Avg Per-Contract Gain / Loss', equity trades keep 'Shares', and mixed sessions render
+        'Qty' / 'Open Qty' / 'Volume' / 'Avg Per-Unit Gain / Loss' while per-ticker chart/trade
+        summary sub-tables stay individually typed ('Contracts' vs 'Shares')."""
+        sandbox_cfg = str(self.tmp_path / "sandbox_unit_lbl_cfg.json")
+        sandbox_tok = str(self.tmp_path / "sandbox_unit_lbl_tok.json")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=sandbox_cfg,
+            token_path=sandbox_tok,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{ctx.bound_port}/", timeout=3.0) as resp:
+                html_s = resp.read().decode("utf-8")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+        for dom_id in ("dayTradesQtyTh", "dayOpenPositionsQtyTh", "dayExcludedTradesQtyTh"):
+            self.assertIn(f'id="{dom_id}"', html_s)
+        self.assertIn("'<th class=\"r\">' + esc(tkQtyHdr) + '</th>'", html_s)
+
+        m_script = re.search(r"<script>(.*)</script>", html_s, re.DOTALL)
+        self.assertIsNotNone(m_script)
+        assert m_script is not None
+        js_code = m_script.group(1)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        m_fns = re.search(
+            r"(function classifyAssetUnitKind\(.*?function formatStatsPerUnitLabels\(.*?\n  \})",
+            js_code,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_fns, "Could not extract asset unit label helpers from dashboard JS")
+        assert m_fns is not None
+
+        harness_js = (
+            "const assert = require('assert');\n"
+            + m_fns.group(1)
+            + "\n"
+            "// 1. Per-ticker chart / trade summary sub-table header (exact MU 261224C760 option case)\n"
+            "const optKind = classifyAssetUnitKind([{ asset_type: 'OPTION' }], 'OPTION');\n"
+            "assert.strictEqual(optKind, 'contracts');\n"
+            "assert.strictEqual(formatQtyColumnHeader(optKind, false), 'Contracts');\n"
+            "assert.strictEqual(formatQtyColumnHeader(optKind, true), 'Open Contracts');\n"
+            "assert.deepStrictEqual(formatDayVolumeCardLabels(optKind), { k: 'Contract Volume', sub: 'Bought + sold contracts' });\n"
+            "// Fallback to ticker asset_type when trade items lack asset_type\n"
+            "assert.strictEqual(classifyAssetUnitKind([], 'option'), 'contracts');\n"
+            "assert.strictEqual(classifyAssetUnitKind([{ asset_type: 'FUTURE' }]), 'contracts');\n"
+            "// 2. Equity-only preserves Shares / Open Shares / Share Volume\n"
+            "const eqKind = classifyAssetUnitKind([{ asset_type: 'EQUITY' }, { asset_type: 'equity' }]);\n"
+            "assert.strictEqual(eqKind, 'shares');\n"
+            "assert.strictEqual(formatQtyColumnHeader(eqKind, false), 'Shares');\n"
+            "assert.strictEqual(formatQtyColumnHeader(eqKind, true), 'Open Shares');\n"
+            "assert.deepStrictEqual(formatDayVolumeCardLabels(eqKind), { k: 'Share Volume', sub: 'Bought + sold shares' });\n"
+            "// 3. Mixed equity + option session tables use Qty / Open Qty / Volume\n"
+            "const mixKind = classifyAssetUnitKind([{ asset_type: 'EQUITY' }, { asset_type: 'OPTION' }]);\n"
+            "assert.strictEqual(mixKind, 'mixed');\n"
+            "assert.strictEqual(formatQtyColumnHeader(mixKind, false), 'Qty');\n"
+            "assert.strictEqual(formatQtyColumnHeader(mixKind, true), 'Open Qty');\n"
+            "assert.deepStrictEqual(formatDayVolumeCardLabels(mixKind), { k: 'Volume', sub: 'Bought + sold shares/contracts' });\n"
+            "// 4. Empty list defaults cleanly without throwing\n"
+            "const empKind = classifyAssetUnitKind([]);\n"
+            "assert.strictEqual(empKind, 'empty');\n"
+            "assert.strictEqual(formatQtyColumnHeader(empKind, false), 'Shares');\n"
+            "assert.deepStrictEqual(formatDayVolumeCardLabels(empKind), { k: 'Volume', sub: 'Bought + sold shares/contracts' });\n"
+            "// 5. Detailed Stats per-unit KPI labels\n"
+            "assert.deepStrictEqual(formatStatsPerUnitLabels({ option_trades_count: 4, equity_trades_count: 0, other_trades_count: 0 }), {\n"
+            "  dailyVolSub: 'Contracts per day',\n"
+            "  perUnitTitle: 'Avg Per-Contract Gain / Loss',\n"
+            "  perUnitSub: 'Per round-trip contract'\n"
+            "});\n"
+            "assert.deepStrictEqual(formatStatsPerUnitLabels({ option_trades_count: 0, equity_trades_count: 5, other_trades_count: 0 }), {\n"
+            "  dailyVolSub: 'Shares per day',\n"
+            "  perUnitTitle: 'Avg Per-Share Gain / Loss',\n"
+            "  perUnitSub: 'Per round-trip share'\n"
+            "});\n"
+            "assert.deepStrictEqual(formatStatsPerUnitLabels({ option_trades_count: 2, equity_trades_count: 3, other_trades_count: 0 }), {\n"
+            "  dailyVolSub: 'Shares / contracts per day',\n"
+            "  perUnitTitle: 'Avg Per-Unit Gain / Loss',\n"
+            "  perUnitSub: 'Per round-trip share/contract'\n"
+            "});\n"
+            "console.log('ASSET_UNIT_LABELS_OK');\n"
+        )
+        res = _run_node_harness(node_bin, self.tmp_path, "asset_unit_labels_harness.js", harness_js)
+        self.assertEqual(res.returncode, 0, msg=f"Asset unit labels JS harness failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}")
+        self.assertIn("ASSET_UNIT_LABELS_OK", res.stdout)
 
 
 class TestWebullMultiAccountResilienceAndPartialSyncUX(SandboxedJournalTestCase):

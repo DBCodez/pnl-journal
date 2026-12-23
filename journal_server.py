@@ -383,7 +383,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.9.1"
+APP_VERSION = "2.9.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -20449,7 +20449,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               <th>Entry (ET)</th>
               <th>Exit (ET)</th>
               <th class="r">Hold</th>
-              <th class="r">Shares</th>
+              <th class="r" id="dayTradesQtyTh">Shares</th>
               <th class="r">Avg Entry</th>
               <th class="r">Avg Exit</th>
               <th class="r">Fees</th>
@@ -20477,7 +20477,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               <th>Symbol</th>
               <th>Side</th>
               <th>Opened (ET)</th>
-              <th class="r">Open Shares</th>
+              <th class="r" id="dayOpenPositionsQtyTh">Open Shares</th>
               <th class="r">Avg Entry</th>
               <th>Tracking</th>
               <th class="r">Actions</th>
@@ -20503,7 +20503,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <th>Side</th>
                 <th>Entry (ET)</th>
                 <th>Exit (ET)</th>
-                <th class="r">Shares</th>
+                <th class="r" id="dayExcludedTradesQtyTh">Shares</th>
                 <th class="r">Excluded P&amp;L</th>
                 <th>Reason</th>
                 <th class="r">Actions</th>
@@ -22272,6 +22272,73 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (val === null || val === undefined) return "—";
     const n = Number(val);
     return Number.isInteger(n) ? n.toLocaleString("en-US") : n.toLocaleString("en-US", { maximumFractionDigits: 4 });
+  }
+
+  function classifyAssetUnitKind(items, fallbackAssetType) {
+    let hasEquity = false;
+    let hasContract = false;
+    let hasOther = false;
+    const scanOne = function(rawAt) {
+      const u = String(rawAt || "").trim().toUpperCase();
+      if (!u) return;
+      if (u === "EQUITY") hasEquity = true;
+      else if (u === "OPTION" || u === "FUTURE") hasContract = true;
+      else hasOther = true;
+    };
+    if (Array.isArray(items) && items.length > 0) {
+      for (let i = 0; i < items.length; i += 1) {
+        const it = items[i];
+        scanOne(it && typeof it === "object" ? it.asset_type : it);
+      }
+    }
+    if (!hasEquity && !hasContract && !hasOther && fallbackAssetType) {
+      scanOne(fallbackAssetType);
+    }
+    if (hasContract && !hasEquity && !hasOther) return "contracts";
+    if (hasEquity && !hasContract && !hasOther) return "shares";
+    if (hasEquity || hasContract || hasOther) return "mixed";
+    return "empty";
+  }
+
+  function formatQtyColumnHeader(unitKind, isOpenCol) {
+    if (unitKind === "contracts") return isOpenCol ? "Open Contracts" : "Contracts";
+    if (unitKind === "mixed") return isOpenCol ? "Open Qty" : "Qty";
+    return isOpenCol ? "Open Shares" : "Shares";
+  }
+
+  function formatDayVolumeCardLabels(unitKind) {
+    if (unitKind === "contracts") {
+      return { k: "Contract Volume", sub: "Bought + sold contracts" };
+    }
+    if (unitKind === "shares") {
+      return { k: "Share Volume", sub: "Bought + sold shares" };
+    }
+    return { k: "Volume", sub: "Bought + sold shares/contracts" };
+  }
+
+  function formatStatsPerUnitLabels(m) {
+    const optCnt = Number((m && m.option_trades_count) || 0);
+    const eqCnt = Number((m && m.equity_trades_count) || 0);
+    const othCnt = Number((m && m.other_trades_count) || 0);
+    if (optCnt > 0 && eqCnt === 0 && othCnt === 0) {
+      return {
+        dailyVolSub: "Contracts per day",
+        perUnitTitle: "Avg Per-Contract Gain / Loss",
+        perUnitSub: "Per round-trip contract"
+      };
+    }
+    if (eqCnt > 0 && optCnt === 0 && othCnt === 0) {
+      return {
+        dailyVolSub: "Shares per day",
+        perUnitTitle: "Avg Per-Share Gain / Loss",
+        perUnitSub: "Per round-trip share"
+      };
+    }
+    return {
+      dailyVolSub: "Shares / contracts per day",
+      perUnitTitle: (eqCnt > 0 || optCnt > 0 || othCnt > 0) ? "Avg Per-Unit Gain / Loss" : "Avg Per-Share Gain / Loss",
+      perUnitSub: "Per round-trip share/contract"
+    };
   }
 
   function fmtPrice(val) {
@@ -29832,11 +29899,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const pfStr = s.profit_factor_infinite ? "∞" : (s.profit_factor !== null ? s.profit_factor.toFixed(2) : "—");
     const allUnavail = (data.trades || []).length > 0 && (data.trades || []).every(function(t) { return t.fees_status === "unavailable"; });
     const feeSub = allUnavail ? "Fees N/A (Webull)" : ("Fees " + fmtMoney(s.commissions_and_fees, false));
+    const dayRealizedUnitKind = classifyAssetUnitKind(
+      (data.trades && data.trades.length) ? data.trades : data.tickers
+    );
+    const dayFallbackItems = []
+      .concat(Array.isArray(data.open_positions) ? data.open_positions : [])
+      .concat(Array.isArray(data.excluded_trades) ? data.excluded_trades : []);
+    const dayEffectiveUnitKind = dayRealizedUnitKind !== "empty"
+      ? dayRealizedUnitKind
+      : classifyAssetUnitKind(dayFallbackItems);
+    const dayVolLabels = formatDayVolumeCardLabels(dayEffectiveUnitKind);
     const cards = [
       { k: "Day P&L", v: fmtMoney(s.day_pnl, true), cls: pnlClass(s.day_pnl), sub: "Gross " + fmtMoney(s.gross_pnl, true) + " | " + feeSub },
       { k: "Win Rate", v: s.total_trades > 0 ? s.win_rate.toFixed(1) + "%" : "—", cls: "", sub: s.wins + "W / " + s.losses + "L / " + s.scratches + "S" },
       { k: "Profit Factor", v: pfStr, cls: "", sub: s.total_trades + " round-trip trades" },
-      { k: "Share Volume", v: fmtShares(s.volume), cls: "", sub: "Bought + sold shares/contracts" },
+      { k: dayVolLabels.k, v: fmtShares(s.volume), cls: "", sub: dayVolLabels.sub },
       { k: "Best Trade", v: s.best_trade !== null ? fmtMoney(s.best_trade, true) : "—", cls: pnlClass(s.best_trade), sub: "Single trade peak" },
       { k: "Worst Trade", v: s.worst_trade !== null ? fmtMoney(s.worst_trade, true) : "—", cls: pnlClass(s.worst_trade), sub: "Single trade trough" }
     ];
@@ -29958,6 +30035,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             + '</tr>';
         }).join("");
 
+        const tkQtyHdr = formatQtyColumnHeader(classifyAssetUnitKind(tkTrades, tk.asset_type), false);
         tickerRowsHtml += '<tr class="ticker-trades-row' + (isOpen ? ' open' : '') + '" id="day-tk-trades-' + idx + '">'
           + '<td colspan="7"><div class="ticker-trades-box">'
           + '<div class="tk-chart-panel' + (isChartOpen ? ' open' : '') + '" id="day-tk-chart-panel-' + idx + '"></div>'
@@ -29968,7 +30046,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           + '<th>Entry</th>'
           + '<th>Exit</th>'
           + '<th class="r tk-sub-col-hold">Hold</th>'
-          + '<th class="r">Shares</th>'
+          + '<th class="r">' + esc(tkQtyHdr) + '</th>'
           + '<th class="r">Avg Entry</th>'
           + '<th class="r">Avg Exit</th>'
           + '<th class="r">P&amp;L</th>'
@@ -30061,6 +30139,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     syncDayTileLabelUi();
 
+    const trQtyTh = document.getElementById("dayTradesQtyTh");
+    if (trQtyTh) {
+      trQtyTh.textContent = formatQtyColumnHeader(dayEffectiveUnitKind, false);
+    }
     const trBody = document.getElementById("dayTradesBody");
     if (!data.trades || data.trades.length === 0) {
       trBody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--text-muted);padding:20px;">No trades recorded for this session.</td></tr>';
@@ -30546,6 +30628,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    const openQtyTh = document.getElementById("dayOpenPositionsQtyTh");
+    if (openQtyTh) {
+      openQtyTh.textContent = formatQtyColumnHeader(classifyAssetUnitKind(openList), true);
+    }
     card.style.display = "block";
     if (cntEl) cntEl.textContent = openList.length + (openList.length === 1 ? " open position" : " open positions");
     body.innerHTML = openList.map(function(op) {
@@ -30643,6 +30729,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       card.style.display = "none";
       body.innerHTML = "";
       return;
+    }
+    const exclQtyTh = document.getElementById("dayExcludedTradesQtyTh");
+    if (exclQtyTh) {
+      exclQtyTh.textContent = formatQtyColumnHeader(classifyAssetUnitKind(exclList), false);
     }
     card.style.display = "block";
     if (sumEl) {
@@ -32323,11 +32413,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           sub: fmtInt(m.winning_days) + "W / " + fmtInt(m.losing_days) + "L of " + fmtInt(m.trading_days) + "d"
         };
 
+    const statsUnitLabels = formatStatsPerUnitLabels(m);
     const items = [
       { k: "Total Gain / Loss", v: fmtMoney(m.total_pnl, true), cls: pnlClass(m.total_pnl), sub: "Gross " + fmtMoney(m.gross_pnl, true) },
       { k: "Avg Daily Gain / Loss", v: fmtMoney(m.avg_daily_pnl, true), cls: pnlClass(m.avg_daily_pnl), sub: m.trading_days + " days (" + m.winning_days + "W / " + m.losing_days + "L)" },
-      { k: "Avg Daily Volume", v: fmtShares(m.avg_daily_volume), cls: "", sub: "Shares / contracts per day" },
-      { k: "Avg Per-Share Gain / Loss", v: "$" + Number(m.avg_per_share_pnl || 0).toFixed(4), cls: pnlClass(m.avg_per_share_pnl), sub: "Per round-trip share/contract" },
+      { k: "Avg Daily Volume", v: fmtShares(m.avg_daily_volume), cls: "", sub: statsUnitLabels.dailyVolSub },
+      { k: statsUnitLabels.perUnitTitle, v: "$" + Number(m.avg_per_share_pnl || 0).toFixed(4), cls: pnlClass(m.avg_per_share_pnl), sub: statsUnitLabels.perUnitSub },
       { k: "Avg Trade / Expectation", v: fmtMoney(m.avg_trade_pnl, true), cls: pnlClass(m.avg_trade_pnl), sub: fmtInt(m.total_trades) + " closed trades" },
       { k: "Avg Winning Trade", v: fmtMoney(m.avg_winning_trade, true), cls: "pos", sub: fmtInt(m.winning_trades) + " winners" },
       { k: "Avg Losing Trade", v: fmtMoney(m.avg_losing_trade, false), cls: "neg", sub: fmtInt(m.losing_trades) + " losers" },

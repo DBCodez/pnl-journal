@@ -9,6 +9,17 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.9.2] - 2026-12-23
+
+### Friendly Summary
+- **Options Position Labels (`Contracts` vs. `Shares`):** Options trades now display **`Contracts`** (instead of `Shares`) in the intraday chart and per-ticker trade summary sub-table (`.tk-sub-table`), eliminating misleading stock terminology when reviewing option positions.
+- **Asset-Aware Session Review Tables & KPI Card:** On options-only sessions, Session Review dynamically updates its column headers (`Contracts`, `Open Contracts`, and excluded-trade `Contracts`) and Volume KPI card (`Contract Volume`), while keeping `Shares` on stock-only sessions and `Qty` / `Volume` on mixed sessions.
+- **Per-Contract Detailed Stats & Regression Coverage:** Detailed Stats now shows `Avg Per-Contract Gain / Loss` (and `Contracts per day`) for options-only views, backed by new Node.js + DOM integrity regression tests in `TestDayTickersExpandableTrades`.
+
+### Detailed Summary
+- **Asset-Aware Position Unit & Volume Labels (`journal_server.py`, `test_journal.py`):**
+  - Added `classifyAssetUnitKind()`, `formatQtyColumnHeader()`, `formatDayVolumeCardLabels()`, and `formatStatsPerUnitLabels()` in the embedded dashboard script and wired dynamic headers on `.tk-sub-table`, `#dayTradesQtyTh`, `#dayOpenPositionsQtyTh`, `#dayExcludedTradesQtyTh`, Session Review KPI card #4, and Detailed Stats per-unit KPI tiles, plus Node.js + DOM integrity regression coverage in `TestDayTickersExpandableTrades`.
+
 ## [2.9.1] - 2026-12-23
 
 ### Friendly Summary
