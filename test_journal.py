@@ -35806,6 +35806,1366 @@ class TestMarketVsLocalTimezoneDisplayToggle(SandboxedJournalTestCase):
         self.assertIn("DUBAI_TZ_HARNESS_OK", res_dxb.stdout)
 
 
+class TestMT5ReportImporterTimezonesAndHedging(SandboxedJournalTestCase):
+    """Comprehensive v2.10 MT5 ReportHistory (.xlsx/.html/.csv), pure-stdlib TZ engine,
+    hedging position-scoped FIFO, schema migration, .pnlbak round-trip & privacy suite."""
+
+    @staticmethod
+    def _col_letter(idx: int) -> str:
+        out = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            out = chr(ord("A") + rem) + out
+        return out
+
+    @classmethod
+    def _build_mt5_xlsx(
+        cls,
+        rows: list[dict[int, tuple[str, object]]],
+        *,
+        leading_slash_target: bool = False,
+        include_rph_rich_text: bool = False,
+        pad_comment_bytes: int = 0,
+        inject_xxe: bool = False,
+        inject_traversal: bool = False,
+    ) -> bytes:
+        """Build a valid ECMA-376 .xlsx archive in memory.
+        Each row in `rows` maps 0-based col_idx -> (kind, value) where kind is 's' (shared string),
+        'n' (numeric literal), or 'inline' (inlineStr)."""
+        import zipfile
+        from xml.sax.saxutils import escape as xml_esc
+
+        shared_strings: list[str] = []
+        ss_index: dict[str, int] = {}
+
+        def _ss_idx(txt: str) -> int:
+            if txt not in ss_index:
+                ss_index[txt] = len(shared_strings)
+                shared_strings.append(txt)
+            return ss_index[txt]
+
+        sheet_rows_xml: list[str] = []
+        for r_idx, cell_map in enumerate(rows, start=1):
+            cells_xml: list[str] = []
+            for c_idx in sorted(cell_map.keys()):
+                kind, val = cell_map[c_idx]
+                ref = f"{cls._col_letter(c_idx)}{r_idx}"
+                if kind == "s":
+                    s_i = _ss_idx(str(val))
+                    cells_xml.append(f'<c r="{ref}" t="s"><v>{s_i}</v></c>')
+                elif kind == "inline":
+                    cells_xml.append(f'<c r="{ref}" t="inlineStr"><is><t>{xml_esc(str(val))}</t></is></c>')
+                else:
+                    cells_xml.append(f'<c r="{ref}"><v>{val}</v></c>')
+            sheet_rows_xml.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
+
+        ws_target = "/xl/worksheets/sheet1.xml" if leading_slash_target else "worksheets/sheet1.xml"
+        if inject_traversal:
+            ws_target = "../../etc/passwd"
+
+        wb_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>'
+            '</workbook>'
+        )
+        rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{ws_target}"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
+            '</Relationships>'
+        )
+
+        si_parts: list[str] = []
+        for s_val in shared_strings:
+            if include_rph_rich_text and s_val == "Positions":
+                si_parts.append(
+                    '<si><r><t>Posi</t></r><r><t>tions</t></r><rPh sb="0" eb="1"><t>IGNORED</t></rPh></si>'
+                )
+            else:
+                si_parts.append(f'<si><t>{xml_esc(s_val)}</t></si>')
+        ss_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{len(shared_strings)}" uniqueCount="{len(shared_strings)}">'
+            f'{"".join(si_parts)}</sst>'
+        )
+        xxe_prefix = '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>' if inject_xxe else ""
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            + xxe_prefix
+            + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            + '<sheetData>'
+            + "".join(sheet_rows_xml)
+            + '</sheetData></worksheet>'
+        )
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/workbook.xml", wb_xml.encode("utf-8"))
+            zf.writestr("xl/_rels/workbook.xml.rels", rels_xml.encode("utf-8"))
+            zf.writestr("xl/sharedStrings.xml", ss_xml.encode("utf-8"))
+            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml.encode("utf-8"))
+            if pad_comment_bytes > 0:
+                # Write incompressible pseudo-random bytes into an auxiliary non-XML zip member
+                # so the compressed .xlsx exceeds 64 KB (testing seekable-file ZipFile sniffing!).
+                rng_blob = bytes((i * 131 + 17) & 0xFF for i in range(pad_comment_bytes))
+                zf.writestr("xl/media/padding.bin", rng_blob, compress_type=zipfile.ZIP_STORED)
+        return buf.getvalue()
+
+    @staticmethod
+    def _build_mt5_html_utf16(
+        pos_rows: list[list[str]],
+        *,
+        account_line: str = "50192834 (USD, Hedge)",
+        orders_above_count: int = 0,
+        overview_only: bool = False,
+        non_english: bool = False,
+    ) -> bytes:
+        if overview_only:
+            html = (
+                "<!DOCTYPE html><html><head><title>MetaTrader 5 Report</title></head><body>"
+                "<h1>Trade History Report</h1>"
+                f"<div>Account: {account_line}</div>"
+                "<div>Overview · Summary · Balance Curve · Equity Chart</div>"
+                "<table>"
+                "<tr><th>Total Net Profit</th><td>125.50</td><th>Gross Profit</th><td>250.00</td></tr>"
+                "<tr><th>Profit Factor</th><td>1.85</td><th>Expected Payoff</th><td>25.10</td></tr>"
+                "</table>"
+                "</body></html>"
+            )
+            return html.encode("utf-16")
+
+        if non_english:
+            html = (
+                "<!DOCTYPE html><html><head><title>MetaTrader 5</title></head><body>"
+                "<table>"
+                "<tr><td>Отчет по торговой истории</td></tr>"
+                f"<tr><td>Счет:</td><td>{account_line}</td></tr>"
+                "<tr><td>Позиции</td></tr>"
+                "<tr><th>Время</th><th>Позиция</th><th>Символ</th><th>Тип</th><th>Объем</th><th>Цена</th><th>Прибыль</th></tr>"
+                "</table></body></html>"
+            )
+            return html.encode("utf-16")
+
+        orders_html = ""
+        if orders_above_count > 0:
+            ord_trs = "".join(
+                f"<tr><td>2026.05.01 10:00:{i % 60:02d}</td><td>{900000 + i}</td><td>EURUSD</td><td>buy</td><td>0.10 / 0.10</td><td>market</td><td>filled</td></tr>"
+                for i in range(orders_above_count)
+            )
+            orders_html = (
+                "<tr><th colspan='13'>Orders</th></tr>"
+                "<tr><th>Open Time</th><th>Order</th><th>Symbol</th><th>Type</th><th>Volume</th><th>Price</th><th>State</th></tr>"
+                + ord_trs
+                + "<tr><th colspan='13'>Deals</th></tr>"
+                "<tr><th>Time</th><th>Deal</th><th>Symbol</th><th>Type</th><th>Direction</th><th>Volume</th><th>Price</th></tr>"
+                + "<tr><td>2026.05.01 10:00:00</td><td>800001</td><td>EURUSD</td><td>buy</td><td>in</td><td>0.10</td><td>1.04285</td></tr>"
+            )
+
+        pos_trs: list[str] = []
+        for pr in pos_rows:
+            # Include MT5's real hidden comment <td class="hidden" colspan="8"> right after Position column
+            # to verify hidden-cell stripping before positional indexing!
+            pos_trs.append(
+                "<tr>"
+                f"<td>{pr[0]}</td>"
+                f"<td>{pr[1]}</td>"
+                '<td class="hidden" colspan="8">ea_comment_hidden_should_be_skipped</td>'
+                f"<td>{pr[2]}</td>"
+                f"<td>{pr[3]}</td>"
+                f"<td>{pr[4]}</td>"
+                f"<td>{pr[5]}</td>"
+                f"<td>{pr[6]}</td>"
+                f"<td>{pr[7]}</td>"
+                f"<td>{pr[8]}</td>"
+                f"<td>{pr[9]}</td>"
+                f"<td>{pr[10]}</td>"
+                f"<td>{pr[11]}</td>"
+                f"<td>{pr[12]}</td>"
+                "</tr>"
+            )
+
+        html = (
+            "<!DOCTYPE html><html><head><title>50192834: Secret Trader Name</title></head><body>"
+            "<table>"
+            "<tr><th colspan='14'>Trade History Report</th></tr>"
+            "<tr><td>Name:</td><td>John Secret Doe</td></tr>"
+            f"<tr><td>Account:</td><td>{account_line}</td></tr>"
+            + orders_html
+            + "<tr><th colspan='14'>Positions</th></tr>"
+            "<tr><th>Time</th><th>Position</th><th>Symbol</th><th>Type</th><th>Volume</th><th>Price</th>"
+            "<th>S / L</th><th>T / P</th><th>Time</th><th>Price</th><th>Commission</th><th>Swap</th><th>Profit</th></tr>"
+            + "".join(pos_trs)
+            + "<tr><th colspan='14'>Summary</th></tr>"
+            "<tr><td>Total</td><td>100.00</td></tr>"
+            "</table></body></html>"
+        )
+        return html.encode("utf-16")
+
+    def test_seekable_xlsx_sniff_stacked_orders_overview_and_silent_downloads_skip(self) -> None:
+        dl_dir = self.tmp_path / "downloads_mixed"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. > 64 KB compressed .xlsx with Header -> Orders (>45 rows) -> Deals -> Positions
+        stacked_rows: list[dict[int, tuple[str, object]]] = [
+            {0: ("s", "Trade History Report")},
+            {0: ("s", "Account:"), 1: ("s", "50192834 (USD, Hedge)")},
+            {0: ("s", "Orders")},
+            {0: ("s", "Open Time"), 1: ("s", "Order"), 2: ("s", "Symbol"), 3: ("s", "Type")},
+        ]
+        for i in range(46):
+            stacked_rows.append(
+                {0: ("s", f"2026.05.04 10:00:{i % 60:02d}"), 1: ("n", 880000 + i), 2: ("s", "EURUSD"), 3: ("s", "buy")}
+            )
+        stacked_rows.extend(
+            [
+                {0: ("s", "Deals")},
+                {0: ("s", "Time"), 1: ("s", "Deal"), 2: ("s", "Symbol")},
+                {0: ("s", "Positions")},
+                {
+                    0: ("s", "Time"), 1: ("s", "Position"), 2: ("s", "Symbol"), 3: ("s", "Type"),
+                    4: ("s", "Volume"), 5: ("s", "Price"), 6: ("s", "S / L"), 7: ("s", "T / P"),
+                    8: ("s", "Time"), 9: ("s", "Price"), 10: ("s", "Commission"), 11: ("s", "Swap"), 12: ("s", "Profit"),
+                },
+                {
+                    0: ("s", "2026.05.04 16:30:00"), 1: ("n", "50192834123456789"), 2: ("s", "EURUSD.pro"), 3: ("s", "buy"),
+                    4: ("n", "0.50"), 5: ("n", "1.0428500000000001"), 8: ("s", "2026.05.04 17:00:00"),
+                    9: ("n", "1.04485"), 10: ("n", "-3.50"), 11: ("n", "1.25"), 12: ("n", "100.00"),
+                },
+            ]
+        )
+        big_xlsx = self._build_mt5_xlsx(
+            stacked_rows,
+            leading_slash_target=True,
+            include_rph_rich_text=True,
+            pad_comment_bytes=80 * 1024,
+        )
+        self.assertGreater(len(big_xlsx), 64 * 1024)
+        big_xlsx_path = dl_dir / "ReportHistory-50192834.xlsx"
+        big_xlsx_path.write_bytes(big_xlsx)
+
+        # 2. Unrelated .xlsx, .html, and .csv files in Downloads -> must be silently ignored
+        unrelated_xlsx = self._build_mt5_xlsx(
+            [{0: ("s", "Budget 2026"), 1: ("s", "Rent"), 2: ("n", 2500)}],
+        )
+        (dl_dir / "MonthlyBudget.xlsx").write_bytes(unrelated_xlsx)
+        (dl_dir / "RandomReceipt.html").write_text("<html><body><h1>Order Confirmed</h1></body></html>", encoding="utf-8")
+        (dl_dir / "Contacts.csv").write_text("Name,Email\nAlice,a@example.com\n", encoding="utf-8")
+
+        # Seekable-file sniff checks (no BadZipFile on >64KB xlsx; unrelated files -> "unknown")
+        self.assertEqual(journal_db.sniff_import_file(str(big_xlsx_path)), "mt5_xlsx")
+        self.assertEqual(journal_db.sniff_import_file(str(dl_dir / "MonthlyBudget.xlsx")), "unknown")
+        self.assertEqual(journal_db.sniff_import_file(str(dl_dir / "RandomReceipt.html")), "unknown")
+        self.assertEqual(journal_db.sniff_import_file(str(dl_dir / "Contacts.csv")), "unknown")
+
+        # Import folder: only ReportHistory-50192834.xlsx is imported; 3 unrelated files skipped silently
+        # with 0 warnings, 0 quarantine rows, and stored filename scrubs 50192834 -> [ACCT]!
+        res = self.db.import_csv_folder(str(dl_dir), mt5_server_tz="ny_close")
+        self.assertEqual(res["mt5_files"], 1)
+        self.assertEqual(res["unrecognized_files"], 3)
+        self.assertEqual(res["new_fills"], 2)
+        self.assertEqual(res["warnings_count"], 0)
+        self.assertEqual(res["quarantined_added"], 0)
+
+        conn = self.db._connect()
+        try:
+            imp_files = conn.execute("SELECT file_name FROM import_files").fetchall()
+            self.assertEqual([r["file_name"] for r in imp_files], ["ReportHistory-[ACCT].xlsx"])
+            execs = conn.execute(
+                "SELECT symbol, underlying, asset_type, position_id, price, commission, fees, realized_gross_pnl, raw_ref "
+                "FROM executions ORDER BY source_seq ASC"
+            ).fetchall()
+            self.assertEqual(len(execs), 2)
+            # 64-bit ticket ID preserved verbatim without float loss or ".0"!
+            self.assertEqual(execs[0]["position_id"], "mt5:50192834123456789:2026.05.04 16:30:00")
+            # Shortest round-trip float recovery: 1.0428500000000001 -> 1.04285
+            self.assertEqual(execs[0]["price"], "1.04285")
+            self.assertEqual(execs[0]["symbol"], "EURUSD.PRO")
+            self.assertEqual(execs[0]["underlying"], "EURUSD")
+            self.assertEqual(execs[0]["asset_type"], "FOREX")
+            # Positive carry swap (+1.25) stored as negative fees (-1.25), commission negated (+3.50), zero "-0"
+            self.assertEqual(execs[1]["commission"], "3.5")
+            self.assertEqual(execs[1]["fees"], "-1.25")
+            self.assertEqual(execs[1]["realized_gross_pnl"], "100")
+            self.assertNotIn("/", execs[0]["raw_ref"])
+            self.assertNotIn("\\", execs[0]["raw_ref"])
+        finally:
+            conn.close()
+
+        # 3. UTF-16 LE HTML with Orders stacked above Positions past byte 16,384
+        stacked_html = self._build_mt5_html_utf16(
+            [["2026.05.05 16:30:00", "777001", "GBPUSD", "sell", "0.25", "1.25100", "", "", "2026.05.05 17:00:00", "1.24900", "0.00", "0.00", "50.00"]],
+            orders_above_count=160,
+        )
+        stacked_html_path = self.tmp_path / "StackedOrders.html"
+        stacked_html_path.write_bytes(stacked_html)
+        self.assertGreater(len(stacked_html), 32 * 1024)
+        self.assertEqual(journal_db.sniff_import_file(str(stacked_html_path)), "mt5_html")
+        parsed_h = journal_db.parse_mt5_report_bytes(stacked_html, "StackedOrders.html")
+        self.assertEqual(len(parsed_h["executions"]), 2)
+        self.assertEqual(parsed_h["executions"][0]["symbol"], "GBPUSD")
+        self.assertEqual(parsed_h["executions"][1]["commission"], "0")
+        self.assertEqual(parsed_h["executions"][1]["fees"], "0")
+        self.assertNotEqual(parsed_h["executions"][1]["commission"], "-0")
+
+        # 4. Standalone Positions-header CSV
+        csv_bytes = (
+            "Time,Position,Symbol,Type,Volume,Price,S / L,T / P,Time,Price,Commission,Swap,Profit\n"
+            "2026.05.06 16:30:00,66001,XAUUSD,buy,0.10,2645.30,2640.00,2655.00,2026.05.06 17:00:00,2650.30,-0.70,0.00,50.00\n"
+        ).encode("utf-8")
+        csv_path = self.tmp_path / "PositionsOnly.csv"
+        csv_path.write_bytes(csv_bytes)
+        self.assertEqual(journal_db.sniff_import_file(str(csv_path)), "mt5_csv")
+        parsed_c = journal_db.parse_mt5_report_bytes(csv_bytes, "PositionsOnly.csv")
+        self.assertEqual(len(parsed_c["executions"]), 2)
+        self.assertEqual(parsed_c["executions"][0]["asset_type"], "FOREX")
+        self.assertEqual(parsed_c["executions"][0]["broker_sl"], "2640")
+
+        # 5. MT5 Report -> Overview HTML emits actionable mt5_overview_report: warning
+        ov_html = self._build_mt5_html_utf16([], overview_only=True)
+        ov_path = self.tmp_path / "ReportOverview.html"
+        ov_path.write_bytes(ov_html)
+        self.assertEqual(journal_db.sniff_import_file(str(ov_path)), "mt5_html")
+        parsed_ov = journal_db.parse_mt5_report_bytes(ov_html, "ReportOverview.html")
+        self.assertEqual(len(parsed_ov["executions"]), 0)
+        self.assertTrue(
+            any("mt5_overview_report:" in w and "Open XML (.xlsx) or HTML" in w for w in parsed_ov["warnings"]),
+            f"Expected mt5_overview_report warning, got: {parsed_ov['warnings']}",
+        )
+
+        # 6. Non-English MT5 report fails closed with mt5_non_english_report:
+        ru_html = self._build_mt5_html_utf16([], non_english=True)
+        parsed_ru = journal_db.parse_mt5_report_bytes(ru_html, "ReportRU.html")
+        self.assertEqual(len(parsed_ru["executions"]), 0)
+        self.assertTrue(any("mt5_non_english_report:" in w for w in parsed_ru["warnings"]))
+
+        # 7. XXE <!ENTITY and path traversal in .xlsx rejected fail-closed (direct parser AND import_csv_files warning code)
+        xxe_xlsx = self._build_mt5_xlsx(stacked_rows[:2], inject_xxe=True)
+        with self.assertRaises(ValueError):
+            journal_db.parse_mt5_report_bytes(xxe_xlsx, "evil_xxe.xlsx")
+        xxe_imp = self.db.import_csv_files([("evil_xxe.xlsx", xxe_xlsx)])
+        self.assertEqual(xxe_imp["new_fills"], 0)
+        self.assertIn("mt5_xlsx_xxe_blocked", xxe_imp["warning_codes"])
+        trav_xlsx = self._build_mt5_xlsx(stacked_rows[:2], inject_traversal=True)
+        with self.assertRaises(ValueError):
+            journal_db.parse_mt5_report_bytes(trav_xlsx, "evil_trav.xlsx")
+        trav_imp = self.db.import_csv_files([("evil_trav.xlsx", trav_xlsx)])
+        self.assertEqual(trav_imp["new_fills"], 0)
+        self.assertIn("mt5_xlsx_invalid_zip", trav_imp["warning_codes"])
+
+        # 8. Audit LOW-2: Jan 1 year-boundary TZ shift + 0-second multi-row partial-close same-ticket merge
+        u_jan, _, _ = journal_db.mt5_server_time_to_utc_and_et("2008.01.01 00:30:00", "utc+14")
+        self.assertEqual(u_jan, "2007-12-31T10:30:00Z")
+        html_0s_multi = self._build_mt5_html_utf16(
+            [
+                ["2026.05.09 12:00:00", "909001", "EURUSD", "buy", "0.30", "1.08000", "", "", "2026.05.09 12:00:00", "1.08100", "0.00", "0.00", "30.00"],
+                ["2026.05.09 12:00:00", "909001", "EURUSD", "buy", "0.70", "1.08000", "", "", "2026.05.09 12:01:00", "1.08200", "0.00", "0.00", "140.00"],
+            ]
+        )
+        self.db.import_csv_files([("zero_sec_multi.html", html_0s_multi)], mt5_server_tz="ny_close")
+        conn_0s = self.db._connect()
+        try:
+            tr_0s = conn_0s.execute("SELECT total_shares, gross_pnl FROM trades WHERE entry_date_et = '2026-05-09'").fetchall()
+            self.assertEqual(len(tr_0s), 1)
+            self.assertAlmostEqual(float(tr_0s[0]["total_shares"]), 1.0, places=4)
+            self.assertAlmostEqual(float(tr_0s[0]["gross_pnl"]), 170.0, places=2)
+        finally:
+            conn_0s.close()
+
+    def test_partial_upgrade_idempotency_hedging_0s_scalp_usdjpy_and_signed_swap(self) -> None:
+        # 1. Partial-close summary row "0.50 / 1.00" (11:00) upgraded in-place to "1.00" (14:30)
+        #    with 0 duplicates and invariant trade_id!
+        html_v1 = self._build_mt5_html_utf16(
+            [["2026.05.07 10:00:00", "500100", "EURUSD", "buy", "0.50 / 1.00", "1.08000", "1.07800", "", "2026.05.07 11:00:00", "1.08200", "-2.00", "0.00", "100.00"]]
+        )
+        r1 = self.db.import_csv_files([("v1.html", html_v1)], mt5_server_tz="ny_close")
+        self.assertEqual(r1["new_fills"], 2)
+        conn = self.db._connect()
+        try:
+            tid_v1 = conn.execute("SELECT trade_id, total_shares, gross_pnl FROM trades").fetchone()
+            self.assertEqual(float(tid_v1["total_shares"]), 0.5)
+            self.assertEqual(float(tid_v1["gross_pnl"]), 100.0)
+        finally:
+            conn.close()
+
+        # Attach a trade note + 1R risk to verify trade_id invariance across partial-close upgrade
+        self.db.save_trade_annotation(tid_v1["trade_id"], notes="Partial scale-out test", tags=["Breakout"])
+        self.db.save_trade_risk(tid_v1["trade_id"], planned_risk_dollars=50.0)
+
+        html_v2 = self._build_mt5_html_utf16(
+            [["2026.05.07 10:00:00", "500100", "EURUSD", "buy", "1.00", "1.08000", "1.07800", "", "2026.05.07 14:30:00", "1.08300", "-4.00", "2.00", "300.00"]]
+        )
+        r2 = self.db.import_csv_files([("v2.html", html_v2)], mt5_server_tz="ny_close")
+        self.assertEqual(r2["new_fills"], 0)
+        self.assertGreaterEqual(r2["upgraded_fills"], 2)
+        conn = self.db._connect()
+        try:
+            rows = conn.execute("SELECT trade_id, total_shares, gross_pnl, net_pnl, planned_risk_dollars FROM trades").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["trade_id"], tid_v1["trade_id"])
+            self.assertAlmostEqual(float(rows[0]["total_shares"]), 1.0, places=4)
+            self.assertAlmostEqual(float(rows[0]["gross_pnl"]), 300.0, places=2)
+            # Net = 300 - 4 (comm) - (-2 swap credit) = 298.00
+            self.assertAlmostEqual(float(rows[0]["net_pnl"]), 298.0, places=2)
+            self.assertAlmostEqual(float(rows[0]["planned_risk_dollars"]), 50.0, places=2)
+            ann = conn.execute("SELECT notes FROM trade_annotations WHERE trade_id = ?", (tid_v1["trade_id"],)).fetchone()
+            self.assertEqual(ann["notes"], "Partial scale-out test")
+        finally:
+            conn.close()
+
+        # 2. Cross-format idempotency: same row re-imported via .xlsx (with Excel serial dates!) -> 0 new fills!
+        # Excel serial for 2026-05-07 10:00:00 and 14:30:00
+        d0 = dt.datetime(1899, 12, 30)
+        ser_open = (dt.datetime(2026, 5, 7, 10, 0, 0) - d0).total_seconds() / 86400.0
+        ser_close = (dt.datetime(2026, 5, 7, 14, 30, 0) - d0).total_seconds() / 86400.0
+        xlsx_same = self._build_mt5_xlsx(
+            [
+                {0: ("s", "Trade History Report")},
+                {0: ("s", "Account:"), 1: ("s", "50192834 (USD, Hedge)")},
+                {0: ("s", "Positions")},
+                {
+                    0: ("s", "Time"), 1: ("s", "Position"), 2: ("s", "Symbol"), 3: ("s", "Type"),
+                    4: ("s", "Volume"), 5: ("s", "Price"), 6: ("s", "S / L"), 7: ("s", "T / P"),
+                    8: ("s", "Time"), 9: ("s", "Price"), 10: ("s", "Commission"), 11: ("s", "Swap"), 12: ("s", "Profit"),
+                },
+                {
+                    0: ("n", repr(ser_open)), 1: ("n", "500100"), 2: ("s", "EURUSD"), 3: ("s", "buy"),
+                    4: ("n", "1.00"), 5: ("n", "1.08000"), 6: ("n", "1.07800"),
+                    8: ("n", repr(ser_close)), 9: ("n", "1.08300"), 10: ("n", "-4.00"), 11: ("n", "2.00"), 12: ("n", "300.00"),
+                },
+            ]
+        )
+        r3 = self.db.import_csv_files([("same.xlsx", xlsx_same)], mt5_server_tz="ny_close")
+        self.assertEqual(r3["new_fills"], 0)
+        self.assertEqual(r3["skipped_fills"], 2)
+
+        # 3. Multi-row partial-close same-ticket merge (occ0 + occ1), Hedging overlapping opposite tickets,
+        #    0-second short scalp, and USDJPY cross-currency authoritative Profit
+        html_complex = self._build_mt5_html_utf16(
+            [
+                # Multi-row partial close on same ticket 500200 -> merges into 1 position_id (occ0 + occ1)
+                ["2026.05.08 10:00:00", "500200", "EURUSD", "buy", "0.40", "1.08000", "", "", "2026.05.08 10:15:00", "1.08100", "-1.00", "0.00", "40.00"],
+                ["2026.05.08 10:00:00", "500200", "EURUSD", "buy", "0.60", "1.08000", "", "", "2026.05.08 10:45:00", "1.08200", "-1.50", "0.00", "120.00"],
+                # Hedging overlapping opposite Short ticket 500201 while Long 500200 is open
+                ["2026.05.08 10:05:00", "500201", "EURUSD", "sell", "0.50", "1.08150", "", "", "2026.05.08 10:30:00", "1.08050", "-1.25", "0.00", "50.00"],
+                # 0-second short scalp (open_time == close_time) -> ENTRY.source_seq < EXIT.source_seq
+                ["2026.05.08 11:00:00", "500202", "USDJPY", "sell", "1.00", "157.842", "", "", "2026.05.08 11:00:00", "157.742", "-5.00", "3.50", "63.35"],
+            ]
+        )
+        r4 = self.db.import_csv_files([("complex.html", html_complex)], mt5_server_tz="ny_close")
+        self.assertEqual(r4["new_fills"], 8)
+        conn = self.db._connect()
+        try:
+            trs = conn.execute(
+                "SELECT trade_id, symbol, side, total_shares, gross_pnl, net_pnl, hold_seconds "
+                "FROM trades WHERE entry_date_et = '2026-05-08' ORDER BY entry_time_et ASC, side ASC"
+            ).fetchall()
+            self.assertEqual(len(trs), 3)
+            # Merged 500200: 1.00 lots, $160 gross, $157.50 net
+            by_key = {(t["symbol"], t["side"]): t for t in trs}
+            self.assertAlmostEqual(float(by_key[("EURUSD", "Long")]["total_shares"]), 1.0, places=4)
+            self.assertAlmostEqual(float(by_key[("EURUSD", "Long")]["gross_pnl"]), 160.0, places=2)
+            # Hedged opposite Short 500201 stayed strictly isolated!
+            self.assertAlmostEqual(float(by_key[("EURUSD", "Short")]["total_shares"]), 0.5, places=4)
+            self.assertAlmostEqual(float(by_key[("EURUSD", "Short")]["gross_pnl"]), 50.0, places=2)
+            # 0-second USDJPY Short scalp: authoritative $63.35 gross, net = 63.35 - 5 + 3.5 = 61.85
+            usdjpy = by_key[("USDJPY", "Short")]
+            self.assertEqual(int(usdjpy["hold_seconds"]), 0)
+            self.assertAlmostEqual(float(usdjpy["gross_pnl"]), 63.35, places=2)
+            self.assertAlmostEqual(float(usdjpy["net_pnl"]), 61.85, places=2)
+            usdjpy_tid = usdjpy["trade_id"]
+        finally:
+            conn.close()
+
+        # Signed manual fee override (negative custom_fees = positive carry swap credit!)
+        self.db.save_trade_override(usdjpy_tid, custom_commissions="4.00", custom_fees="-5.50")
+        conn = self.db._connect()
+        try:
+            u_after = conn.execute("SELECT gross_pnl, commissions, fees, net_pnl FROM trades WHERE trade_id = ?", (usdjpy_tid,)).fetchone()
+            self.assertAlmostEqual(float(u_after["commissions"]), 4.0, places=2)
+            self.assertAlmostEqual(float(u_after["fees"]), -5.5, places=2)
+            self.assertAlmostEqual(float(u_after["net_pnl"]), 64.85, places=2)
+        finally:
+            conn.close()
+
+    def test_pure_stdlib_tz_reproject_grid_ea_pnlbak_and_v210_schema_upgrade(self) -> None:
+        # 1. Pure-stdlib DST transitions: ny_close (US-DST), eet_eu_dst (EU-DST), london_dst (UK-DST), utc+0
+        # 2026-03-15 is inside US DST (started 2026-03-08) but BEFORE EU DST (starts 2026-03-29)!
+        u_ny, et_ny, _ = journal_db.mt5_server_time_to_utc_and_et("2026.03.15 15:00:00", "ny_close")
+        u_eu, et_eu, _ = journal_db.mt5_server_time_to_utc_and_et("2026.03.15 15:00:00", "eet_eu_dst")
+        u_ld, _, _ = journal_db.mt5_server_time_to_utc_and_et("2026.07.15 15:00:00", "london_dst")
+        u_z, _, _ = journal_db.mt5_server_time_to_utc_and_et("2026.07.15 15:00:00", "utc+0")
+        self.assertEqual(u_ny, "2026-03-15T12:00:00Z")   # UTC+3
+        self.assertEqual(et_ny, "2026-03-15 08:00:00")   # EDT (UTC-4)
+        self.assertEqual(u_eu, "2026-03-15T13:00:00Z")   # UTC+2 (EU winter!)
+        self.assertEqual(u_ld, "2026-07-15T14:00:00Z")   # BST (UTC+1)
+        self.assertEqual(u_z, "2026-07-15T15:00:00Z")
+
+        # 2. Grid-EA same-second dual tickets + reproject_mt5_account_timezone preserves distinct notes/1R
+        html_grid = self._build_mt5_html_utf16(
+            [
+                ["2026.05.10 15:00:00", "900001", "EURUSD", "buy", "0.10", "1.08000", "", "", "2026.05.10 15:10:00", "1.08200", "0.00", "0.00", "20.00"],
+                ["2026.05.10 15:00:00", "900002", "EURUSD", "buy", "0.20", "1.08000", "", "", "2026.05.10 15:20:00", "1.08300", "0.00", "0.00", "60.00"],
+            ]
+        )
+        self.db.import_csv_files([("grid.html", html_grid)], mt5_server_tz="ny_close")
+        conn = self.db._connect()
+        try:
+            trs = conn.execute("SELECT trade_id, account, total_shares FROM trades ORDER BY total_shares ASC").fetchall()
+            self.assertEqual(len(trs), 2)
+            acct = trs[0]["account"]
+            t_small, t_big = trs[0]["trade_id"], trs[1]["trade_id"]
+        finally:
+            conn.close()
+
+        self.db.save_trade_annotation(t_small, notes="Grid leg 0.10", tags=["GridA"])
+        self.db.save_trade_risk(t_small, planned_risk_dollars=10.0)
+        self.db.save_trade_annotation(t_big, notes="Grid leg 0.20", tags=["GridB"])
+        self.db.save_trade_risk(t_big, planned_risk_dollars=30.0)
+
+        reproj = self.db.reproject_mt5_account_timezone("utc+0", account=acct)
+        self.assertEqual(reproj["updated_executions"], 4)
+        conn = self.db._connect()
+        try:
+            trs2 = conn.execute(
+                "SELECT t.trade_id, t.total_shares, t.entry_time_et, t.planned_risk_dollars, a.notes "
+                "FROM trades t LEFT JOIN trade_annotations a ON a.trade_id = t.trade_id "
+                "ORDER BY t.total_shares ASC"
+            ).fetchall()
+            self.assertEqual(trs2[0]["notes"], "Grid leg 0.10")
+            self.assertAlmostEqual(float(trs2[0]["planned_risk_dollars"]), 10.0, places=2)
+            self.assertEqual(trs2[1]["notes"], "Grid leg 0.20")
+            self.assertAlmostEqual(float(trs2[1]["planned_risk_dollars"]), 30.0, places=2)
+            # Shifting UTC+3 -> UTC+0 moves ET forward by +3h (08:00 -> 11:00)
+            self.assertTrue(trs2[0]["entry_time_et"].endswith("11:00:00"))
+        finally:
+            conn.close()
+
+        # 2b. Audit HIGH-3: Phantom-clone regression test during TZ shift!
+        #     Trade A (10:00 srv -> 03:00 ET, NO note/override) + Trade B (13:00 srv -> 06:00 ET, HAS note/1R/override).
+        #     Shifting ny_close (+3h) -> utc+0 moves Trade A to 06:00 ET (colliding with B's old ET time!)
+        #     and Trade B to 09:00 ET. Trade A MUST remain completely clean (zero phantom clone!).
+        html_phantom = self._build_mt5_html_utf16(
+            [
+                ["2026.05.14 10:00:00", "911001", "GBPUSD", "buy", "0.50", "1.25000", "", "", "2026.05.14 10:15:00", "1.25200", "0.00", "0.00", "100.00"],
+                ["2026.05.14 13:00:00", "911002", "GBPUSD", "buy", "0.50", "1.25000", "", "", "2026.05.14 13:15:00", "1.25400", "0.00", "0.00", "200.00"],
+            ],
+            account_line="99887766 (USD, Hedge)",
+        )
+        self.db.import_csv_files([("phantom.html", html_phantom)], mt5_server_tz="ny_close")
+        conn_p = self.db._connect()
+        try:
+            p_trs = conn_p.execute(
+                "SELECT trade_id, account, gross_pnl FROM trades WHERE symbol = 'GBPUSD' ORDER BY entry_time_et ASC"
+            ).fetchall()
+            self.assertEqual(len(p_trs), 2)
+            p_acct = p_trs[0]["account"]
+            tid_a, tid_b = p_trs[0]["trade_id"], p_trs[1]["trade_id"]
+        finally:
+            conn_p.close()
+        self.db.save_trade_annotation(tid_b, notes="Only Trade B note", tags=["OnlyB"])
+        self.db.save_trade_risk(tid_b, planned_risk_dollars=75.0)
+        self.db.save_trade_override(tid_b, custom_commissions="3.00", custom_fees="-1.00")
+        self.db.reproject_mt5_account_timezone("utc+0", account=p_acct)
+        conn_p2 = self.db._connect()
+        try:
+            p_after = conn_p2.execute(
+                "SELECT t.trade_id, t.gross_pnl, t.planned_risk_dollars, t.commissions, COALESCE(a.notes, '') AS notes "
+                "FROM trades t LEFT JOIN trade_annotations a ON a.trade_id = t.trade_id "
+                "WHERE t.symbol = 'GBPUSD' ORDER BY t.entry_time_et ASC"
+            ).fetchall()
+            self.assertEqual(len(p_after), 2)
+            # Trade A shifted into Trade B's old 06:00 ET slot — MUST NOT receive Trade B's note/1R/override!
+            self.assertAlmostEqual(float(p_after[0]["gross_pnl"]), 100.0, places=2)
+            self.assertEqual(p_after[0]["notes"], "")
+            self.assertIsNone(p_after[0]["planned_risk_dollars"])
+            self.assertAlmostEqual(float(p_after[0]["commissions"]), 0.0, places=2)
+            # Trade B shifted to 09:00 ET and retained its note, 1R, and fee override!
+            self.assertAlmostEqual(float(p_after[1]["gross_pnl"]), 200.0, places=2)
+            self.assertEqual(p_after[1]["notes"], "Only Trade B note")
+            self.assertAlmostEqual(float(p_after[1]["planned_risk_dollars"]), 75.0, places=2)
+            self.assertAlmostEqual(float(p_after[1]["commissions"]), 3.0, places=2)
+        finally:
+            conn_p2.close()
+
+        # 3. .pnlbak HTTP export -> restore preserves slash-free raw_ref & post-restore TZ re-projection!
+        src_cfg_path = self.tmp_path / "j_src_cfg.json"
+        src_cfg_path.write_text(json.dumps({"mt5_server_tz": "utc+0", "pnl_unit_mode": "r"}), encoding="utf-8")
+        srv_bak_src, ctx_bak_src = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(src_cfg_path),
+            config_path=str(self.tmp_path / "bak_enf1.json"),
+            token_path=str(self.tmp_path / "bak_tok1.json"),
+        )
+        t_bak_src = threading.Thread(target=srv_bak_src.serve_forever, daemon=True)
+        t_bak_src.start()
+        try:
+            st_exp, _, bak_bytes = TestTailscaleServeRemoteAccessPhase1._raw_http_request(
+                ctx_bak_src.bound_port,
+                "POST",
+                "/api/settings/backup/export",
+                [
+                    ("Host", f"127.0.0.1:{ctx_bak_src.bound_port}"),
+                    ("X-Journal-Token", ctx_bak_src.csrf_token),
+                    ("Content-Type", "application/json"),
+                ],
+                json.dumps({"passphrase": "", "passphrase_confirm": "", "include_secrets": False}).encode("utf-8"),
+            )
+            self.assertEqual(st_exp, 200)
+            self.assertTrue(bak_bytes.startswith(PNLBAK_MAGIC))
+        finally:
+            srv_bak_src.shutdown()
+            t_bak_src.join(timeout=3.0)
+            srv_bak_src.server_close()
+
+        restored_dir = self.tmp_path / "restored_mt5_srv"
+        restored_dir.mkdir(parents=True, exist_ok=True)
+        restored_db_path = str(restored_dir / "restored.db")
+        restored_cfg_path = str(restored_dir / "restored_cfg.json")
+        srv_bak_dst, ctx_bak_dst = create_journal_server(
+            db_path=restored_db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=restored_cfg_path,
+            config_path=str(restored_dir / "bak_enf2.json"),
+            token_path=str(restored_dir / "bak_tok2.json"),
+        )
+        t_bak_dst = threading.Thread(target=srv_bak_dst.serve_forever, daemon=True)
+        t_bak_dst.start()
+        try:
+            st_imp, _, imp_body = TestTailscaleServeRemoteAccessPhase1._raw_http_request(
+                ctx_bak_dst.bound_port,
+                "POST",
+                "/api/settings/backup/import?preserve_local_secrets=1",
+                [
+                    ("Host", f"127.0.0.1:{ctx_bak_dst.bound_port}"),
+                    ("X-Journal-Token", ctx_bak_dst.csrf_token),
+                    ("Content-Type", "application/octet-stream"),
+                ],
+                bak_bytes,
+            )
+            self.assertEqual(st_imp, 200, imp_body.decode("utf-8", errors="replace"))
+        finally:
+            srv_bak_dst.shutdown()
+            t_bak_dst.join(timeout=3.0)
+            srv_bak_dst.server_close()
+
+        restored_db = JournalDB(db_path=restored_db_path)
+        conn_r = restored_db._connect()
+        try:
+            raw_refs = [r["raw_ref"] for r in conn_r.execute("SELECT raw_ref FROM executions").fetchall()]
+            self.assertTrue(len(raw_refs) >= 4 and all(rr.startswith("mt5_v1|") for rr in raw_refs), f"raw_ref scrubbed: {raw_refs}")
+        finally:
+            conn_r.close()
+        reproj2 = restored_db.reproject_mt5_account_timezone("ny_close", account=acct)
+        self.assertEqual(reproj2["updated_executions"], 4)
+
+        # 4. Pre-v2.10 DB schema upgrade: pre-v2_10.bak created, exec_aliases FK preserved, foreign_key_check == []
+        old_db_p = self.tmp_path / "legacy_v29.db"
+        c_old = sqlite3.connect(str(old_db_p))
+        c_old.execute("PRAGMA user_version = 2;")
+        c_old.execute(
+            """
+            CREATE TABLE executions (
+                exec_id TEXT PRIMARY KEY, account TEXT NOT NULL, symbol TEXT NOT NULL,
+                underlying TEXT NOT NULL, asset_type TEXT NOT NULL CHECK(asset_type IN ('EQUITY', 'OPTION')),
+                multiplier TEXT NOT NULL CHECK(multiplier IN ('1', '100')),
+                side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')),
+                pos_effect TEXT NOT NULL CHECK(pos_effect IN ('TO OPEN', 'TO CLOSE', '')),
+                qty TEXT NOT NULL, price TEXT NOT NULL, commission TEXT NOT NULL, fees TEXT NOT NULL,
+                fees_status TEXT NOT NULL DEFAULT 'final', exec_time_utc TEXT NOT NULL,
+                exec_time_et TEXT NOT NULL, trade_date_et TEXT NOT NULL, source TEXT NOT NULL,
+                source_seq INTEGER NOT NULL DEFAULT 0, raw_ref TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+        c_old.execute(
+            """
+            CREATE TABLE daily_notes (
+                trade_date_et TEXT PRIMARY KEY,
+                notes TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                mood_discipline TEXT NOT NULL DEFAULT '',
+                updated_at_utc TEXT NOT NULL DEFAULT '',
+                tile_label TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+        c_old.execute(
+            """
+            CREATE TABLE exec_aliases (
+                source TEXT NOT NULL, source_key TEXT NOT NULL, exec_id TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (source, source_key),
+                FOREIGN KEY (exec_id) REFERENCES executions(exec_id) ON DELETE CASCADE
+            );
+            """
+        )
+        c_old.execute(
+            "INSERT INTO executions VALUES ('e1','SCHWAB_1234','AAPL','AAPL','EQUITY','1','BUY','TO OPEN',"
+            "'10','150','0','0','final','2026-05-01T14:00:00Z','2026-05-01 10:00:00','2026-05-01','tos_csv',1,'ref1')"
+        )
+        c_old.execute("INSERT INTO exec_aliases VALUES ('tos_csv', 'k1', 'e1', '2026-05-01T14:00:00Z')")
+        c_old.commit()
+        c_old.close()
+
+        upgraded_db = JournalDB(db_path=str(old_db_p))
+        bak_dir = old_db_p.parent / "backups"
+        self.assertTrue(any("pre-v2_10.bak" in p.name for p in bak_dir.iterdir()))
+        cu = upgraded_db._connect()
+        try:
+            self.assertEqual(cu.execute("PRAGMA foreign_key_check;").fetchall(), [])
+            self.assertEqual(cu.execute("SELECT COUNT(*) FROM exec_aliases").fetchone()[0], 1)
+            cols = {r[1] for r in cu.execute("PRAGMA table_info(executions)").fetchall()}
+            self.assertTrue({"position_id", "realized_gross_pnl", "broker_sl"}.issubset(cols))
+            # Post-rollback startup self-heal check
+            cu.execute(
+                """
+                INSERT INTO executions (
+                    exec_id, account, exec_time_utc, exec_time_et, trade_date_et, source_seq,
+                    symbol, underlying, asset_type, multiplier, side, pos_effect,
+                    qty, price, commission, fees, fees_status, source, raw_ref,
+                    position_id, realized_gross_pnl, broker_sl
+                ) VALUES (
+                    'e_mt5','MT5_11223344','2026-05-02T14:00:00Z','2026-05-02 10:00:00','2026-05-02',1,
+                    'EURUSD','EURUSD','FOREX','1','BUY','TO OPEN',
+                    '0.1','1.08','0','0','final','mt5_report','mt5_v1|leg=E',
+                    'mt5:1:2026.05.02 17:00:00',NULL,NULL
+                )
+                """
+            )
+            cu.execute(
+                "INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc) VALUES ('fifo_engine_ver', 'v2_9', '2026-05-01T00:00:00Z')"
+            )
+            cu.commit()
+        finally:
+            cu.close()
+        JournalDB(db_path=str(old_db_p))
+        cu2 = upgraded_db._connect()
+        try:
+            ver = cu2.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'fifo_engine_ver'").fetchone()[0]
+            self.assertEqual(ver, "v2_10")
+        finally:
+            cu2.close()
+
+        # 5. Privacy & AI prompt sanity: Support Packet zero-leak + AI negative-fee sign + "lots" + no "$" on FOREX
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(self.tmp_path / "priv_cfg.json"),
+            config_path=str(self.tmp_path / "priv_enf.json"),
+            token_path=str(self.tmp_path / "priv_tok.json"),
+        )
+        try:
+            pkt = ctx.build_sanitized_support_packet()
+            pkt_json = pkt["_wire_bytes"].decode("utf-8")
+            self.assertNotIn("50192834", pkt_json)
+            self.assertNotIn("EURUSD", pkt_json)
+            self.assertNotIn(acct, pkt_json)
+
+            # Seed an MT5 trade with positive carry swap (negative fees) for AI prompt check
+            self.db.import_csv_files(
+                [("carry.html", self._build_mt5_html_utf16(
+                    [["2026.05.12 16:30:00", "900555", "EURUSD", "buy", "0.50", "1.08425", "", "", "2026.05.12 17:00:00", "1.08625", "-2.00", "5.00", "100.00"]]
+                ))],
+                mt5_server_tz="ny_close",
+            )
+            digest = ctx.db.build_behavioral_digest(
+                scope_type="session",
+                trade_date_et="2026-05-12",
+                pnl_mode="net",
+            )
+            known_sec, known_accts, canaries = ctx.collect_known_redaction_tokens()
+            self.assertTrue(any(acct in tok for tok in known_accts))
+            prompt_masked = journal_server.build_sanitized_ai_prompt(
+                digest,
+                mask_dollars=True,
+                known_secrets=known_sec,
+                known_account_tokens=known_accts,
+                canary_secrets=canaries,
+            )["prompt_text"]
+            self.assertNotIn("$", prompt_masked)
+            self.assertNotIn("-$-", prompt_masked)
+            self.assertNotIn(acct, prompt_masked)
+            # Net positive swap credit (-$3.00 total fees) renders with positive "+0.03U" sign in masked mode!
+            self.assertIn("Fees +0.03U", prompt_masked)
+
+            prompt_unmasked = journal_server.build_sanitized_ai_prompt(
+                digest,
+                mask_dollars=False,
+                known_secrets=known_sec,
+                known_account_tokens=known_accts,
+                canary_secrets=canaries,
+            )["prompt_text"]
+            self.assertIn("lots", prompt_unmasked.lower())
+            self.assertIn("1.08425", prompt_unmasked)
+            self.assertNotIn("$1.08425", prompt_unmasked)
+            self.assertIn("+$3.00", prompt_unmasked)
+            self.assertNotIn("-$-", prompt_unmasked)
+            self.assertNotIn(acct, prompt_unmasked)
+        finally:
+            srv.server_close()
+
+
+class TestPlannedRiskRMultiplesAndDisplayToggle(SandboxedJournalTestCase):
+    """Comprehensive v2.10 Planned-Stop / Initial-Risk 1R engine, 3-tier FX/CFD noise-immune math,
+    4-quadrant [Net | Gross] x [$ | R] parity, offline FX: chart gate, Tailscale route census & Node JS harness."""
+
+    def _seed_equity_and_fx_trades(self) -> dict[str, str]:
+        # Seed 2 equity trades (Day 1 & multi-day partial exit Day 1 + Day 2) + 3 FX trades (2 well-conditioned + 1 near-scratch)
+        execs = [
+            # Equity 1 (closed same day 2026-05-11): Long 100 AAPL @ 100 -> 102 (+$200 gross, -$2 comm = +$198 net)
+            {
+                "account": "SCHWAB_1234", "symbol": "AAPL", "underlying": "AAPL", "asset_type": "EQUITY", "multiplier": "1",
+                "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("100"), "price": Decimal("100.00"),
+                "commission": Decimal("1.00"), "fees": Decimal("0"), "fees_status": "final",
+                "exec_time_utc": "2026-05-11T14:00:00Z", "exec_time_et": "2026-05-11 10:00:00", "trade_date_et": "2026-05-11",
+                "source": "tos_csv", "source_key": "eq1_in", "source_seq": 1, "raw_ref": "eq1_in",
+            },
+            {
+                "account": "SCHWAB_1234", "symbol": "AAPL", "underlying": "AAPL", "asset_type": "EQUITY", "multiplier": "1",
+                "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("100"), "price": Decimal("102.00"),
+                "commission": Decimal("1.00"), "fees": Decimal("0"), "fees_status": "final",
+                "exec_time_utc": "2026-05-11T14:30:00Z", "exec_time_et": "2026-05-11 10:30:00", "trade_date_et": "2026-05-11",
+                "source": "tos_csv", "source_key": "eq1_out", "source_seq": 2, "raw_ref": "eq1_out",
+            },
+            # Equity 2 (multi-day partial exit): Long 200 MSFT @ 200 -> 100 @ 202 on Day 1 (+$200 gross), 100 @ 204 on Day 2 (+$400 gross)
+            {
+                "account": "SCHWAB_1234", "symbol": "MSFT", "underlying": "MSFT", "asset_type": "EQUITY", "multiplier": "1",
+                "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("200"), "price": Decimal("200.00"),
+                "commission": Decimal("0"), "fees": Decimal("0"), "fees_status": "final",
+                "exec_time_utc": "2026-05-11T15:00:00Z", "exec_time_et": "2026-05-11 11:00:00", "trade_date_et": "2026-05-11",
+                "source": "tos_csv", "source_key": "eq2_in", "source_seq": 3, "raw_ref": "eq2_in",
+            },
+            {
+                "account": "SCHWAB_1234", "symbol": "MSFT", "underlying": "MSFT", "asset_type": "EQUITY", "multiplier": "1",
+                "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("100"), "price": Decimal("202.00"),
+                "commission": Decimal("0"), "fees": Decimal("0"), "fees_status": "final",
+                "exec_time_utc": "2026-05-11T16:00:00Z", "exec_time_et": "2026-05-11 12:00:00", "trade_date_et": "2026-05-11",
+                "source": "tos_csv", "source_key": "eq2_out1", "source_seq": 4, "raw_ref": "eq2_out1",
+            },
+            {
+                "account": "SCHWAB_1234", "symbol": "MSFT", "underlying": "MSFT", "asset_type": "EQUITY", "multiplier": "1",
+                "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("100"), "price": Decimal("204.00"),
+                "commission": Decimal("0"), "fees": Decimal("0"), "fees_status": "final",
+                "exec_time_utc": "2026-05-12T15:00:00Z", "exec_time_et": "2026-05-12 11:00:00", "trade_date_et": "2026-05-12",
+                "source": "tos_csv", "source_key": "eq2_out2", "source_seq": 5, "raw_ref": "eq2_out2",
+            },
+        ]
+        self.db.ingest_executions(execs)
+
+        # Seed MT5 FX trades:
+        #   - 2 well-conditioned EURUSD trades (point_val = $100,000 per lot per 1.00000)
+        #   - 1 near-scratch 10-lot 0.1-pip (0.00001) trade with $10.00 gross (noisy if divided directly by 0.00001 vs 0.00200 stop -> 200x leverage!)
+        #   - 1 trailed-SL EURUSD trade (broker_sl above entry on Long -> must be skipped by seed_broker_sl!)
+        #   - 1 isolated XAUUSD trade with no historical benchmark + near-scratch (Tier 3 fail-closed)
+        mt5_html = TestMT5ReportImporterTimezonesAndHedging._build_mt5_html_utf16(
+            [
+                # Benchmark 1: 1.00 lot EURUSD +20 pips (0.00200) = +$200 gross, loss-side SL 1.07800 (20 pips -> $200 1R)
+                ["2026.05.11 16:00:00", "700001", "EURUSD", "buy", "1.00", "1.08000", "1.07800", "", "2026.05.11 16:30:00", "1.08200", "-7.00", "0.00", "200.00"],
+                # Benchmark 2: 0.50 lot EURUSD -15 pips (-0.00150) = -$75 gross
+                ["2026.05.11 17:00:00", "700002", "EURUSD", "buy", "0.50", "1.08150", "1.08000", "", "2026.05.11 17:20:00", "1.08000", "-3.50", "0.00", "-75.00"],
+                # Near-scratch: 10.00 lots EURUSD moves only 0.1 pip (0.00001) for $18.00 noisy gross (broker rounding!)
+                # Naive Tier-1 would say (0.00200 / 0.00001) * $18 = $3,600 (WRONG! True 20-pip risk on 10 lots is $2,000!)
+                ["2026.05.11 18:00:00", "700003", "EURUSD", "buy", "10.00", "1.08000", "1.07800", "", "2026.05.11 18:01:00", "1.08001", "0.00", "0.00", "18.00"],
+                # Trailed SL (profit-side SL 1.08100 > entry 1.08000 on Long -> must be skipped by seed_broker_sl!)
+                ["2026.05.11 19:00:00", "700004", "EURUSD", "buy", "1.00", "1.08000", "1.08100", "", "2026.05.11 19:30:00", "1.08250", "0.00", "0.00", "250.00"],
+                # Unbenchmarked XAUUSD near-scratch (gross $2 < $5 floor -> Tier 3 fail-closed!)
+                ["2026.05.11 20:00:00", "700005", "XAUUSD", "buy", "0.01", "2645.00", "2640.00", "", "2026.05.11 20:01:00", "2645.02", "0.00", "0.00", "2.00"],
+            ]
+        )
+        self.db.import_csv_files([("fx_seed.html", mt5_html)], mt5_server_tz="ny_close", mt5_seed_sl_as_1r=False)
+
+        conn = self.db._connect()
+        try:
+            by_tag: dict[str, str] = {}
+            for r in conn.execute("SELECT trade_id, symbol, total_shares, gross_pnl, broker_reported_sl FROM trades").fetchall():
+                sym = r["symbol"]
+                if sym == "AAPL":
+                    by_tag["aapl"] = r["trade_id"]
+                elif sym == "MSFT":
+                    by_tag["msft"] = r["trade_id"]
+                elif sym == "XAUUSD":
+                    by_tag["xau_tier3"] = r["trade_id"]
+                elif sym == "EURUSD":
+                    if abs(float(r["total_shares"]) - 10.0) < 0.01:
+                        by_tag["eur_scratch"] = r["trade_id"]
+                    elif r["broker_reported_sl"] and float(r["broker_reported_sl"]) > 1.0805:
+                        by_tag["eur_trailed"] = r["trade_id"]
+                    elif float(r["gross_pnl"]) > 0:
+                        by_tag["eur_bench1"] = r["trade_id"]
+                    else:
+                        by_tag["eur_bench2"] = r["trade_id"]
+            return by_tag
+        finally:
+            conn.close()
+
+    def test_stop_side_invariant_3tier_fx_noise_immunity_and_batch_risk(self) -> None:
+        ids = self._seed_equity_and_fx_trades()
+
+        # 1. Stop-side invariant enforced on Long (must be < avg_entry)
+        with self.assertRaises(ValueError):
+            self.db.save_trade_risk(ids["aapl"], planned_stop_price=100.00)
+        with self.assertRaises(ValueError):
+            self.db.save_trade_risk(ids["aapl"], planned_stop_price=105.00)
+
+        # Valid Long stop: 100 sh @ $100, stop $99 -> 1R = $100
+        res_eq = self.db.save_trade_risk(ids["aapl"], planned_stop_price=99.00)
+        self.assertAlmostEqual(float(res_eq["planned_risk_dollars"]), 100.0, places=2)
+
+        # 2. 1-tick near-scratch EURUSD (10 lots, 0.1 pip, $18 noisy gross) rejects noisy Tier-1
+        #    and uses Tier-2 median empirical point_val_per_lot ($100,000/lot) -> 0.00200 * 10 * 100,000 = $2,000.00!
+        res_sc = self.db.save_trade_risk(ids["eur_scratch"], planned_stop_price=1.07800)
+        self.assertAlmostEqual(float(res_sc["planned_risk_dollars"]), 2000.0, places=2)
+
+        # 3. Tier-3 fail-closed when zero qualifying benchmarks exist (XAUUSD $2 near-scratch)
+        with self.assertRaises(ValueError) as cm_t3:
+            self.db.save_trade_risk(ids["xau_tier3"], planned_stop_price=2640.00)
+        self.assertIn("Initial Risk ($)", str(cm_t3.exception))
+
+        # 4. Audit CRITICAL-1 regression: filtered batch_apply_trade_risk (date, account, symbol) AND
+        #    import_csv_files(..., mt5_seed_sl_as_1r=True) must never raise SQL ambiguous column name!
+        b_sl_filtered = self.db.batch_apply_trade_risk(
+            mode="seed_broker_sl",
+            only_untagged=True,
+            date="2026-05-11",
+            account="MT5",
+            symbol="EURUSD",
+        )
+        self.assertEqual(b_sl_filtered["updated_count"], 2)
+        self.assertGreaterEqual(b_sl_filtered["skipped_trailed_sl"], 1)
+
+        # Also verify import_csv_files(..., mt5_seed_sl_as_1r=True) succeeds end-to-end with account filter!
+        seed_on_imp_html = TestMT5ReportImporterTimezonesAndHedging._build_mt5_html_utf16(
+            [["2026.05.13 16:00:00", "700099", "EURUSD", "buy", "1.00", "1.08500", "1.08300", "", "2026.05.13 16:30:00", "1.08700", "0.00", "0.00", "200.00"]],
+            account_line="50192834 (USD, Hedge)",
+        )
+        imp_seed_res = self.db.import_csv_files([("auto_seed.html", seed_on_imp_html)], mt5_server_tz="ny_close", mt5_seed_sl_as_1r=True)
+        self.assertEqual(imp_seed_res["mt5_sl_seeded_count"], 1)
+
+        # Verify XAUUSD still fails closed on seed_broker_sl (Tier 3)
+        b_sl_xau = self.db.batch_apply_trade_risk(mode="seed_broker_sl", only_untagged=True, symbol="XAUUSD")
+        self.assertEqual(b_sl_xau["updated_count"], 0)
+        self.assertGreaterEqual(b_sl_xau["skipped_unresolvable"], 1)
+        conn = self.db._connect()
+        try:
+            r_trailed = conn.execute("SELECT planned_risk_dollars FROM trades WHERE trade_id = ?", (ids["eur_trailed"],)).fetchone()
+            r_xau = conn.execute("SELECT planned_risk_dollars FROM trades WHERE trade_id = ?", (ids["xau_tier3"],)).fetchone()
+            r_b1 = conn.execute("SELECT planned_risk_dollars FROM trades WHERE trade_id = ?", (ids["eur_bench1"],)).fetchone()
+            self.assertIsNone(r_trailed["planned_risk_dollars"])
+            self.assertIsNone(r_xau["planned_risk_dollars"])
+            self.assertAlmostEqual(float(r_b1["planned_risk_dollars"]), 200.0, places=2)
+        finally:
+            conn.close()
+
+        # 5. Batch set_default_dollars + clear_batch_defaults with date + account + price filters
+        b_def = self.db.batch_apply_trade_risk(
+            mode="set_default_dollars",
+            default_risk_dollars=100.0,
+            only_untagged=True,
+            date="2026-05-11",
+            min_price=0.5,
+            max_price=5000.0,
+        )
+        self.assertGreaterEqual(b_def["updated_count"], 2)
+        b_clr = self.db.batch_apply_trade_risk(mode="clear_batch_defaults", date="2026-05-11")
+        self.assertEqual(b_clr["updated_count"], b_def["updated_count"])
+        conn = self.db._connect()
+        try:
+            r_aapl = conn.execute("SELECT planned_risk_dollars FROM trades WHERE trade_id = ?", (ids["aapl"],)).fetchone()
+            r_b1 = conn.execute("SELECT planned_risk_dollars FROM trades WHERE trade_id = ?", (ids["eur_bench1"],)).fetchone()
+            self.assertAlmostEqual(float(r_aapl["planned_risk_dollars"]), 100.0, places=2)
+            self.assertAlmostEqual(float(r_b1["planned_risk_dollars"]), 200.0, places=2)
+        finally:
+            conn.close()
+
+        # 6. Scale-in shifting avg_entry below planned_stop_price invalidates trades.planned_risk_dollars
+        #    while preserving trade_annotations.planned_stop_price!
+        self.db.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_1234", "symbol": "AAPL", "underlying": "AAPL", "asset_type": "EQUITY", "multiplier": "1",
+                    "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("100"), "price": Decimal("90.00"),
+                    "commission": Decimal("0"), "fees": Decimal("0"), "fees_status": "final",
+                    "exec_time_utc": "2026-05-11T14:05:00Z", "exec_time_et": "2026-05-11 10:05:00", "trade_date_et": "2026-05-11",
+                    "source": "tos_csv", "source_key": "eq1_scale_in", "source_seq": 1, "raw_ref": "eq1_scale_in",
+                },
+                {
+                    "account": "SCHWAB_1234", "symbol": "AAPL", "underlying": "AAPL", "asset_type": "EQUITY", "multiplier": "1",
+                    "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("100"), "price": Decimal("102.00"),
+                    "commission": Decimal("0"), "fees": Decimal("0"), "fees_status": "final",
+                    "exec_time_utc": "2026-05-11T14:35:00Z", "exec_time_et": "2026-05-11 10:35:00", "trade_date_et": "2026-05-11",
+                    "source": "tos_csv", "source_key": "eq1_scale_out", "source_seq": 3, "raw_ref": "eq1_scale_out",
+                },
+            ]
+        )
+        conn = self.db._connect()
+        try:
+            aapl_tr = conn.execute("SELECT trade_id, avg_entry, planned_stop_price, planned_risk_dollars FROM trades WHERE symbol = 'AAPL'").fetchone()
+            self.assertAlmostEqual(float(aapl_tr["avg_entry"]), 95.0, places=2)
+            # Planned stop was $99 (> $95 new avg_entry on Long) -> trades.planned_risk_dollars nulled, annotation retained
+            self.assertIsNone(aapl_tr["planned_risk_dollars"])
+            ann = conn.execute("SELECT planned_stop_price FROM trade_annotations WHERE trade_id = ?", (aapl_tr["trade_id"],)).fetchone()
+            self.assertAlmostEqual(float(ann["planned_stop_price"]), 99.0, places=2)
+        finally:
+            conn.close()
+
+    def test_four_quadrant_reconciliation_strategy_tag_r_and_multiday_additivity(self) -> None:
+        ids = self._seed_equity_and_fx_trades()
+        # Set 1R on AAPL ($100 -> Net +1.98R, Gross +2.00R) and MSFT multi-day ($200 -> Day 1 +1.00R, Day 2 +2.00R, Trade +3.00R!)
+        self.db.save_trade_risk(ids["aapl"], planned_risk_dollars=100.0)
+        self.db.save_trade_annotation(ids["aapl"], notes="", tags=["ORB", "A+ Setup"])
+        self.db.save_trade_risk(ids["msft"], planned_risk_dollars=200.0)
+        self.db.save_trade_annotation(ids["msft"], notes="", tags=["orb"])  # Case-insensitive bucket merge with "ORB"!
+
+        # Calendar multi-day partial exit R additivity:
+        # Day 1 (May 11): AAPL (+1.98R net / +2.00R gross) + MSFT Day 1 lot (+1.00R) = +2.98R net / +3.00R gross
+        # Day 2 (May 12): MSFT Day 2 lot (+2.00R) = +2.00R
+        # Month sum (SCHWAB_1234): +4.98R net / +5.00R gross == trade-level total_r in Detailed Stats!
+        cal_net = self.db.get_calendar_month(2026, 5, pnl_mode="net", account="SCHWAB_1234")
+        cal_gross = self.db.get_calendar_month(2026, 5, pnl_mode="gross", account="SCHWAB_1234")
+        self.assertAlmostEqual(float(cal_net["monthly_r"]), 4.98, places=2)
+        self.assertAlmostEqual(float(cal_gross["monthly_r"]), 5.00, places=2)
+
+        d1_net = self.db.get_day_detail("2026-05-11", pnl_mode="net", account="SCHWAB_1234")
+        d2_net = self.db.get_day_detail("2026-05-12", pnl_mode="net", account="SCHWAB_1234")
+        self.assertAlmostEqual(float(d1_net["summary"]["day_r"]) + float(d2_net["summary"]["day_r"]), 4.98, places=2)
+
+        st_net = self.db.get_detailed_stats(pnl_mode="net", account="SCHWAB_1234")
+        st_gross = self.db.get_detailed_stats(pnl_mode="gross", account="SCHWAB_1234")
+        self.assertAlmostEqual(float(st_net["r_metrics"]["total_r"]), 4.98, places=2)
+        self.assertAlmostEqual(float(st_gross["r_metrics"]["total_r"]), 5.00, places=2)
+        # Win rate invariant across $ and R
+        self.assertEqual(st_net["metrics"]["winning_trades"], st_net["r_metrics"]["r_wins"])
+        # Strategy Tag breakdown merges "ORB" & "orb" case-insensitively and attaches R columns!
+        tag_rows = {r["label"]: r for r in st_net["breakdowns"]["strategy_tag"]}
+        self.assertIn("ORB", tag_rows)
+        self.assertEqual(tag_rows["ORB"]["trades"], 2)
+        self.assertAlmostEqual(float(tag_rows["ORB"]["total_r"]), 4.98, places=2)
+        self.assertEqual(len(st_net["equity_curve"]["daily_r"]), 2)
+        self.assertEqual(len(st_net["equity_curve"]["by_trade_r"]), 2)
+
+    def test_offline_fx_chart_gate_local_csv_and_tailscale_risk_routes(self) -> None:
+        ids = self._seed_equity_and_fx_trades()
+        # Also seed an equity GOLD trade, a GOLD option trade, AND an MT5 FOREX GOLD trade on the SAME date
+        # to prove Audit MEDIUM-2: FX:GOLD vs Equity GOLD isolation across snapshot, fetch, CSV import & aux overlay!
+        self.db.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_1234", "symbol": "GOLD", "underlying": "GOLD", "asset_type": "EQUITY", "multiplier": "1",
+                    "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("10"), "price": Decimal("18.50"),
+                    "commission": Decimal("0"), "fees": Decimal("0"), "fees_status": "final",
+                    "exec_time_utc": "2026-05-11T14:00:00Z", "exec_time_et": "2026-05-11 10:00:00", "trade_date_et": "2026-05-11",
+                    "source": "tos_csv", "source_key": "eq_gold_in", "source_seq": 10, "raw_ref": "eq_gold_in",
+                },
+                {
+                    "account": "SCHWAB_1234", "symbol": "GOLD", "underlying": "GOLD", "asset_type": "EQUITY", "multiplier": "1",
+                    "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("10"), "price": Decimal("19.00"),
+                    "commission": Decimal("0"), "fees": Decimal("0"), "fees_status": "final",
+                    "exec_time_utc": "2026-05-11T14:15:00Z", "exec_time_et": "2026-05-11 10:15:00", "trade_date_et": "2026-05-11",
+                    "source": "tos_csv", "source_key": "eq_gold_out", "source_seq": 11, "raw_ref": "eq_gold_out",
+                },
+                {
+                    "account": "SCHWAB_1234", "symbol": "GOLD 260515C19", "underlying": "GOLD", "asset_type": "OPTION", "multiplier": "100",
+                    "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("0.50"),
+                    "commission": Decimal("0"), "fees": Decimal("0"), "fees_status": "final",
+                    "exec_time_utc": "2026-05-11T14:05:00Z", "exec_time_et": "2026-05-11 10:05:00", "trade_date_et": "2026-05-11",
+                    "source": "tos_csv", "source_key": "opt_gold_in", "source_seq": 12, "raw_ref": "opt_gold_in",
+                },
+                {
+                    "account": "SCHWAB_1234", "symbol": "GOLD 260515C19", "underlying": "GOLD", "asset_type": "OPTION", "multiplier": "100",
+                    "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("0.70"),
+                    "commission": Decimal("0"), "fees": Decimal("0"), "fees_status": "final",
+                    "exec_time_utc": "2026-05-11T14:20:00Z", "exec_time_et": "2026-05-11 10:20:00", "trade_date_et": "2026-05-11",
+                    "source": "tos_csv", "source_key": "opt_gold_out", "source_seq": 13, "raw_ref": "opt_gold_out",
+                },
+            ]
+        )
+        mt5_gold_html = TestMT5ReportImporterTimezonesAndHedging._build_mt5_html_utf16(
+            [["2026.05.11 16:00:00", "700777", "GOLD", "buy", "0.10", "2645.00", "", "", "2026.05.11 16:20:00", "2650.00", "0.00", "0.00", "50.00"]],
+            account_line="50192834 (USD, Hedge)",
+        )
+        self.db.import_csv_files([("mt5_gold.html", mt5_gold_html)], mt5_server_tz="ny_close")
+        j_cfg = self.tmp_path / "fx_chart_cfg.json"
+        j_cfg.write_text(json.dumps({"allow_tailscale_serve": True}), encoding="utf-8")
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            journal_config_path=str(j_cfg),
+            config_path=str(self.tmp_path / "fx_enf.json"),
+            token_path=str(self.tmp_path / "fx_tok.json"),
+        )
+        port = ctx.bound_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. Offline FX:XAUUSD chart gate: zero Schwab/Webull API calls, can_fetch_api=False
+            with mock.patch.object(ctx.schwab_adapter, "fetch_intraday_1m_bars", side_effect=AssertionError("Schwab called for FX!")) as m_sc, \
+                 mock.patch.object(ctx.webull_adapter, "fetch_intraday_1m_bars", side_effect=AssertionError("Webull called for FX!")) as m_wb:
+                snap = ctx.get_chart_bars_snapshot("XAUUSD", "2026-05-11", account="ALL")
+                self.assertFalse(snap["can_fetch_api"])
+                self.assertFalse(snap["auto_fetch_eligible"])
+                self.assertIn("Execution Timeline", snap["subtitle"])
+                self.assertEqual(snap["bar_symbol"], "FX:XAUUSD")
+                f_st, fetched = ctx.fetch_chart_bars_coordinated("XAUUSD", "2026-05-11", account="ALL", manual=True)
+                self.assertEqual(f_st, 200)
+                self.assertFalse(fetched["fetched"])
+                self.assertEqual(fetched["reason"], "fx_cfd_offline")
+                self.assertFalse(m_sc.called)
+                self.assertFalse(m_wb.called)
+
+            # 2. Local OHLCV CSV import with VENUE: prefix (OANDA:XAUUSD) -> stored under FX:XAUUSD, isolated from equity GOLD!
+            tv_csv = (
+                "time,symbol,open,high,low,close,volume\n"
+                "2026-05-11 13:00:00,OANDA:XAUUSD,2644.80,2645.40,2644.50,2645.10,120\n"
+                "2026-05-11 13:01:00,OANDA:XAUUSD,2645.10,2645.60,2644.90,2645.30,95\n"
+            ).encode("utf-8")
+            inst_fx = journal_db.resolve_chart_instrument_spec("XAUUSD", asset_type="FOREX")
+            self.assertEqual(inst_fx["cache_symbol"], "FX:XAUUSD")
+            parsed_bars = journal_db.parse_ohlcv_1m_csv_bytes(
+                tv_csv,
+                target_symbol="XAUUSD",
+                target_date_et="2026-05-11",
+                accepted_symbols=inst_fx["csv_symbol_aliases"],
+                file_name="OANDA_XAUUSD_1m.csv",
+            )
+            self.assertEqual(len(parsed_bars["bars"]), 2)
+            self.db.upsert_ohlcv_day_bars(inst_fx["cache_symbol"], "2026-05-11", parsed_bars["bars"], source="csv_1m")
+            snap_after = ctx.get_chart_bars_snapshot("XAUUSD", "2026-05-11", account="ALL")
+            self.assertEqual(len(snap_after["bars"]), 2)
+            # Equity GOLD cache remains untouched/empty AND FX:GOLD does NOT pull Barrick Gold options overlay!
+            snap_eq_gold = ctx.get_chart_bars_snapshot("GOLD", "2026-05-11", account="SCHWAB_1234")
+            self.assertEqual(len(snap_eq_gold["bars"]), 0)
+            self.assertEqual(snap_eq_gold["bar_symbol"], "GOLD")
+            fx_gold_spec = journal_db.resolve_chart_instrument_spec("GOLD", asset_type="FOREX")
+            fx_gold_aux = self.db.get_underlying_chart_day_aux(fx_gold_spec, "GOLD", "2026-05-11")
+            self.assertEqual(fx_gold_aux["sibling_overlay"]["fills"], [])
+            # Audit MEDIUM-2: fetch_chart_bars_coordinated scoped to SCHWAB_1234 resolves Equity GOLD, NOT fx_cfd_offline!
+            f_eq_st, f_eq_body = ctx.fetch_chart_bars_coordinated("GOLD", "2026-05-11", account="SCHWAB_1234", manual=True)
+            self.assertEqual(f_eq_st, 200)
+            self.assertNotEqual(f_eq_body.get("reason"), "fx_cfd_offline")
+
+            # 3. Tailscale remote POST route & preference allowlist E2E
+            self.assertIn("/api/trades/batch-risk", journal_server._REMOTE_ALLOWED_POST_ROUTES)
+            self.assertTrue(journal_server._is_remote_allowed_post_path(f"/api/trades/{ids['aapl']}/risk"))
+            for pk in ("pnl_unit_mode", "default_risk_dollars", "mt5_server_tz", "mt5_account_timezones", "mt5_seed_sl_as_1r"):
+                self.assertIn(pk, journal_server._REMOTE_ALLOWED_PREFERENCE_KEYS)
+
+            ts_hdrs = [
+                ("Host", "desk.tail123.ts.net"),
+                ("Origin", "https://desk.tail123.ts.net"),
+                ("X-Forwarded-Proto", "https"),
+                ("X-Forwarded-Host", "desk.tail123.ts.net"),
+                ("Tailscale-User-Login", "trader@example.com"),
+                ("X-Journal-Token", ctx.csrf_token),
+                ("X-Journal-Data-Epoch", ctx.data_epoch),
+                ("Content-Type", "application/json"),
+            ]
+            st_r, _, body_r = TestTailscaleServeRemoteAccessPhase1._raw_http_request(
+                port,
+                "POST",
+                f"/api/trades/{ids['aapl']}/risk",
+                ts_hdrs,
+                json.dumps({"planned_stop_price": 99.0}).encode("utf-8"),
+            )
+            self.assertEqual(st_r, 200, body_r.decode("utf-8", errors="replace"))
+            self.assertAlmostEqual(float(json.loads(body_r)["risk"]["planned_risk_dollars"]), 100.0, places=2)
+
+            # Manual stop on Tier-3 unbenchmarked FX trade returns HTTP 400 with guidance
+            st_400, _, body_400 = TestTailscaleServeRemoteAccessPhase1._raw_http_request(
+                port,
+                "POST",
+                f"/api/trades/{ids['xau_tier3']}/risk",
+                ts_hdrs,
+                json.dumps({"planned_stop_price": 2640.0}).encode("utf-8"),
+            )
+            self.assertEqual(st_400, 400)
+            self.assertIn("Initial Risk ($)", body_400.decode("utf-8", errors="replace"))
+
+            # Batch risk with price filter (Audit HIGH-2) + per-account MT5 timezone set & clear with null (Audit HIGH-1)
+            st_br, _, body_br = TestTailscaleServeRemoteAccessPhase1._raw_http_request(
+                port,
+                "POST",
+                "/api/trades/batch-risk",
+                ts_hdrs,
+                json.dumps({"mode": "set_default_dollars", "default_risk_dollars": 150.0, "min_price": 0.5, "max_price": 5000.0}).encode("utf-8"),
+            )
+            self.assertEqual(st_br, 200, body_br.decode("utf-8", errors="replace"))
+            mt5_acct_key = journal_db.canonicalize_mt5_account("50192834")
+            st_pref, _, body_pref = TestTailscaleServeRemoteAccessPhase1._raw_http_request(
+                port,
+                "POST",
+                "/api/settings/preferences",
+                ts_hdrs,
+                json.dumps({"pnl_unit_mode": "r", "mt5_server_tz": "london_dst", "mt5_account_timezones": {mt5_acct_key: "utc+0"}}).encode("utf-8"),
+            )
+            self.assertEqual(st_pref, 200, body_pref.decode("utf-8", errors="replace"))
+            pref_json = json.loads(body_pref)
+            self.assertEqual(pref_json["preferences"]["pnl_unit_mode"], "r")
+            self.assertEqual(pref_json["preferences"]["mt5_server_tz"], "london_dst")
+            self.assertEqual(pref_json["preferences"]["mt5_account_timezones"].get(mt5_acct_key), "utc+0")
+
+            # Explicit null clears per-account MT5 timezone override cleanly
+            st_clr, _, body_clr = TestTailscaleServeRemoteAccessPhase1._raw_http_request(
+                port,
+                "POST",
+                "/api/settings/preferences",
+                ts_hdrs,
+                json.dumps({"mt5_account_timezones": {mt5_acct_key: None}}).encode("utf-8"),
+            )
+            self.assertEqual(st_clr, 200, body_clr.decode("utf-8", errors="replace"))
+            self.assertNotIn(mt5_acct_key, json.loads(body_clr)["preferences"]["mt5_account_timezones"])
+        finally:
+            srv.shutdown()
+            t.join(timeout=3.0)
+            srv.server_close()
+
+    def test_node_js_fx_axis_stop_line_lots_calendar_r_and_zero_r_cta_harness(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available in PATH")
+
+        html = (
+            journal_server.DASHBOARD_HTML_TEMPLATE
+            .replace("__CSRF_TOKEN__", "test_tok")
+            .replace("__APP_VERSION__", journal_server.APP_VERSION)
+            .replace("__IS_REMOTE_SESSION__", "false")
+        )
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+        full_js = "\n".join(scripts)
+
+        # 1. Syntax check full embedded JS
+        syn_path = self.tmp_path / "dashboard_syntax_check.js"
+        syn_path.write_text(full_js, encoding="utf-8")
+        syn_res = subprocess.run([node_bin, "--check", str(syn_path)], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(syn_res.returncode, 0, msg=f"Embedded JS syntax error:\n{syn_res.stderr}")
+
+        # 2. Extract helper functions & verify 5-dp FX axis, fmtPrice, classifyAssetUnitKind("lots"),
+        #    Calendar R tile states (+2.40R, +2.40R* + k/n R, — R + 0/n R), Zero-1R Hero CTA,
+        #    and dashed coral Planned Stop line strings!
+        def _extract_fn(name: str) -> str:
+            m = re.search(rf"function\s+{re.escape(name)}\s*\([^)]*\)\s*\{{", full_js)
+            self.assertIsNotNone(m, f"Missing JS function {name}")
+            start = m.start()
+            depth = 0
+            i = m.end() - 1
+            while i < len(full_js):
+                ch = full_js[i]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return full_js[start : i + 1]
+                i += 1
+            self.fail(f"Unclosed JS function {name}")
+
+        harness_js = "\n".join(
+            [
+                "const assert = require('assert');",
+                _extract_fn("esc"),
+                _extract_fn("fmtMoney"),
+                _extract_fn("fmtInt"),
+                _extract_fn("pnlClass"),
+                _extract_fn("fmtR"),
+                _extract_fn("fmtAxisR"),
+                _extract_fn("classifyAssetUnitKind"),
+                _extract_fn("formatQtyColumnHeader"),
+                _extract_fn("formatDayVolumeCardLabels"),
+                _extract_fn("fmtPrice"),
+                _extract_fn("fmtAxisPrice"),
+                _extract_fn("buildCalendarTileElement"),
+                _extract_fn("renderZeroRHeroCta"),
+                _extract_fn("buildBatchRiskPayload"),
+                _extract_fn("formatImportSummaryMessage"),
+                r"""
+                // 1. 5-dp FX fmtAxisPrice & fmtPrice
+                assert.strictEqual(fmtAxisPrice(1.04285, 0.0005), '1.04285');
+                assert.strictEqual(fmtAxisPrice(157.845, 0.005), '157.845');
+                assert.strictEqual(fmtAxisPrice(100.5, 0.5), '100.50');
+                assert.strictEqual(fmtPrice(1.04285, 'FOREX'), '1.04285');
+                assert.strictEqual(fmtPrice(157.842, 'FOREX'), '157.842');
+                assert.strictEqual(fmtPrice(2645.3, 'FOREX'), '2,645.30');
+                assert.strictEqual(fmtPrice(150.25, 'EQUITY'), '$150.25');
+
+                // 2. classifyAssetUnitKind("lots")
+                assert.strictEqual(classifyAssetUnitKind([{ asset_type: 'FOREX' }]), 'lots');
+                assert.strictEqual(formatQtyColumnHeader('lots', false), 'Lots');
+                assert.strictEqual(formatQtyColumnHeader('lots', true), 'Open Lots');
+                assert.strictEqual(formatDayVolumeCardLabels('lots').k, 'Lot Volume');
+
+                // 3. Calendar R tile states: full (+2.40R), partial (+2.40R* + 1/2 R), zero (— R + 0/2 R)
+                function mkEl(tag) {
+                  return {
+                    tagName: tag, className: '', textContent: '', title: '', attrs: {}, children: [],
+                    setAttribute(k, v) { this.attrs[k] = v; },
+                    appendChild(c) { this.children.push(c); return c; },
+                    textAll() { return this.textContent + this.children.map(c => c.textAll ? c.textAll() : (c.textContent || '')).join(' '); }
+                  };
+                }
+                global.document = {
+                  createElement: mkEl,
+                  createTextNode: (t) => ({ textContent: String(t), textAll: () => String(t) })
+                };
+                global.state = { pnlUnitMode: 'r', calSquareView: 'simple', calSquarePrefs: null, defaultRiskDollars: 100 };
+
+                const tileFull = buildCalendarTileElement({ in_month: true, day: 11, date: '2026-05-11', trade_count: 2, pnl: 240, total_r: 2.4, r_covered_trades: 2, r_total_trades: 2 });
+                assert.ok(tileFull.textAll().includes('+2.40R'), tileFull.textAll());
+                assert.ok(!tileFull.textAll().includes('+2.40R*'), tileFull.textAll());
+
+                const tilePart = buildCalendarTileElement({ in_month: true, day: 12, date: '2026-05-12', trade_count: 2, pnl: 240, total_r: 2.4, r_covered_trades: 1, r_total_trades: 2 });
+                assert.ok(tilePart.textAll().includes('+2.40R*'), tilePart.textAll());
+                assert.ok(tilePart.textAll().includes('1/2 R'), tilePart.textAll());
+
+                const tileZero = buildCalendarTileElement({ in_month: true, day: 13, date: '2026-05-13', trade_count: 2, pnl: 240, total_r: null, r_covered_trades: 0, r_total_trades: 2 });
+                assert.ok(tileZero.textAll().includes('— R'), tileZero.textAll());
+                assert.ok(!tileZero.textAll().includes('0.00R'), tileZero.textAll());
+                assert.ok(tileZero.textAll().includes('0/2 R'), tileZero.textAll());
+
+                // 4. Zero-1R Hero CTA empty state
+                const ctaHost = { innerHTML: '', querySelector() { return null; } };
+                renderZeroRHeroCta(ctaHost, 5);
+                assert.ok(ctaHost.innerHTML.includes('Set Default 1R ($)'), ctaHost.innerHTML);
+                assert.ok(ctaHost.innerHTML.includes('Apply to Untagged Trades'), ctaHost.innerHTML);
+                assert.ok(ctaHost.innerHTML.includes('Seed Loss-Side Broker S/L'), ctaHost.innerHTML);
+
+                // 5. Audit HIGH-2: buildBatchRiskPayload emits min_price/max_price/max_price_lt (NOT price_min!)
+                global.state.priceFilter = { min: 1, max: 50, max_lt: null };
+                global.state.accountFilter = 'MT5_12345678';
+                global.state.symbol = 'EURUSD';
+                const brPay = buildBatchRiskPayload('set_default_dollars', 100, null);
+                assert.strictEqual(brPay.min_price, 1);
+                assert.strictEqual(brPay.max_price, 50);
+                assert.strictEqual(brPay.price_min, undefined);
+
+                // 6. Audit MEDIUM-3: formatImportSummaryMessage surfaces actionable MT5 warning & seeded count
+                const impSummary = formatImportSummaryMessage({
+                  files_scanned: 1, new_fills: 0, skipped_fills: 0, mt5_sl_seeded_count: 2,
+                  warnings_count: 1, warnings: ['mt5_overview_report: Open XML (.xlsx) or HTML']
+                });
+                assert.ok(impSummary.includes('2 trade(s) seeded 1R from MT5 S/L'), impSummary);
+                assert.ok(impSummary.includes('mt5_overview_report: Open XML (.xlsx) or HTML'), impSummary);
+
+                console.log('V210_NODE_HARNESS_OK');
+                """,
+            ]
+        )
+        res = _run_node_harness(node_bin, self.tmp_path, "v210_fx_r_harness.js", harness_js)
+        self.assertEqual(res.returncode, 0, msg=f"Node harness failed:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("V210_NODE_HARNESS_OK", res.stdout)
+        # Verify dashed coral Planned Stop line & Stop toolbar pill exist (exactly once in candles + once in exec_map)
+        self.assertIn('data-act="toggle_stop"', full_js)
+        self.assertIn("rgba(251, 113, 133, 0.85)", full_js)
+        self.assertEqual(full_js.count('const pillTxt = "Stop " + stopStr'), 2)
+
+
 def _iter_suite_tests(suite: unittest.TestSuite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):

@@ -19,10 +19,13 @@ import errno
 import functools
 import hashlib
 import hmac
+import html.parser
+import io
 import json
 import math
 import os
 import pathlib
+import posixpath
 import re
 import secrets
 import shutil
@@ -33,6 +36,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import unicodedata
+import xml.etree.ElementTree as ET
+import zipfile
 import zlib
 
 try:
@@ -1632,6 +1637,16 @@ def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> dt.dat
     return dt.date(year, month, day)
 
 
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> dt.date:
+    """Returns date of the last weekday (0=Mon..6=Sun) in (year, month)."""
+    if month == 12:
+        last_day = dt.date(year, 12, 31)
+    else:
+        last_day = dt.date(year, month + 1, 1) - dt.timedelta(days=1)
+    offset = (last_day.weekday() - weekday) % 7
+    return last_day - dt.timedelta(days=offset)
+
+
 # ==============================================================================
 # Daily Tile Label Normalization, Empty-Day Headlines & Offline NYSE Holidays
 # ==============================================================================
@@ -1993,6 +2008,194 @@ def parse_iso_to_utc_and_et(iso_str: str) -> Tuple[str, str, str]:
     return utc_s, et_s, d_s
 
 
+# ==============================================================================
+# Pure-Stdlib MT5 Server Timezone Engine (Zero zoneinfo / tzdata Dependency)
+# ==============================================================================
+
+DEFAULT_MT5_SERVER_TZ = "ny_close"
+ALLOWED_PNL_UNIT_MODES: frozenset[str] = frozenset({"dollar", "r"})
+MAX_PLANNED_RISK_DOLLARS = Decimal("10000000")
+
+_MT5_FIXED_TZ_OFFSETS_MIN: Dict[str, int] = {
+    "utc-12": -720,
+    "utc-11": -660,
+    "utc-10": -600,
+    "utc-9": -540,
+    "utc-8": -480,
+    "utc-7": -420,
+    "utc-6": -360,
+    "utc-5": -300,
+    "utc-4": -240,
+    "utc-3": -180,
+    "utc-2": -120,
+    "utc-1": -60,
+    "utc+0": 0,
+    "utc+1": 60,
+    "utc+2": 120,
+    "utc+3": 180,
+    "utc+4": 240,
+    "utc+5": 300,
+    "utc+5:30": 330,
+    "utc+6": 360,
+    "utc+7": 420,
+    "utc+8": 480,
+    "utc+9": 540,
+    "utc+9:30": 570,
+    "utc+10": 600,
+    "utc+11": 660,
+    "utc+12": 720,
+    "utc+13": 780,
+    "utc+14": 840,
+}
+
+ALLOWED_MT5_SERVER_TZS: frozenset[str] = frozenset(
+    {"ny_close", "eet_eu_dst", "london_dst"} | set(_MT5_FIXED_TZ_OFFSETS_MIN.keys())
+)
+
+MT5_SERVER_TZ_OPTIONS: Tuple[Tuple[str, str], ...] = (
+    ("ny_close", "NY Close (UTC+2 / UTC+3 US-DST) — Most Brokers"),
+    ("eet_eu_dst", "EET / Cyprus (UTC+2 / UTC+3 EU-DST)"),
+    ("london_dst", "London (UTC+0 / UTC+1 UK-DST)"),
+    ("utc+0", "UTC+0 (Fixed)"),
+    ("utc+1", "UTC+1 (Fixed)"),
+    ("utc+2", "UTC+2 (Fixed)"),
+    ("utc+3", "UTC+3 (Fixed)"),
+    ("utc+4", "UTC+4 (Fixed)"),
+    ("utc+5", "UTC+5 (Fixed)"),
+    ("utc+5:30", "UTC+5:30 (Fixed)"),
+    ("utc+6", "UTC+6 (Fixed)"),
+    ("utc+7", "UTC+7 (Fixed)"),
+    ("utc+8", "UTC+8 (Fixed)"),
+    ("utc+9", "UTC+9 (Fixed)"),
+    ("utc+9:30", "UTC+9:30 (Fixed)"),
+    ("utc+10", "UTC+10 (Fixed)"),
+    ("utc+11", "UTC+11 (Fixed)"),
+    ("utc+12", "UTC+12 (Fixed)"),
+    ("utc+13", "UTC+13 (Fixed)"),
+    ("utc+14", "UTC+14 (Fixed)"),
+    ("utc-1", "UTC-1 (Fixed)"),
+    ("utc-2", "UTC-2 (Fixed)"),
+    ("utc-3", "UTC-3 (Fixed)"),
+    ("utc-4", "UTC-4 (Fixed)"),
+    ("utc-5", "UTC-5 (Fixed)"),
+    ("utc-6", "UTC-6 (Fixed)"),
+    ("utc-7", "UTC-7 (Fixed)"),
+    ("utc-8", "UTC-8 (Fixed)"),
+    ("utc-9", "UTC-9 (Fixed)"),
+    ("utc-10", "UTC-10 (Fixed)"),
+    ("utc-11", "UTC-11 (Fixed)"),
+    ("utc-12", "UTC-12 (Fixed)"),
+)
+
+
+def _eu_dst_bounds_utc(year: int) -> Tuple[dt.datetime, dt.datetime]:
+    """Pure-stdlib EU / UK DST bounds in naive UTC:
+    Last Sunday of March 01:00 UTC to last Sunday of October 01:00 UTC."""
+    if year < 2007 or year > 2099:
+        raise ValueError(f"EU DST table only supports years 2007..2099, got {year}")
+    start_day = _last_weekday_of_month(year, 3, 6)
+    end_day = _last_weekday_of_month(year, 10, 6)
+    return (
+        dt.datetime(start_day.year, start_day.month, start_day.day, 1, 0, 0),
+        dt.datetime(end_day.year, end_day.month, end_day.day, 1, 0, 0),
+    )
+
+
+def normalize_mt5_server_tz(raw_tz: Any, *, strict: bool = False) -> str:
+    """Validates/normalizes an MT5 server timezone identifier against `ALLOWED_MT5_SERVER_TZS`."""
+    if raw_tz is None:
+        if strict:
+            raise ValueError("Invalid MT5 server timezone.")
+        return DEFAULT_MT5_SERVER_TZ
+    if not isinstance(raw_tz, str):
+        if strict:
+            raise ValueError("Expected string for MT5 server timezone.")
+        return DEFAULT_MT5_SERVER_TZ
+    s = raw_tz.strip().lower()
+    if s in ("utc", "utc-0"):
+        s = "utc+0"
+    if s in ALLOWED_MT5_SERVER_TZS:
+        return s
+    if strict:
+        raise ValueError(f"Unsupported MT5 server timezone: {raw_tz!r}")
+    return DEFAULT_MT5_SERVER_TZ
+
+
+_MT5_SRV_TS_RE = re.compile(
+    r"^(\d{4})[./-](\d{1,2})[./-](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$"
+)
+
+
+def normalize_mt5_server_time_str(raw: Any) -> Optional[str]:
+    """Normalizes an MT5 server timestamp string (or Excel serial float `25000..80000`)
+    into canonical `'YYYY.MM.DD HH:MM:SS'`. Returns `None` if unparseable."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    m = _MT5_SRV_TS_RE.fullmatch(s)
+    if m:
+        try:
+            yy, mo, dd = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            hh, mi = int(m.group(4)), int(m.group(5))
+            ss = int(m.group(6)) if m.group(6) is not None else 0
+            parsed_dt = dt.datetime(yy, mo, dd, hh, mi, ss)
+            if not (2008 <= parsed_dt.year <= 2098):
+                return None
+            return parsed_dt.strftime("%Y.%m.%d %H:%M:%S")
+        except ValueError:
+            return None
+    # Excel serial date/time fallback (1899-12-30 epoch, rounded to nearest second)
+    try:
+        fv = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(fv) or not (25000.0 <= fv <= 80000.0):
+        return None
+    total_sec = int(round(fv * 86400.0))
+    serial_dt = dt.datetime(1899, 12, 30, 0, 0, 0) + dt.timedelta(seconds=total_sec)
+    if not (2008 <= serial_dt.year <= 2098):
+        return None
+    return serial_dt.strftime("%Y.%m.%d %H:%M:%S")
+
+
+def mt5_server_time_to_utc_and_et(
+    srv_time_str: str,
+    tz_id: str = DEFAULT_MT5_SERVER_TZ,
+) -> Tuple[str, str, str]:
+    """Converts a canonical MT5 server wall-clock timestamp (`'YYYY.MM.DD HH:MM:SS'`)
+    to `(exec_time_utc_iso, exec_time_et_str, trade_date_et_str)` using pure stdlib."""
+    norm_s = normalize_mt5_server_time_str(srv_time_str)
+    if not norm_s:
+        raise ValueError(f"Unparseable MT5 server timestamp: {srv_time_str!r}")
+    srv_naive = dt.datetime.strptime(norm_s, "%Y.%m.%d %H:%M:%S")
+    tz_norm = normalize_mt5_server_tz(tz_id, strict=True)
+
+    if tz_norm == "ny_close":
+        cand_utc = srv_naive - dt.timedelta(hours=3)
+        start_utc, end_utc = _us_eastern_dst_bounds_utc(max(2007, min(2099, cand_utc.year)))
+        offset_min = 180 if (start_utc <= cand_utc < end_utc) else 120
+    elif tz_norm == "eet_eu_dst":
+        cand_utc = srv_naive - dt.timedelta(hours=3)
+        start_eu, end_eu = _eu_dst_bounds_utc(max(2007, min(2099, cand_utc.year)))
+        offset_min = 180 if (start_eu <= cand_utc < end_eu) else 120
+    elif tz_norm == "london_dst":
+        cand_utc = srv_naive - dt.timedelta(hours=1)
+        start_eu, end_eu = _eu_dst_bounds_utc(max(2007, min(2099, cand_utc.year)))
+        offset_min = 60 if (start_eu <= cand_utc < end_eu) else 0
+    else:
+        offset_min = _MT5_FIXED_TZ_OFFSETS_MIN[tz_norm]
+
+    naive_utc = srv_naive - dt.timedelta(minutes=offset_min)
+    naive_et = utc_naive_to_et(naive_utc)
+    return (
+        naive_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        naive_et.strftime("%Y-%m-%d %H:%M:%S"),
+        naive_et.strftime("%Y-%m-%d"),
+    )
+
+
 def now_utc_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -2123,7 +2326,7 @@ def resolve_latest_completed_rth_date_et(now_utc: Optional[dt.datetime] = None) 
 
 
 def normalize_chart_symbol(raw_sym: Any) -> str:
-    """Normalizes a chart symbol (equity/ETF or canonical option contract string)."""
+    """Normalizes a chart symbol (equity/ETF, FX/CFD symbol, or canonical option contract string)."""
     if not isinstance(raw_sym, str):
         raise ValueError("Symbol must be a string.")
     collapsed = " ".join(raw_sym.strip().upper().split())
@@ -2131,16 +2334,17 @@ def normalize_chart_symbol(raw_sym: Any) -> str:
         raise ValueError("Invalid symbol.")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
         raise ValueError("Invalid symbol.")
-    if not re.fullmatch(r"[A-Z0-9./_-]+(?: [A-Z0-9./_-]+)*", collapsed):
+    if not re.fullmatch(r"[A-Z0-9./_+#!-]+(?: [A-Z0-9./_+#!-]+)*", collapsed):
         raise ValueError("Invalid symbol characters.")
     return collapsed
 
 
 def is_equity_chart_symbol(sym: str) -> bool:
-    """Returns True for equity/ETF tickers (including share classes like `BRK.B` or `BRK/B`),
-    and False for option contract symbols containing spaces or non-equity characters."""
+    """Returns True for single-token non-option tickers (equities/ETFs, share classes like
+    `BRK.B`/`BRK/B`, and FX/CFD tickers like `EURUSD.PRO`, `XAUUSD+`, `US30#`),
+    and False for option contract symbols containing spaces or `$`/`:`."""
     s = str(sym or "").strip().upper()
-    return bool(re.fullmatch(r"[A-Z0-9./_-]{1,16}", s))
+    return bool(re.fullmatch(r"[A-Z0-9./_+#!-]{1,16}", s))
 
 
 CASH_INDEX_ROOT_MAP: Dict[str, Tuple[str, str]] = {
@@ -2191,15 +2395,21 @@ _OCC_SHARE_CLASS_ROOT_MAP: Dict[str, Tuple[str, str]] = {
 
 
 def is_bar_cache_symbol(sym: str) -> bool:
-    """Returns True for valid equity/ETF symbols or allowlisted cash-index bar-cache symbols."""
+    """Returns True for valid equity/ETF symbols, allowlisted cash-index bar-cache symbols,
+    or isolated `FX:<symbol>` bar-cache keys."""
     s = str(sym or "").strip().upper()
-    return bool(s in _ALLOWED_INDEX_CACHE_SYMBOLS or is_equity_chart_symbol(s))
+    if s in _ALLOWED_INDEX_CACHE_SYMBOLS:
+        return True
+    if s.startswith("FX:") and 3 < len(s) <= 32 and is_equity_chart_symbol(s[3:]):
+        return True
+    return is_equity_chart_symbol(s)
 
 
 def normalize_bar_cache_symbol(raw_sym: Any) -> str:
     """Normalizes an internal OHLCV storage/query symbol. Allows standard chart symbols
-    (equities and legacy contract-keyed CSV symbols) plus allowlisted `$`-prefixed cash-index
-    symbols (`$SPX`, `$NDX`, `$RUT`, `$VIX`, `$XSP`, `$DJX`, `$OEX`)."""
+    (equities and legacy contract-keyed CSV symbols), allowlisted `$`-prefixed cash-index
+    symbols (`$SPX`, `$NDX`, `$RUT`, `$VIX`, `$XSP`, `$DJX`, `$OEX`), and isolated
+    `FX:<valid_chart_symbol>` keys for Forex/CFD/Future instruments."""
     if not isinstance(raw_sym, str):
         raise ValueError("Symbol must be a string.")
     collapsed = " ".join(raw_sym.strip().upper().split())
@@ -2208,6 +2418,8 @@ def normalize_bar_cache_symbol(raw_sym: Any) -> str:
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
         raise ValueError("Invalid symbol.")
     if collapsed in _ALLOWED_INDEX_CACHE_SYMBOLS:
+        return collapsed
+    if collapsed.startswith("FX:") and len(collapsed) > 3 and is_equity_chart_symbol(collapsed[3:]):
         return collapsed
     return normalize_chart_symbol(collapsed)
 
@@ -2230,6 +2442,8 @@ def bar_symbol_reverse_aliases(bar_symbol: str) -> Tuple[Tuple[str, ...], Tuple[
     sym = normalize_bar_cache_symbol(bar_symbol)
     if sym in _ALLOWED_INDEX_CACHE_SYMBOLS:
         return (), _INDEX_REVERSE_ROOTS.get(sym, ())
+    if sym.startswith("FX:"):
+        return (sym[3:],), ()
     if not is_equity_chart_symbol(sym):
         return (sym,), ()
     sc_pair = _normalize_share_class_pair(sym)
@@ -2322,6 +2536,8 @@ def dec_str(d: Optional[Decimal], quant: Decimal = PRICE_QUANT) -> Optional[str]
     if d is None:
         return None
     q = d.quantize(quant, rounding=ROUND_HALF_UP)
+    if q == DEC_ZERO:
+        return "0"
     # Canonical plain decimal string without scientific notation; strip noisy trailing zeros
     # while keeping at least 2 decimal places for money or integer string if exact integer qty
     s = format(q, "f")
@@ -2662,18 +2878,32 @@ def canonicalize_webull_account(raw_account_id: str) -> str:
     return f"WEBULL_{digest}"
 
 
+def canonicalize_mt5_account(raw_account_id: str) -> str:
+    """Canonicalizes an MT5 account login deterministically and idempotently
+    to 'MT5_<8hex_sha256>' (or 'MT5_DEFAULT' when empty), never storing raw MT5 logins."""
+    s = str(raw_account_id or "").strip().upper()
+    if not s or s in ("DEFAULT", "MT5_DEFAULT"):
+        return "MT5_DEFAULT"
+    if re.match(r"^MT5_(?:DEFAULT|[A-Z0-9]{3,8})$", s):
+        return s
+    digest = hashlib.sha256(s.encode("utf-8")).hexdigest()[:8].upper()
+    return f"MT5_{digest}"
+
+
 def canonicalize_account(raw_account: str, broker_hint: str = "SCHWAB") -> str:
     """Normalizes masked TOS banners ('*****123SCHW'), unmasked banners ('99999123SCHW'),
-    full Schwab account numbers ending in '123' -> 'SCHWAB_123', and Webull account IDs
-    -> 'WEBULL_<8hex>', never storing full unmasked brokerage account numbers."""
+    full Schwab account numbers ending in '123' -> 'SCHWAB_123', Webull account IDs
+    -> 'WEBULL_<8hex>', and MT5 account logins -> 'MT5_<8hex>', never storing raw numbers."""
     hint = str(broker_hint or "SCHWAB").strip().upper()
     s = str(raw_account or "").strip().upper()
     if hint == "WEBULL" or s.startswith("WEBULL_"):
         return canonicalize_webull_account(s)
+    if hint == "MT5" or s.startswith("MT5_"):
+        return canonicalize_mt5_account(s)
     if not s or s == "DEFAULT":
         return f"{hint}_DEFAULT"
-    # Idempotent early return for already-canonical keys (3..8 chars or DEFAULT)
-    if re.match(r"^[A-Z]+_(?:DEFAULT|[A-Z0-9]{3,8})$", s):
+    # Idempotent early return for already-canonical keys (3..8 chars or DEFAULT; supports digits in broker prefix e.g. MT5_)
+    if re.match(r"^[A-Z0-9]+_(?:DEFAULT|[A-Z0-9]{3,8})$", s):
         return s
     # Match TOS banner suffix like *****123SCHW or 99999123SCHW
     m_tos = re.search(r"(\d{3})SCHW\b", s)
@@ -2687,6 +2917,58 @@ def canonicalize_account(raw_account: str, broker_hint: str = "SCHWAB") -> str:
             return f"{hint}_{joined[-3:]}"
     digest = hashlib.sha256(s.encode("utf-8")).hexdigest()[:8].upper()
     return f"{hint}_{digest}"
+
+
+_MT5_FX_ISO_CODES: frozenset[str] = frozenset(
+    {
+        "USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD",
+        "SEK", "NOK", "DKK", "SGD", "HKD", "MXN", "ZAR", "TRY",
+        "PLN", "CZK", "HUF", "CNH", "CNY", "ILS", "RON", "THB",
+        "INR", "BRL", "KRW", "TWD", "XAU", "XAG", "XPT", "XPD",
+    }
+)
+
+
+def extract_mt5_base_symbol(raw_sym: str) -> str:
+    """Extracts the base root symbol from an MT5 instrument name (e.g. `EURUSD.pro` -> `EURUSD`,
+    `XAUUSD+` -> `XAUUSD`, `EURUSDm` -> `EURUSD`, `US30.cash` -> `US30`)."""
+    s = " ".join(str(raw_sym or "").strip().upper().split())
+    if not s:
+        return ""
+    # Strip trailing marker punctuation (+, #, !) first
+    core = s.rstrip("+#!")
+    # Strip delimiter-separated broker suffix (e.g. EURUSD.PRO, US30_I, XAUUSD-RAW)
+    if "." in core or "_" in core or "-" in core:
+        base_split = re.split(r"[._-]", core, maxsplit=1)[0]
+        if len(base_split) >= 2:
+            core = base_split
+    # Handle directly-attached lowercase/broker suffixes on 6-char FX/metal pairs (e.g. EURUSDM, XAUUSDC, EURUSDMICRO)
+    if len(core) > 6:
+        pfx6 = core[:6]
+        if pfx6[:3] in _MT5_FX_ISO_CODES and pfx6[3:] in _MT5_FX_ISO_CODES:
+            return pfx6
+    if core.startswith("GOLD") and len(core) > 4 and core[4:].isalpha():
+        return "GOLD"
+    if core.startswith("SILVER") and len(core) > 6 and core[6:].isalpha():
+        return "SILVER"
+    return core or s
+
+
+def classify_mt5_symbol(raw_sym: str) -> Tuple[str, str, str]:
+    """Classifies an MT5 symbol into `(clean_symbol, underlying, asset_type)`:
+    - Preserves broker suffix on `clean_symbol` (normalized uppercase, e.g. `EURUSD.PRO`)
+    - Sets `underlying` to base pair/root (e.g. `EURUSD`)
+    - Returns `'FOREX'` for 6-char ISO currency/metal pairs (`EURUSD`, `USDJPY`, `XAUUSD`, etc.)
+      and `GOLD`/`SILVER`; else `'CFD'`."""
+    clean_sym = " ".join(str(raw_sym or "").strip().upper().split())
+    if not clean_sym:
+        return "", "", "CFD"
+    base = extract_mt5_base_symbol(clean_sym)
+    if len(base) == 6 and base[:3] in _MT5_FX_ISO_CODES and base[3:] in _MT5_FX_ISO_CODES:
+        return clean_sym, base, "FOREX"
+    if base in ("GOLD", "SILVER"):
+        return clean_sym, base, "FOREX"
+    return clean_sym, (base or clean_sym), "CFD"
 
 
 _MONTH_MAP = {
@@ -2801,13 +3083,14 @@ def resolve_chart_instrument_spec(
     standard equity/share-class/index symbols without mutating any stored execution rows."""
     raw_sym = " ".join(str(symbol or "").strip().upper().split())
     at_up = str(asset_type or "").strip().upper()
-    _ = str(underlying_hint or "").strip().upper()
+    und_hint_up = " ".join(str(underlying_hint or "").strip().upper().split())
 
     def _unresolvable_option() -> Dict[str, Any]:
         return {
             "resolvable": False,
             "is_option": True,
             "is_index": False,
+            "is_fx_cfd": False,
             "is_adjusted_root": False,
             "symbol": raw_sym,
             "option_root": "",
@@ -2818,6 +3101,62 @@ def resolve_chart_instrument_spec(
             "schwab_symbol": "",
             "webull_symbols": (),
             "csv_symbol_aliases": (),
+            "expiry_iso": "",
+            "expiry_short": "",
+            "put_call": "",
+            "right": "",
+            "strike": None,
+            "contract_label": "",
+        }
+
+    # Forex / CFD / Future instruments: isolated `FX:<raw_sym>` cache namespace, zero broker API fetch,
+    # and skip `_normalize_share_class_pair` so broker suffixes like `EURUSD.M` never collide with US equities.
+    if at_up in ("FOREX", "CFD", "FUTURE"):
+        if not raw_sym or not is_equity_chart_symbol(raw_sym):
+            return {
+                "resolvable": False,
+                "is_option": False,
+                "is_index": False,
+                "is_fx_cfd": True,
+                "is_adjusted_root": False,
+                "symbol": raw_sym,
+                "option_root": "",
+                "display_underlying": raw_sym,
+                "cache_symbol": "",
+                "cache_read_aliases": (),
+                "reverse_underlying_aliases": (),
+                "schwab_symbol": "",
+                "webull_symbols": (),
+                "csv_symbol_aliases": (),
+                "expiry_iso": "",
+                "expiry_short": "",
+                "put_call": "",
+                "right": "",
+                "strike": None,
+                "contract_label": "",
+            }
+        base_root = und_hint_up if (und_hint_up and is_equity_chart_symbol(und_hint_up)) else extract_mt5_base_symbol(raw_sym)
+        if not base_root:
+            base_root = raw_sym
+        cache_sym = f"FX:{raw_sym}"
+        read_aliases = tuple(dict.fromkeys([cache_sym] + ([f"FX:{base_root}"] if base_root != raw_sym else [])))
+        rev_aliases = tuple(dict.fromkeys([raw_sym, base_root]))
+        csv_aliases = tuple(dict.fromkeys([raw_sym, base_root, cache_sym, f"FX:{base_root}"]))
+        return {
+            "resolvable": True,
+            "is_option": False,
+            "is_index": False,
+            "is_fx_cfd": True,
+            "is_adjusted_root": False,
+            "symbol": raw_sym,
+            "option_root": "",
+            "display_underlying": base_root,
+            "cache_symbol": cache_sym,
+            "cache_read_aliases": read_aliases,
+            "reverse_underlying_aliases": rev_aliases,
+            "schwab_symbol": "",
+            "webull_symbols": (),
+            "csv_symbol_aliases": csv_aliases,
             "expiry_iso": "",
             "expiry_short": "",
             "put_call": "",
@@ -3078,10 +3417,11 @@ class TradeOverrideOpenTradeError(ValueError):
     """Raised when attempting manual commission/fee edits on a still-OPEN position."""
 
 
-def _validate_manual_fee_decimal(raw_val: Any, field_name: str) -> Optional[str]:
+def _validate_manual_fee_decimal(raw_val: Any, field_name: str, *, allow_negative: bool = False) -> Optional[str]:
     """Validates an optional manual commission or fee override:
-    `None` / `""` clears the override; otherwise requires a finite non-negative Decimal
-    in `[0, 1_000_000]` without scientific notation and at most 4 fractional digits."""
+    `None` / `""` clears the override; otherwise requires a finite Decimal
+    in `[0, 1_000_000]` (or `[-1_000_000, 1_000_000]` when `allow_negative=True` for signed carry swaps)
+    without scientific notation and at most 4 fractional digits."""
     if raw_val is None or raw_val == "":
         return None
     if isinstance(raw_val, bool) or isinstance(raw_val, (list, dict, tuple, set)):
@@ -3097,22 +3437,29 @@ def _validate_manual_fee_decimal(raw_val: Any, field_name: str) -> Optional[str]
         raise ValueError(f"Invalid decimal amount for '{field_name}'.") from exc
     if not d.is_finite():
         raise ValueError(f"'{field_name}' must be a finite number.")
-    if d < DEC_ZERO:
-        raise ValueError(f"'{field_name}' cannot be negative.")
-    if d > MAX_MANUAL_FEE_AMOUNT:
-        raise ValueError(f"'{field_name}' exceeds maximum allowed ($1,000,000).")
+    if allow_negative:
+        if abs(d) > MAX_MANUAL_FEE_AMOUNT:
+            raise ValueError(f"'{field_name}' exceeds maximum allowed magnitude ($1,000,000).")
+    else:
+        if d < DEC_ZERO:
+            raise ValueError(f"'{field_name}' cannot be negative.")
+        if d > MAX_MANUAL_FEE_AMOUNT:
+            raise ValueError(f"'{field_name}' exceeds maximum allowed ($1,000,000).")
     exp = d.as_tuple().exponent
     if isinstance(exp, int) and exp < -4:
         raise ValueError(f"'{field_name}' supports at most 4 decimal places.")
-    return str(d.quantize(FEE_QUANT, rounding=ROUND_HALF_UP))
+    q = d.quantize(FEE_QUANT, rounding=ROUND_HALF_UP)
+    if q == DEC_ZERO:
+        return "0.0000"
+    return str(q)
 
 
 def _normalize_ignored_ticker_symbol(raw_sym: Any) -> str:
     if not isinstance(raw_sym, str):
         raise ValueError("Ticker symbol must be a string.")
     collapsed = " ".join(raw_sym.strip().upper().split())
-    if not collapsed or len(collapsed) > 24 or not re.match(r"^[A-Z0-9./_-]+(?: [A-Z0-9./_-]+)*$", collapsed):
-        raise ValueError("Invalid ticker symbol (use letters, digits, '.', '/', '_', or '-').")
+    if not collapsed or len(collapsed) > 24 or not re.match(r"^[A-Z0-9./_+#!-]+(?: [A-Z0-9./_+#!-]+)*$", collapsed):
+        raise ValueError("Invalid ticker symbol (use letters, digits, '.', '/', '_', '+', '#', '!', or '-').")
     return collapsed
 
 
@@ -3124,9 +3471,9 @@ def _normalize_ignored_account_scope(raw_scope: Any) -> str:
     s = raw_scope.strip().upper()
     if not s or s == "ALL":
         return "ALL"
-    if not re.match(r"^(?:SCHWAB|WEBULL)_(?:DEFAULT|[A-Z0-9]{3,8})$", s) and not re.match(r"^[A-Z0-9_]{3,32}$", s):
+    if not re.match(r"^(?:SCHWAB|WEBULL|MT5)_(?:DEFAULT|[A-Z0-9]{3,8})$", s) and not re.match(r"^[A-Z0-9_]{3,32}$", s):
         raise ValueError("Invalid account scope.")
-    if s in ("SCHWAB", "WEBULL"):
+    if s in ("SCHWAB", "WEBULL", "MT5"):
         raise ValueError("Account scope must be 'ALL' or a specific canonical account key.")
     return s
 
@@ -3222,6 +3569,10 @@ def _normalize_asset_type_label(raw_asset_type: Any) -> str:
         return "Equity"
     if u == "OPTION":
         return "Option"
+    if u == "FOREX":
+        return "Forex"
+    if u == "CFD":
+        return "CFD"
     if u == "FUTURE":
         return "Future"
     return u.title() if u else "Other"
@@ -3730,10 +4081,15 @@ def classify_fill_price_span(price_span: Any) -> str:
     return "$10+"
 
 
-def _decimate_trade_curve(pts: List[Dict[str, Any]], max_points: int = 800) -> List[Dict[str, Any]]:
+def _decimate_trade_curve(
+    pts: List[Dict[str, Any]],
+    max_points: int = 800,
+    cum_key: str = "cum_pnl",
+    dd_key: str = "drawdown",
+) -> List[Dict[str, Any]]:
     """Deterministic peak-, trough-, and drawdown-preserving decimation for very large
     by-trade curves (> 2,000 trades). Always preserves exact start (index 0), exact end
-    (index N-1), and per-bucket cum_pnl min/max + drawdown min in strictly ascending index order."""
+    (index N-1), and per-bucket cum min/max + drawdown min in strictly ascending index order."""
     n = len(pts)
     if n <= max_points or max_points < 5:
         return pts
@@ -3748,12 +4104,12 @@ def _decimate_trade_curve(pts: List[Dict[str, Any]], max_points: int = 800) -> L
         min_cum_i = start_i
         max_cum_i = start_i
         min_dd_i = start_i
-        min_cum_v = pts[start_i]["cum_pnl"]
-        max_cum_v = pts[start_i]["cum_pnl"]
-        min_dd_v = pts[start_i]["drawdown"]
+        min_cum_v = pts[start_i][cum_key]
+        max_cum_v = pts[start_i][cum_key]
+        min_dd_v = pts[start_i][dd_key]
         for i in range(start_i + 1, end_i):
-            c_v = pts[i]["cum_pnl"]
-            d_v = pts[i]["drawdown"]
+            c_v = pts[i][cum_key]
+            d_v = pts[i][dd_key]
             if c_v < min_cum_v:
                 min_cum_v = c_v
                 min_cum_i = i
@@ -3980,6 +4336,14 @@ def _safe_csv_basename(raw_name: Any, default: str) -> str:
     raw = str(raw_name or "").strip().replace("\\", "/")
     base = os.path.basename(raw).strip()
     return base or default
+
+
+def _scrub_filename_account_digits(file_name: Any, default: str = "imported.csv") -> str:
+    """Scrubs 5+ consecutive digits from stored filenames (e.g. `ReportHistory-50192834.xlsx`
+    -> `ReportHistory-[ACCT].xlsx`) so raw broker logins never persist in `import_files`
+    or `import_log.target_ref`."""
+    base = _safe_csv_basename(file_name, default)
+    return re.sub(r"\d{5,}", "[ACCT]", base)
 
 
 def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.csv") -> Dict[str, Any]:
@@ -4838,22 +5202,715 @@ def parse_webull_orders_csv_bytes(
     }
 
 
-def sniff_csv_format(raw_head: bytes) -> str:
-    """Fast, side-effect-free header sniffer matching `parse_tos_statement_bytes` and
-    `parse_webull_orders_csv_bytes` from a file prefix (e.g. first 4 KB - 16 KB).
-    Returns `'tos_csv'`, `'webull_csv'`, `'excel_utf16'`, or `'unknown'`."""
+# ==============================================================================
+# MT5 ReportHistory Importer (.xlsx / .html / .csv) & Two-Surface File Sniffer
+# ==============================================================================
+
+MT5_MAX_FILE_BYTES = 15 * 1024 * 1024
+MT5_MAX_XLSX_ENTRIES = 256
+MT5_MAX_XLSX_XML_BYTES = 64 * 1024 * 1024
+MT5_MAX_PARSED_ROWS = 250_000
+MT5_SNIFF_MAX_XLSX_ROWS = 40
+
+_XLSX_XXE_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XLSX_COL_REF_RE = re.compile(r"^([A-Za-z]+)")
+_XLSX_PURE_INT_RE = re.compile(r"^[+-]?\d+$")
+
+_MT5_NON_ENGLISH_TITLE_MARKERS: Tuple[str, ...] = (
+    "handelshistorie",
+    "отчет по торговой истории",
+    "торговая история",
+    "informe del historial",
+    "rapport d'historique",
+    "relatório de histórico",
+    "raport historii",
+    "rapporto cronologia",
+    "取引履歴レポート",
+    "交易历史报告",
+    "交易歷史報告",
+    "거래 내역 보고서",
+)
+
+_MT5_NON_ENGLISH_SECTION_MARKERS: frozenset[str] = frozenset(
+    {
+        "positionen",
+        "позиции",
+        "posiciones",
+        "pozycje",
+        "posizioni",
+        "posições",
+        "aufträge",
+        "ордера",
+        "órdenes",
+        "ordres",
+        "сделки",
+        "transacciones",
+        "transakcje",
+    }
+)
+
+_MT5_NON_TRADE_TYPES: frozenset[str] = frozenset(
+    {
+        "balance",
+        "credit",
+        "deposit",
+        "withdrawal",
+        "bonus",
+        "charge",
+        "correction",
+        "interest",
+        "dividend",
+        "tax",
+        "so compensation",
+        "commission",
+        "fee",
+        "agent",
+    }
+)
+
+_MT5_SECTION_BANNERS: frozenset[str] = frozenset({"positions", "orders", "deals"})
+_MT5_SECTION_STOP_MARKERS: frozenset[str] = frozenset(
+    {
+        "orders",
+        "deals",
+        "open positions",
+        "working orders",
+        "summary",
+        "results",
+        "total",
+        "totals",
+        "closed transactions",
+        "credit facility",
+    }
+)
+
+_MT5_OVERVIEW_METRIC_MARKERS: Tuple[str, ...] = (
+    "profit factor",
+    "expected payoff",
+    "recovery factor",
+    "sharpe ratio",
+    "gross profit",
+    "gross loss",
+    "total net profit",
+    "maximal drawdown",
+    "absolute drawdown",
+    "relative drawdown",
+    "long & short",
+    "profit & loss",
+)
+
+
+def _decode_mt5_text_bytes(raw_bytes: bytes) -> str:
+    """Auto-detects UTF-16 LE BOM, UTF-16 BE BOM, UTF-8 BOM, null-byte UTF-16 heuristic,
+    UTF-8, and cp1252 fallback for MT5 `.html`/`.htm` and `.csv` reports."""
+    if not raw_bytes:
+        return ""
+    if raw_bytes.startswith(b"\xff\xfe"):
+        return raw_bytes[2:].decode("utf-16-le", errors="replace")
+    if raw_bytes.startswith(b"\xfe\xff"):
+        return raw_bytes[2:].decode("utf-16-be", errors="replace")
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes[3:].decode("utf-8", errors="replace")
+    sample = raw_bytes[:512]
+    if len(sample) >= 8:
+        even_nulls = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+        odd_nulls = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+        half = max(1, len(sample) // 2)
+        if (odd_nulls / half) > 0.25 and even_nulls < odd_nulls:
+            return raw_bytes.decode("utf-16-le", errors="replace")
+        if (even_nulls / half) > 0.25 and odd_nulls < even_nulls:
+            return raw_bytes.decode("utf-16-be", errors="replace")
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_bytes.decode("cp1252", errors="replace")
+
+
+def _is_utf16_bytes(raw_bytes: bytes) -> bool:
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    sample = raw_bytes[:512]
+    if len(sample) < 8:
+        return False
+    even_nulls = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+    odd_nulls = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+    half = max(1, len(sample) // 2)
+    return (odd_nulls / half) > 0.25 or (even_nulls / half) > 0.25
+
+
+def _resolve_xlsx_rel_target(base_dir: str, raw_target: str) -> str:
+    """Safely resolves an OOXML relationship `Target` inside `xl/`, handling both
+    ECMA-376 leading-slash package-root targets (`Target="/xl/worksheets/sheet1.xml"`)
+    and `xl`-relative targets (`Target="worksheets/sheet1.xml"`), while blocking
+    path traversal, null bytes, backslashes, schemes, and double-slashes."""
+    t = str(raw_target or "").strip()
+    if not t or "\x00" in t or ":" in t or "\\" in t or "//" in t:
+        raise ValueError("mt5_xlsx_invalid_zip: Unsafe OOXML relationship target.")
+    if t.startswith("/"):
+        norm = posixpath.normpath(t.lstrip("/"))
+    else:
+        norm = posixpath.normpath(posixpath.join(base_dir, t))
+    parts = norm.split("/")
+    if norm.startswith("/") or ".." in parts or not norm.startswith("xl/"):
+        raise ValueError("mt5_xlsx_invalid_zip: OOXML relationship target escapes xl/ root.")
+    return norm
+
+
+def _read_xlsx_xml_member_bounded(
+    zf: zipfile.ZipFile,
+    member_name: str,
+    budget: Dict[str, int],
+    *,
+    optional: bool = False,
+) -> Optional[bytes]:
+    """Reads a single XML member from an `.xlsx` ZipFile enforcing cumulative
+    uncompressed size cap (`<= 64 MB`), strict UTF-8, and zero `<!DOCTYPE`/`<!ENTITY`."""
+    try:
+        info = zf.getinfo(member_name)
+    except KeyError:
+        if optional:
+            return None
+        raise ValueError(f"mt5_xlsx_invalid_zip: Missing required OOXML member {member_name}.")
+    rem = int(budget.get("remaining", 0))
+    if rem <= 0:
+        raise ValueError("mt5_xlsx_too_large: Uncompressed XML size exceeds 64 MB safety limit.")
+    with zf.open(info, "r") as fh:
+        data = fh.read(rem + 1)
+    if len(data) > rem:
+        raise ValueError("mt5_xlsx_too_large: Uncompressed XML size exceeds 64 MB safety limit.")
+    budget["remaining"] = rem - len(data)
+    if _XLSX_XXE_RE.search(data):
+        raise ValueError("mt5_xlsx_xxe_blocked: XML DOCTYPE/ENTITY declarations are forbidden.")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("mt5_xlsx_invalid_zip: OOXML member is not valid UTF-8.") from exc
+    return data
+
+
+def _local_xml_tag(tag: str) -> str:
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def _col_ref_to_idx(cell_ref: str) -> Optional[int]:
+    m = _XLSX_COL_REF_RE.match(cell_ref or "")
+    if not m:
+        return None
+    col_s = m.group(1).upper()
+    idx = 0
+    for ch in col_s:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _decode_xlsx_numeric_v(v_s: str) -> str:
+    """Decodes an OOXML numeric `<v>` cell value:
+    - Pure integer (`^[+-]?\\d+$`) is preserved verbatim without `float()` so 64-bit
+      ticket IDs never lose precision or gain `.0`.
+    - Floating-point values (containing `.` or `e`/`E`) use Python's shortest round-trip
+      decimal `Decimal(str(float(v_s)))` to recover e.g. `1.04285` from `1.0428500000000001`."""
+    s = v_s.strip()
+    if not s:
+        return ""
+    if _XLSX_PURE_INT_RE.fullmatch(s):
+        return str(int(s))
+    try:
+        fv = float(s)
+    except ValueError:
+        return s
+    if not math.isfinite(fv):
+        return ""
+    if fv == 0.0:
+        return "0"
+    d = Decimal(str(fv))
+    if d == DEC_ZERO:
+        return "0"
+    out = format(d, "f")
+    if "." in out:
+        out = out.rstrip("0").rstrip(".")
+    return out or "0"
+
+
+def _parse_xlsx_shared_strings(ss_bytes: Optional[bytes]) -> List[str]:
+    if not ss_bytes:
+        return []
+    strings: List[str] = []
+    in_si = False
+    in_rph = 0
+    buf: List[str] = []
+    for event, elem in ET.iterparse(io.BytesIO(ss_bytes), events=("start", "end")):
+        tag = _local_xml_tag(elem.tag)
+        if event == "start":
+            if tag == "si":
+                in_si = True
+                in_rph = 0
+                buf = []
+            elif in_si and tag == "rPh":
+                in_rph += 1
+        else:
+            if in_si and tag == "rPh":
+                in_rph = max(0, in_rph - 1)
+            elif in_si and in_rph == 0 and tag == "t":
+                if elem.text:
+                    buf.append(elem.text)
+            elif tag == "si":
+                strings.append("".join(buf))
+                in_si = False
+                in_rph = 0
+                buf = []
+                elem.clear()
+    return strings
+
+
+def _resolve_xlsx_first_sheet_and_shared_strings(
+    zf: zipfile.ZipFile,
+    budget: Dict[str, int],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolves the first worksheet path and optional sharedStrings path from `xl/workbook.xml`
+    and `xl/_rels/workbook.xml.rels` using `_resolve_xlsx_rel_target`."""
+    names = set(zf.namelist())
+    if "xl/workbook.xml" not in names:
+        return None, None
+    wb_bytes = _read_xlsx_xml_member_bounded(zf, "xl/workbook.xml", budget)
+    if not wb_bytes:
+        return None, None
+    wb_root = ET.fromstring(wb_bytes)
+    first_rid = ""
+    for elem in wb_root.iter():
+        if _local_xml_tag(elem.tag) == "sheet":
+            for ak, av in elem.attrib.items():
+                if _local_xml_tag(ak) == "id" and av:
+                    first_rid = av.strip()
+                    break
+            if first_rid:
+                break
+
+    rels_bytes = _read_xlsx_xml_member_bounded(zf, "xl/_rels/workbook.xml.rels", budget, optional=True)
+    sheet_path: Optional[str] = None
+    ss_path: Optional[str] = None
+    if rels_bytes:
+        rels_root = ET.fromstring(rels_bytes)
+        rid_map: Dict[str, Tuple[str, str]] = {}
+        for elem in rels_root.iter():
+            if _local_xml_tag(elem.tag) == "Relationship":
+                rid = str(elem.attrib.get("Id") or "").strip()
+                rtype = str(elem.attrib.get("Type") or "").strip().lower()
+                rtgt = str(elem.attrib.get("Target") or "").strip()
+                if rid and rtgt:
+                    rid_map[rid] = (rtype, rtgt)
+                if rtype.endswith("/sharedstrings") and rtgt and ss_path is None:
+                    ss_path = _resolve_xlsx_rel_target("xl", rtgt)
+        if first_rid and first_rid in rid_map:
+            sheet_path = _resolve_xlsx_rel_target("xl", rid_map[first_rid][1])
+        else:
+            for _rid, (rtype, rtgt) in rid_map.items():
+                if rtype.endswith("/worksheet"):
+                    sheet_path = _resolve_xlsx_rel_target("xl", rtgt)
+                    break
+    if ss_path is None and "xl/sharedStrings.xml" in names:
+        ss_path = "xl/sharedStrings.xml"
+    if sheet_path is None and "xl/worksheets/sheet1.xml" in names:
+        sheet_path = "xl/worksheets/sheet1.xml"
+    if sheet_path is not None and sheet_path not in names:
+        return None, ss_path
+    return sheet_path, ss_path
+
+
+def _iter_xlsx_sheet_rows(
+    sheet_bytes: bytes,
+    shared_strings: Sequence[str],
+    max_rows: int = MT5_MAX_PARSED_ROWS,
+) -> List[List[str]]:
+    """Streams worksheet rows via `ET.iterparse`, indexing sparse cells strictly from their
+    base-26 column ref (`r="I15"`) so omitted empty cells (such as blank `S/L` or `T/P`)
+    never shift columns."""
+    rows: List[List[str]] = []
+    ss_len = len(shared_strings)
+    row_count = 0
+    for _event, elem in ET.iterparse(io.BytesIO(sheet_bytes), events=("end",)):
+        if _local_xml_tag(elem.tag) != "row":
+            continue
+        row_count += 1
+        if row_count > max_rows:
+            elem.clear()
+            break
+        row_cells: List[str] = []
+        next_col = 0
+        for child in elem:
+            if _local_xml_tag(child.tag) != "c":
+                continue
+            c_ref = child.attrib.get("r", "")
+            c_idx = _col_ref_to_idx(c_ref)
+            if c_idx is None:
+                c_idx = next_col
+            if c_idx > 256:
+                continue
+            next_col = c_idx + 1
+            c_type = child.attrib.get("t", "")
+            val_str = ""
+            if c_type == "inlineStr":
+                parts: List[str] = []
+                for sub in child:
+                    if _local_xml_tag(sub.tag) == "is":
+                        for is_ch in sub:
+                            st = _local_xml_tag(is_ch.tag)
+                            if st == "t" and is_ch.text:
+                                parts.append(is_ch.text)
+                            elif st == "r":
+                                for r_ch in is_ch:
+                                    if _local_xml_tag(r_ch.tag) == "t" and r_ch.text:
+                                        parts.append(r_ch.text)
+                val_str = "".join(parts)
+            else:
+                v_txt = ""
+                for sub in child:
+                    if _local_xml_tag(sub.tag) == "v" and sub.text is not None:
+                        v_txt = sub.text
+                        break
+                if c_type == "s":
+                    try:
+                        si = int(v_txt.strip())
+                        val_str = shared_strings[si] if (0 <= si < ss_len) else ""
+                    except ValueError:
+                        val_str = ""
+                elif c_type in ("str", "e"):
+                    val_str = v_txt
+                elif c_type == "b":
+                    val_str = "TRUE" if v_txt.strip() == "1" else "FALSE"
+                else:
+                    val_str = _decode_xlsx_numeric_v(v_txt) if v_txt else ""
+            if len(row_cells) <= c_idx:
+                row_cells.extend([""] * (c_idx + 1 - len(row_cells)))
+            row_cells[c_idx] = val_str.strip()
+        if any(row_cells):
+            rows.append(row_cells)
+        elem.clear()
+    return rows
+
+
+def _row_is_mt5_positions_header(row_cells: Sequence[str]) -> bool:
+    """Returns True if `row_cells` matches the MT5 `Positions` column header row
+    (`Time`, `Position`, `Symbol`, `Type`, `Volume`, `Price`, ..., `Time`, `Price`, ..., `Profit`)."""
+    time_c = 0
+    price_c = 0
+    has_pos = False
+    has_sym = False
+    has_type = False
+    has_vol = False
+    has_profit = False
+    for raw_c in row_cells:
+        hc = re.sub(r"[^a-z0-9]+", "", str(raw_c or "").strip().lower())
+        if not hc:
+            continue
+        if hc == "time":
+            time_c += 1
+        elif hc == "price":
+            price_c += 1
+        elif hc in ("position", "positionid"):
+            has_pos = True
+        elif hc == "symbol":
+            has_sym = True
+        elif hc == "type":
+            has_type = True
+        elif hc in ("volume", "lots"):
+            has_vol = True
+        elif hc == "profit":
+            has_profit = True
+    return bool(time_c >= 2 and price_c >= 2 and has_pos and has_sym and has_type and has_vol and has_profit)
+
+
+def _sniff_mt5_rows_head(rows: Sequence[Sequence[str]]) -> bool:
+    """Checks the top rows (<= 40) of an `.xlsx` or `.csv` report for a genuine MT5
+    `ReportHistory` header block (`Trade History Report` + `Account:` + `Positions|Orders|Deals`),
+    standalone `Positions` header row, or localized non-English MT5 report."""
+    saw_title = False
+    saw_account = False
+    saw_section = False
+    saw_non_en_title = False
+    saw_non_en_section = False
+    for row in rows[:MT5_SNIFF_MAX_XLSX_ROWS]:
+        if _row_is_mt5_positions_header(row):
+            return True
+        nonempty = [str(c or "").strip() for c in row if str(c or "").strip()]
+        if not nonempty:
+            continue
+        first_low = nonempty[0].lower().rstrip(":").strip()
+        if first_low in _MT5_SECTION_BANNERS and len(nonempty) <= 3:
+            saw_section = True
+        if first_low in _MT5_NON_ENGLISH_SECTION_MARKERS and len(nonempty) <= 3:
+            saw_non_en_section = True
+        for cell in nonempty:
+            cl = cell.lower()
+            if "trade history report" in cl:
+                saw_title = True
+            if cl.startswith("account:") or cl == "account":
+                saw_account = True
+            if any(mk in cl for mk in _MT5_NON_ENGLISH_TITLE_MARKERS):
+                saw_non_en_title = True
+        if saw_title and (saw_account or saw_section):
+            return True
+        if saw_non_en_title and (saw_non_en_section or saw_account):
+            return True
+    return bool((saw_title and (saw_account or saw_section)) or saw_non_en_title)
+
+
+def _sniff_xlsx_zipfile(zf: zipfile.ZipFile, *, reraise_security: bool = False) -> str:
+    """Bounded 40-row OOXML sniffer on an already-opened `ZipFile`. Returns `'mt5_xlsx'`
+    ONLY for genuine MT5 reports; returns `'unknown'` silently for any other `.xlsx`.
+    When `reraise_security=True` (direct user file uploads), propagates explicit security /
+    size-limit `ValueError` codes (`mt5_xlsx_xxe_blocked:`, `mt5_xlsx_too_large:`, `mt5_xlsx_invalid_zip:`)."""
+    try:
+        infos = zf.infolist()
+        if not infos:
+            return "unknown"
+        if len(infos) > MT5_MAX_XLSX_ENTRIES:
+            if reraise_security:
+                raise ValueError(f"mt5_xlsx_too_large: .xlsx archive exceeds {MT5_MAX_XLSX_ENTRIES} entries.")
+            return "unknown"
+        budget = {"remaining": MT5_MAX_XLSX_XML_BYTES}
+        sheet_path, ss_path = _resolve_xlsx_first_sheet_and_shared_strings(zf, budget)
+        if not sheet_path:
+            return "unknown"
+        ss_bytes = _read_xlsx_xml_member_bounded(zf, ss_path, budget, optional=True) if ss_path else None
+        shared_strings = _parse_xlsx_shared_strings(ss_bytes)
+        sheet_bytes = _read_xlsx_xml_member_bounded(zf, sheet_path, budget)
+        if not sheet_bytes:
+            return "unknown"
+        head_rows = _iter_xlsx_sheet_rows(sheet_bytes, shared_strings, max_rows=MT5_SNIFF_MAX_XLSX_ROWS)
+        return "mt5_xlsx" if _sniff_mt5_rows_head(head_rows) else "unknown"
+    except ValueError as ve:
+        if reraise_security and str(ve).startswith(("mt5_xlsx_xxe_blocked:", "mt5_xlsx_too_large:", "mt5_xlsx_invalid_zip:")):
+            raise
+        return "unknown"
+    except Exception:
+        return "unknown"
+
+
+class _MT5HTMLTableParser(html.parser.HTMLParser):
+    """Pure-stdlib HTML table parser for MT5 `ReportHistory` `.html` reports:
+    - Never extracts `<title>`, `<script>`, or `<style>` content (protects `<title>` PII).
+    - Strips/skips `<td>`/`<th>`/`<tr>` subtrees marked hidden via `class="... hidden ..."`,
+      `hidden` attribute, or `style="... display: none ..."` BEFORE positional indexing."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: List[List[str]] = []
+        self.visible_text_chunks: List[str] = []
+        self._skip_subtree_depth = 0
+        self._skip_subtree_tags: List[str] = []
+        self._in_tr = False
+        self._tr_hidden = False
+        self._current_row: List[str] = []
+        self._in_cell = False
+        self._cell_hidden = False
+        self._cell_buf: List[str] = []
+        self._cell_nested_hidden = 0
+
+    @staticmethod
+    def _attrs_is_hidden(attrs: Sequence[Tuple[str, Optional[str]]]) -> bool:
+        for k, v in attrs:
+            kl = (k or "").strip().lower()
+            if kl == "hidden":
+                return True
+            if kl == "class" and v:
+                tokens = {tok.strip().lower() for tok in v.split() if tok.strip()}
+                if "hidden" in tokens:
+                    return True
+            if kl == "style" and v and re.search(r"display\s*:\s*none\b", v, re.IGNORECASE):
+                return True
+        return False
+
+    def _finish_cell(self) -> None:
+        if self._in_cell:
+            if not self._cell_hidden and not self._tr_hidden:
+                txt = " ".join("".join(self._cell_buf).split()).strip()
+                self._current_row.append(txt)
+            self._in_cell = False
+            self._cell_hidden = False
+            self._cell_buf = []
+            self._cell_nested_hidden = 0
+
+    def _finish_row(self) -> None:
+        self._finish_cell()
+        if self._in_tr:
+            if not self._tr_hidden and any(self._current_row):
+                self.rows.append(self._current_row)
+            self._in_tr = False
+            self._tr_hidden = False
+            self._current_row = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if self._skip_subtree_depth > 0:
+            self._skip_subtree_depth += 1
+            self._skip_subtree_tags.append(t)
+            return
+        if t in ("title", "script", "style", "noscript"):
+            self._skip_subtree_depth = 1
+            self._skip_subtree_tags = [t]
+            return
+        if t == "tr":
+            self._finish_row()
+            self._in_tr = True
+            self._tr_hidden = self._attrs_is_hidden(attrs)
+            self._current_row = []
+            return
+        if t in ("td", "th"):
+            if not self._in_tr:
+                self._in_tr = True
+                self._tr_hidden = False
+                self._current_row = []
+            self._finish_cell()
+            self._in_cell = True
+            self._cell_hidden = self._tr_hidden or self._attrs_is_hidden(attrs)
+            self._cell_buf = []
+            self._cell_nested_hidden = 0
+            return
+        if self._in_cell:
+            if self._cell_nested_hidden > 0:
+                self._cell_nested_hidden += 1
+            elif self._attrs_is_hidden(attrs):
+                self._cell_nested_hidden = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._skip_subtree_depth > 0:
+            if self._skip_subtree_tags and self._skip_subtree_tags[-1] == t:
+                self._skip_subtree_tags.pop()
+                self._skip_subtree_depth = len(self._skip_subtree_tags)
+            elif t in ("title", "script", "style", "noscript") and t in self._skip_subtree_tags:
+                idx = len(self._skip_subtree_tags) - 1 - self._skip_subtree_tags[::-1].index(t)
+                self._skip_subtree_tags = self._skip_subtree_tags[:idx]
+                self._skip_subtree_depth = len(self._skip_subtree_tags)
+            return
+        if t in ("td", "th"):
+            self._finish_cell()
+            return
+        if t == "tr":
+            self._finish_row()
+            return
+        if self._in_cell and self._cell_nested_hidden > 0:
+            self._cell_nested_hidden = max(0, self._cell_nested_hidden - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_subtree_depth > 0:
+            return
+        if self._in_cell:
+            if not self._cell_hidden and self._cell_nested_hidden == 0:
+                self._cell_buf.append(data)
+        if not self._tr_hidden and not self._cell_hidden and self._cell_nested_hidden == 0:
+            if len(self.visible_text_chunks) < 2000:
+                stripped = data.strip()
+                if stripped:
+                    self.visible_text_chunks.append(stripped)
+
+    def close(self) -> None:
+        self._finish_row()
+        super().close()
+
+
+def _looks_like_mt5_html_text(text_low: str) -> bool:
+    """Checks decoded HTML text head (16 KB) for MT5 `ReportHistory` (`Trade History Report`
+    + `Account:` + `Positions|Orders|Deals`), standalone `Positions` table, MT5 `Report -> Overview`
+    visual summary, or non-English MT5 report."""
+    if not text_low or ("<html" not in text_low and "<table" not in text_low and "<tr" not in text_low and "<!doctype html" not in text_low):
+        return False
+    # Strip <title>...</title> before checking so random page titles don't trigger false positives
+    clean_low = re.sub(r"<title\b[^>]*>.*?</title>", " ", text_low, flags=re.IGNORECASE | re.DOTALL)
+    has_thr = "trade history report" in clean_low
+    has_acct = ("account:" in clean_low) or (">account<" in clean_low) or (">account:<" in clean_low)
+    has_sect = any(s in clean_low for s in ("positions", "orders", "deals"))
+    if has_thr and (has_acct or has_sect):
+        return True
+    if (
+        all(k in clean_low for k in ("position", "symbol", "type", "volume", "profit"))
+        and clean_low.count("time") >= 2
+        and clean_low.count("price") >= 2
+    ):
+        return True
+    if any(mk in clean_low for mk in _MT5_NON_ENGLISH_TITLE_MARKERS):
+        return True
+    # Detect MT5's newer `Report -> Overview` visual summary HTML (which omits Positions table)
+    overview_metric_hits = sum(1 for mk in _MT5_OVERVIEW_METRIC_MARKERS if mk in clean_low)
+    if overview_metric_hits >= 2 and (
+        "metatrader 5" in clean_low
+        or "overview" in clean_low
+        or "trading report" in clean_low
+        or "trade report" in clean_low
+        or has_acct
+    ):
+        return True
+    return False
+
+
+def _sniff_text_head(raw_head: bytes, file_name: str = "", *, allow_excel_utf16: bool = True) -> str:
+    """Sniffs a <= 16 KB text head for `'tos_csv'`, `'webull_csv'`, `'mt5_html'`, `'mt5_csv'`,
+    `'excel_utf16'`, or `'unknown'`."""
     if not raw_head:
         return "unknown"
-    if raw_head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return "excel_utf16"
     chunk = raw_head[:16384]
+    ext = os.path.splitext(str(file_name or "").strip().lower())[1]
+    is_u16 = _is_utf16_bytes(chunk)
+
+    # Decode with UTF-16 awareness first so UTF-16 MT5 HTML/CSV is recognized cleanly
+    decoded_mt5 = _decode_mt5_text_bytes(chunk)
+    low_mt5 = decoded_mt5.lower()
+
+    if _looks_like_mt5_html_text(low_mt5):
+        return "mt5_html"
+
+    # If file extension is explicitly .html/.htm and didn't match MT5 HTML, return unknown silently
+    if ext in (".html", ".htm"):
+        return "unknown"
+
+    # Check MT5 CSV (both UTF-16 and UTF-8/cp1252, including semicolon/tab/comma delimiters)
+    csv_lines = decoded_mt5.splitlines()[:40]
+    if csv_lines:
+        mt5_csv_rows: List[List[str]] = []
+        # Pick best delimiter from first 15 non-empty lines
+        sample_ne = [ln for ln in csv_lines[:15] if ln.strip()]
+        best_delim = ","
+        if sample_ne:
+            counts = {d: sum(ln.count(d) for ln in sample_ne) for d in ("\t", ";", ",")}
+            best_delim = max(counts, key=lambda k: counts[k]) if max(counts.values()) > 0 else ","
+        for ln in csv_lines[:40]:
+            try:
+                mt5_csv_rows.append(next(csv.reader([ln], delimiter=best_delim), []))
+            except csv.Error:
+                mt5_csv_rows.append([ln])
+        if _sniff_mt5_rows_head(mt5_csv_rows):
+            return "mt5_csv"
+
+    # Legacy UTF-16 Excel re-save detection for Webull/TOS CSVs
+    if is_u16:
+        if allow_excel_utf16:
+            return "excel_utf16"
+        # In watched folders, only flag UTF-16 CSV if it actually looks like TOS or Webull
+        if csv_lines:
+            try:
+                fr0 = next(csv.reader([csv_lines[0]]), [])
+            except csv.Error:
+                fr0 = [csv_lines[0]]
+            if fr0 and "Account Statement for" in fr0[0].strip():
+                return "excel_utf16"
+            req_wb = {"symbol", "side", "status", "filled", "avg price", "filled time"}
+            for ln in csv_lines[:15]:
+                try:
+                    rc = next(csv.reader([ln]), [])
+                except csv.Error:
+                    continue
+                if req_wb.issubset({c.strip().lower() for c in rc if c and c.strip()}):
+                    return "excel_utf16"
+        return "unknown"
+
     if chunk.startswith(b"\xef\xbb\xbf"):
         text = chunk[3:].decode("utf-8", errors="ignore")
     else:
         try:
             text = chunk.decode("utf-8")
         except UnicodeDecodeError:
-            # Slice boundary may split a multi-byte UTF-8 char or file may be CP1252
             text = chunk.decode("cp1252", errors="ignore")
 
     lines = text.splitlines()[:18]
@@ -4881,13 +5938,807 @@ def sniff_csv_format(raw_head: bytes) -> str:
     return "unknown"
 
 
+def sniff_csv_format(raw_head: bytes) -> str:
+    """Fast, side-effect-free header sniffer matching TOS CSV, Webull CSV, MT5 HTML/CSV,
+    and Excel UTF-16 re-saves from a file prefix (first 4 KB - 16 KB)."""
+    if not raw_head:
+        return "unknown"
+    if raw_head[:4] == b"PK\x03\x04":
+        return "xlsx_candidate"
+    return _sniff_text_head(raw_head, "", allow_excel_utf16=True)
+
+
+def sniff_import_file(file_path: str, max_bytes: int = MT5_MAX_FILE_BYTES) -> str:
+    """Seekable-file import format sniffer for watched folders & folder scans.
+    - Checks `os.stat(file_path)` first: returns `'unknown'` immediately if empty or `> max_bytes`.
+    - For `PK\\x03\\x04` files (`.xlsx`), opens `zipfile.ZipFile(file_path, 'r')` directly on the
+      seekable OS file handle and runs a bounded 40-row `iterparse` check without loading the
+      whole archive into RAM (returning `'unknown'` silently for unrelated `.xlsx` files).
+    - Otherwise inspects the first 16 KB for `'tos_csv'`, `'webull_csv'`, `'mt5_html'`,
+      `'mt5_csv'`, or `'unknown'`."""
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return "unknown"
+    if st.st_size <= 0 or st.st_size > max_bytes:
+        return "unknown"
+    try:
+        with open(file_path, "rb") as fh:
+            head = fh.read(16384)
+    except OSError:
+        return "unknown"
+    if not head:
+        return "unknown"
+    if head[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(file_path, "r") as zf:
+                return _sniff_xlsx_zipfile(zf)
+        except Exception:
+            return "unknown"
+    return _sniff_text_head(head, os.path.basename(file_path), allow_excel_utf16=False)
+
+
+def sniff_import_bytes(raw_bytes: bytes, file_name: str = "", *, reraise_security: bool = False) -> str:
+    """In-memory import format sniffer for full uploaded byte buffers (`/api/import-csv-files`)."""
+    if not raw_bytes:
+        return "unknown"
+    ext = os.path.splitext(str(file_name or "").strip().lower())[1]
+    if len(raw_bytes) > MT5_MAX_FILE_BYTES:
+        if reraise_security and (raw_bytes[:4] == b"PK\x03\x04" or ext in (".xlsx", ".html", ".htm")):
+            raise ValueError(f"mt5_xlsx_too_large: file exceeds {MT5_MAX_FILE_BYTES // (1024 * 1024)} MB limit.")
+        return "unknown"
+    if raw_bytes[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                return _sniff_xlsx_zipfile(zf, reraise_security=reraise_security)
+        except ValueError:
+            if reraise_security:
+                raise
+            return "unknown"
+        except zipfile.BadZipFile as bze:
+            if reraise_security and ext == ".xlsx":
+                raise ValueError(f"mt5_xlsx_invalid_zip: malformed .xlsx archive ({bze})") from bze
+            return "unknown"
+        except Exception:
+            return "unknown"
+    return _sniff_text_head(raw_bytes[:16384], file_name, allow_excel_utf16=True)
+
+
+def _clean_mt5_num_str(raw: Any) -> str:
+    """Normalizes MT5 numeric cell strings by stripping space / NBSP / narrow NBSP / thin-space
+    thousands separators and replacing Unicode minus U+2212 with ASCII `-`."""
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    s = (
+        s.replace("\u2212", "-")
+        .replace("\u00a0", "")
+        .replace("\u202f", "")
+        .replace("\u2009", "")
+        .replace(" ", "")
+        .replace("$", "")
+    )
+    if "," in s and "." in s:
+        s = s.replace(",", "")
+    return s
+
+
+def _parse_mt5_decimal_opt(raw: Any) -> Optional[Decimal]:
+    s = _clean_mt5_num_str(raw)
+    if not s or s.lower() in ("-", "--", "n/a", "null", "none"):
+        return None
+    try:
+        d = Decimal(s)
+    except (decimal.InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() else None
+
+
+def _normalize_mt5_ticket_id(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = s.replace("\u00a0", "").replace("\u202f", "").replace(" ", "")
+    m_flt = re.fullmatch(r"(\d+)\.0+", s)
+    if m_flt:
+        try:
+            if int(m_flt.group(1)) < 10**15:
+                return m_flt.group(1)
+        except ValueError:
+            pass
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", s):
+        return s
+    return ""
+
+
+def _extract_mt5_account_login(rows: Sequence[Sequence[str]]) -> str:
+    """Extracts the leading MT5 account login token before `(` / whitespace from the
+    `Account:` metadata row (NEVER reads `Name:` or `<title>` PII)."""
+    for row in rows[:35]:
+        nonempty_pairs = [(i, str(c or "").strip()) for i, c in enumerate(row) if str(c or "").strip()]
+        for idx_p, (_ci, cell) in enumerate(nonempty_pairs):
+            cl = cell.lower()
+            raw_val = ""
+            if cl in ("account:", "account"):
+                if idx_p + 1 < len(nonempty_pairs):
+                    raw_val = nonempty_pairs[idx_p + 1][1]
+            elif cl.startswith("account:"):
+                raw_val = cell[len("account:"):].strip()
+            if raw_val:
+                before_paren = raw_val.split("(", 1)[0].strip()
+                tok = before_paren.split()[0] if before_paren.split() else ""
+                if tok:
+                    return tok
+    return ""
+
+
+def _map_mt5_positions_header_cols(row_cells: Sequence[str]) -> Optional[Dict[str, Optional[int]]]:
+    """Maps MT5 `Positions` header cells positionally left-to-right, requiring duplicate
+    `Time` and `Price` columns with `open_time < open_price < close_time` and
+    `open_price < close_price`."""
+    time_idxs: List[int] = []
+    price_idxs: List[int] = []
+    pos_idx: Optional[int] = None
+    sym_idx: Optional[int] = None
+    type_idx: Optional[int] = None
+    vol_idx: Optional[int] = None
+    sl_idx: Optional[int] = None
+    tp_idx: Optional[int] = None
+    comm_idx: Optional[int] = None
+    fee_idx: Optional[int] = None
+    swap_idx: Optional[int] = None
+    profit_idx: Optional[int] = None
+
+    for ci, raw_c in enumerate(row_cells):
+        hc = re.sub(r"[^a-z0-9]+", "", str(raw_c or "").strip().lower())
+        if not hc:
+            continue
+        if hc == "time":
+            time_idxs.append(ci)
+        elif hc == "price":
+            price_idxs.append(ci)
+        elif hc in ("position", "positionid") and pos_idx is None:
+            pos_idx = ci
+        elif hc == "symbol" and sym_idx is None:
+            sym_idx = ci
+        elif hc == "type" and type_idx is None:
+            type_idx = ci
+        elif hc in ("volume", "lots") and vol_idx is None:
+            vol_idx = ci
+        elif hc in ("sl", "stoploss") and sl_idx is None:
+            sl_idx = ci
+        elif hc in ("tp", "takeprofit") and tp_idx is None:
+            tp_idx = ci
+        elif hc in ("commission", "commissions") and comm_idx is None:
+            comm_idx = ci
+        elif hc in ("fee", "fees") and fee_idx is None:
+            fee_idx = ci
+        elif hc in ("swap", "swaps") and swap_idx is None:
+            swap_idx = ci
+        elif hc == "profit" and profit_idx is None:
+            profit_idx = ci
+
+    if len(time_idxs) < 2 or len(price_idxs) < 2:
+        return None
+    if pos_idx is None or sym_idx is None or type_idx is None or vol_idx is None or profit_idx is None:
+        return None
+    open_time_idx, close_time_idx = time_idxs[0], time_idxs[1]
+    open_price_idx, close_price_idx = price_idxs[0], price_idxs[1]
+    if not (open_time_idx < open_price_idx < close_time_idx and open_price_idx < close_price_idx):
+        return None
+    return {
+        "open_time": open_time_idx,
+        "close_time": close_time_idx,
+        "position": pos_idx,
+        "symbol": sym_idx,
+        "type": type_idx,
+        "volume": vol_idx,
+        "open_price": open_price_idx,
+        "close_price": close_price_idx,
+        "sl": sl_idx,
+        "tp": tp_idx,
+        "commission": comm_idx,
+        "fee": fee_idx,
+        "swap": swap_idx,
+        "profit": profit_idx,
+    }
+
+
+def _rows_look_like_non_english_mt5(rows: Sequence[Sequence[str]], extra_text_low: str = "") -> bool:
+    if extra_text_low and any(mk in extra_text_low for mk in _MT5_NON_ENGLISH_TITLE_MARKERS):
+        return True
+    for row in rows[:80]:
+        nonempty = [str(c or "").strip() for c in row if str(c or "").strip()]
+        if not nonempty:
+            continue
+        first_low = nonempty[0].lower().rstrip(":").strip()
+        if first_low in _MT5_NON_ENGLISH_SECTION_MARKERS and len(nonempty) <= 3:
+            return True
+        for cell in nonempty:
+            cl = cell.lower()
+            if any(mk in cl for mk in _MT5_NON_ENGLISH_TITLE_MARKERS):
+                return True
+    return False
+
+
+def _is_mt5_overview_summary_html(rows: Sequence[Sequence[str]], visible_text_low: str) -> bool:
+    flat_low = visible_text_low
+    if not flat_low:
+        flat_low = " ".join(" ".join(r) for r in rows[:150]).lower()
+    metric_hits = sum(1 for mk in _MT5_OVERVIEW_METRIC_MARKERS if mk in flat_low)
+    has_ctx = any(
+        k in flat_low
+        for k in ("overview", "metatrader 5", "trading report", "trade report", "trade history report", "account:")
+    )
+    return bool(metric_hits >= 2 and has_ctx)
+
+
+def parse_mt5_report_bytes(
+    raw_bytes: bytes,
+    file_name: str = "ReportHistory.xlsx",
+    mt5_server_tz: str = DEFAULT_MT5_SERVER_TZ,
+    mt5_account_timezones: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Hardened pure-stdlib MetaTrader 5 `ReportHistory` parser supporting `.xlsx` (Open XML),
+    `.html`/`.htm` (UTF-16 LE/BE, UTF-8, cp1252, hidden cell stripping), and `.csv`.
+    Emits paired `ENTRY` (`TO OPEN`) + `EXIT` (`TO CLOSE`) executions with `source = 'mt5_report'`,
+    ticket+open-time `position_id` / `source_key`, slash-free `raw_ref`, and authoritative
+    `realized_gross_pnl`."""
+    safe_name = _safe_csv_basename(file_name, "ReportHistory.xlsx")
+    scrubbed_name = _scrub_filename_account_digits(safe_name, "ReportHistory.xlsx")
+    if not raw_bytes:
+        return {
+            "format": "unknown",
+            "is_mt5_report": False,
+            "account": "",
+            "executions": [],
+            "quarantined": [],
+            "warnings": [],
+            "pending_partials": [],
+        }
+    if len(raw_bytes) > MT5_MAX_FILE_BYTES:
+        raise ValueError(f"mt5_xlsx_too_large: {scrubbed_name} exceeds the 15 MB file size safety cap.")
+
+    rows: List[List[str]] = []
+    fmt_label = "unknown"
+    visible_text_low = ""
+
+    if raw_bytes[:4] == b"PK\x03\x04":
+        fmt_label = "mt5_xlsx"
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                infos = zf.infolist()
+                if not infos or len(infos) > MT5_MAX_XLSX_ENTRIES:
+                    raise ValueError(
+                        f"mt5_xlsx_invalid_zip: {scrubbed_name} has invalid or excessive archive entries."
+                    )
+                budget = {"remaining": MT5_MAX_XLSX_XML_BYTES}
+                sheet_path, ss_path = _resolve_xlsx_first_sheet_and_shared_strings(zf, budget)
+                if not sheet_path:
+                    return {
+                        "format": "unknown",
+                        "is_mt5_report": False,
+                        "account": "",
+                        "executions": [],
+                        "quarantined": [],
+                        "warnings": [],
+                        "pending_partials": [],
+                    }
+                ss_bytes = _read_xlsx_xml_member_bounded(zf, ss_path, budget, optional=True) if ss_path else None
+                shared_strings = _parse_xlsx_shared_strings(ss_bytes)
+                sheet_bytes = _read_xlsx_xml_member_bounded(zf, sheet_path, budget)
+                if not sheet_bytes:
+                    return {
+                        "format": "unknown",
+                        "is_mt5_report": False,
+                        "account": "",
+                        "executions": [],
+                        "quarantined": [],
+                        "warnings": [],
+                        "pending_partials": [],
+                    }
+                rows = _iter_xlsx_sheet_rows(sheet_bytes, shared_strings, max_rows=MT5_MAX_PARSED_ROWS)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"mt5_xlsx_invalid_zip: {scrubbed_name} is not a valid Open XML workbook ({exc}).") from exc
+    else:
+        decoded = _decode_mt5_text_bytes(raw_bytes)
+        low_head = decoded[:32768].lower()
+        ext = os.path.splitext(safe_name.lower())[1]
+        is_html = bool(
+            ext in (".html", ".htm")
+            or "<html" in low_head
+            or "<table" in low_head
+            or "<!doctype html" in low_head
+        )
+        if is_html:
+            fmt_label = "mt5_html"
+            parser = _MT5HTMLTableParser()
+            parser.feed(decoded)
+            parser.close()
+            rows = parser.rows[:MT5_MAX_PARSED_ROWS]
+            visible_text_low = " ".join(parser.visible_text_chunks).lower()
+        else:
+            fmt_label = "mt5_csv"
+            lines = decoded.splitlines()
+            sample_ne = [ln for ln in lines[:25] if ln.strip()]
+            best_delim = ","
+            if sample_ne:
+                counts = {d: sum(ln.count(d) for ln in sample_ne) for d in ("\t", ";", ",")}
+                best_delim = max(counts, key=lambda k: counts[k]) if max(counts.values()) > 0 else ","
+            for idx_l, row_c in enumerate(csv.reader(lines, delimiter=best_delim)):
+                if idx_l >= MT5_MAX_PARSED_ROWS:
+                    break
+                if any(c.strip() for c in row_c):
+                    rows.append([c.strip() for c in row_c])
+
+    if not rows:
+        if fmt_label == "mt5_html" and _is_mt5_overview_summary_html(rows, visible_text_low):
+            return {
+                "format": "mt5_html",
+                "is_mt5_report": True,
+                "has_positions_table": False,
+                "account": "MT5_DEFAULT",
+                "executions": [],
+                "quarantined": [],
+                "warnings": [
+                    f"mt5_overview_report: {scrubbed_name} matches MT5's Report -> Overview visual summary "
+                    "(which omits the Positions table). In MT5, open History tab -> right-click -> Report -> Open XML (.xlsx) or HTML."
+                ],
+                "pending_partials": [],
+            }
+        return {
+            "format": "unknown",
+            "is_mt5_report": False,
+            "account": "",
+            "executions": [],
+            "quarantined": [],
+            "warnings": [],
+            "pending_partials": [],
+        }
+
+    # Locate the `Positions` section specifically (supports both Header->Positions->Orders->Deals
+    # and Header->Orders->Deals->Positions as well as standalone Positions exports)
+    pos_header_idx: Optional[int] = None
+    col_map: Optional[Dict[str, Optional[int]]] = None
+
+    # Pass A: look for explicit `Positions` section banner followed by header row
+    for r_idx, row in enumerate(rows):
+        nonempty = [c for c in row if c]
+        if nonempty and nonempty[0].lower().rstrip(":").strip() == "positions" and len(nonempty) <= 3:
+            for probe in range(r_idx + 1, min(len(rows), r_idx + 8)):
+                cm = _map_mt5_positions_header_cols(rows[probe])
+                if cm is not None:
+                    pos_header_idx = probe
+                    col_map = cm
+                    break
+            if pos_header_idx is not None:
+                break
+
+    # Pass B: standalone Positions export without section banner
+    if pos_header_idx is None:
+        for r_idx, row in enumerate(rows):
+            cm = _map_mt5_positions_header_cols(row)
+            if cm is not None:
+                pos_header_idx = r_idx
+                col_map = cm
+                break
+
+    raw_login = _extract_mt5_account_login(rows)
+    canon_acct = canonicalize_mt5_account(raw_login)
+
+    if pos_header_idx is None or col_map is None:
+        if fmt_label == "mt5_html" and _is_mt5_overview_summary_html(rows, visible_text_low):
+            return {
+                "format": "mt5_html",
+                "is_mt5_report": True,
+                "has_positions_table": False,
+                "account": canon_acct,
+                "executions": [],
+                "quarantined": [],
+                "warnings": [
+                    f"mt5_overview_report: {scrubbed_name} matches MT5's Report -> Overview visual summary "
+                    "(which omits the Positions table). In MT5, open History tab -> right-click -> Report -> Open XML (.xlsx) or HTML."
+                ],
+                "pending_partials": [],
+            }
+        if _rows_look_like_non_english_mt5(rows, visible_text_low):
+            return {
+                "format": fmt_label,
+                "is_mt5_report": True,
+                "has_positions_table": False,
+                "account": canon_acct,
+                "executions": [],
+                "quarantined": [],
+                "warnings": [
+                    f"mt5_non_english_report: {scrubbed_name} appears to be a non-English MetaTrader 5 report. "
+                    "Switch MT5 to English (View -> Languages -> English) and re-export History tab -> Report -> Open XML (.xlsx) or HTML."
+                ],
+                "pending_partials": [],
+            }
+        return {
+            "format": "unknown",
+            "is_mt5_report": False,
+            "account": "",
+            "executions": [],
+            "quarantined": [],
+            "warnings": [],
+            "pending_partials": [],
+        }
+
+    # Resolve server timezone (per-account override -> global default -> 'ny_close')
+    tz_map = mt5_account_timezones if isinstance(mt5_account_timezones, dict) else {}
+    eff_tz = normalize_mt5_server_tz(tz_map.get(canon_acct) or mt5_server_tz, strict=False)
+
+    def _cell(r: Sequence[str], idx: Optional[int]) -> str:
+        if idx is None or idx < 0 or idx >= len(r):
+            return ""
+        return str(r[idx] or "").strip()
+
+    parsed_positions: List[Dict[str, Any]] = []
+    quarantined: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+
+    open_t_i = col_map["open_time"]
+    close_t_i = col_map["close_time"]
+    pos_i = col_map["position"]
+    sym_i = col_map["symbol"]
+    type_i = col_map["type"]
+    vol_i = col_map["volume"]
+    open_p_i = col_map["open_price"]
+    close_p_i = col_map["close_price"]
+    sl_i = col_map["sl"]
+    comm_i = col_map["commission"]
+    fee_i = col_map["fee"]
+    swap_i = col_map["swap"]
+    profit_i = col_map["profit"]
+
+    for row_idx in range(pos_header_idx + 1, len(rows)):
+        row = rows[row_idx]
+        nonempty = [c for c in row if c]
+        if not nonempty:
+            continue
+
+        # Detect end of `Positions` section cleanly (stop before Orders/Deals/Open Positions/Summary/Total)
+        first_norm = nonempty[0].lower().rstrip(":").strip()
+        if first_norm in _MT5_SECTION_STOP_MARKERS:
+            # Verify it isn't a valid position row with a timestamp in open_time
+            if normalize_mt5_server_time_str(_cell(row, open_t_i)) is None:
+                break
+        if len(nonempty) <= 3 and first_norm in (_MT5_SECTION_BANNERS | _MT5_SECTION_STOP_MARKERS):
+            break
+
+        # Detect start of another table header (Orders / Deals header row)
+        norm_row_set = {re.sub(r"[^a-z0-9]+", "", c.lower()) for c in nonempty}
+        if ("order" in norm_row_set or "deal" in norm_row_set) and "symbol" in norm_row_set and "time" in norm_row_set:
+            break
+
+        raw_open_t = _cell(row, open_t_i)
+        raw_close_t = _cell(row, close_t_i)
+        raw_ticket = _cell(row, pos_i)
+        raw_sym = _cell(row, sym_i)
+        raw_type = _cell(row, type_i)
+        raw_vol = _cell(row, vol_i)
+        raw_open_p = _cell(row, open_p_i)
+        raw_close_p = _cell(row, close_p_i)
+        raw_sl = _cell(row, sl_i)
+        raw_comm = _cell(row, comm_i)
+        raw_fee = _cell(row, fee_i)
+        raw_swap = _cell(row, swap_i)
+        raw_profit = _cell(row, profit_i)
+
+        type_l = raw_type.strip().lower()
+
+        # Skip summary/footer lines where ticket/symbol/type are all empty
+        if not raw_ticket and not raw_sym and not type_l:
+            continue
+
+        # Skip non-trade balance/credit/deposit/withdrawal rows silently
+        if type_l in _MT5_NON_TRADE_TYPES:
+            continue
+
+        # Skip still-open positions cleanly (blank close_time or close_price)
+        if not raw_close_t or not raw_close_p:
+            continue
+
+        open_srv_norm = normalize_mt5_server_time_str(raw_open_t)
+        close_srv_norm = normalize_mt5_server_time_str(raw_close_t)
+        if not open_srv_norm or not close_srv_norm:
+            quarantined.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_et": "1970-01-01 00:00:00",
+                    "trade_date_et": "1970-01-01",
+                    "symbol": (raw_sym or "UNKNOWN").upper()[:32],
+                    "asset_type": "FOREX",
+                    "side": "BUY" if type_l == "buy" else "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": "0",
+                    "price": "0",
+                    "reason": "mt5_unparseable_time",
+                    "source": "mt5_report",
+                    "raw_ref": f"mt5_v1|row={row_idx}",
+                }
+            )
+            continue
+
+        if type_l not in ("buy", "sell"):
+            _, q_et, q_dt = mt5_server_time_to_utc_and_et(open_srv_norm, eff_tz)
+            quarantined.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_et": q_et,
+                    "trade_date_et": q_dt,
+                    "symbol": (raw_sym or "UNKNOWN").upper()[:32],
+                    "asset_type": "FOREX",
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": "0",
+                    "price": "0",
+                    "reason": "mt5_unsupported_type",
+                    "source": "mt5_report",
+                    "raw_ref": f"mt5_v1|row={row_idx}",
+                }
+            )
+            continue
+
+        ticket_id = _normalize_mt5_ticket_id(raw_ticket)
+        clean_sym, underlying, asset_type = classify_mt5_symbol(raw_sym)
+        if not ticket_id or not clean_sym:
+            _, q_et, q_dt = mt5_server_time_to_utc_and_et(open_srv_norm, eff_tz)
+            quarantined.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_et": q_et,
+                    "trade_date_et": q_dt,
+                    "symbol": (clean_sym or "UNKNOWN")[:32],
+                    "asset_type": asset_type,
+                    "side": "BUY" if type_l == "buy" else "SELL",
+                    "pos_effect": "TO OPEN",
+                    "qty": "0",
+                    "price": "0",
+                    "reason": "mt5_invalid_row",
+                    "source": "mt5_report",
+                    "raw_ref": f"mt5_v1|row={row_idx}",
+                }
+            )
+            continue
+
+        # Parse Volume ("0.50 / 1.00" -> closed volume 0.50; "0.01" -> 0.01)
+        vol_part = raw_vol.split("/", 1)[0].strip() if "/" in raw_vol else raw_vol
+        vol_dec = _parse_mt5_decimal_opt(vol_part)
+        if vol_dec is None or vol_dec <= DEC_ZERO:
+            _, q_et, q_dt = mt5_server_time_to_utc_and_et(open_srv_norm, eff_tz)
+            quarantined.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_et": q_et,
+                    "trade_date_et": q_dt,
+                    "symbol": clean_sym,
+                    "asset_type": asset_type,
+                    "side": "BUY" if type_l == "buy" else "SELL",
+                    "pos_effect": "TO OPEN",
+                    "qty": "0",
+                    "price": "0",
+                    "reason": "mt5_invalid_volume",
+                    "source": "mt5_report",
+                    "raw_ref": f"mt5_v1|ticket={ticket_id}|row={row_idx}",
+                }
+            )
+            continue
+
+        open_p_dec = _parse_mt5_decimal_opt(raw_open_p)
+        close_p_dec = _parse_mt5_decimal_opt(raw_close_p)
+        if open_p_dec is None or open_p_dec <= DEC_ZERO or close_p_dec is None or close_p_dec <= DEC_ZERO:
+            _, q_et, q_dt = mt5_server_time_to_utc_and_et(open_srv_norm, eff_tz)
+            quarantined.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_et": q_et,
+                    "trade_date_et": q_dt,
+                    "symbol": clean_sym,
+                    "asset_type": asset_type,
+                    "side": "BUY" if type_l == "buy" else "SELL",
+                    "pos_effect": "TO OPEN",
+                    "qty": dec_str(vol_dec, QTY_QUANT) or "0",
+                    "price": "0",
+                    "reason": "mt5_invalid_price",
+                    "source": "mt5_report",
+                    "raw_ref": f"mt5_v1|ticket={ticket_id}|row={row_idx}",
+                }
+            )
+            continue
+
+        profit_dec = _parse_mt5_decimal_opt(raw_profit)
+        if profit_dec is None:
+            _, q_et, q_dt = mt5_server_time_to_utc_and_et(open_srv_norm, eff_tz)
+            quarantined.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_et": q_et,
+                    "trade_date_et": q_dt,
+                    "symbol": clean_sym,
+                    "asset_type": asset_type,
+                    "side": "BUY" if type_l == "buy" else "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": dec_str(vol_dec, QTY_QUANT) or "0",
+                    "price": dec_str(close_p_dec, PRICE_QUANT) or "0",
+                    "reason": "mt5_invalid_row",
+                    "source": "mt5_report",
+                    "raw_ref": f"mt5_v1|ticket={ticket_id}|row={row_idx}",
+                }
+            )
+            continue
+
+        sl_dec = _parse_mt5_decimal_opt(raw_sl)
+        comm_dec = _parse_mt5_decimal_opt(raw_comm) or DEC_ZERO
+        fee_dec = _parse_mt5_decimal_opt(raw_fee) or DEC_ZERO
+        swap_dec = _parse_mt5_decimal_opt(raw_swap) or DEC_ZERO
+
+        parsed_positions.append(
+            {
+                "file_row_idx": row_idx,
+                "ticket_id": ticket_id,
+                "open_srv_norm": open_srv_norm,
+                "close_srv_norm": close_srv_norm,
+                "symbol": clean_sym,
+                "underlying": underlying,
+                "asset_type": asset_type,
+                "pos_type": type_l,
+                "volume": vol_dec,
+                "open_price": open_p_dec,
+                "close_price": close_p_dec,
+                "sl_dec": sl_dec,
+                "mt5_comm": comm_dec,
+                "mt5_fee": fee_dec,
+                "mt5_swap": swap_dec,
+                "mt5_profit": profit_dec,
+            }
+        )
+
+    # Group by (ticket_id, open_srv_norm) and assign deterministic occ_idx = 0, 1, ...
+    grouped_pos: Dict[Tuple[str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for item in parsed_positions:
+        grouped_pos[(item["ticket_id"], item["open_srv_norm"])].append(item)
+
+    executions: List[Dict[str, Any]] = []
+    # Preserve deterministic order across groups by (open_srv_norm, ticket_id)
+    for (ticket_id, open_srv_norm) in sorted(grouped_pos.keys(), key=lambda k: (k[1], k[0])):
+        group_rows = sorted(
+            grouped_pos[(ticket_id, open_srv_norm)],
+            key=lambda it: (it["close_srv_norm"], it["file_row_idx"]),
+        )
+        position_id = f"mt5:{ticket_id}:{open_srv_norm}"
+        group_entries: List[Dict[str, Any]] = []
+        group_exits: List[Dict[str, Any]] = []
+        for occ_idx, item in enumerate(group_rows):
+            close_srv_norm = item["close_srv_norm"]
+            open_utc, open_et, open_date = mt5_server_time_to_utc_and_et(open_srv_norm, eff_tz)
+            close_utc, close_et, close_date = mt5_server_time_to_utc_and_et(close_srv_norm, eff_tz)
+
+            entry_side = "BUY" if item["pos_type"] == "buy" else "SELL"
+            exit_side = "SELL" if item["pos_type"] == "buy" else "BUY"
+            qty_s = dec_str(item["volume"], QTY_QUANT) or "0"
+            open_p_s = dec_str(item["open_price"], PRICE_QUANT) or "0"
+            close_p_s = dec_str(item["close_price"], PRICE_QUANT) or "0"
+            sl_d: Optional[Decimal] = item["sl_dec"]
+            broker_sl_s = dec_str(sl_d, PRICE_QUANT) if (sl_d is not None and sl_d > DEC_ZERO) else None
+
+            # Negate MT5 signs: MT5 reports commission/swap costs as negative and carry credits as positive
+            comm_exp_s = dec_str(-item["mt5_comm"], FEE_QUANT) or "0"
+            fees_exp_s = dec_str(-(item["mt5_swap"] + item["mt5_fee"]), FEE_QUANT) or "0"
+            gross_pnl_s = dec_str(item["mt5_profit"], FEE_QUANT) or "0"
+
+            raw_ref_e = f"mt5_v1|leg=E|ticket={ticket_id}|open={open_srv_norm}|close={close_srv_norm}"
+            raw_ref_x = f"mt5_v1|leg=X|ticket={ticket_id}|open={open_srv_norm}|close={close_srv_norm}"
+
+            group_entries.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_utc": open_utc,
+                    "exec_time_et": open_et,
+                    "trade_date_et": open_date,
+                    "symbol": item["symbol"],
+                    "underlying": item["underlying"],
+                    "asset_type": item["asset_type"],
+                    "multiplier": "1",
+                    "side": entry_side,
+                    "pos_effect": "TO OPEN",
+                    "qty": qty_s,
+                    "price": open_p_s,
+                    "commission": "0",
+                    "fees": "0",
+                    "fees_status": "final",
+                    "source": "mt5_report",
+                    "source_key": f"mt5_v1|{canon_acct}|{ticket_id}|{open_srv_norm}|occ{occ_idx}|ENTRY",
+                    "raw_ref": raw_ref_e,
+                    "position_id": position_id,
+                    "realized_gross_pnl": None,
+                    "broker_sl": broker_sl_s,
+                }
+            )
+            group_exits.append(
+                {
+                    "account": canon_acct,
+                    "exec_time_utc": close_utc,
+                    "exec_time_et": close_et,
+                    "trade_date_et": close_date,
+                    "symbol": item["symbol"],
+                    "underlying": item["underlying"],
+                    "asset_type": item["asset_type"],
+                    "multiplier": "1",
+                    "side": exit_side,
+                    "pos_effect": "TO CLOSE",
+                    "qty": qty_s,
+                    "price": close_p_s,
+                    "commission": comm_exp_s,
+                    "fees": fees_exp_s,
+                    "fees_status": "final",
+                    "source": "mt5_report",
+                    "source_key": f"mt5_v1|{canon_acct}|{ticket_id}|{open_srv_norm}|occ{occ_idx}|EXIT",
+                    "raw_ref": raw_ref_x,
+                    "position_id": position_id,
+                    "realized_gross_pnl": gross_pnl_s,
+                    "broker_sl": None,
+                }
+            )
+        # Emit ALL ENTRY legs strictly BEFORE ALL EXIT legs for this position group so even
+        # 0-second multi-row partial closes (open_srv_norm == close_srv_norm) stay merged in one trade.
+        executions.extend(group_entries)
+        executions.extend(group_exits)
+
+    return {
+        "format": fmt_label,
+        "is_mt5_report": True,
+        "has_positions_table": True,
+        "account": canon_acct,
+        "mt5_server_tz": eff_tz,
+        "executions": executions,
+        "quarantined": quarantined,
+        "warnings": warnings,
+        "pending_partials": [],
+    }
+
+
 def parse_trade_csv_bytes(
     raw_bytes: bytes,
     file_name: str,
     webull_account: str = "WEBULL_DEFAULT",
+    mt5_server_tz: str = DEFAULT_MT5_SERVER_TZ,
+    mt5_account_timezones: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Auto-detects and parses either a Thinkorswim Account Statement CSV or
-    a Webull Order Records CSV from raw bytes."""
+    """Auto-detects and parses Thinkorswim Account Statement CSV, Webull Order Records CSV,
+    or MetaTrader 5 `ReportHistory` (`.xlsx` / `.html` / `.htm` / `.csv`) from raw bytes."""
+    sniffed = sniff_import_bytes(raw_bytes, file_name=file_name, reraise_security=True)
+    if sniffed in ("mt5_xlsx", "mt5_html", "mt5_csv"):
+        return parse_mt5_report_bytes(
+            raw_bytes=raw_bytes,
+            file_name=file_name,
+            mt5_server_tz=mt5_server_tz,
+            mt5_account_timezones=mt5_account_timezones,
+        )
+    if raw_bytes[:4] == b"PK\x03\x04":
+        return {
+            "format": "unknown",
+            "account": "",
+            "executions": [],
+            "quarantined": [],
+            "warnings": [],
+            "pending_partials": [],
+        }
+    ext = os.path.splitext(str(file_name or "").strip().lower())[1]
+    if ext in (".html", ".htm"):
+        return {
+            "format": "unknown",
+            "account": "",
+            "executions": [],
+            "quarantined": [],
+            "warnings": [],
+            "pending_partials": [],
+        }
     tos_res = parse_tos_statement_bytes(raw_bytes, file_name=file_name)
     if tos_res.get("is_tos_statement"):
         return tos_res
@@ -5423,6 +7274,21 @@ def parse_ohlcv_1m_csv_bytes(
         a_clean = str(alias_s or "").strip().upper()
         if a_clean:
             accepted_sym_set.add(a_clean)
+    accepted_sym_base_set: set[str] = set(accepted_sym_set)
+    for a_s in list(accepted_sym_set):
+        if ":" in a_s:
+            rhs = a_s.split(":", 1)[1].strip()
+            if rhs:
+                accepted_sym_base_set.add(rhs)
+
+    def _matches_accepted_csv_symbol(raw_s: str) -> bool:
+        if raw_s in accepted_sym_set:
+            return True
+        if ":" in raw_s:
+            rhs = raw_s.split(":", 1)[1].strip()
+            if rhs and rhs in accepted_sym_base_set:
+                return True
+        return False
     start_utc, end_utc_excl, _ = et_date_utc_bounds(target_date_et)
     safe_name = _safe_csv_basename(file_name, "bars.csv")
     text = _decode_csv_bytes_strict(raw_bytes, safe_name)
@@ -5504,7 +7370,7 @@ def parse_ohlcv_1m_csv_bytes(
             row_sym_raw = row[sym_idx].strip().upper()
             if row_sym_raw:
                 observed_symbols.add(row_sym_raw)
-                if row_sym_raw not in accepted_sym_set:
+                if not _matches_accepted_csv_symbol(row_sym_raw):
                     continue
 
         try:
@@ -5560,7 +7426,7 @@ def parse_ohlcv_1m_csv_bytes(
             }
         )
 
-    if sym_idx is not None and observed_symbols and not (observed_symbols & accepted_sym_set):
+    if sym_idx is not None and observed_symbols and not any(_matches_accepted_csv_symbol(s) for s in observed_symbols):
         found_syms = ", ".join(sorted(observed_symbols)[:4])
         raise ValueError(
             f"{safe_name}: CSV contains symbol(s) {found_syms}, not {sym_target}."
@@ -5660,8 +7526,16 @@ def parse_ohlcv_1m_csv_bytes(
             f_lo = min(fill_prices) if fill_prices else 0.0
             f_hi = max(fill_prices) if fill_prices else 0.0
 
-            split_chk = normalize_bars_for_post_trade_split(
-                day_bars, valid_fills, bar_interval_min=bar_interval_min
+            is_fx_target = sym_target.startswith("FX:") or any(
+                str(f.get("asset_type") or "").strip().upper() in ("FOREX", "CFD", "FUTURE")
+                for f in valid_fills
+            )
+            split_chk = (
+                {"applied": False}
+                if is_fx_target
+                else normalize_bars_for_post_trade_split(
+                    day_bars, valid_fills, bar_interval_min=bar_interval_min
+                )
             )
             if split_chk["applied"]:
                 if not allow_split_adjusted:
@@ -6261,8 +8135,8 @@ class JournalDB:
             source_seq INTEGER NOT NULL DEFAULT 0,
             symbol TEXT NOT NULL,
             underlying TEXT NOT NULL,
-            asset_type TEXT NOT NULL CHECK(asset_type IN ('EQUITY', 'OPTION')),
-            multiplier TEXT NOT NULL CHECK(multiplier IN ('1', '100')),
+            asset_type TEXT NOT NULL CHECK(asset_type IN ('EQUITY', 'OPTION', 'FOREX', 'CFD', 'FUTURE')),
+            multiplier TEXT NOT NULL CHECK(LENGTH(TRIM(multiplier)) > 0),
             side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')),
             pos_effect TEXT,
             qty TEXT NOT NULL,
@@ -6271,7 +8145,10 @@ class JournalDB:
             fees TEXT,
             fees_status TEXT NOT NULL DEFAULT 'final' CHECK(fees_status IN ('final', 'provisional')),
             source TEXT NOT NULL,
-            raw_ref TEXT
+            raw_ref TEXT,
+            position_id TEXT DEFAULT NULL,
+            realized_gross_pnl TEXT DEFAULT NULL,
+            broker_sl TEXT DEFAULT NULL
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_exec_fifo ON executions(account, symbol, asset_type, exec_time_utc, source_seq, exec_id)",
@@ -6529,14 +8406,19 @@ class JournalDB:
         """Initializes SQLite tables/indexes under a continuous `BEGIN IMMEDIATE` write lock
         (no `executescript` implicit commit) and automatically takes a verified one-time
         pre-migration backup (`<db>.pre-v<N>.bak` for any `SCHEMA_VERSION >= 3` bump,
-        `<db>.pre_v2.bak` for legacy v1->v2 self-heal, `<db>.pre-v2_4.bak` before adding
-        additive v2.4 exclusion columns, or `<db>.pre-v2_7.bak` before adding additive
-        `daily_notes.tile_label`) BEFORE executing any migration DDL."""
+        `<db>.pre_v2.bak` for legacy v1->v2 self-heal, `<db>.pre-v2_4.bak` / `pre-v2_7.bak` /
+        `pre-v2_9.bak` / `pre-v2_10.bak` before additive v2-compatible migrations) BEFORE
+        executing any migration DDL."""
         needs_v2_heal = False
+        needs_v2_10_fifo_heal = False
         target_version = int(SCHEMA_VERSION)
         with self._write_lock:
             conn = self._connect()
             try:
+                # Must disable foreign_keys BEFORE BEGIN IMMEDIATE (SQLite ignores PRAGMA foreign_keys
+                # inside an active transaction) so an in-place `executions` table rebuild never triggers
+                # ON DELETE CASCADE on `exec_aliases`.
+                conn.execute("PRAGMA foreign_keys = OFF;")
                 conn.execute("BEGIN IMMEDIATE;")
                 ver_row = conn.execute("PRAGMA user_version;").fetchone()
                 cur_version = int(ver_row[0] if ver_row else 0)
@@ -6545,11 +8427,15 @@ class JournalDB:
                     raise RuntimeError(
                         f"Database schema version ({cur_version}) is newer than supported SCHEMA_VERSION ({target_version})."
                     )
-                has_exec_table = (
-                    conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'executions'"
-                    ).fetchone()
-                    is not None
+                exec_master_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'executions'"
+                ).fetchone()
+                has_exec_table = exec_master_row is not None
+                exec_sql = str(exec_master_row["sql"] or "") if exec_master_row else ""
+                existing_exec_cols = (
+                    {str(r["name"]) for r in conn.execute("PRAGMA table_info(executions)").fetchall()}
+                    if has_exec_table
+                    else set()
                 )
                 has_trades_table = (
                     conn.execute(
@@ -6560,6 +8446,17 @@ class JournalDB:
                 existing_trade_cols = (
                     {str(r["name"]) for r in conn.execute("PRAGMA table_info(trades)").fetchall()}
                     if has_trades_table
+                    else set()
+                )
+                has_ann_table = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trade_annotations'"
+                    ).fetchone()
+                    is not None
+                )
+                existing_ann_cols = (
+                    {str(r["name"]) for r in conn.execute("PRAGMA table_info(trade_annotations)").fetchall()}
+                    if has_ann_table
                     else set()
                 )
                 has_daily_notes_table = (
@@ -6585,6 +8482,19 @@ class JournalDB:
                     else set()
                 )
 
+                needs_exec_rebuild = bool(
+                    has_exec_table
+                    and (
+                        "'FOREX'" not in exec_sql
+                        or not {"position_id", "realized_gross_pnl", "broker_sl"}.issubset(existing_exec_cols)
+                    )
+                )
+                needs_v2_10_cols = bool(
+                    needs_exec_rebuild
+                    or (has_trades_table and "planned_risk_dollars" not in existing_trade_cols)
+                    or (has_ann_table and "planned_risk_dollars" not in existing_ann_cols)
+                )
+
                 # Universal pre-migration SQLite backup gate (runs inside BEGIN IMMEDIATE BEFORE any DDL)
                 if has_exec_table and cur_version < target_version:
                     if cur_version < 2 and target_version == 2:
@@ -6600,12 +8510,98 @@ class JournalDB:
                 elif has_exec_table and has_ohlcv_days_table and "bars_zblob" not in existing_ohlcv_days_cols:
                     # One-time verified backup before adding additive v2-compatible ohlcv_days lookback/zblob columns
                     self._create_verified_backup(conn, "pre-v2_9.bak")
+                elif has_exec_table and needs_v2_10_cols:
+                    # One-time verified backup before v2.10 executions rebuild + 1R columns
+                    self._create_verified_backup(conn, "pre-v2_10.bak")
+
+                # Safe in-place `executions` table rebuild (BEFORE _CORE_SCHEMA_DDL creates indexes):
+                # NEVER rename the old `executions` table first (SQLite >= 3.26 rewrites FK targets in `exec_aliases`).
+                if needs_exec_rebuild:
+                    old_exec_cnt = int(conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0])
+                    has_aliases_tbl = (
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exec_aliases'"
+                        ).fetchone()
+                        is not None
+                    )
+                    old_alias_cnt = (
+                        int(conn.execute("SELECT COUNT(*) FROM exec_aliases").fetchone()[0])
+                        if has_aliases_tbl
+                        else 0
+                    )
+                    conn.execute("DROP TABLE IF EXISTS executions_v210_new;")
+                    conn.execute(
+                        """
+                        CREATE TABLE executions_v210_new (
+                            exec_id TEXT PRIMARY KEY,
+                            account TEXT NOT NULL,
+                            exec_time_utc TEXT NOT NULL,
+                            exec_time_et TEXT NOT NULL,
+                            trade_date_et TEXT NOT NULL,
+                            source_seq INTEGER NOT NULL DEFAULT 0,
+                            symbol TEXT NOT NULL,
+                            underlying TEXT NOT NULL,
+                            asset_type TEXT NOT NULL CHECK(asset_type IN ('EQUITY', 'OPTION', 'FOREX', 'CFD', 'FUTURE')),
+                            multiplier TEXT NOT NULL CHECK(LENGTH(TRIM(multiplier)) > 0),
+                            side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')),
+                            pos_effect TEXT,
+                            qty TEXT NOT NULL,
+                            price TEXT NOT NULL,
+                            commission TEXT,
+                            fees TEXT,
+                            fees_status TEXT NOT NULL DEFAULT 'final' CHECK(fees_status IN ('final', 'provisional')),
+                            source TEXT NOT NULL,
+                            raw_ref TEXT,
+                            position_id TEXT DEFAULT NULL,
+                            realized_gross_pnl TEXT DEFAULT NULL,
+                            broker_sl TEXT DEFAULT NULL
+                        )
+                        """
+                    )
+                    pos_id_expr = "position_id" if "position_id" in existing_exec_cols else "NULL"
+                    rgp_expr = "realized_gross_pnl" if "realized_gross_pnl" in existing_exec_cols else "NULL"
+                    bsl_expr = "broker_sl" if "broker_sl" in existing_exec_cols else "NULL"
+                    conn.execute(
+                        f"""
+                        INSERT INTO executions_v210_new (
+                            exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                            source_seq, symbol, underlying, asset_type, multiplier,
+                            side, pos_effect, qty, price, commission, fees, fees_status,
+                            source, raw_ref, position_id, realized_gross_pnl, broker_sl
+                        )
+                        SELECT exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
+                               source_seq, symbol, underlying, asset_type, multiplier,
+                               side, pos_effect, qty, price, commission, fees, fees_status,
+                               source, raw_ref, {pos_id_expr}, {rgp_expr}, {bsl_expr}
+                          FROM executions
+                        """
+                    )
+                    new_exec_cnt = int(conn.execute("SELECT COUNT(*) FROM executions_v210_new").fetchone()[0])
+                    if new_exec_cnt != old_exec_cnt:
+                        raise RuntimeError(
+                            f"executions v2.10 rebuild row count mismatch: expected {old_exec_cnt}, got {new_exec_cnt}"
+                        )
+                    conn.execute("DROP TABLE executions;")
+                    conn.execute("ALTER TABLE executions_v210_new RENAME TO executions;")
+                    if has_aliases_tbl:
+                        new_alias_cnt = int(conn.execute("SELECT COUNT(*) FROM exec_aliases").fetchone()[0])
+                        if new_alias_cnt != old_alias_cnt:
+                            raise RuntimeError(
+                                f"exec_aliases row count changed during executions rebuild: expected {old_alias_cnt}, got {new_alias_cnt}"
+                            )
 
                 for ddl_stmt in self._CORE_SCHEMA_DDL:
                     conn.execute(ddl_stmt)
 
-                # Add `is_excluded` / `exclude_reason` strictly via ALTER TABLE so fresh and upgraded DBs
-                # share identical trailing column order (preserving v2.3.0 `.prev` explicit 30-col INSERT compatibility)
+                if needs_exec_rebuild:
+                    fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+                    if fk_violations:
+                        raise RuntimeError(
+                            f"Foreign key check failed after executions v2.10 rebuild ({len(fk_violations)} violation(s))."
+                        )
+
+                # Add `is_excluded` / `exclude_reason` / `is_flip_origin` / v2.10 1R columns strictly via
+                # ALTER TABLE so fresh and upgraded DBs share identical trailing column order.
                 trade_cols_now = {str(r["name"]) for r in conn.execute("PRAGMA table_info(trades)").fetchall()}
                 if "is_excluded" not in trade_cols_now:
                     conn.execute("ALTER TABLE trades ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0")
@@ -6613,6 +8609,22 @@ class JournalDB:
                     conn.execute("ALTER TABLE trades ADD COLUMN exclude_reason TEXT NOT NULL DEFAULT ''")
                 if "is_flip_origin" not in trade_cols_now:
                     conn.execute("ALTER TABLE trades ADD COLUMN is_flip_origin INTEGER NOT NULL DEFAULT 0")
+                if "planned_stop_price" not in trade_cols_now:
+                    conn.execute("ALTER TABLE trades ADD COLUMN planned_stop_price REAL DEFAULT NULL")
+                if "planned_risk_dollars" not in trade_cols_now:
+                    conn.execute("ALTER TABLE trades ADD COLUMN planned_risk_dollars REAL DEFAULT NULL")
+                if "broker_reported_sl" not in trade_cols_now:
+                    conn.execute("ALTER TABLE trades ADD COLUMN broker_reported_sl REAL DEFAULT NULL")
+
+                ann_cols_now = {str(r["name"]) for r in conn.execute("PRAGMA table_info(trade_annotations)").fetchall()}
+                if "planned_stop_price" not in ann_cols_now:
+                    conn.execute("ALTER TABLE trade_annotations ADD COLUMN planned_stop_price REAL DEFAULT NULL")
+                if "planned_risk_dollars" not in ann_cols_now:
+                    conn.execute("ALTER TABLE trade_annotations ADD COLUMN planned_risk_dollars REAL DEFAULT NULL")
+                if "risk_source" not in ann_cols_now:
+                    conn.execute("ALTER TABLE trade_annotations ADD COLUMN risk_source TEXT NOT NULL DEFAULT ''")
+                if "entry_qty" not in ann_cols_now:
+                    conn.execute("ALTER TABLE trade_annotations ADD COLUMN entry_qty TEXT NOT NULL DEFAULT ''")
 
                 lot_cols_now = {str(r["name"]) for r in conn.execute("PRAGMA table_info(lot_matches)").fetchall()}
                 if "is_excluded" not in lot_cols_now:
@@ -6650,7 +8662,21 @@ class JournalDB:
                 elif cur_version < target_version:
                     conn.execute(f"PRAGMA user_version = {target_version};")
 
+                # Detect post-rollback condition where MT5 `position_id` executions exist while
+                # `fifo_engine_ver != 'v2_10'` (e.g. after rolling back and re-upgrading).
+                has_pos_id_exec = (
+                    conn.execute("SELECT 1 FROM executions WHERE position_id IS NOT NULL LIMIT 1").fetchone()
+                    is not None
+                )
+                if has_pos_id_exec:
+                    ver_meta = conn.execute(
+                        "SELECT meta_value FROM journal_meta WHERE meta_key = 'fifo_engine_ver'"
+                    ).fetchone()
+                    if not ver_meta or str(ver_meta["meta_value"] or "") != "v2_10":
+                        needs_v2_10_fifo_heal = True
+
                 conn.execute("COMMIT;")
+                conn.execute("PRAGMA foreign_keys = ON;")
             except Exception:
                 try:
                     if conn.in_transaction:
@@ -6667,6 +8693,8 @@ class JournalDB:
             self._heal_duplicate_schwab_tx_on_startup()
             self._heal_duplicate_webull_cross_source_on_startup()
             self._heal_overrides_on_startup()
+            if needs_v2_10_fifo_heal:
+                self.rebuild_trades()
 
     def _migrate_v1_to_v2(self) -> Dict[str, Any]:
         """Idempotent, self-verifying v1 -> v2 live DB heal:
@@ -8488,7 +10516,8 @@ class JournalDB:
             try:
                 conn2.execute("BEGIN IMMEDIATE;")
                 anns = conn2.execute(
-                    "SELECT trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc "
+                    "SELECT trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc, "
+                    "planned_stop_price, planned_risk_dollars, risk_source, entry_qty "
                     "FROM trade_annotations WHERE account = ?",
                     (new_a,),
                 ).fetchall()
@@ -8503,8 +10532,9 @@ class JournalDB:
                         conn2.execute(
                             """
                             INSERT OR REPLACE INTO trade_annotations (
-                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc,
+                                planned_stop_price, planned_risk_dollars, risk_source, entry_qty
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 new_tid,
@@ -8517,6 +10547,10 @@ class JournalDB:
                                 ann["tags_json"],
                                 ann["notes"],
                                 ann["updated_at_utc"],
+                                ann["planned_stop_price"],
+                                ann["planned_risk_dollars"],
+                                ann["risk_source"],
+                                ann["entry_qty"],
                             ),
                         )
                 conn2.execute("COMMIT;")
@@ -8670,15 +10704,79 @@ class JournalDB:
                         claimed_eids_by_src[src].add(eid)
                         cur_ex = conn.execute(
                             """
-                            SELECT account, symbol, source, fees_status, price, commission, fees,
-                                   raw_ref, exec_time_utc, exec_time_et, trade_date_et
+                            SELECT account, symbol, source, fees_status, qty, price, multiplier,
+                                   commission, fees, raw_ref, exec_time_utc, exec_time_et, trade_date_et,
+                                   position_id, realized_gross_pnl, broker_sl
                               FROM executions
                              WHERE exec_id = ?
                             """,
                             (eid,),
                         ).fetchone()
                         did_upg = False
-                        if cur_ex:
+                        if cur_ex and src == "mt5_report":
+                            pos_id_inc = ex.get("position_id")
+                            rgp_dec_inc = to_decimal(ex.get("realized_gross_pnl"))
+                            rgp_s_inc = dec_str(rgp_dec_inc, FEE_QUANT) if rgp_dec_inc is not None else None
+                            bsl_dec_inc = to_decimal(ex.get("broker_sl"))
+                            bsl_s_inc = (
+                                dec_str(bsl_dec_inc, PRICE_QUANT)
+                                if (bsl_dec_inc is not None and bsl_dec_inc > DEC_ZERO)
+                                else None
+                            )
+                            inc_comm_s = comm_s if comm_s is not None else "0"
+                            inc_fees_s = fees_s if fees_s is not None else "0"
+                            inc_rr_s = str(ex.get("raw_ref") or "")
+                            mt5_diff = (
+                                str(cur_ex["qty"] or "") != qty_s
+                                or str(cur_ex["price"] or "") != price_s
+                                or str(cur_ex["multiplier"] or "") != mult_s
+                                or str(cur_ex["commission"] if cur_ex["commission"] is not None else "0") != inc_comm_s
+                                or str(cur_ex["fees"] if cur_ex["fees"] is not None else "0") != inc_fees_s
+                                or cur_ex["position_id"] != pos_id_inc
+                                or cur_ex["realized_gross_pnl"] != rgp_s_inc
+                                or cur_ex["broker_sl"] != bsl_s_inc
+                                or str(cur_ex["exec_time_utc"] or "") != str(ex["exec_time_utc"] or "")
+                                or str(cur_ex["exec_time_et"] or "") != str(ex["exec_time_et"] or "")
+                                or str(cur_ex["trade_date_et"] or "") != str(ex["trade_date_et"] or "")
+                                or str(cur_ex["raw_ref"] or "") != inc_rr_s
+                            )
+                            if mt5_diff:
+                                old_et_m = str(cur_ex["exec_time_et"] or "")
+                                new_et_m = str(ex["exec_time_et"] or "")
+                                if old_et_m and new_et_m and old_et_m != new_et_m:
+                                    time_reanchors.append(
+                                        (str(cur_ex["account"]), str(cur_ex["symbol"]), old_et_m, new_et_m)
+                                    )
+                                    time_repaired_fills += 1
+                                conn.execute(
+                                    """
+                                    UPDATE executions
+                                       SET qty = ?, price = ?, multiplier = ?, commission = ?, fees = ?,
+                                           fees_status = ?, position_id = ?, realized_gross_pnl = ?,
+                                           broker_sl = ?, exec_time_utc = ?, exec_time_et = ?,
+                                           trade_date_et = ?, raw_ref = ?
+                                     WHERE exec_id = ?
+                                    """,
+                                    (
+                                        qty_s,
+                                        price_s,
+                                        mult_s,
+                                        inc_comm_s,
+                                        inc_fees_s,
+                                        f_status,
+                                        pos_id_inc,
+                                        rgp_s_inc,
+                                        bsl_s_inc,
+                                        ex["exec_time_utc"],
+                                        ex["exec_time_et"],
+                                        ex["trade_date_et"],
+                                        inc_rr_s,
+                                        eid,
+                                    ),
+                                )
+                                upgraded_fills += 1
+                                did_upg = True
+                        elif cur_ex:
                             cur_tot_fee = (to_decimal(cur_ex["commission"], DEC_ZERO) or DEC_ZERO) + (
                                 to_decimal(cur_ex["fees"], DEC_ZERO) or DEC_ZERO
                             )
@@ -9458,14 +11556,23 @@ class JournalDB:
 
                     # Brand-new execution: assign immutable deterministic exec_id from first-seen source_key
                     exec_id = hashlib.sha256(f"{src}:{src_key}".encode("utf-8")).hexdigest()
+                    pos_id_val = ex.get("position_id")
+                    rgp_dec_val = to_decimal(ex.get("realized_gross_pnl"))
+                    rgp_val = dec_str(rgp_dec_val, FEE_QUANT) if rgp_dec_val is not None else None
+                    bsl_dec_val = to_decimal(ex.get("broker_sl"))
+                    bsl_val = (
+                        dec_str(bsl_dec_val, PRICE_QUANT)
+                        if (bsl_dec_val is not None and bsl_dec_val > DEC_ZERO)
+                        else None
+                    )
                     conn.execute(
                         """
                         INSERT INTO executions (
                             exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
                             source_seq, symbol, underlying, asset_type, multiplier,
                             side, pos_effect, qty, price, commission, fees, fees_status,
-                            source, raw_ref
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            source, raw_ref, position_id, realized_gross_pnl, broker_sl
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             exec_id,
@@ -9487,6 +11594,9 @@ class JournalDB:
                             f_status,
                             src,
                             ex.get("raw_ref", ""),
+                            pos_id_val,
+                            rgp_val,
+                            bsl_val,
                         ),
                     )
                     conn.execute(
@@ -9569,12 +11679,13 @@ class JournalDB:
                                 )
 
                 for f_sha, f_name, f_cnt in file_hashes_to_record:
+                    clean_fn = _scrub_filename_account_digits(f_name, "imported.csv")
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO import_files (file_sha256, file_name, imported_at_utc, fills_count)
                         VALUES (?, ?, ?, ?)
                         """,
-                        (f_sha, f_name, ts_now, f_cnt),
+                        (f_sha, clean_fn, ts_now, f_cnt),
                     )
 
                 conn.execute("COMMIT;")
@@ -9718,16 +11829,21 @@ class JournalDB:
         s = str(path_or_ref or "")
         if not s:
             return s
-        # Keep non-path symbolic refs (like "schwab_api") unchanged
+        # Scrub 5+ consecutive account digits from upload refs and filenames
+        if s.startswith("upload:"):
+            return "upload:" + re.sub(r"\d{5,}", "[ACCT]", s[len("upload:"):])
+        # Keep non-path symbolic refs (like "schwab_api") unchanged unless containing 5+ digits
         if not os.path.isabs(s) and "/" not in s and "\\" not in s:
-            return s
+            return re.sub(r"\d{5,}", "[ACCT]", s)
+        out_s = s
         for home_cand in (os.path.expanduser("~"), USER_HOME):
             if not home_cand:
                 continue
             disp = format_home_relative_display_path(s, home_dir=home_cand)
             if disp.startswith("~"):
-                return disp
-        return s
+                out_s = disp
+                break
+        return re.sub(r"\d{5,}", "[ACCT]", out_s)
 
     # --------------------------------------------------------------------------
     # Bidirectional Schwab/TOS Day Reconciler & Unified CSV Importer (Files + Folder)
@@ -10281,10 +12397,14 @@ class JournalDB:
         force_rescan: bool = False,
         target_ref: str = "browser_upload",
         webull_account: str = "WEBULL_DEFAULT",
+        mt5_server_tz: str = DEFAULT_MT5_SERVER_TZ,
+        mt5_account_timezones: Optional[Dict[str, str]] = None,
+        mt5_seed_sl_as_1r: bool = False,
     ) -> Dict[str, Any]:
-        """Unified importer for 1..N TOS Account Statement and/or Webull Order Records `.csv` byte payloads.
-        Deduplicates unchanged files via SHA-256, reconciles TOS day snapshots + Webull terminal fills,
-        and performs a single deferred FIFO rebuild at the end of the batch."""
+        """Unified importer for 1..N TOS Account Statement (`.csv`), Webull Order Records (`.csv`),
+        and MetaTrader 5 `ReportHistory` (`.xlsx` / `.html` / `.htm` / `.csv`) byte payloads.
+        Deduplicates unchanged files via SHA-256, reconciles TOS day snapshots + Webull terminal fills
+        + MT5 paired positions, and performs a single deferred FIFO rebuild at the end of the batch."""
         known_hashes: set[str] = set()
         if not force_rescan:
             conn = self._connect()
@@ -10300,6 +12420,9 @@ class JournalDB:
         files_unchanged_skipped = 0
         tos_files = 0
         webull_files = 0
+        mt5_files = 0
+        mt5_formats_seen: set[str] = set()
+        mt5_accounts_seen: set[str] = set()
         unrecognized_files = 0
 
         all_quarantined: List[Dict[str, Any]] = []
@@ -10310,11 +12433,14 @@ class JournalDB:
         tos_day_candidates: Dict[Tuple[str, str], List[List[Dict[str, Any]]]] = collections.defaultdict(list)
         tos_cb_entries: Dict[Tuple[str, str], List[Tuple[str, str, str, str, str, str, Decimal, Decimal]]] = {}
         webull_execs: List[Dict[str, Any]] = []
+        mt5_execs: List[Dict[str, Any]] = []
 
         canon_wb_acct = canonicalize_webull_account(webull_account)
+        eff_mt5_tz = normalize_mt5_server_tz(mt5_server_tz, strict=False)
 
         for raw_name, raw_bytes in files:
             safe_name = _safe_csv_basename(raw_name, "upload.csv")
+            scrubbed_name = _scrub_filename_account_digits(safe_name, "upload.csv")
             files_scanned += 1
             f_sha = hashlib.sha256(raw_bytes).hexdigest()
             if f_sha in known_hashes:
@@ -10326,9 +12452,11 @@ class JournalDB:
                     raw_bytes=raw_bytes,
                     file_name=safe_name,
                     webull_account=canon_wb_acct,
+                    mt5_server_tz=eff_mt5_tz,
+                    mt5_account_timezones=mt5_account_timezones,
                 )
             except Exception as exc:
-                all_warnings.append(f"{safe_name}: rejected ({exc})")
+                all_warnings.append(f"{scrubbed_name}: rejected ({exc})")
                 continue
 
             fmt = parsed.get("format")
@@ -10351,7 +12479,7 @@ class JournalDB:
 
                 all_quarantined.extend(parsed["quarantined"])
                 all_warnings.extend(parsed["warnings"])
-                hashes_to_record.append((f_sha, safe_name, len(parsed["executions"])))
+                hashes_to_record.append((f_sha, scrubbed_name, len(parsed["executions"])))
                 known_hashes.add(f_sha)
 
             elif fmt == "webull_csv":
@@ -10360,8 +12488,22 @@ class JournalDB:
                 all_quarantined.extend(parsed["quarantined"])
                 all_warnings.extend(parsed["warnings"])
                 pending_partials.extend(parsed.get("pending_partials") or [])
-                hashes_to_record.append((f_sha, safe_name, len(parsed["executions"])))
+                hashes_to_record.append((f_sha, scrubbed_name, len(parsed["executions"])))
                 known_hashes.add(f_sha)
+
+            elif fmt in ("mt5_xlsx", "mt5_html", "mt5_csv"):
+                all_quarantined.extend(parsed["quarantined"])
+                all_warnings.extend(parsed["warnings"])
+                if parsed.get("has_positions_table", True):
+                    mt5_files += 1
+                    mt5_formats_seen.add(str(fmt))
+                    if parsed.get("account"):
+                        mt5_accounts_seen.add(str(parsed["account"]))
+                    mt5_execs.extend(parsed["executions"])
+                    hashes_to_record.append((f_sha, scrubbed_name, len(parsed["executions"])))
+                    known_hashes.add(f_sha)
+                else:
+                    unrecognized_files += 1
             else:
                 unrecognized_files += 1
 
@@ -10406,10 +12548,14 @@ class JournalDB:
             combined_execs: List[Dict[str, Any]] = []
             combined_execs.extend(chosen_tos_execs)
             combined_execs.extend(webull_execs)
+            combined_execs.extend(mt5_execs)
 
-            if tos_files > 0 and webull_files > 0:
+            present_brokers = sum(1 for c in (tos_files, webull_files, mt5_files) if c > 0)
+            if present_brokers > 1:
                 src_label = "mixed_csv"
-            elif webull_files > 0 and tos_files == 0:
+            elif mt5_files > 0:
+                src_label = next(iter(mt5_formats_seen)) if len(mt5_formats_seen) == 1 else "mt5_report"
+            elif webull_files > 0:
                 src_label = "webull_csv"
             else:
                 src_label = "tos_csv"
@@ -10452,11 +12598,24 @@ class JournalDB:
                 result["open_trades"] = rb["open_trades"]
                 result["orphan_closes"] = rb["orphan_closes"]
 
+            sl_seeded_count = 0
+            if mt5_seed_sl_as_1r and mt5_files > 0 and did_change and mt5_accounts_seen:
+                for m_acct in sorted(mt5_accounts_seen):
+                    seed_res = self.batch_apply_trade_risk(
+                        mode="seed_broker_sl",
+                        account=m_acct,
+                        only_untagged=True,
+                    )
+                    sl_seeded_count += int(seed_res.get("updated_count") or 0)
+
             result["skipped_fills"] += pre_skipped_fills
             result["upgraded_fills"] += pre_upgraded_fills
             result["files_unchanged_skipped"] = files_unchanged_skipped
             result["tos_files"] = tos_files
             result["webull_files"] = webull_files
+            result["mt5_files"] = mt5_files
+            result["mt5_accounts"] = sorted(mt5_accounts_seen)
+            result["mt5_sl_seeded_count"] = sl_seeded_count
             result["unrecognized_files"] = unrecognized_files
             result["non_tos_skipped"] = unrecognized_files
             result["superseded_days"] = superseded_days
@@ -10474,26 +12633,44 @@ class JournalDB:
         folder_path: str,
         force_rescan: bool = False,
         webull_account: str = "WEBULL_DEFAULT",
+        mt5_server_tz: str = DEFAULT_MT5_SERVER_TZ,
+        mt5_account_timezones: Optional[Dict[str, str]] = None,
+        mt5_seed_sl_as_1r: bool = False,
     ) -> Dict[str, Any]:
         root = pathlib.Path(folder_path)
         if not root.exists() or not root.is_dir():
             raise ValueError(f"Folder does not exist: {folder_path}")
 
-        csv_paths = sorted(p for p in root.rglob("*.csv") if p.is_file())
+        supported_exts = {".csv", ".xlsx", ".html", ".htm"}
+        candidate_paths = sorted(
+            p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in supported_exts
+        )
         file_pairs: List[Tuple[str, bytes]] = []
         read_warnings: List[str] = []
-        for p in csv_paths:
+        pre_unrecognized = 0
+        for p in candidate_paths:
+            fmt_sniff = sniff_import_file(str(p))
+            if fmt_sniff == "unknown":
+                pre_unrecognized += 1
+                continue
             try:
                 file_pairs.append((p.name, p.read_bytes()))
             except Exception as exc:
-                read_warnings.append(f"{p.name}: could not read file ({exc})")
+                read_warnings.append(f"{_scrub_filename_account_digits(p.name, 'file')}: could not read file ({exc})")
 
         res = self.import_csv_files(
             files=file_pairs,
             force_rescan=force_rescan,
             target_ref=str(root),
             webull_account=webull_account,
+            mt5_server_tz=mt5_server_tz,
+            mt5_account_timezones=mt5_account_timezones,
+            mt5_seed_sl_as_1r=mt5_seed_sl_as_1r,
         )
+        if pre_unrecognized > 0:
+            res["files_scanned"] += pre_unrecognized
+            res["unrecognized_files"] = int(res.get("unrecognized_files") or 0) + pre_unrecognized
+            res["non_tos_skipped"] = int(res.get("non_tos_skipped") or 0) + pre_unrecognized
         if read_warnings:
             res["files_scanned"] += len(read_warnings)
             res["warnings"] = (read_warnings + res["warnings"])[:50]
@@ -10508,13 +12685,302 @@ class JournalDB:
         folder_path: str,
         force_rescan: bool = False,
         webull_account: str = "WEBULL_DEFAULT",
+        mt5_server_tz: str = DEFAULT_MT5_SERVER_TZ,
+        mt5_account_timezones: Optional[Dict[str, str]] = None,
+        mt5_seed_sl_as_1r: bool = False,
     ) -> Dict[str, Any]:
-        """Backward-compatible folder import entry point (now handles both TOS & Webull CSVs)."""
+        """Backward-compatible folder import entry point (handles TOS, Webull, and MT5 reports)."""
         return self.import_csv_folder(
             folder_path=folder_path,
             force_rescan=force_rescan,
             webull_account=webull_account,
+            mt5_server_tz=mt5_server_tz,
+            mt5_account_timezones=mt5_account_timezones,
+            mt5_seed_sl_as_1r=mt5_seed_sl_as_1r,
         )
+
+    def reproject_mt5_account_timezone(
+        self,
+        tz_id: str,
+        account: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Instant in-place re-projection of MT5 execution timestamps from stored slash-free
+        `raw_ref` (`open=` / `close=`) into a new `tz_id`, with deterministic `first_open_exec_id`
+        re-anchoring of `trade_annotations` and `trade_overrides` (Grid-EA same-second safe)."""
+        tz_norm = normalize_mt5_server_tz(tz_id, strict=True)
+        acct_s = str(account or "").strip().upper()
+        filter_single = bool(acct_s and acct_s not in ("ALL", "MT5"))
+        if filter_single and not re.fullmatch(r"MT5_(?:DEFAULT|[A-Z0-9]{3,8})", acct_s):
+            raise ValueError(f"Invalid MT5 account key: {account!r}")
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                if filter_single:
+                    exec_rows = conn.execute(
+                        """
+                        SELECT exec_id, account, exec_time_utc, exec_time_et, trade_date_et, raw_ref
+                          FROM executions
+                         WHERE source = 'mt5_report' AND UPPER(account) = ?
+                        """,
+                        (acct_s,),
+                    ).fetchall()
+                    old_te_rows = conn.execute(
+                        """
+                        SELECT te.trade_id, te.exec_id
+                          FROM trade_executions te
+                          JOIN trades t ON t.trade_id = te.trade_id
+                         WHERE te.leg_role = 'ENTRY' AND UPPER(t.account) = ?
+                         ORDER BY te.trade_id ASC, te.exec_time_et ASC, te.exec_id ASC
+                        """,
+                        (acct_s,),
+                    ).fetchall()
+                else:
+                    exec_rows = conn.execute(
+                        """
+                        SELECT exec_id, account, exec_time_utc, exec_time_et, trade_date_et, raw_ref
+                          FROM executions
+                         WHERE source = 'mt5_report' AND UPPER(account) LIKE 'MT5\\_%' ESCAPE '\\'
+                        """
+                    ).fetchall()
+                    old_te_rows = conn.execute(
+                        """
+                        SELECT te.trade_id, te.exec_id
+                          FROM trade_executions te
+                          JOIN trades t ON t.trade_id = te.trade_id
+                         WHERE te.leg_role = 'ENTRY' AND UPPER(t.account) LIKE 'MT5\\_%' ESCAPE '\\'
+                         ORDER BY te.trade_id ASC, te.exec_time_et ASC, te.exec_id ASC
+                        """
+                    ).fetchall()
+
+                old_tid_to_first_open_eid: Dict[str, str] = {}
+                for ter in old_te_rows:
+                    otid = str(ter["trade_id"])
+                    if otid not in old_tid_to_first_open_eid:
+                        old_tid_to_first_open_eid[otid] = str(ter["exec_id"])
+
+                old_tids = list(old_tid_to_first_open_eid.keys())
+                old_tid_set = set(old_tids)
+                snap_anns: Dict[str, Dict[str, Any]] = {}
+                snap_ovs: Dict[str, Dict[str, Any]] = {}
+                if old_tid_set:
+                    acct_where_sql = "UPPER(account) = ?" if filter_single else "UPPER(account) LIKE 'MT5\\_%' ESCAPE '\\'"
+                    acct_where_params: Tuple[Any, ...] = (acct_s,) if filter_single else ()
+                    for ar in conn.execute(
+                        f"""
+                        SELECT trade_id, account, symbol, side, entry_time_et, mae, mfe,
+                               tags_json, notes, updated_at_utc,
+                               planned_stop_price, planned_risk_dollars, risk_source, entry_qty
+                          FROM trade_annotations
+                         WHERE {acct_where_sql}
+                        """,
+                        acct_where_params,
+                    ).fetchall():
+                        atid = str(ar["trade_id"])
+                        if atid in old_tid_set:
+                            snap_anns[atid] = dict(ar)
+                    for ovr in conn.execute(
+                        f"""
+                        SELECT trade_id, account, symbol, underlying, side, entry_time_et, entry_qty,
+                               track_state, custom_commissions, custom_fees, updated_at_utc
+                          FROM trade_overrides
+                         WHERE {acct_where_sql}
+                        """,
+                        acct_where_params,
+                    ).fetchall():
+                        otid_ov = str(ovr["trade_id"])
+                        if otid_ov in old_tid_set:
+                            snap_ovs[otid_ov] = dict(ovr)
+
+                updated_execs = 0
+                skipped_execs = 0
+                for er in exec_rows:
+                    rr = str(er["raw_ref"] or "")
+                    if not rr.startswith("mt5_v1|"):
+                        skipped_execs += 1
+                        continue
+                    kv: Dict[str, str] = {}
+                    for part in rr.split("|")[1:]:
+                        if "=" in part:
+                            pk, pv = part.split("=", 1)
+                            kv[pk.strip()] = pv.strip()
+                    leg_v = kv.get("leg", "")
+                    srv_ts = kv.get("open", "") if leg_v == "E" else (kv.get("close", "") if leg_v == "X" else "")
+                    if not srv_ts:
+                        skipped_execs += 1
+                        continue
+                    try:
+                        new_utc, new_et, new_date = mt5_server_time_to_utc_and_et(srv_ts, tz_norm)
+                    except ValueError:
+                        skipped_execs += 1
+                        continue
+                    if (
+                        str(er["exec_time_utc"] or "") != new_utc
+                        or str(er["exec_time_et"] or "") != new_et
+                        or str(er["trade_date_et"] or "") != new_date
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE executions
+                               SET exec_time_utc = ?, exec_time_et = ?, trade_date_et = ?
+                             WHERE exec_id = ?
+                            """,
+                            (new_utc, new_et, new_date, er["exec_id"]),
+                        )
+                        updated_execs += 1
+
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+            if updated_execs == 0:
+                return {
+                    "tz_id": tz_norm,
+                    "account": acct_s if filter_single else "MT5",
+                    "updated_executions": 0,
+                    "skipped_executions": skipped_execs,
+                    "reanchored_annotations": 0,
+                    "reanchored_overrides": 0,
+                }
+
+            self.rebuild_trades()
+
+            # Deterministically re-anchor `trade_annotations` and `trade_overrides` via `first_open_exec_id -> new_trade_id`.
+            # Clear ALL old + new target MT5 trade_ids first (in 500-item chunks) so intermediate Tier-2/3 matches during
+            # `rebuild_trades()` can never leave behind phantom-cloned annotations or overrides on shifted sibling trades.
+            reanchored_anns = 0
+            reanchored_ovs = 0
+            if snap_anns or snap_ovs:
+                conn2 = self._connect()
+                try:
+                    conn2.execute("BEGIN IMMEDIATE;")
+                    if filter_single:
+                        new_te_rows = conn2.execute(
+                            """
+                            SELECT te.exec_id, te.trade_id, t.account, t.symbol, t.underlying, t.side, t.entry_time_et, t.total_shares
+                              FROM trade_executions te
+                              JOIN trades t ON t.trade_id = te.trade_id
+                             WHERE te.leg_role = 'ENTRY' AND UPPER(t.account) = ?
+                            """,
+                            (acct_s,),
+                        ).fetchall()
+                    else:
+                        new_te_rows = conn2.execute(
+                            """
+                            SELECT te.exec_id, te.trade_id, t.account, t.symbol, t.underlying, t.side, t.entry_time_et, t.total_shares
+                              FROM trade_executions te
+                              JOIN trades t ON t.trade_id = te.trade_id
+                             WHERE te.leg_role = 'ENTRY' AND UPPER(t.account) LIKE 'MT5\\_%' ESCAPE '\\'
+                            """
+                        ).fetchall()
+                    eid_to_new_trade: Dict[str, sqlite3.Row] = {str(r["exec_id"]): r for r in new_te_rows}
+
+                    tids_to_clear = sorted(
+                        old_tid_set
+                        | {
+                            str(eid_to_new_trade[eid]["trade_id"])
+                            for eid in old_tid_to_first_open_eid.values()
+                            if eid in eid_to_new_trade
+                        }
+                    )
+                    for i_ch in range(0, len(tids_to_clear), 500):
+                        chunk_tids = tids_to_clear[i_ch : i_ch + 500]
+                        ph_c = ",".join("?" for _ in chunk_tids)
+                        conn2.execute(f"DELETE FROM trade_annotations WHERE trade_id IN ({ph_c})", chunk_tids)
+                        conn2.execute(f"DELETE FROM trade_overrides WHERE trade_id IN ({ph_c})", chunk_tids)
+
+                    for old_tid, ann in snap_anns.items():
+                        open_eid = old_tid_to_first_open_eid.get(old_tid)
+                        new_t = eid_to_new_trade.get(open_eid or "")
+                        if new_t is None:
+                            continue
+                        new_tid = str(new_t["trade_id"])
+                        conn2.execute(
+                            """
+                            INSERT OR REPLACE INTO trade_annotations (
+                                trade_id, account, symbol, side, entry_time_et, mae, mfe,
+                                tags_json, notes, updated_at_utc,
+                                planned_stop_price, planned_risk_dollars, risk_source, entry_qty
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                new_tid,
+                                str(new_t["account"]),
+                                str(new_t["symbol"]),
+                                str(new_t["side"]),
+                                str(new_t["entry_time_et"]),
+                                ann["mae"],
+                                ann["mfe"],
+                                ann["tags_json"],
+                                ann["notes"],
+                                ann["updated_at_utc"],
+                                ann["planned_stop_price"],
+                                ann["planned_risk_dollars"],
+                                ann["risk_source"] or "",
+                                ann["entry_qty"] or (dec_str(to_decimal(new_t["total_shares"], DEC_ZERO), QTY_QUANT) or ""),
+                            ),
+                        )
+                        reanchored_anns += 1
+
+                    for old_tid, ov in snap_ovs.items():
+                        open_eid = old_tid_to_first_open_eid.get(old_tid)
+                        new_t = eid_to_new_trade.get(open_eid or "")
+                        if new_t is None:
+                            continue
+                        new_tid = str(new_t["trade_id"])
+                        conn2.execute(
+                            """
+                            INSERT OR REPLACE INTO trade_overrides (
+                                trade_id, account, symbol, underlying, side, entry_time_et, entry_qty,
+                                track_state, custom_commissions, custom_fees, updated_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                new_tid,
+                                str(new_t["account"]),
+                                str(new_t["symbol"]),
+                                str(new_t["underlying"]),
+                                str(new_t["side"]),
+                                str(new_t["entry_time_et"]),
+                                ov["entry_qty"] or (dec_str(to_decimal(new_t["total_shares"], DEC_ZERO), QTY_QUANT) or "0"),
+                                ov["track_state"],
+                                ov["custom_commissions"],
+                                ov["custom_fees"],
+                                ov["updated_at_utc"],
+                            ),
+                        )
+                        reanchored_ovs += 1
+
+                    conn2.execute("COMMIT;")
+                except Exception:
+                    try:
+                        if conn2.in_transaction:
+                            conn2.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn2.close()
+
+                if reanchored_anns > 0 or reanchored_ovs > 0:
+                    self.rebuild_trades()
+
+            return {
+                "tz_id": tz_norm,
+                "account": acct_s if filter_single else "MT5",
+                "updated_executions": updated_execs,
+                "skipped_executions": skipped_execs,
+                "reanchored_annotations": reanchored_anns,
+                "reanchored_overrides": reanchored_ovs,
+            }
 
     # --------------------------------------------------------------------------
     # Trade Exclusions, Swing Rules & Manual Fee Overrides Helpers
@@ -10580,6 +13046,14 @@ class JournalDB:
             if r_acct and r_sym and r_side and r_et:
                 recs_by_sig[(r_acct, r_sym, r_side, r_et)].append(r_idx)
 
+        def _rec_entry_qty(rec_row: sqlite3.Row) -> Optional[Decimal]:
+            try:
+                raw_eq = rec_row["entry_qty"]
+            except (KeyError, IndexError):
+                return None
+            rq_d = to_decimal(raw_eq)
+            return rq_d if (rq_d is not None and rq_d > DEC_ZERO) else None
+
         for sig, rec_list in recs_by_sig.items():
             rt_list = rts_by_sig.get(sig) or []
             if not rt_list:
@@ -10593,12 +13067,12 @@ class JournalDB:
                 bound_by_rt[rt_i] = rec
                 if str(rec["trade_id"] or "") != str(finalized_rts[rt_i]["trade_id"]):
                     reanchors.append((str(rec["trade_id"]), finalized_rts[rt_i], rec))
-            elif use_entry_qty:
+            elif use_entry_qty or any(_rec_entry_qty(records[ri]) is not None for ri in rec_list):
                 # Disambiguate rare same-second entries strictly when `entry_qty` yields a unique 1:1 pair
                 for r_idx in rec_list:
                     rec = records[r_idx]
-                    rq = to_decimal(rec["entry_qty"])
-                    if rq is None or rq <= DEC_ZERO:
+                    rq = _rec_entry_qty(rec)
+                    if rq is None:
                         continue
                     cands = [
                         rt_i
@@ -10610,7 +13084,7 @@ class JournalDB:
                         other_same_q = [
                             ri2
                             for ri2 in rec_list
-                            if ri2 != r_idx and ri2 not in claimed_recs and to_decimal(records[ri2]["entry_qty"]) == rq
+                            if ri2 != r_idx and ri2 not in claimed_recs and _rec_entry_qty(records[ri2]) == rq
                         ]
                         if not other_same_q:
                             rt_i = cands[0]
@@ -10653,9 +13127,9 @@ class JournalDB:
             if not cand_rts:
                 continue
 
-            if use_entry_qty:
-                rq = to_decimal(rec["entry_qty"])
-                if rq is None or rq <= DEC_ZERO:
+            rq = _rec_entry_qty(rec)
+            if use_entry_qty or rq is not None:
+                if rq is None:
                     continue
                 for rt_i in cand_rts:
                     dt_rt = rt_dts.get(rt_i)
@@ -10668,7 +13142,7 @@ class JournalDB:
                         edges_from_rec[r_idx].append(rt_i)
                         edges_to_rt[rt_i].append(r_idx)
             else:
-                # `trade_annotations` lacks `entry_qty`: require 0 other trades on `(acct, sym, side)` within +-60s
+                # `trade_annotations` with blank `entry_qty`: require 0 other trades on `(acct, sym, side)` within +-60s
                 near_any = [
                     all_i
                     for all_i in (all_rts_by_group.get(grp) or [])
@@ -10887,6 +13361,107 @@ class JournalDB:
         elif needs_restamp:
             self.reapply_exclusion_rules()
 
+    @staticmethod
+    def _validate_stop_side(side: str, avg_entry: Decimal, stop_price: Decimal) -> bool:
+        """Stop-side invariant: Long requires `0 < stop < avg_entry`; Short requires `stop > avg_entry`."""
+        if stop_price <= DEC_ZERO or avg_entry <= DEC_ZERO:
+            return False
+        if side == "Long":
+            return stop_price < avg_entry
+        if side == "Short":
+            return stop_price > avg_entry
+        return False
+
+    @staticmethod
+    def _derive_fx_cfd_risk_from_stop(
+        *,
+        status: str,
+        avg_entry_d: Decimal,
+        avg_exit_d: Optional[Decimal],
+        total_shares_d: Decimal,
+        gross_pnl_d: Decimal,
+        stop_d: Decimal,
+        tier2_point_vals: Sequence[Decimal],
+    ) -> Tuple[Optional[Decimal], str]:
+        """3-tier noise-immune `FOREX` / `CFD` / `FUTURE` initial-risk (`1R`) derivation from a
+        loss-side `planned_stop_price`:
+          - Tier 1 (Direct Well-Conditioned Self-Derivation): `status == 'CLOSED'`,
+            `abs(gross_pnl) >= $5.00`, and `abs(avg_exit - avg_entry) >= 0.20 * abs(avg_entry - stop)`
+            (max 5x leverage on price delta so 1-tick near-scratches never magnify rounding noise).
+          - Tier 2 (Median Empirical `point_val_per_lot`): median of `abs(gross) / (lots * abs(exit - entry))`
+            over up to 25 recent qualifying `CLOSED` trades (`>= $5` gross and `>= 1 bp` move) on `(account, symbol)`.
+          - Tier 3 (Fail-Closed): returns `(None, 'tier3_unavailable')`."""
+        stop_dist = abs(avg_entry_d - stop_d)
+        if stop_dist <= DEC_ZERO or total_shares_d <= DEC_ZERO:
+            return None, "tier3_unavailable"
+
+        # Tier 1: Direct well-conditioned self-derivation
+        if (
+            status == "CLOSED"
+            and avg_exit_d is not None
+            and abs(gross_pnl_d) >= Decimal("5.00")
+        ):
+            move_dist = abs(avg_exit_d - avg_entry_d)
+            if move_dist >= Decimal("0.20") * stop_dist and move_dist > DEC_ZERO:
+                risk_t1 = (stop_dist / move_dist) * abs(gross_pnl_d)
+                if DEC_ZERO < risk_t1 <= MAX_PLANNED_RISK_DOLLARS:
+                    return risk_t1.quantize(FEE_QUANT, rounding=ROUND_HALF_UP), "tier1_self"
+
+        # Tier 2: Median empirical point_val_per_lot across recent closed benchmarks on (account, symbol)
+        if tier2_point_vals:
+            med_pv = Decimal(str(statistics.median(tier2_point_vals)))
+            if med_pv > DEC_ZERO:
+                risk_t2 = stop_dist * total_shares_d * med_pv
+                if DEC_ZERO < risk_t2 <= MAX_PLANNED_RISK_DOLLARS:
+                    return risk_t2.quantize(FEE_QUANT, rounding=ROUND_HALF_UP), "tier2_median"
+
+        return None, "tier3_unavailable"
+
+    @staticmethod
+    def _query_tier2_fx_point_vals(
+        conn: sqlite3.Connection,
+        account: str,
+        symbol: str,
+    ) -> List[Decimal]:
+        """Queries up to 25 recent qualifying `CLOSED` trades on `(account, symbol)` for Tier-2
+        median `point_val_per_lot` (`abs(gross_pnl) >= $5` and `abs(avg_exit - avg_entry) >= max(0.00001, 1bp)`)."""
+        rows = conn.execute(
+            """
+            SELECT total_shares, avg_entry, avg_exit, gross_pnl
+              FROM trades
+             WHERE account = ?
+               AND symbol = ?
+               AND status = 'CLOSED'
+               AND COALESCE(exclude_reason, '') != 'deleted'
+               AND total_shares > 0
+               AND avg_exit IS NOT NULL
+               AND ABS(gross_pnl) >= 5.0
+             ORDER BY exit_time_utc DESC, trade_id DESC
+             LIMIT 60
+            """,
+            (account, symbol),
+        ).fetchall()
+        vals: List[Decimal] = []
+        for r in rows:
+            sh = to_decimal(r["total_shares"])
+            en = to_decimal(r["avg_entry"])
+            ex = to_decimal(r["avg_exit"])
+            gr = to_decimal(r["gross_pnl"])
+            if sh is None or sh <= DEC_ZERO or en is None or en <= DEC_ZERO or ex is None or gr is None:
+                continue
+            if abs(gr) < Decimal("5.00"):
+                continue
+            move = abs(ex - en)
+            min_move = max(Decimal("0.00001"), en * Decimal("0.0001"))
+            if move < min_move:
+                continue
+            pv = abs(gr) / (sh * move)
+            if pv > DEC_ZERO:
+                vals.append(pv)
+                if len(vals) >= 25:
+                    break
+        return vals
+
     # --------------------------------------------------------------------------
     # Deterministic Decimal Flat-to-Flat FIFO Round-Trip Engine
     # --------------------------------------------------------------------------
@@ -10894,8 +13469,9 @@ class JournalDB:
     def rebuild_trades(self) -> Dict[str, int]:
         """Rebuilds `trades`, `trade_executions`, and `lot_matches` deterministically
         from `executions` using Decimal arithmetic and largest-remainder fee allocation,
-        while preserving user-authored `trade_annotations`, `trade_overrides` (manual fee
-        edits + ignored/deleted tombstones), `ignored_tickers`, and `ignore_swing_trades`."""
+        while preserving user-authored `trade_annotations` (including `1R` stop/risk fields),
+        `trade_overrides` (manual fee edits + ignored/deleted tombstones), `ignored_tickers`,
+        and `ignore_swing_trades`."""
         with self._write_lock:
             conn = self._connect()
             try:
@@ -10903,9 +13479,10 @@ class JournalDB:
                     """
                     SELECT exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
                            source, source_seq, symbol, underlying, asset_type, multiplier,
-                           side, pos_effect, qty, price, commission, fees, fees_status
+                           side, pos_effect, qty, price, commission, fees, fees_status,
+                           position_id, realized_gross_pnl, broker_sl
                       FROM executions
-                     ORDER BY account ASC, symbol ASC, asset_type ASC,
+                     ORDER BY account ASC, symbol ASC, asset_type ASC, COALESCE(position_id, '') ASC,
                               exec_time_utc ASC, source_seq ASC, exec_id ASC
                     """
                 ).fetchall()
@@ -10930,7 +13507,12 @@ class JournalDB:
                     return "final"
 
                 annotation_rows = conn.execute(
-                    "SELECT trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc FROM trade_annotations"
+                    """
+                    SELECT trade_id, account, symbol, side, entry_time_et, mae, mfe,
+                           tags_json, notes, updated_at_utc,
+                           planned_stop_price, planned_risk_dollars, risk_source, entry_qty
+                      FROM trade_annotations
+                    """
                 ).fetchall()
                 override_rows = conn.execute(
                     "SELECT trade_id, account, symbol, underlying, side, entry_time_et, entry_qty, track_state, custom_commissions, custom_fees, updated_at_utc FROM trade_overrides"
@@ -10944,12 +13526,13 @@ class JournalDB:
                 orphan_closes = 0
                 manual_expiry_clamped = 0
 
-                # Group executions by (account, symbol, asset_type)
-                grouped: Dict[Tuple[str, str, str], List[sqlite3.Row]] = collections.defaultdict(list)
+                # Group executions by (account, symbol, asset_type, position_id) so MT5 hedging
+                # tickets on the same symbol never cross-net against each other.
+                grouped: Dict[Tuple[str, str, str, str], List[sqlite3.Row]] = collections.defaultdict(list)
                 for row in raw_execs:
-                    grouped[(row["account"], row["symbol"], row["asset_type"])].append(row)
+                    grouped[(row["account"], row["symbol"], row["asset_type"], str(row["position_id"] or ""))].append(row)
 
-                for (acct, sym, asset_t), sym_execs in grouped.items():
+                for (acct, sym, asset_t, _pos_id_key), sym_execs in grouped.items():
                     # Partition synthetic `manual_expiry` executions to the END of each stream so real broker
                     # fills (e.g., an earlier close arriving later via CSV) always match first cleanly.
                     real_execs = [r for r in sym_execs if str(r["source"] or "") != "manual_expiry"]
@@ -10984,6 +13567,7 @@ class JournalDB:
 
                         lots_list: List[Dict[str, Any]] = list(rt["lots"])
                         has_multiday_lot = any(ld["entry_date_et"] != ld["close_date_et"] for ld in lots_list)
+                        bsl_d: Optional[Decimal] = rt.get("broker_reported_sl")
 
                         finalized_rts.append(
                             {
@@ -11014,6 +13598,11 @@ class JournalDB:
                                 "lots": lots_list,
                                 "has_multiday_lot": has_multiday_lot,
                                 "is_flip_origin": bool(rt.get("is_flip_origin", False)),
+                                "broker_reported_sl": (
+                                    float(bsl_d.quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP))
+                                    if (bsl_d is not None and bsl_d > DEC_ZERO)
+                                    else None
+                                ),
                             }
                         )
 
@@ -11123,7 +13712,12 @@ class JournalDB:
                                     "fee_mode": "final",
                                     "lots": [],
                                     "is_flip_origin": False,
+                                    "broker_reported_sl": None,
                                 }
+
+                            ex_bsl_d = to_decimal(ex["broker_sl"])
+                            if ex_bsl_d is not None and ex_bsl_d > DEC_ZERO and active_rt.get("broker_reported_sl") is None:
+                                active_rt["broker_reported_sl"] = ex_bsl_d
 
                             open_lots.append(
                                 {
@@ -11171,6 +13765,12 @@ class JournalDB:
 
                         exit_comm_splits = allocate_pro_rata(ex_comm, slice_weights, FEE_QUANT)
                         exit_fees_splits = allocate_pro_rata(ex_fees, slice_weights, FEE_QUANT)
+                        ex_rgp_d = to_decimal(ex["realized_gross_pnl"]) if ex["realized_gross_pnl"] is not None else None
+                        gross_override_splits = (
+                            allocate_pro_rata(ex_rgp_d, slice_weights, FEE_QUANT)
+                            if ex_rgp_d is not None
+                            else None
+                        )
 
                         assert active_rt is not None
                         cur_tid = active_rt["trade_id"]
@@ -11199,7 +13799,10 @@ class JournalDB:
                             exit_fees_for_rt += exit_f
 
                             direction_sign = DEC_ONE if pos_side == "Long" else Decimal("-1")
-                            lot_gross = take * ex_mult * (ex_price - lot["price"]) * direction_sign
+                            if gross_override_splits is not None:
+                                lot_gross = gross_override_splits[idx_s]
+                            else:
+                                lot_gross = take * ex_mult * (ex_price - lot["price"]) * direction_sign
                             lot_comm = entry_c + exit_c
                             lot_fees = entry_f + exit_f
                             lot_net = lot_gross - lot_comm - lot_fees
@@ -11306,6 +13909,7 @@ class JournalDB:
                                     "fee_mode": ex_fmode,
                                     "lots": [],
                                     "is_flip_origin": True,
+                                    "broker_reported_sl": None,
                                 }
                                 open_lots.append(
                                     {
@@ -11339,6 +13943,32 @@ class JournalDB:
                     finalized_rts, override_rows, use_entry_qty=True
                 )
 
+                # Pre-compute Tier-2 empirical `point_val_per_lot` benchmarks per `(account, symbol)`
+                # across all qualifying closed round-trips (up to 25 most recent) for noise-immune FX/CFD stop math.
+                tier2_bench_raw: Dict[Tuple[str, str], List[Tuple[str, str, Decimal]]] = collections.defaultdict(list)
+                for rt_b in finalized_rts:
+                    if rt_b["status"] != "CLOSED" or rt_b["avg_exit_d"] is None:
+                        continue
+                    sh_b: Decimal = rt_b["entry_qty"]
+                    en_b: Decimal = rt_b["avg_entry_d"]
+                    ex_b: Decimal = rt_b["avg_exit_d"]
+                    gr_b: Decimal = rt_b["gross_d"]
+                    if sh_b <= DEC_ZERO or en_b <= DEC_ZERO or abs(gr_b) < Decimal("5.00"):
+                        continue
+                    move_b = abs(ex_b - en_b)
+                    min_move_b = max(Decimal("0.00001"), en_b * Decimal("0.0001"))
+                    if move_b < min_move_b:
+                        continue
+                    pv_b = abs(gr_b) / (sh_b * move_b)
+                    if pv_b > DEC_ZERO:
+                        tier2_bench_raw[(rt_b["account"], rt_b["symbol"])].append(
+                            (str(rt_b["exit_time_utc"] or ""), str(rt_b["trade_id"]), pv_b)
+                        )
+                tier2_bench_by_key: Dict[Tuple[str, str], List[Decimal]] = {}
+                for bk, b_items in tier2_bench_raw.items():
+                    b_items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                    tier2_bench_by_key[bk] = [x[2] for x in b_items[:25]]
+
                 trades_to_insert: List[Tuple[Any, ...]] = []
                 lot_matches_to_insert: List[Tuple[Any, ...]] = []
                 closed_count = 0
@@ -11353,6 +13983,45 @@ class JournalDB:
                     notes = ann["notes"] if ann else ""
                     mae = ann["mae"] if ann else None
                     mfe = ann["mfe"] if ann else None
+
+                    ann_stop_d = to_decimal(ann["planned_stop_price"]) if (ann and ann["planned_stop_price"] is not None) else None
+                    ann_risk_d = to_decimal(ann["planned_risk_dollars"]) if (ann and ann["planned_risk_dollars"] is not None) else None
+                    ann_rsrc = str(ann["risk_source"] or "").strip() if ann else ""
+
+                    planned_stop_out: Optional[float] = (
+                        float(ann_stop_d.quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP))
+                        if (ann_stop_d is not None and ann_stop_d > DEC_ZERO)
+                        else None
+                    )
+                    planned_risk_out: Optional[float] = None
+                    if ann_rsrc in ("manual_stop", "mt5_sl_seed"):
+                        # Re-validate stop-side invariant on rebuild (e.g. scale-in shifting avg_entry across stop)
+                        if ann_stop_d is not None and self._validate_stop_side(rt["side"], rt["avg_entry_d"], ann_stop_d):
+                            if rt["asset_type"] in ("EQUITY", "OPTION"):
+                                r_calc = (
+                                    abs(rt["avg_entry_d"] - ann_stop_d) * rt["entry_qty"] * rt["multiplier"]
+                                ).quantize(FEE_QUANT, rounding=ROUND_HALF_UP)
+                                if DEC_ZERO < r_calc <= MAX_PLANNED_RISK_DOLLARS:
+                                    planned_risk_out = dec_money_float(r_calc)
+                            else:
+                                r_calc_fx, _ = self._derive_fx_cfd_risk_from_stop(
+                                    status=rt["status"],
+                                    avg_entry_d=rt["avg_entry_d"],
+                                    avg_exit_d=rt["avg_exit_d"],
+                                    total_shares_d=rt["entry_qty"],
+                                    gross_pnl_d=rt["gross_d"],
+                                    stop_d=ann_stop_d,
+                                    tier2_point_vals=tier2_bench_by_key.get((rt["account"], rt["symbol"]), ()),
+                                )
+                                if r_calc_fx is not None:
+                                    planned_risk_out = dec_money_float(r_calc_fx)
+                                elif ann_risk_d is not None and DEC_ZERO < ann_risk_d <= MAX_PLANNED_RISK_DOLLARS:
+                                    planned_risk_out = dec_money_float(ann_risk_d)
+                        else:
+                            # Retain planned_stop_price on trade_annotations/trades, null out invalid derived risk
+                            planned_risk_out = None
+                    elif ann_risk_d is not None and DEC_ZERO < ann_risk_d <= MAX_PLANNED_RISK_DOLLARS:
+                        planned_risk_out = dec_money_float(ann_risk_d)
 
                     ov_state = str(ov["track_state"] or "default") if ov else "default"
                     ov_comm_s = ov["custom_commissions"] if ov else None
@@ -11443,6 +14112,9 @@ class JournalDB:
                             excl_int,
                             excl_reason,
                             1 if rt.get("is_flip_origin") else 0,
+                            planned_stop_out,
+                            planned_risk_out,
+                            rt.get("broker_reported_sl"),
                         )
                     )
 
@@ -11487,8 +14159,9 @@ class JournalDB:
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO trade_annotations (
-                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc,
+                                planned_stop_price, planned_risk_dollars, risk_source, entry_qty
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 rt_hit["trade_id"],
@@ -11501,6 +14174,10 @@ class JournalDB:
                                 ann_rec["tags_json"],
                                 ann_rec["notes"],
                                 ann_rec["updated_at_utc"],
+                                ann_rec["planned_stop_price"],
+                                ann_rec["planned_risk_dollars"],
+                                ann_rec["risk_source"] or "",
+                                ann_rec["entry_qty"] or (dec_str(rt_hit["entry_qty"], QTY_QUANT) or ""),
                             ),
                         )
 
@@ -11539,8 +14216,8 @@ class JournalDB:
                             entry_date_et, trade_date_et, hold_seconds, total_shares, open_shares,
                             avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl, fees_status,
                             is_scratch, mae, mfe, entry_bucket_et, tags_json, notes, is_excluded, exclude_reason,
-                            is_flip_origin
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            is_flip_origin, planned_stop_price, planned_risk_dollars, broker_reported_sl
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         trades_to_insert,
                     )
@@ -11598,6 +14275,13 @@ class JournalDB:
                 conn.execute(
                     "DELETE FROM journal_meta WHERE meta_key = 'pending_wb_dedup_rebuild'"
                 )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                    VALUES ('fifo_engine_ver', 'v2_10', ?)
+                    """,
+                    (now_utc_iso(),),
+                )
                 conn.execute("COMMIT;")
                 return {
                     "closed_trades": closed_count,
@@ -11649,9 +14333,9 @@ class JournalDB:
         valid_fees_in: Any = _UNSET
         if not reset_fees:
             if custom_commissions is not _UNSET:
-                valid_comm_in = _validate_manual_fee_decimal(custom_commissions, "custom_commissions")
+                valid_comm_in = _validate_manual_fee_decimal(custom_commissions, "custom_commissions", allow_negative=False)
             if custom_fees is not _UNSET:
-                valid_fees_in = _validate_manual_fee_decimal(custom_fees, "custom_fees")
+                valid_fees_in = _validate_manual_fee_decimal(custom_fees, "custom_fees", allow_negative=True)
 
         ts = now_utc_iso()
         needs_full_rebuild = False
@@ -12550,7 +15234,7 @@ class JournalDB:
                     (trade_id,),
                 ).fetchone()
                 tr_meta = conn.execute(
-                    "SELECT account, symbol, side, entry_time_et, mae, mfe, tags_json, notes FROM trades WHERE trade_id = ?",
+                    "SELECT account, symbol, side, entry_time_et, total_shares, mae, mfe, tags_json, notes FROM trades WHERE trade_id = ?",
                     (trade_id,),
                 ).fetchone()
                 if cur is None:
@@ -12573,18 +15257,24 @@ class JournalDB:
                 new_tags_json = json.dumps(new_tags_list)
                 new_mae = float(mae) if mae is not None else prev_mae
                 new_mfe = float(mfe) if mfe is not None else prev_mfe
+                eq_s = (
+                    dec_str(to_decimal(tr_meta["total_shares"], DEC_ZERO), QTY_QUANT) or ""
+                    if tr_meta
+                    else ""
+                )
 
                 conn.execute(
                     """
                     INSERT INTO trade_annotations (
-                        trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc
+                        trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc, entry_qty
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(trade_id) DO UPDATE SET
                         account = COALESCE(excluded.account, trade_annotations.account),
                         symbol = COALESCE(excluded.symbol, trade_annotations.symbol),
                         side = COALESCE(excluded.side, trade_annotations.side),
                         entry_time_et = COALESCE(excluded.entry_time_et, trade_annotations.entry_time_et),
+                        entry_qty = CASE WHEN COALESCE(trade_annotations.entry_qty, '') = '' THEN excluded.entry_qty ELSE trade_annotations.entry_qty END,
                         mae = excluded.mae,
                         mfe = excluded.mfe,
                         tags_json = excluded.tags_json,
@@ -12602,6 +15292,7 @@ class JournalDB:
                         new_tags_json,
                         new_notes,
                         ts,
+                        eq_s,
                     ),
                 )
                 conn.execute(
@@ -12622,6 +15313,512 @@ class JournalDB:
             "mae": new_mae,
             "mfe": new_mfe,
             "updated_at_utc": ts,
+        }
+
+    def save_trade_risk(
+        self,
+        trade_id: str,
+        *,
+        planned_risk_dollars: Any = None,
+        planned_stop_price: Any = None,
+        clear: bool = False,
+        risk_source: Optional[str] = None,
+        lock_timeout_sec: float = 3.0,
+    ) -> Dict[str, Any]:
+        """Persists per-trade initial planned risk (`1R`) via direct `$ Risk` or `Planned Stop Price`
+        (or clears it when `clear=True`), enforcing stop-side invariants and 3-tier noise-immune
+        Forex/CFD stop derivation. Atomically updates `trade_annotations` and `trades`."""
+        tid = str(trade_id or "").strip().lower()
+        if not re.match(r"^[0-9a-f]{24}$", tid):
+            raise ValueError("Invalid 24-character hex 'trade_id'.")
+        if type(clear) is not bool:
+            raise ValueError("Expected strict boolean for 'clear'.")
+
+        def _parse_pos_dec(raw_v: Any, fname: str, max_v: Optional[Decimal] = None) -> Optional[Decimal]:
+            if raw_v is None or raw_v == "":
+                return None
+            if isinstance(raw_v, bool) or isinstance(raw_v, (list, dict, tuple, set)):
+                raise ValueError(f"Invalid numeric value for '{fname}'.")
+            s = str(raw_v).strip().replace("$", "").replace(",", "")
+            if not s:
+                return None
+            try:
+                d = Decimal(s)
+            except (decimal.InvalidOperation, ValueError) as exc:
+                raise ValueError(f"Invalid decimal value for '{fname}'.") from exc
+            if not d.is_finite() or d <= DEC_ZERO:
+                raise ValueError(f"'{fname}' must be strictly positive.")
+            if max_v is not None and d > max_v:
+                raise ValueError(f"'{fname}' exceeds maximum allowed ({max_v}).")
+            return d
+
+        risk_in_d = None if clear else _parse_pos_dec(planned_risk_dollars, "planned_risk_dollars", MAX_PLANNED_RISK_DOLLARS)
+        stop_in_d = None if clear else _parse_pos_dec(planned_stop_price, "planned_stop_price")
+        if not clear and risk_in_d is None and stop_in_d is None:
+            raise ValueError("Provide 'planned_risk_dollars', 'planned_stop_price', or 'clear': true.")
+
+        ts = now_utc_iso()
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError("Database is busy — wait a moment and try again.")
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError("Database is busy — wait a moment and try again.") from oe
+                    raise
+
+                tr = conn.execute(
+                    """
+                    SELECT trade_id, account, symbol, asset_type, multiplier, status, side,
+                           entry_time_et, total_shares, avg_entry, avg_exit, gross_pnl, net_pnl,
+                           mae, mfe, tags_json, notes
+                      FROM trades
+                     WHERE trade_id = ?
+                    """,
+                    (tid,),
+                ).fetchone()
+                if tr is None:
+                    conn.execute("ROLLBACK;")
+                    raise KeyError(f"Trade {tid} not found.")
+
+                side_s = str(tr["side"] or "")
+                atype_u = str(tr["asset_type"] or "").strip().upper()
+                avg_entry_d = to_decimal(tr["avg_entry"], DEC_ZERO) or DEC_ZERO
+                avg_exit_d = to_decimal(tr["avg_exit"]) if tr["avg_exit"] is not None else None
+                total_shares_d = to_decimal(tr["total_shares"], DEC_ZERO) or DEC_ZERO
+                mult_d = to_decimal(tr["multiplier"], DEC_ONE) or DEC_ONE
+                gross_d = to_decimal(tr["gross_pnl"], DEC_ZERO) or DEC_ZERO
+                net_d = to_decimal(tr["net_pnl"], DEC_ZERO) or DEC_ZERO
+                derivation_tier = "clear"
+
+                if clear:
+                    final_stop_f: Optional[float] = None
+                    final_risk_f: Optional[float] = None
+                    final_rsrc = ""
+                else:
+                    if stop_in_d is not None and not self._validate_stop_side(side_s, avg_entry_d, stop_in_d):
+                        conn.execute("ROLLBACK;")
+                        if side_s == "Long":
+                            raise ValueError(
+                                f"Planned stop price ({stop_in_d}) must be strictly below Long average entry ({avg_entry_d})."
+                            )
+                        raise ValueError(
+                            f"Planned stop price ({stop_in_d}) must be strictly above Short average entry ({avg_entry_d})."
+                        )
+
+                    if risk_in_d is not None:
+                        risk_q = risk_in_d.quantize(FEE_QUANT, rounding=ROUND_HALF_UP)
+                        final_risk_f = dec_money_float(risk_q)
+                        final_stop_f = (
+                            float(stop_in_d.quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP))
+                            if stop_in_d is not None
+                            else None
+                        )
+                        final_rsrc = risk_source if risk_source in ("manual_dollars", "batch_default") else "manual_dollars"
+                        derivation_tier = "direct_dollars"
+                    else:
+                        assert stop_in_d is not None
+                        final_stop_f = float(stop_in_d.quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP))
+                        if atype_u in ("EQUITY", "OPTION"):
+                            eff_mult = Decimal("100") if atype_u == "OPTION" else Decimal("1")
+                            risk_q = (abs(avg_entry_d - stop_in_d) * total_shares_d * eff_mult).quantize(
+                                FEE_QUANT, rounding=ROUND_HALF_UP
+                            )
+                            if risk_q <= DEC_ZERO or risk_q > MAX_PLANNED_RISK_DOLLARS:
+                                conn.execute("ROLLBACK;")
+                                raise ValueError("Derived initial risk ($) is out of valid range.")
+                            final_risk_f = dec_money_float(risk_q)
+                            derivation_tier = "exact_equity_option"
+                        else:
+                            t2_vals = self._query_tier2_fx_point_vals(conn, str(tr["account"]), str(tr["symbol"]))
+                            risk_fx_d, derivation_tier = self._derive_fx_cfd_risk_from_stop(
+                                status=str(tr["status"] or ""),
+                                avg_entry_d=avg_entry_d,
+                                avg_exit_d=avg_exit_d,
+                                total_shares_d=total_shares_d,
+                                gross_pnl_d=gross_d,
+                                stop_d=stop_in_d,
+                                tier2_point_vals=t2_vals,
+                            )
+                            if risk_fx_d is None:
+                                conn.execute("ROLLBACK;")
+                                raise ValueError(
+                                    "Cannot derive dollar risk from stop price yet for this Forex/CFD instrument "
+                                    "(no well-conditioned closed trade benchmark on this symbol). Enter Initial Risk ($) directly."
+                                )
+                            final_risk_f = dec_money_float(risk_fx_d)
+                        final_rsrc = risk_source if risk_source in ("manual_stop", "mt5_sl_seed") else "manual_stop"
+
+                eq_s = dec_str(total_shares_d, QTY_QUANT) or ""
+                conn.execute(
+                    """
+                    INSERT INTO trade_annotations (
+                        trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc,
+                        planned_stop_price, planned_risk_dollars, risk_source, entry_qty
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(trade_id) DO UPDATE SET
+                        account = COALESCE(excluded.account, trade_annotations.account),
+                        symbol = COALESCE(excluded.symbol, trade_annotations.symbol),
+                        side = COALESCE(excluded.side, trade_annotations.side),
+                        entry_time_et = COALESCE(excluded.entry_time_et, trade_annotations.entry_time_et),
+                        entry_qty = CASE WHEN COALESCE(trade_annotations.entry_qty, '') = '' THEN excluded.entry_qty ELSE trade_annotations.entry_qty END,
+                        planned_stop_price = excluded.planned_stop_price,
+                        planned_risk_dollars = excluded.planned_risk_dollars,
+                        risk_source = excluded.risk_source,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        tid,
+                        tr["account"],
+                        tr["symbol"],
+                        tr["side"],
+                        tr["entry_time_et"],
+                        tr["mae"],
+                        tr["mfe"],
+                        tr["tags_json"] or "[]",
+                        tr["notes"] or "",
+                        ts,
+                        final_stop_f,
+                        final_risk_f,
+                        final_rsrc,
+                        eq_s,
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE trades
+                       SET planned_stop_price = ?, planned_risk_dollars = ?
+                     WHERE trade_id = ?
+                    """,
+                    (final_stop_f, final_risk_f, tid),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+        r_net = (
+            round(float(net_d / Decimal(str(final_risk_f))), 2)
+            if (final_risk_f is not None and final_risk_f > 0)
+            else None
+        )
+        r_gross = (
+            round(float(gross_d / Decimal(str(final_risk_f))), 2)
+            if (final_risk_f is not None and final_risk_f > 0)
+            else None
+        )
+        return {
+            "trade_id": tid,
+            "planned_stop_price": final_stop_f,
+            "planned_risk_dollars": final_risk_f,
+            "risk_source": final_rsrc,
+            "r_multiple_net": r_net,
+            "r_multiple_gross": r_gross,
+            "derivation_tier": derivation_tier,
+            "updated_at_utc": ts,
+        }
+
+    def batch_apply_trade_risk(
+        self,
+        *,
+        mode: str,
+        default_risk_dollars: Any = None,
+        only_untagged: bool = True,
+        date: Optional[str] = None,
+        symbol: Optional[str] = None,
+        year: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        account: Optional[str] = None,
+        min_price: Any = None,
+        max_price: Any = None,
+        max_price_lt: Any = None,
+        lock_timeout_sec: float = 5.0,
+    ) -> Dict[str, Any]:
+        """Batch `1R` helper over active filters supporting:
+          - `set_default_dollars`: stamps `default_risk_dollars` with `risk_source='batch_default'`
+          - `seed_broker_sl`: seeds loss-side-only `broker_reported_sl` using exact Equity/Option or
+            3-tier noise-immune FX/CFD math (skipping trailed/BE stops and Tier-3 unresolvables)
+          - `clear_batch_defaults`: clears ONLY trades tagged with `risk_source='batch_default'`."""
+        mode_l = str(mode or "").strip().lower()
+        if mode_l not in ("set_default_dollars", "seed_broker_sl", "clear_batch_defaults"):
+            raise ValueError(
+                "Invalid 'mode' (expected 'set_default_dollars', 'seed_broker_sl', or 'clear_batch_defaults')."
+            )
+        if type(only_untagged) is not bool:
+            raise ValueError("Expected strict boolean for 'only_untagged'.")
+
+        def_risk_f: Optional[float] = None
+        if mode_l == "set_default_dollars":
+            if default_risk_dollars is None or default_risk_dollars == "" or isinstance(default_risk_dollars, bool):
+                raise ValueError("Expected positive numeric 'default_risk_dollars'.")
+            try:
+                rd = Decimal(str(default_risk_dollars).strip().replace("$", "").replace(",", ""))
+            except (decimal.InvalidOperation, ValueError) as exc:
+                raise ValueError("Invalid 'default_risk_dollars'.") from exc
+            if not rd.is_finite() or rd <= DEC_ZERO or rd > MAX_PLANNED_RISK_DOLLARS:
+                raise ValueError("'default_risk_dollars' must be > 0 and <= 10,000,000.")
+            def_risk_f = dec_money_float(rd.quantize(FEE_QUANT, rounding=ROUND_HALF_UP))
+
+        date_s = str(date or "").strip()
+        if date_s and _parse_iso_date_safe(date_s) is None:
+            raise ValueError(f"Invalid 'date': {date_s!r}")
+
+        where_sql, where_params = self._build_date_and_symbol_where(
+            "COALESCE(trade_date_et, entry_date_et)",
+            symbol=symbol,
+            year=year if not date_s else None,
+            date_from=date_from if not date_s else None,
+            date_to=date_to if not date_s else None,
+            account=account,
+            min_price=min_price,
+            max_price=max_price,
+            max_price_lt=max_price_lt,
+            price_target="trades",
+        )
+        date_clause = ""
+        date_params: List[Any] = []
+        if date_s:
+            date_clause = (
+                " AND (trade_id IN (SELECT DISTINCT trade_id FROM lot_matches WHERE is_excluded = 0 AND close_date_et = ?) "
+                " OR (status = 'OPEN' AND entry_date_et = ?))"
+            )
+            date_params = [date_s, date_s]
+
+        ts = now_utc_iso()
+        updated_count = 0
+        skipped_tagged = 0
+        skipped_trailed_sl = 0
+        skipped_unresolvable = 0
+
+        acquired = self._write_lock.acquire(timeout=max(0.1, float(lock_timeout_sec)))
+        if not acquired:
+            raise JournalDBBusyError("Database is busy — wait a moment and try again.")
+        try:
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                except sqlite3.OperationalError as oe:
+                    if "locked" in str(oe).lower() or "busy" in str(oe).lower():
+                        raise JournalDBBusyError("Database is busy — wait a moment and try again.") from oe
+                    raise
+
+                cand_rows = conn.execute(
+                    f"""
+                    SELECT t.trade_id, t.account, t.symbol, t.asset_type, t.multiplier, t.status, t.side,
+                           t.entry_time_et, t.total_shares, t.avg_entry, t.avg_exit, t.gross_pnl,
+                           t.mae, t.mfe, t.tags_json, t.notes,
+                           t.planned_stop_price, t.planned_risk_dollars, t.broker_reported_sl,
+                           COALESCE(ta.risk_source, '') AS ann_risk_source
+                      FROM (
+                            SELECT trade_id, account, symbol, asset_type, multiplier, status, side,
+                                   entry_time_et, total_shares, avg_entry, avg_exit, gross_pnl,
+                                   mae, mfe, tags_json, notes,
+                                   planned_stop_price, planned_risk_dollars, broker_reported_sl
+                              FROM trades
+                             WHERE is_excluded = 0
+                               AND COALESCE(exclude_reason, '') != 'deleted'
+                               {date_clause}
+                               {where_sql}
+                           ) AS t
+                      LEFT JOIN trade_annotations ta ON ta.trade_id = t.trade_id
+                     ORDER BY t.entry_time_et ASC, t.trade_id ASC
+                    """,
+                    [*date_params, *where_params],
+                ).fetchall()
+
+                t2_cache: Dict[Tuple[str, str], List[Decimal]] = {}
+                for tr in cand_rows:
+                    tid = str(tr["trade_id"])
+                    cur_risk = tr["planned_risk_dollars"]
+                    cur_rsrc = str(tr["ann_risk_source"] or "").strip()
+                    is_tagged = bool(cur_risk is not None and float(cur_risk) > 0.0)
+                    eq_s = dec_str(to_decimal(tr["total_shares"], DEC_ZERO), QTY_QUANT) or ""
+
+                    if mode_l == "clear_batch_defaults":
+                        if cur_rsrc != "batch_default":
+                            continue
+                        conn.execute(
+                            """
+                            UPDATE trade_annotations
+                               SET planned_risk_dollars = NULL,
+                                   planned_stop_price = NULL,
+                                   risk_source = '',
+                                   updated_at_utc = ?
+                             WHERE trade_id = ?
+                            """,
+                            (ts, tid),
+                        )
+                        conn.execute(
+                            "UPDATE trades SET planned_risk_dollars = NULL, planned_stop_price = NULL WHERE trade_id = ?",
+                            (tid,),
+                        )
+                        updated_count += 1
+                        continue
+
+                    if only_untagged and is_tagged:
+                        skipped_tagged += 1
+                        continue
+
+                    if mode_l == "set_default_dollars":
+                        assert def_risk_f is not None
+                        keep_stop = tr["planned_stop_price"]
+                        conn.execute(
+                            """
+                            INSERT INTO trade_annotations (
+                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc,
+                                planned_stop_price, planned_risk_dollars, risk_source, entry_qty
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'batch_default', ?)
+                            ON CONFLICT(trade_id) DO UPDATE SET
+                                account = COALESCE(excluded.account, trade_annotations.account),
+                                symbol = COALESCE(excluded.symbol, trade_annotations.symbol),
+                                side = COALESCE(excluded.side, trade_annotations.side),
+                                entry_time_et = COALESCE(excluded.entry_time_et, trade_annotations.entry_time_et),
+                                entry_qty = CASE WHEN COALESCE(trade_annotations.entry_qty, '') = '' THEN excluded.entry_qty ELSE trade_annotations.entry_qty END,
+                                planned_risk_dollars = excluded.planned_risk_dollars,
+                                risk_source = 'batch_default',
+                                updated_at_utc = excluded.updated_at_utc
+                            """,
+                            (
+                                tid,
+                                tr["account"],
+                                tr["symbol"],
+                                tr["side"],
+                                tr["entry_time_et"],
+                                tr["mae"],
+                                tr["mfe"],
+                                tr["tags_json"] or "[]",
+                                tr["notes"] or "",
+                                ts,
+                                keep_stop,
+                                def_risk_f,
+                                eq_s,
+                            ),
+                        )
+                        conn.execute(
+                            "UPDATE trades SET planned_risk_dollars = ? WHERE trade_id = ?",
+                            (def_risk_f, tid),
+                        )
+                        updated_count += 1
+                        continue
+
+                    # mode_l == "seed_broker_sl"
+                    bsl_raw = tr["broker_reported_sl"]
+                    bsl_d = to_decimal(bsl_raw) if bsl_raw is not None else None
+                    if bsl_d is None or bsl_d <= DEC_ZERO:
+                        continue
+                    avg_ent_d = to_decimal(tr["avg_entry"], DEC_ZERO) or DEC_ZERO
+                    side_s = str(tr["side"] or "")
+                    if not self._validate_stop_side(side_s, avg_ent_d, bsl_d):
+                        skipped_trailed_sl += 1
+                        continue
+
+                    atype_u = str(tr["asset_type"] or "").strip().upper()
+                    sh_d = to_decimal(tr["total_shares"], DEC_ZERO) or DEC_ZERO
+                    derived_risk_d: Optional[Decimal] = None
+                    if atype_u in ("EQUITY", "OPTION"):
+                        eff_mult = Decimal("100") if atype_u == "OPTION" else Decimal("1")
+                        r_eq = (abs(avg_ent_d - bsl_d) * sh_d * eff_mult).quantize(FEE_QUANT, rounding=ROUND_HALF_UP)
+                        if DEC_ZERO < r_eq <= MAX_PLANNED_RISK_DOLLARS:
+                            derived_risk_d = r_eq
+                    else:
+                        ck = (str(tr["account"]), str(tr["symbol"]))
+                        if ck not in t2_cache:
+                            t2_cache[ck] = self._query_tier2_fx_point_vals(conn, ck[0], ck[1])
+                        avg_ex_d = to_decimal(tr["avg_exit"]) if tr["avg_exit"] is not None else None
+                        gr_d = to_decimal(tr["gross_pnl"], DEC_ZERO) or DEC_ZERO
+                        derived_risk_d, _ = self._derive_fx_cfd_risk_from_stop(
+                            status=str(tr["status"] or ""),
+                            avg_entry_d=avg_ent_d,
+                            avg_exit_d=avg_ex_d,
+                            total_shares_d=sh_d,
+                            gross_pnl_d=gr_d,
+                            stop_d=bsl_d,
+                            tier2_point_vals=t2_cache[ck],
+                        )
+
+                    if derived_risk_d is None:
+                        skipped_unresolvable += 1
+                        continue
+
+                    stop_f = float(bsl_d.quantize(AVG_PRICE_QUANT, rounding=ROUND_HALF_UP))
+                    risk_f = dec_money_float(derived_risk_d)
+                    conn.execute(
+                        """
+                        INSERT INTO trade_annotations (
+                            trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc,
+                            planned_stop_price, planned_risk_dollars, risk_source, entry_qty
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mt5_sl_seed', ?)
+                        ON CONFLICT(trade_id) DO UPDATE SET
+                            account = COALESCE(excluded.account, trade_annotations.account),
+                            symbol = COALESCE(excluded.symbol, trade_annotations.symbol),
+                            side = COALESCE(excluded.side, trade_annotations.side),
+                            entry_time_et = COALESCE(excluded.entry_time_et, trade_annotations.entry_time_et),
+                            entry_qty = CASE WHEN COALESCE(trade_annotations.entry_qty, '') = '' THEN excluded.entry_qty ELSE trade_annotations.entry_qty END,
+                            planned_stop_price = excluded.planned_stop_price,
+                            planned_risk_dollars = excluded.planned_risk_dollars,
+                            risk_source = 'mt5_sl_seed',
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (
+                            tid,
+                            tr["account"],
+                            tr["symbol"],
+                            tr["side"],
+                            tr["entry_time_et"],
+                            tr["mae"],
+                            tr["mfe"],
+                            tr["tags_json"] or "[]",
+                            tr["notes"] or "",
+                            ts,
+                            stop_f,
+                            risk_f,
+                            eq_s,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE trades SET planned_stop_price = ?, planned_risk_dollars = ? WHERE trade_id = ?",
+                        (stop_f, risk_f, tid),
+                    )
+                    updated_count += 1
+
+                conn.execute("COMMIT;")
+                total_matched = len(cand_rows)
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            self._write_lock.release()
+
+        return {
+            "mode": mode_l,
+            "updated_count": updated_count,
+            "skipped_tagged": skipped_tagged,
+            "skipped_trailed_sl": skipped_trailed_sl,
+            "skipped_unresolvable": skipped_unresolvable,
+            "total_matched": total_matched,
         }
 
     def save_notes_batch(
@@ -12777,7 +15974,7 @@ class JournalDB:
 
                     for tid, t_notes, t_tags in norm_trades:
                         tr_meta = conn.execute(
-                            "SELECT account, symbol, side, entry_time_et, mae, mfe, tags_json, notes FROM trades WHERE trade_id = ?",
+                            "SELECT account, symbol, side, entry_time_et, total_shares, mae, mfe, tags_json, notes FROM trades WHERE trade_id = ?",
                             (tid,),
                         ).fetchone()
                         if tr_meta is None:
@@ -12805,17 +16002,19 @@ class JournalDB:
                             else json.loads(prev_tags or "[]")
                         )
                         new_tags_json = json.dumps(new_tags_list)
+                        eq_s = dec_str(to_decimal(tr_meta["total_shares"], DEC_ZERO), QTY_QUANT) or ""
                         conn.execute(
                             """
                             INSERT INTO trade_annotations (
-                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc
+                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc, entry_qty
                             )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(trade_id) DO UPDATE SET
                                 account = COALESCE(excluded.account, trade_annotations.account),
                                 symbol = COALESCE(excluded.symbol, trade_annotations.symbol),
                                 side = COALESCE(excluded.side, trade_annotations.side),
                                 entry_time_et = COALESCE(excluded.entry_time_et, trade_annotations.entry_time_et),
+                                entry_qty = CASE WHEN COALESCE(trade_annotations.entry_qty, '') = '' THEN excluded.entry_qty ELSE trade_annotations.entry_qty END,
                                 mae = excluded.mae,
                                 mfe = excluded.mfe,
                                 tags_json = excluded.tags_json,
@@ -12833,6 +16032,7 @@ class JournalDB:
                                 new_tags_json,
                                 new_notes,
                                 ts,
+                                eq_s,
                             ),
                         )
                         conn.execute(
@@ -13081,6 +16281,8 @@ class JournalDB:
                 clauses.append("UPPER(account) LIKE 'SCHWAB\\_%' ESCAPE '\\'")
             elif acct_s == "WEBULL":
                 clauses.append("UPPER(account) LIKE 'WEBULL\\_%' ESCAPE '\\'")
+            elif acct_s == "MT5":
+                clauses.append("UPPER(account) LIKE 'MT5\\_%' ESCAPE '\\'")
             elif re.match(r"^[A-Z0-9_]{3,32}$", acct_s):
                 clauses.append("UPPER(account) = ?")
                 params.append(acct_s)
@@ -13344,6 +16546,7 @@ class JournalDB:
                        t.trade_id AS joined_trade_id, t.entry_date_et AS t_entry_date_et,
                        t.entry_time_utc AS t_entry_time_utc, t.underlying AS t_underlying,
                        t.asset_type AS t_asset_type,
+                       t.planned_risk_dollars AS t_planned_risk_dollars,
                        ex_c.exec_time_utc AS close_exec_time_utc
                   FROM (
                         SELECT match_id, trade_id, account, symbol, underlying, asset_type,
@@ -13526,6 +16729,8 @@ class JournalDB:
         )
         ticker_by_day: Dict[str, Dict[str, Dict[str, Any]]] = collections.defaultdict(dict)
         trade_day_rollup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        day_r_sum_map: Dict[str, Decimal] = collections.defaultdict(lambda: DEC_ZERO)
+        day_r_covered_tids_map: Dict[str, Set[str]] = collections.defaultdict(set)
 
         for mlr in month_lot_rows:
             d_k = str(mlr["close_date_et"] or "")
@@ -13549,6 +16754,12 @@ class JournalDB:
             if mlr["joined_trade_id"] is None:
                 continue
             tid_s = str(mlr["trade_id"])
+            t_risk_raw = mlr["t_planned_risk_dollars"]
+            if t_risk_raw is not None:
+                t_risk_d = to_decimal(t_risk_raw)
+                if t_risk_d is not None and t_risk_d > DEC_ZERO:
+                    day_r_sum_map[d_k] += active_d / t_risk_d
+                    day_r_covered_tids_map[d_k].add(tid_s)
             td_key = (d_k, tid_s)
             c_utc = str(mlr["close_exec_time_utc"] or "").strip()
             if td_key not in trade_day_rollup:
@@ -13745,6 +16956,8 @@ class JournalDB:
         cur = grid_start
         week_idx = 1
         monthly_pnl = Decimal("0")
+        monthly_r_d = DEC_ZERO
+        monthly_r_covered = 0
         monthly_trades = 0
         monthly_weekend_pnl = Decimal("0")
         monthly_weekend_trades = 0
@@ -13755,6 +16968,8 @@ class JournalDB:
         while cur <= grid_end:
             week_days: List[Dict[str, Any]] = []
             wk_pnl = Decimal("0")
+            wk_r_d = DEC_ZERO
+            wk_r_covered = 0
             wk_trades = 0
             wk_weekend_pnl = Decimal("0")
             wk_weekend_trades = 0
@@ -13774,12 +16989,21 @@ class JournalDB:
                 n_info = note_map.get(d_str)
                 pnl_val = info["pnl"] if (in_month and info) else None
                 t_cnt = info["trade_count"] if (in_month and info) else 0
+                day_r_cov = len(day_r_covered_tids_map.get(d_str, ())) if (in_month and info) else 0
+                day_r_val: Optional[float] = (
+                    round(float(day_r_sum_map[d_str]), 2) if (in_month and info and day_r_cov > 0) else None
+                )
                 if in_month and info and t_cnt > 0:
                     p_dec = Decimal(str(info["pnl"]))
                     wk_pnl += p_dec
                     wk_trades += t_cnt
                     monthly_pnl += p_dec
                     monthly_trades += t_cnt
+                    if day_r_cov > 0:
+                        wk_r_d += day_r_sum_map[d_str]
+                        wk_r_covered += day_r_cov
+                        monthly_r_d += day_r_sum_map[d_str]
+                        monthly_r_covered += day_r_cov
                     if is_weekend:
                         wk_weekend_pnl += p_dec
                         wk_weekend_trades += t_cnt
@@ -13814,6 +17038,9 @@ class JournalDB:
                         "is_weekend": is_weekend,
                         "in_month": in_month,
                         "pnl": round(float(pnl_val), 2) if pnl_val is not None else None,
+                        "total_r": day_r_val,
+                        "r_covered_trades": day_r_cov,
+                        "r_total_trades": t_cnt,
                         "trade_count": t_cnt,
                         "volume": info["volume"] if (in_month and info) else 0.0,
                         "wins": enr["wins"] if enr else 0,
@@ -13850,6 +17077,9 @@ class JournalDB:
                     "label": f"Week {week_idx}",
                     "days": week_days,
                     "total_pnl": round(float(wk_pnl), 2),
+                    "total_r": round(float(wk_r_d), 2) if wk_r_covered > 0 else None,
+                    "r_covered_trades": wk_r_covered,
+                    "r_total_trades": wk_trades,
                     "trade_count": wk_trades,
                     "weekend_pnl": round(float(wk_weekend_pnl), 2),
                     "weekend_trade_count": wk_weekend_trades,
@@ -13883,6 +17113,9 @@ class JournalDB:
             "month_name": first_day.strftime("%B %Y"),
             "pnl_mode": "gross" if pnl_col == "gross_pnl" else "net",
             "monthly_pnl": round(float(monthly_pnl), 2),
+            "monthly_r": round(float(monthly_r_d), 2) if monthly_r_covered > 0 else None,
+            "monthly_r_covered_trades": monthly_r_covered,
+            "monthly_r_total_trades": monthly_trades,
             "monthly_trades": monthly_trades,
             "weekend_pnl": round(float(monthly_weekend_pnl), 2),
             "weekend_trades": monthly_weekend_trades,
@@ -13991,6 +17224,7 @@ class JournalDB:
 
             trades_map: Dict[str, sqlite3.Row] = {}
             overrides_map: Dict[str, sqlite3.Row] = {}
+            ann_risk_src_map: Dict[str, str] = {}
             execs_by_trade: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
 
             if all_lookup_tids:
@@ -14005,6 +17239,11 @@ class JournalDB:
                     all_lookup_tids,
                 ).fetchall():
                     overrides_map[ov_r["trade_id"]] = ov_r
+                for ann_r in conn.execute(
+                    f"SELECT trade_id, risk_source FROM trade_annotations WHERE trade_id IN ({all_ph})",
+                    all_lookup_tids,
+                ).fetchall():
+                    ann_risk_src_map[str(ann_r["trade_id"])] = str(ann_r["risk_source"] or "")
 
             has_webull_2dp_api_only_fills = False
             if tids:
@@ -14125,6 +17364,7 @@ class JournalDB:
 
         # Build intraday cumulative realized P&L curve (grouped by close_time_et)
         curve_by_ts: "collections.OrderedDict[str, Decimal]" = collections.OrderedDict()
+        curve_r_by_ts: Dict[str, Decimal] = collections.defaultdict(lambda: DEC_ZERO)
         curve_ts_utc_by_t: Dict[str, Optional[int]] = {}
         per_trade_day_rollup: Dict[str, Dict[str, Any]] = {}
         ticker_rollup: Dict[str, Dict[str, Any]] = {}
@@ -14156,6 +17396,15 @@ class JournalDB:
                 curve_ts_utc_by_t[t_only] = lr_close_ts
 
             tid = lr["trade_id"]
+            tr_for_lot = trades_map.get(tid)
+            lot_risk_d = (
+                to_decimal(tr_for_lot["planned_risk_dollars"])
+                if (tr_for_lot is not None and tr_for_lot["planned_risk_dollars"] is not None)
+                else None
+            )
+            if lot_risk_d is not None and lot_risk_d > DEC_ZERO:
+                curve_r_by_ts[t_only] += active_d / lot_risk_d
+
             if tid not in per_trade_day_rollup:
                 per_trade_day_rollup[tid] = {
                     "day_gross_pnl": DEC_ZERO,
@@ -14188,6 +17437,8 @@ class JournalDB:
                     "gross_pnl": DEC_ZERO,
                     "fees_total": DEC_ZERO,
                     "net_pnl": DEC_ZERO,
+                    "r_sum": DEC_ZERO,
+                    "r_covered_tids": set(),
                 }
             tk = ticker_rollup[sym_k]
             tk["trade_ids"].add(tid)
@@ -14195,21 +17446,38 @@ class JournalDB:
             tk["gross_pnl"] += g_d
             tk["fees_total"] += c_d + f_d
             tk["net_pnl"] += n_d
+            if lot_risk_d is not None and lot_risk_d > DEC_ZERO:
+                tk["r_sum"] += active_d / lot_risk_d
+                tk["r_covered_tids"].add(tid)
 
         # Build intraday cumulative curve points
         intraday_curve: List[Dict[str, Any]] = []
         running_cum = DEC_ZERO
+        running_cum_r = DEC_ZERO
         if curve_by_ts:
             first_ts = next(iter(curve_by_ts.keys()))
-            intraday_curve.append({"time": first_ts, "ts_utc": curve_ts_utc_by_t.get(first_ts), "pnl": 0.0, "delta": 0.0})
+            intraday_curve.append(
+                {
+                    "time": first_ts,
+                    "ts_utc": curve_ts_utc_by_t.get(first_ts),
+                    "pnl": 0.0,
+                    "delta": 0.0,
+                    "cum_r": 0.0,
+                    "r_delta": 0.0,
+                }
+            )
             for ts_s, delta_d in curve_by_ts.items():
                 running_cum += delta_d
+                r_delta_d = curve_r_by_ts.get(ts_s, DEC_ZERO)
+                running_cum_r += r_delta_d
                 intraday_curve.append(
                     {
                         "time": ts_s,
                         "ts_utc": curve_ts_utc_by_t.get(ts_s),
                         "pnl": round(float(running_cum), 2),
                         "delta": round(float(delta_d), 2),
+                        "cum_r": round(float(running_cum_r), 2),
+                        "r_delta": round(float(r_delta_d), 2),
                     }
                 )
 
@@ -14222,6 +17490,11 @@ class JournalDB:
         loss_sum = DEC_ZERO
         best_trade: Optional[float] = None
         worst_trade: Optional[float] = None
+        day_r_sum_net = DEC_ZERO
+        day_r_sum_gross = DEC_ZERO
+        r_covered_trades = 0
+        best_trade_r: Optional[float] = None
+        worst_trade_r: Optional[float] = None
 
         for tid, day_r in per_trade_day_rollup.items():
             tr = trades_map.get(tid)
@@ -14260,6 +17533,32 @@ class JournalDB:
             ov_comm_f = float(Decimal(str(ov_r["custom_commissions"]))) if (ov_r and ov_r["custom_commissions"] is not None) else None
             ov_fees_f = float(Decimal(str(ov_r["custom_fees"]))) if (ov_r and ov_r["custom_fees"] is not None) else None
 
+            risk_d = to_decimal(tr["planned_risk_dollars"]) if tr["planned_risk_dollars"] is not None else None
+            has_risk = bool(risk_d is not None and risk_d > DEC_ZERO)
+            if has_risk:
+                assert risk_d is not None
+                day_r_net_d = day_r["day_net_pnl"] / risk_d
+                day_r_gross_d = day_r["day_gross_pnl"] / risk_d
+                day_r_act_d = day_r_gross_d if pnl_col == "gross_pnl" else day_r_net_d
+                day_r_sum_net += day_r_net_d
+                day_r_sum_gross += day_r_gross_d
+                r_covered_trades += 1
+                r_mult_net: Optional[float] = round(float(day_r_net_d), 2)
+                r_mult_gross: Optional[float] = round(float(day_r_gross_d), 2)
+                r_mult_disp: Optional[float] = round(float(day_r_act_d), 2)
+                tr_tot_r_net: Optional[float] = round(float(Decimal(str(tr["net_pnl"])) / risk_d), 2)
+                tr_tot_r_gross: Optional[float] = round(float(Decimal(str(tr["gross_pnl"])) / risk_d), 2)
+                tr_tot_r_disp: Optional[float] = tr_tot_r_gross if pnl_col == "gross_pnl" else tr_tot_r_net
+                if best_trade_r is None or r_mult_disp > best_trade_r:
+                    best_trade_r = r_mult_disp
+                if worst_trade_r is None or r_mult_disp < worst_trade_r:
+                    worst_trade_r = r_mult_disp
+            else:
+                r_mult_net = None
+                r_mult_gross = None
+                r_mult_disp = None
+                tr_tot_r_disp = None
+
             trades_out.append(
                 {
                     "trade_id": tid,
@@ -14295,6 +17594,18 @@ class JournalDB:
                     "track_state": ov_state_s,
                     "net_pnl": round(float(day_r["day_net_pnl"]), 2),
                     "display_pnl": day_active_f,
+                    "planned_stop_price": (
+                        round(float(tr["planned_stop_price"]), 6) if tr["planned_stop_price"] is not None else None
+                    ),
+                    "planned_risk_dollars": round(float(risk_d), 2) if has_risk else None,
+                    "broker_reported_sl": (
+                        round(float(tr["broker_reported_sl"]), 6) if tr["broker_reported_sl"] is not None else None
+                    ),
+                    "risk_source": ann_risk_src_map.get(tid, ""),
+                    "r_multiple": r_mult_disp,
+                    "r_multiple_net": r_mult_net,
+                    "r_multiple_gross": r_mult_gross,
+                    "trade_total_r": tr_tot_r_disp,
                     "fees_status": tr["fees_status"],
                     "outcome": outcome,
                     "mae": tr["mae"],
@@ -14318,6 +17629,7 @@ class JournalDB:
             l_cnt = len(tk["loss_tids"])
             denom = w_cnt + l_cnt
             active_tk = tk["gross_pnl"] if pnl_col == "gross_pnl" else tk["net_pnl"]
+            tk_r_cov = len(tk["r_covered_tids"])
             tickers_out.append(
                 {
                     "symbol": sym_k,
@@ -14331,6 +17643,8 @@ class JournalDB:
                     "fees_total": round(float(tk["fees_total"]), 2),
                     "net_pnl": round(float(tk["net_pnl"]), 2),
                     "display_pnl": round(float(active_tk), 2),
+                    "total_r": round(float(tk["r_sum"]), 2) if tk_r_cov > 0 else None,
+                    "r_covered": tk_r_cov,
                 }
             )
         tickers_out.sort(key=lambda x: x["display_pnl"], reverse=True)
@@ -14346,6 +17660,7 @@ class JournalDB:
             pf_inf = True
 
         active_day_pnl = day_gross if pnl_col == "gross_pnl" else day_net
+        active_day_r_d = day_r_sum_gross if pnl_col == "gross_pnl" else day_r_sum_net
 
         # Build non-deleted excluded/swing trades closing on `trade_date_et` (driven by `lot_matches.close_date_et`)
         excl_rollup: Dict[str, Dict[str, Any]] = {}
@@ -14461,6 +17776,16 @@ class JournalDB:
                     "can_expire_worthless": o_can_expire,
                     "is_flip_origin": o_is_flip,
                     "estimated_expiry_pnl": o_est_exp_pnl,
+                    "planned_stop_price": (
+                        round(float(otr["planned_stop_price"]), 6) if otr["planned_stop_price"] is not None else None
+                    ),
+                    "planned_risk_dollars": (
+                        round(float(otr["planned_risk_dollars"]), 2) if otr["planned_risk_dollars"] is not None else None
+                    ),
+                    "broker_reported_sl": (
+                        round(float(otr["broker_reported_sl"]), 6) if otr["broker_reported_sl"] is not None else None
+                    ),
+                    "risk_source": ann_risk_src_map.get(otid, ""),
                 }
             )
 
@@ -14484,6 +17809,14 @@ class JournalDB:
                 "day_pnl": round(float(active_day_pnl), 2),
                 "gross_pnl": round(float(day_gross), 2),
                 "net_pnl": round(float(day_net), 2),
+                "day_r": round(float(active_day_r_d), 2) if r_covered_trades > 0 else None,
+                "gross_r": round(float(day_r_sum_gross), 2) if r_covered_trades > 0 else None,
+                "net_r": round(float(day_r_sum_net), 2) if r_covered_trades > 0 else None,
+                "r_covered_trades": r_covered_trades,
+                "r_total_trades": total_t,
+                "r_untagged_trades": total_t - r_covered_trades,
+                "best_trade_r": best_trade_r,
+                "worst_trade_r": worst_trade_r,
                 "commissions_and_fees": round(float(day_comm + day_fees), 2),
                 "total_trades": total_t,
                 "wins": wins,
@@ -14525,6 +17858,8 @@ class JournalDB:
             return f" AND UPPER({col_expr}) LIKE 'SCHWAB\\_%' ESCAPE '\\'", []
         if acct_s == "WEBULL":
             return f" AND UPPER({col_expr}) LIKE 'WEBULL\\_%' ESCAPE '\\'", []
+        if acct_s == "MT5":
+            return f" AND UPPER({col_expr}) LIKE 'MT5\\_%' ESCAPE '\\'", []
         if re.fullmatch(r"[A-Z0-9_]{3,32}", acct_s):
             return f" AND UPPER({col_expr}) = ?", [acct_s]
         return "", []
@@ -14577,6 +17912,7 @@ class JournalDB:
                        t.entry_time_et AS trade_entry_time_et,
                        t.trade_date_et AS close_date_et,
                        t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
+                       t.planned_stop_price, t.planned_risk_dollars, t.broker_reported_sl,
                        t.is_excluded, t.exclude_reason,
                        COALESCE(ov.track_state, 'default') AS track_state
                   FROM trade_executions te
@@ -14604,6 +17940,7 @@ class JournalDB:
                        t.entry_time_utc AS trade_entry_time_utc,
                        t.entry_time_et AS trade_entry_time_et,
                        t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
+                       t.planned_stop_price, t.planned_risk_dollars, t.broker_reported_sl,
                        (SELECT eo.exec_time_utc FROM executions eo WHERE eo.exec_id = lm.open_exec_id) AS lot_open_time_utc
                   FROM lot_matches lm
                   JOIN trades t ON t.trade_id = lm.trade_id
@@ -14730,6 +18067,15 @@ class JournalDB:
                     "entry_time_et": str(r["trade_entry_time_et"] or "").strip() or None,
                     "avg_entry": float(r["avg_entry"]),
                     "hold_seconds": r["hold_seconds"],
+                    "planned_stop_price": (
+                        round(float(r["planned_stop_price"]), 6) if r["planned_stop_price"] is not None else None
+                    ),
+                    "planned_risk_dollars": (
+                        round(float(r["planned_risk_dollars"]), 2) if r["planned_risk_dollars"] is not None else None
+                    ),
+                    "broker_reported_sl": (
+                        round(float(r["broker_reported_sl"]), 6) if r["broker_reported_sl"] is not None else None
+                    ),
                     "day_pnl": DEC_ZERO,
                     "day_closed_shares": DEC_ZERO,
                     "has_day_lots": False,
@@ -14766,6 +18112,15 @@ class JournalDB:
                     "entry_time_et": str(lr["trade_entry_time_et"] or "").strip() or None,
                     "avg_entry": float(lr["avg_entry"]),
                     "hold_seconds": lr["hold_seconds"],
+                    "planned_stop_price": (
+                        round(float(lr["planned_stop_price"]), 6) if lr["planned_stop_price"] is not None else None
+                    ),
+                    "planned_risk_dollars": (
+                        round(float(lr["planned_risk_dollars"]), 2) if lr["planned_risk_dollars"] is not None else None
+                    ),
+                    "broker_reported_sl": (
+                        round(float(lr["broker_reported_sl"]), 6) if lr["broker_reported_sl"] is not None else None
+                    ),
                     "day_pnl": DEC_ZERO,
                     "day_closed_shares": DEC_ZERO,
                     "has_day_lots": False,
@@ -14859,6 +18214,9 @@ class JournalDB:
                     "day_pnl": round(float(tm["day_pnl"]), 2),
                     "day_closed_shares": round(float(tm["day_closed_shares"]), 4),
                     "hold_seconds": tm["hold_seconds"],
+                    "planned_stop_price": tm.get("planned_stop_price"),
+                    "planned_risk_dollars": tm.get("planned_risk_dollars"),
+                    "broker_reported_sl": tm.get("broker_reported_sl"),
                 }
             )
 
@@ -14870,8 +18228,14 @@ class JournalDB:
             )
         )
 
-        if "OPTION" in asset_types_seen and "EQUITY" not in asset_types_seen:
+        if "OPTION" in asset_types_seen and "EQUITY" not in asset_types_seen and not (asset_types_seen & {"FOREX", "CFD", "FUTURE"}):
             eff_asset_type = "OPTION"
+        elif "FOREX" in asset_types_seen:
+            eff_asset_type = "FOREX"
+        elif "CFD" in asset_types_seen:
+            eff_asset_type = "CFD"
+        elif "FUTURE" in asset_types_seen:
+            eff_asset_type = "FUTURE"
         elif "EQUITY" in asset_types_seen:
             eff_asset_type = "EQUITY"
         elif not is_equity_chart_symbol(sym):
@@ -14967,7 +18331,7 @@ class JournalDB:
                     ).fetchone()
                     has_legacy_contract_bars = leg_bar is not None
 
-            if not spec.get("resolvable") or not target_cache_sym:
+            if not spec.get("resolvable") or not target_cache_sym or spec.get("is_fx_cfd"):
                 return {
                     "equity_split_fills": [],
                     "all_underlying_fills": [],
@@ -16892,7 +20256,8 @@ class JournalDB:
                        entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
                        entry_date_et, trade_date_et, hold_seconds, total_shares,
                        avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl,
-                       fees_status, mae, mfe, entry_bucket_et
+                       fees_status, mae, mfe, entry_bucket_et,
+                       tags_json, planned_stop_price, planned_risk_dollars, broker_reported_sl
                   FROM trades
                  WHERE status = 'CLOSED'
                    AND is_excluded = 0
@@ -16964,7 +20329,26 @@ class JournalDB:
         by_trade_curve_full: List[Dict[str, Any]] = []
         daily_closed_map: Dict[str, Dict[str, Any]] = {}
 
-        # Breakdown accumulators (Decimal for pnl / win_sum / loss_sum to prevent float drift)
+        # R-Multiple accumulators (strictly over trades with planned_risk_dollars > 0; active pnl_mode)
+        r_covered_trades = 0
+        r_wins = 0
+        r_losses = 0
+        r_scratches = 0
+        total_r_d = DEC_ZERO
+        r_win_sum_d = DEC_ZERO
+        r_loss_signed_sum_d = DEC_ZERO
+        r_loss_abs_sum_d = DEC_ZERO
+        r_vals: List[float] = []
+        r_decimals: List[Decimal] = []
+        r_win_decimals: List[Decimal] = []
+        r_loss_decimals: List[Decimal] = []
+        cum_trade_r_d = DEC_ZERO
+        peak_trade_r_d = DEC_ZERO
+        max_dd_trade_r_d = DEC_ZERO
+        by_trade_r_curve_full: List[Dict[str, Any]] = []
+        daily_r_map: Dict[str, Dict[str, Any]] = {}
+
+        # Breakdown accumulators (Decimal for pnl / win_sum / loss_sum / R to prevent float drift)
         def _new_bucket(label: str) -> Dict[str, Any]:
             return {
                 "label": label,
@@ -16976,6 +20360,13 @@ class JournalDB:
                 "loss_sum": DEC_ZERO,
                 "pnl": DEC_ZERO,
                 "volume": DEC_ZERO,
+                "r_covered": 0,
+                "r_wins": 0,
+                "r_losses": 0,
+                "r_sum": DEC_ZERO,
+                "r_win_sum": DEC_ZERO,
+                "r_loss_signed_sum": DEC_ZERO,
+                "r_loss_abs_sum": DEC_ZERO,
             }
 
         def _make_bucket_map(keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
@@ -16997,6 +20388,8 @@ class JournalDB:
         bd_fill_span = _make_bucket_map(FILL_SPAN_BUCKETS_ORDERED)
         bd_side = _make_bucket_map(SIDE_BUCKETS_ORDERED)
         bd_asset = _make_bucket_map(ASSET_TYPE_BUCKETS_ORDERED)
+        bd_strategy_tag: Dict[str, Dict[str, Any]] = {}
+        tag_display_casing: Dict[str, str] = {}
 
         def _acc_bucket(
             bmap: Dict[str, Dict[str, Any]],
@@ -17004,6 +20397,7 @@ class JournalDB:
             p_dec: Decimal,
             outcome: str,
             vol_dec: Decimal,
+            r_dec: Optional[Decimal] = None,
         ) -> None:
             if key not in bmap:
                 bmap[key] = _new_bucket(key)
@@ -17019,6 +20413,16 @@ class JournalDB:
                 b["loss_sum"] += abs(p_dec)
             else:
                 b["scratches"] += 1
+            if r_dec is not None:
+                b["r_covered"] += 1
+                b["r_sum"] += r_dec
+                if outcome == "W":
+                    b["r_wins"] += 1
+                    b["r_win_sum"] += r_dec
+                elif outcome == "L":
+                    b["r_losses"] += 1
+                    b["r_loss_signed_sum"] += r_dec
+                    b["r_loss_abs_sum"] += abs(r_dec)
 
         # New KPI accumulators
         def _new_sub_acc() -> Dict[str, Any]:
@@ -17161,6 +20565,67 @@ class JournalDB:
             else:
                 dc["scratches"] += 1
 
+            # Per-trade R-Multiple accumulation (strictly over trades with planned_risk_dollars > 0)
+            tr_risk_d = (
+                to_decimal(tr["planned_risk_dollars"])
+                if tr["planned_risk_dollars"] is not None
+                else None
+            )
+            r_dec: Optional[Decimal] = (
+                (p_dec / tr_risk_d) if (tr_risk_d is not None and tr_risk_d > DEC_ZERO) else None
+            )
+            if r_dec is not None:
+                r_covered_trades += 1
+                total_r_d += r_dec
+                r_vals.append(float(r_dec))
+                r_decimals.append(r_dec)
+                if outcome == "W":
+                    r_wins += 1
+                    r_win_sum_d += r_dec
+                    r_win_decimals.append(r_dec)
+                elif outcome == "L":
+                    r_losses += 1
+                    r_loss_signed_sum_d += r_dec
+                    r_loss_abs_sum_d += abs(r_dec)
+                    r_loss_decimals.append(r_dec)
+                else:
+                    r_scratches += 1
+
+                cum_trade_r_d += r_dec
+                if cum_trade_r_d > peak_trade_r_d:
+                    peak_trade_r_d = cum_trade_r_d
+                dd_trade_r_d = cum_trade_r_d - peak_trade_r_d
+                if dd_trade_r_d < max_dd_trade_r_d:
+                    max_dd_trade_r_d = dd_trade_r_d
+                by_trade_r_curve_full.append(
+                    {
+                        "idx": r_covered_trades,
+                        "date": exit_d_str,
+                        "time": exit_t_part,
+                        "symbol": str(tr["symbol"] or ""),
+                        "r": round(float(r_dec), 2) or 0.0,
+                        "cum_r": round(float(cum_trade_r_d), 2) or 0.0,
+                        "drawdown_r": round(float(dd_trade_r_d), 2) or 0.0,
+                    }
+                )
+                if exit_d_str not in daily_r_map:
+                    daily_r_map[exit_d_str] = {
+                        "r": DEC_ZERO,
+                        "trades": 0,
+                        "wins": 0,
+                        "losses": 0,
+                        "scratches": 0,
+                    }
+                dr_day = daily_r_map[exit_d_str]
+                dr_day["r"] += r_dec
+                dr_day["trades"] += 1
+                if outcome == "W":
+                    dr_day["wins"] += 1
+                elif outcome == "L":
+                    dr_day["losses"] += 1
+                else:
+                    dr_day["scratches"] += 1
+
             rt_vol_d = sh_d * Decimal("2")
             entry_et = tr["entry_time_et"]
             ent_hh, ent_mm = _parse_et_hhmm(entry_et)
@@ -17180,20 +20645,43 @@ class JournalDB:
             else:
                 _acc_sub(acc_ah, p_dec, outcome)
 
-            _acc_bucket(bd_tod_custom, classify_time_bucket_custom(entry_et), p_dec, outcome, rt_vol_d)
-            _acc_bucket(bd_tod_1h_raw, classify_time_bucket_1h(entry_et), p_dec, outcome, rt_vol_d)
-            _acc_bucket(bd_tod_30m_raw, classify_time_bucket_30m(entry_et), p_dec, outcome, rt_vol_d)
-            _acc_bucket(bd_tod_15m, classify_time_bucket_15m(entry_et), p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_tod_custom, classify_time_bucket_custom(entry_et), p_dec, outcome, rt_vol_d, r_dec)
+            _acc_bucket(bd_tod_1h_raw, classify_time_bucket_1h(entry_et), p_dec, outcome, rt_vol_d, r_dec)
+            _acc_bucket(bd_tod_30m_raw, classify_time_bucket_30m(entry_et), p_dec, outcome, rt_vol_d, r_dec)
+            _acc_bucket(bd_tod_15m, classify_time_bucket_15m(entry_et), p_dec, outcome, rt_vol_d, r_dec)
 
             exit_dt = dt.date.fromisoformat(exit_d_str)
-            _acc_bucket(bd_dow, dow_names[exit_dt.weekday()], p_dec, outcome, rt_vol_d)
-            _acc_bucket(bd_month, MONTH_NAMES_ORDERED[exit_dt.month - 1], p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_dow, dow_names[exit_dt.weekday()], p_dec, outcome, rt_vol_d, r_dec)
+            _acc_bucket(bd_month, MONTH_NAMES_ORDERED[exit_dt.month - 1], p_dec, outcome, rt_vol_d, r_dec)
 
-            _acc_bucket(bd_ticker, tr["symbol"], p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_ticker, tr["symbol"], p_dec, outcome, rt_vol_d, r_dec)
             is_multiday_tr = bool(entry_d_str and exit_d_str and entry_d_str != exit_d_str)
-            _acc_bucket(bd_hold, classify_hold_bucket(h_sec, is_multiday=is_multiday_tr), p_dec, outcome, rt_vol_d)
-            _acc_bucket(bd_price, classify_price_tier(tr["avg_entry"]), p_dec, outcome, rt_vol_d)
-            _acc_bucket(bd_vol, classify_volume_tier(rt_vol_d), p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_hold, classify_hold_bucket(h_sec, is_multiday=is_multiday_tr), p_dec, outcome, rt_vol_d, r_dec)
+            _acc_bucket(bd_price, classify_price_tier(tr["avg_entry"]), p_dec, outcome, rt_vol_d, r_dec)
+            _acc_bucket(bd_vol, classify_volume_tier(rt_vol_d), p_dec, outcome, rt_vol_d, r_dec)
+
+            # Strategy Tag breakdown (case-insensitive buckets preserving first-seen display casing + 'Untagged')
+            try:
+                raw_tags_list = json.loads(tr["tags_json"] or "[]")
+                if not isinstance(raw_tags_list, list):
+                    raw_tags_list = []
+            except Exception:
+                raw_tags_list = []
+            seen_trade_tags_low: set[str] = set()
+            for raw_tg in raw_tags_list:
+                tg_clean = str(raw_tg or "").strip()
+                if not tg_clean:
+                    continue
+                tg_low = tg_clean.lower()
+                if tg_low in seen_trade_tags_low:
+                    continue
+                seen_trade_tags_low.add(tg_low)
+                if tg_low not in tag_display_casing:
+                    tag_display_casing[tg_low] = tg_clean
+                disp_tg = tag_display_casing[tg_low]
+                _acc_bucket(bd_strategy_tag, disp_tg, p_dec, outcome, rt_vol_d, r_dec)
+            if not seen_trade_tags_low:
+                _acc_bucket(bd_strategy_tag, "Untagged", p_dec, outcome, rt_vol_d, r_dec)
 
             # Indexed execution scan metrics: fill span, peak position size, scale in/out clusters
             scan_info = exec_scan_map.get(tid_s)
@@ -17214,7 +20702,7 @@ class JournalDB:
                 span_d = abs(Decimal(str(tr["avg_exit"])) - Decimal(str(tr["avg_entry"])))
             else:
                 span_d = DEC_ZERO
-            _acc_bucket(bd_fill_span, classify_fill_price_span(span_d), p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_fill_span, classify_fill_price_span(span_d), p_dec, outcome, rt_vol_d, r_dec)
 
             if asset_lbl == "Equity":
                 eq_peaks.append(peak_qty_d)
@@ -17236,8 +20724,8 @@ class JournalDB:
                 _acc_sub(acc_oneshot, p_dec, outcome)
 
             side_lbl = str(tr["side"] or "Long")
-            _acc_bucket(bd_side, side_lbl, p_dec, outcome, rt_vol_d)
-            _acc_bucket(bd_asset, asset_lbl, p_dec, outcome, rt_vol_d)
+            _acc_bucket(bd_side, side_lbl, p_dec, outcome, rt_vol_d, r_dec)
+            _acc_bucket(bd_asset, asset_lbl, p_dec, outcome, rt_vol_d, r_dec)
 
             # Earliest intraday 1st trade of day (`entry_date_et == trade_date_et == d`)
             if entry_d_str and exit_d_str and entry_d_str == exit_d_str:
@@ -17308,6 +20796,99 @@ class JournalDB:
             if by_trade_downsampled
             else by_trade_curve_full
         )
+
+        # Build daily R cumulative curve & max daily R drawdown (strictly over R-covered trades)
+        daily_r_curve_out: List[Dict[str, Any]] = []
+        cum_day_r_d = DEC_ZERO
+        peak_day_r_d = DEC_ZERO
+        max_dd_day_r_d = DEC_ZERO
+        for d_key in sorted(daily_r_map.keys()):
+            dr_d = daily_r_map[d_key]
+            day_r_val_d = dr_d["r"]
+            cum_day_r_d += day_r_val_d
+            if cum_day_r_d > peak_day_r_d:
+                peak_day_r_d = cum_day_r_d
+            dd_day_r_d = cum_day_r_d - peak_day_r_d
+            if dd_day_r_d < max_dd_day_r_d:
+                max_dd_day_r_d = dd_day_r_d
+            daily_r_curve_out.append(
+                {
+                    "date": d_key,
+                    "r": round(float(day_r_val_d), 2) or 0.0,
+                    "cum_r": round(float(cum_day_r_d), 2) or 0.0,
+                    "drawdown_r": round(float(dd_day_r_d), 2) or 0.0,
+                    "trades": dr_d["trades"],
+                    "wins": dr_d["wins"],
+                    "losses": dr_d["losses"],
+                    "scratches": dr_d["scratches"],
+                }
+            )
+        by_trade_r_downsampled = len(by_trade_r_curve_full) > 2000
+        by_trade_r_curve_out = (
+            _decimate_trade_curve(by_trade_r_curve_full, max_points=800, cum_key="cum_r", dd_key="drawdown_r")
+            if by_trade_r_downsampled
+            else by_trade_r_curve_full
+        )
+
+        # Compute `r_metrics` strictly over `r_covered_trades` (excluding untagged trades from R denominators)
+        r_wl_total = r_wins + r_losses
+        r_win_rate: Optional[float] = (
+            round(100.0 * r_wins / r_wl_total, 2)
+            if r_wl_total > 0
+            else (0.0 if r_covered_trades > 0 else None)
+        )
+        avg_win_r: Optional[float] = round(float(r_win_sum_d) / r_wins, 2) if r_wins > 0 else None
+        avg_loss_r: Optional[float] = round(float(r_loss_signed_sum_d) / r_losses, 2) if r_losses > 0 else None
+        med_win_r: Optional[float] = round(float(statistics.median(r_win_decimals)), 2) if r_win_decimals else None
+        med_loss_r: Optional[float] = round(float(statistics.median(r_loss_decimals)), 2) if r_loss_decimals else None
+        r_payoff_ratio: Optional[float] = (
+            round(float((r_win_sum_d / r_wins) / (r_loss_abs_sum_d / r_losses)), 2)
+            if (r_wins > 0 and r_losses > 0 and r_loss_abs_sum_d > DEC_ZERO)
+            else None
+        )
+        r_profit_factor: Optional[float] = None
+        r_profit_factor_inf = False
+        if r_loss_abs_sum_d > DEC_ZERO:
+            r_profit_factor = round(float(r_win_sum_d / r_loss_abs_sum_d), 2)
+        elif r_win_sum_d > DEC_ZERO:
+            r_profit_factor_inf = True
+
+        r_std_dev: Optional[float] = None
+        r_sqn: Optional[float] = None
+        if r_covered_trades >= 2:
+            mean_r_f = sum(r_vals) / r_covered_trades
+            var_r = sum((x - mean_r_f) ** 2 for x in r_vals) / (r_covered_trades - 1)
+            s_r = math.sqrt(max(0.0, var_r))
+            r_std_dev = round(s_r, 2)
+            if s_r > 1e-12:
+                r_sqn = round(math.sqrt(r_covered_trades) * (mean_r_f / s_r), 2)
+
+        r_metrics: Dict[str, Any] = {
+            "r_covered_trades": r_covered_trades,
+            "r_total_trades": n_trades,
+            "r_untagged_trades": n_trades - r_covered_trades,
+            "r_coverage_pct": round(100.0 * r_covered_trades / n_trades, 1) if n_trades > 0 else 0.0,
+            "total_r": round(float(total_r_d), 2) if r_covered_trades > 0 else None,
+            "avg_r": round(float(total_r_d) / r_covered_trades, 2) if r_covered_trades > 0 else None,
+            "median_r": round(float(statistics.median(r_decimals)), 2) if r_decimals else None,
+            "r_wins": r_wins,
+            "r_losses": r_losses,
+            "r_scratches": r_scratches,
+            "r_win_rate": r_win_rate,
+            "avg_win_r": avg_win_r,
+            "avg_loss_r": avg_loss_r,
+            "median_win_r": med_win_r,
+            "median_loss_r": med_loss_r,
+            "r_payoff_ratio": r_payoff_ratio,
+            "r_profit_factor": r_profit_factor,
+            "r_profit_factor_infinite": r_profit_factor_inf,
+            "best_r": round(float(max(r_decimals)), 2) if r_decimals else None,
+            "worst_r": round(float(min(r_decimals)), 2) if r_decimals else None,
+            "r_std_dev": r_std_dev,
+            "r_sqn": r_sqn,
+            "max_r_drawdown": (round(float(max_dd_trade_r_d), 2) or 0.0) if r_covered_trades > 0 else None,
+            "max_r_drawdown_daily": (round(float(max_dd_day_r_d), 2) or 0.0) if r_covered_trades > 0 else None,
+        }
 
         active_total_d = total_gross_d if pnl_col == "gross_pnl" else total_net_d
         total_pnl = round(float(active_total_d), 2)
@@ -17645,6 +21226,19 @@ class JournalDB:
                     pf_b = round(win_sum_f / loss_sum_f, 2)
                 elif win_sum_f > 0.0:
                     pf_b_inf = True
+
+                r_cov = int(b["r_covered"])
+                r_w = int(b["r_wins"])
+                r_l = int(b["r_losses"])
+                r_win_sum_d_b: Decimal = b["r_win_sum"]
+                r_loss_abs_d_b: Decimal = b["r_loss_abs_sum"]
+                r_pf_b: Optional[float] = None
+                r_pf_b_inf = False
+                if r_loss_abs_d_b > DEC_ZERO:
+                    r_pf_b = round(float(r_win_sum_d_b / r_loss_abs_d_b), 2)
+                elif r_win_sum_d_b > DEC_ZERO:
+                    r_pf_b_inf = True
+
                 item_d: Dict[str, Any] = {
                     "label": b["label"],
                     "trades": t_c,
@@ -17657,6 +21251,13 @@ class JournalDB:
                     "pnl": round(pnl_f, 2),
                     "avg_pnl": round(pnl_f / t_c, 2) if t_c > 0 else 0.0,
                     "volume": round(vol_f, 2),
+                    "r_covered": r_cov,
+                    "total_r": round(float(b["r_sum"]), 2) if r_cov > 0 else None,
+                    "avg_r": round(float(b["r_sum"]) / r_cov, 2) if r_cov > 0 else None,
+                    "avg_win_r": round(float(r_win_sum_d_b) / r_w, 2) if r_w > 0 else None,
+                    "avg_loss_r": round(float(b["r_loss_signed_sum"]) / r_l, 2) if r_l > 0 else None,
+                    "r_profit_factor": r_pf_b,
+                    "r_profit_factor_infinite": r_pf_b_inf,
                 }
                 if attach_price_bounds:
                     lo_hi = PRICE_TIER_BOUNDS_BY_LABEL.get(b["label"])
@@ -17671,6 +21272,8 @@ class JournalDB:
                 out.sort(key=lambda r: dow_order.get(r["label"], 99))
             elif sort_by == "pnl_desc":
                 out.sort(key=lambda r: (r["pnl"], r["trades"]), reverse=True)
+            elif sort_by == "strategy_tag":
+                out.sort(key=lambda r: (1 if r["label"] == "Untagged" else 0, -r["pnl"], -r["trades"], r["label"].lower()))
             return out
 
         return {
@@ -17818,6 +21421,7 @@ class JournalDB:
                 "cadence_span_seconds": cadence_span_seconds,
                 "trades_per_active_hour": trades_per_active_hour,
             },
+            "r_metrics": r_metrics,
             "breakdowns": {
                 "time_of_day_custom": _finalize_breakdown(bd_tod_custom),
                 "time_of_day_1h": _finalize_breakdown(bd_tod_1h),
@@ -17826,6 +21430,7 @@ class JournalDB:
                 "day_of_week": _finalize_breakdown(bd_dow, sort_by="dow"),
                 "month_of_year": _finalize_breakdown(bd_month),
                 "ticker": _finalize_breakdown(bd_ticker, sort_by="pnl_desc"),
+                "strategy_tag": _finalize_breakdown(bd_strategy_tag, sort_by="strategy_tag"),
                 "hold_duration": _finalize_breakdown(bd_hold),
                 "price_tiers": _finalize_breakdown(bd_price, attach_price_bounds=True),
                 "volume_tiers": _finalize_breakdown(bd_vol),
@@ -17840,6 +21445,10 @@ class JournalDB:
                 "by_trade": by_trade_curve_out,
                 "by_trade_total": n_trades,
                 "by_trade_downsampled": by_trade_downsampled,
+                "daily_r": daily_r_curve_out,
+                "by_trade_r": by_trade_r_curve_out,
+                "by_trade_r_total": r_covered_trades,
+                "by_trade_r_downsampled": by_trade_r_downsampled,
             },
         }
 
@@ -20975,6 +24584,10 @@ DIAG_ALLOWED_SOURCES = frozenset(
         "tos_csv",
         "webull_csv",
         "mixed_csv",
+        "mt5_xlsx",
+        "mt5_html",
+        "mt5_csv",
+        "mt5_report",
         "schwab_api",
         "schwab_tx",
         "schwab_orders",
@@ -20996,6 +24609,11 @@ DIAG_ALLOWED_QUARANTINE_REASONS = frozenset(
         "webull_invalid_price",
         "webull_unparseable_time",
         "webull_missing_symbol",
+        "mt5_invalid_row",
+        "mt5_unsupported_type",
+        "mt5_invalid_volume",
+        "mt5_invalid_price",
+        "mt5_unparseable_time",
         "unsupported_option_symbol",
         "unrecognized_symbol",
         "invalid_qty",
@@ -21039,12 +24657,29 @@ def classify_import_target_kind(raw_target_ref: Any) -> str:
     return "other"
 
 
+_DIAG_ALLOWED_MT5_WARNING_CODES = frozenset(
+    {
+        "mt5_non_english_report",
+        "mt5_overview_report",
+        "mt5_xlsx_too_large",
+        "mt5_xlsx_xxe_blocked",
+        "mt5_xlsx_invalid_zip",
+        "mt5_invalid_row",
+        "mt5_parse_warning",
+    }
+)
+
+
 def classify_import_warning_code(raw_warning: Any) -> str:
     """Classifies parser/FIFO/import warning prose into a closed ASCII code without leaking
     filenames, tickers, prices, or raw cell text."""
     low = str(raw_warning or "").strip().lower()
     if not low:
         return "other"
+    m_mt5 = re.search(r"\b(mt5_[a-z0-9_]{1,40})\s*:", low)
+    if m_mt5:
+        code = m_mt5.group(1)
+        return code if code in _DIAG_ALLOWED_MT5_WARNING_CODES else "mt5_parse_warning"
     if "missing filled time" in low and "fell back to placed time" in low:
         return "missing_filled_time_fallback"
     if "skipped active non-terminal order" in low or "until order completes or cancels" in low:
@@ -21219,6 +24854,11 @@ _PNLBAK_ALLOWED_CONFIG_TOP_KEYS = frozenset(
         "bug_report_url",
         "use_enforcer_credentials",
         "chart_prefs",
+        "mt5_server_tz",
+        "mt5_account_timezones",
+        "mt5_seed_sl_as_1r",
+        "default_risk_dollars",
+        "pnl_unit_mode",
     }
 )
 
@@ -22580,6 +26220,41 @@ def sanitize_and_merge_restored_config(
             cleaned["chart_prefs"] = norm_cp
         else:
             cleaned.pop("chart_prefs", None)
+    if "mt5_server_tz" in cleaned:
+        tz_raw = cleaned["mt5_server_tz"]
+        if isinstance(tz_raw, str) and tz_raw.strip().lower() in ALLOWED_MT5_SERVER_TZS:
+            cleaned["mt5_server_tz"] = tz_raw.strip().lower()
+        else:
+            cleaned.pop("mt5_server_tz", None)
+    if "mt5_account_timezones" in cleaned:
+        raw_tz_map = cleaned["mt5_account_timezones"]
+        if isinstance(raw_tz_map, dict):
+            clean_tz_map: Dict[str, str] = {}
+            for ak, av in raw_tz_map.items():
+                ak_u = str(ak or "").strip().upper()
+                if re.fullmatch(r"MT5_(?:DEFAULT|[A-Z0-9]{3,8})", ak_u) and isinstance(av, str):
+                    av_l = av.strip().lower()
+                    if av_l in ALLOWED_MT5_SERVER_TZS:
+                        clean_tz_map[ak_u] = av_l
+            cleaned["mt5_account_timezones"] = clean_tz_map
+        else:
+            cleaned.pop("mt5_account_timezones", None)
+    if "mt5_seed_sl_as_1r" in cleaned and type(cleaned["mt5_seed_sl_as_1r"]) is not bool:
+        cleaned.pop("mt5_seed_sl_as_1r", None)
+    if "default_risk_dollars" in cleaned:
+        dr_v = cleaned["default_risk_dollars"]
+        if dr_v is None:
+            cleaned["default_risk_dollars"] = None
+        elif type(dr_v) in (int, float) and math.isfinite(float(dr_v)) and 0.0 < float(dr_v) <= 10_000_000.0:
+            cleaned["default_risk_dollars"] = round(float(dr_v), 2)
+        else:
+            cleaned.pop("default_risk_dollars", None)
+    if "pnl_unit_mode" in cleaned:
+        um_v = cleaned["pnl_unit_mode"]
+        if isinstance(um_v, str) and um_v.strip().lower() in ALLOWED_PNL_UNIT_MODES:
+            cleaned["pnl_unit_mode"] = um_v.strip().lower()
+        else:
+            cleaned.pop("pnl_unit_mode", None)
 
     # 1. Cross-machine `default_tos_folder` check
     raw_tos = cleaned.get("default_tos_folder")
