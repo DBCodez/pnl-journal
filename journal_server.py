@@ -400,7 +400,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.9.3"
+APP_VERSION = "2.10.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -27810,6 +27810,91 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return shiftWindowIntoBounds(loS - padS, hiS + padS, 30, comp.panMinSec, comp.panMaxSec);
     }
 
+    function computeExecMapYBounds(comp, vStart, vEnd, showStopLine, isFxCfdExec) {
+      const visSec = Math.max(10, vEnd - vStart);
+      const slopS = visSec * 0.05;
+      let autoMin = Infinity;
+      let autoMax = -Infinity;
+      const visTradeIds = new Set();
+      (comp.markers || []).forEach(function(m) {
+        const s = m.min_et * 60 + m.sec_et;
+        if (s >= vStart - slopS && s <= vEnd + slopS) {
+          if (m.price < autoMin) autoMin = m.price;
+          if (m.price > autoMax) autoMax = m.price;
+          if (Array.isArray(m.tradeIds)) {
+            m.tradeIds.forEach(function(tid) {
+              if (tid !== null && tid !== undefined && tid !== "") visTradeIds.add(String(tid));
+            });
+          }
+        }
+      });
+      if (!Number.isFinite(autoMin) || !Number.isFinite(autoMax)) {
+        (comp.markers || []).forEach(function(m) {
+          if (m.price < autoMin) autoMin = m.price;
+          if (m.price > autoMax) autoMax = m.price;
+        });
+      }
+      if (!Number.isFinite(autoMin) || !Number.isFinite(autoMax)) {
+        autoMin = 0; autoMax = 1;
+      }
+      const minExecSpan = isFxCfdExec
+        ? Math.max(0.0001, autoMax * 0.0003)
+        : Math.max(0.02, autoMax * 0.005);
+      const coreR = Math.max(autoMax - autoMin, minExecSpan);
+      if (showStopLine) {
+        let stopsToFit = [];
+        const bridgesArr = Array.isArray(comp.bridges) ? comp.bridges : [];
+        const hasTaggedBridges = bridgesArr.some(function(br) {
+          return br && br.trade_id !== undefined && br.trade_id !== null && br.trade_id !== "";
+        });
+        if (visTradeIds.size > 0 && hasTaggedBridges) {
+          const visStopSet = new Set();
+          bridgesArr.forEach(function(br) {
+            if (!br || !visTradeIds.has(String(br.trade_id))) return;
+            const spv = Number(br.planned_stop_price);
+            if (Number.isFinite(spv) && spv > 0) visStopSet.add(spv);
+          });
+          stopsToFit = Array.from(visStopSet);
+        } else if (Array.isArray(comp.activePlannedStops)) {
+          stopsToFit = comp.activePlannedStops;
+        }
+        const refPrice = Math.max(Math.abs(autoMax), Math.abs(autoMin), 1e-6);
+        const stopMaxSpan = Math.max(coreR * 6, refPrice * (isFxCfdExec ? 0.15 : 0.60));
+        stopsToFit.forEach(function(stopVal) {
+          if (!Number.isFinite(stopVal) || stopVal <= 0) return;
+          const nMin = Math.min(autoMin, stopVal);
+          const nMax = Math.max(autoMax, stopVal);
+          if ((nMax - nMin) <= stopMaxSpan) {
+            autoMin = nMin; autoMax = nMax;
+          }
+        });
+      }
+      (comp.bridges || []).forEach(function(br) {
+        if (br.carried_in && !br.still_open_or_future_exit && br.exit_min_et !== null && br.entry_price > 0) {
+          const exSec = br.exit_min_et * 60 + (br.exit_sec_et || 0);
+          if (exSec >= vStart - slopS && exSec <= vEnd + slopS) {
+            const nMin = Math.min(autoMin, br.entry_price);
+            const nMax = Math.max(autoMax, br.entry_price);
+            if ((nMax - nMin) <= coreR * 1.85) {
+              autoMin = nMin; autoMax = nMax;
+            }
+          }
+        }
+      });
+      if (autoMax <= autoMin) {
+        const bump = isFxCfdExec
+          ? Math.max(0.0002, autoMin * 0.0005)
+          : Math.max(0.05, autoMin * 0.015);
+        autoMin = Math.max(0, autoMin - bump);
+        autoMax += bump;
+      } else {
+        const pPad = (autoMax - autoMin) * 0.18;
+        autoMin = Math.max(0, autoMin - pPad);
+        autoMax += pPad;
+      }
+      return { min: autoMin, max: autoMax };
+    }
+
     function applyViewport(reason, opts) {
       const comp = ctrl.computed;
       if (!comp) return;
@@ -27820,6 +27905,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       const total = comp.mode === "candles" ? Math.max(1, comp.slots.length) : (comp.panMaxSec - comp.panMinSec);
+      const defaultPreset = comp.mode === "candles" ? "trades" : "full";
       const spot = getSpotlightState();
 
       if (reason === "context_prepended") {
@@ -27875,7 +27961,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const prev = ctrl.preSpotlightVp;
         ctrl.preSpotlightVp = null;
         if (prev && prev.mode === comp.mode) {
-          ctrl.scopePreset = prev.scopePreset || "trades";
+          ctrl.scopePreset = prev.scopePreset || defaultPreset;
           ctrl.clusterIdx = Math.max(0, Math.min(Math.max(0, (comp.clusters || []).length - 1), Number(prev.clusterIdx || 0)));
           if (ctrl.scopePreset === "custom" && Number.isFinite(prev.startUnit) && Number.isFinite(prev.endUnit) && prev.endUnit > prev.startUnit) {
             if (comp.mode === "candles") {
@@ -27895,14 +27981,20 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           applyViewport("preset", { preset: ctrl.scopePreset });
           return;
         }
-        applyViewport("preset", { preset: "trades" });
+        applyViewport("preset", { preset: defaultPreset });
         return;
       }
 
       if (reason === "preset" || reason === "cluster" || reason === "reset") {
-        let wantPreset = o.preset || (reason === "reset" ? "trades" : ctrl.scopePreset);
+        let wantPreset = o.preset || (reason === "reset" ? defaultPreset : ctrl.scopePreset);
         if (wantPreset === "3d" && (comp.mode !== "candles" || !comp.sessionRanges || comp.sessionRanges.length <= 1)) {
           wantPreset = "full";
+        }
+        if (wantPreset === "rth" && comp.mode !== "candles") {
+          wantPreset = "full";
+        }
+        if (reason === "reset" && comp.mode !== "candles") {
+          ctrl.clusterIdx = comp.defaultClusterIdx || 0;
         }
         if (o.clusterIdx !== undefined && comp.clusters && comp.clusters.length) {
           ctrl.clusterIdx = ((Number(o.clusterIdx) % comp.clusters.length) + comp.clusters.length) % comp.clusters.length;
@@ -27945,6 +28037,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const tb = computeTradesClusterBounds(comp, ctrl.clusterIdx);
           ctrl.viewStart = tb[0];
           ctrl.viewEnd = tb[1];
+        } else if (ctrl.scopePreset === "full" && comp.mode !== "candles") {
+          ctrl.viewStart = comp.defaultMinSec;
+          ctrl.viewEnd = comp.defaultMaxSec;
         } else if (ctrl.scopePreset === "rth" && comp.mode === "candles") {
           const rb = computeRthOrFullBounds(comp);
           ctrl.viewStart = rb[0];
@@ -27978,7 +28073,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         const nextPreset = (ctrl.scopePreset === "3d" && (!comp.sessionRanges || comp.sessionRanges.length <= 1))
           ? "full"
-          : (ctrl.scopePreset === "custom" ? "trades" : ctrl.scopePreset);
+          : (ctrl.scopePreset === "custom" ? defaultPreset : ctrl.scopePreset);
         applyViewport("preset", { preset: nextPreset });
         return;
       }
@@ -28024,7 +28119,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           return;
         }
       }
-      applyViewport("preset", { preset: "trades" });
+      applyViewport("preset", { preset: defaultPreset });
     }
 
     function setSpotlightState(tid, zoomToTrade, opts) {
@@ -28823,7 +28918,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const tkTrades = state.currentDayTradesBySymbol.get(ctrl.sym) || [];
       const nClusters = (comp && comp.clusters) ? comp.clusters.length : 0;
       const hasManualY = ctrl.yView !== null;
-      const showReset = Boolean(ctrl.scopePreset === "custom" || hasManualY);
+      const showReset = Boolean(
+        ctrl.scopePreset === "custom"
+        || (!hasBars && ctrl.scopePreset === "trades" && nClusters > 1)
+        || hasManualY
+      );
       const isBusyOrFetching = Boolean(ctrl.fetchingApi || ctrl.busyRetryTimer || ctrl.importingCsv);
       const splitLabel = (d && d.split_adjustment && d.split_adjustment.applied && d.split_adjustment.label)
         ? String(d.split_adjustment.label)
@@ -29032,7 +29131,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           midHtml += '<button type="button" class="tk-chart-pill" data-act="zoom_out" title="Zoom out">&minus;</button>';
           midHtml += '<button type="button" class="tk-chart-pill" data-act="zoom_in" title="Zoom in">+</button>';
           if (showReset) {
-            midHtml += '<button type="button" class="tk-chart-pill" data-act="reset_zoom" title="Reset X and Y framing to Trades view">Reset</button>';
+            const resetTitle = hasBars ? "Reset X and Y framing to Trades view" : "Reset X and Y framing to full execution span";
+            midHtml += '<button type="button" class="tk-chart-pill" data-act="reset_zoom" title="' + resetTitle + '">Reset</button>';
           }
           if (spot && spot.tradeId) {
             const trIdx = tkTrades.findIndex(function(t) { return t.trade_id === spot.tradeId; });
@@ -29245,7 +29345,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const m = getBoundedSpotlightMap(ctrl.date, true);
           m.set(ctrl.sym, { tradeId: sp.tradeId, zoomToTrade: false });
         }
-        applyViewport("cluster", { preset: "trades", clusterIdx: ctrl.clusterIdx + 1 });
+        const enterFirstExecCluster = Boolean(ctrl.computed && ctrl.computed.mode !== "candles" && ctrl.scopePreset !== "trades");
+        applyViewport("cluster", { preset: "trades", clusterIdx: enterFirstExecCluster ? ctrl.clusterIdx : (ctrl.clusterIdx + 1) });
         renderToolbarAndSubtitle();
         scheduleDraw();
       } else if (act === "zoom_in") {
@@ -29265,7 +29366,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const m = getBoundedSpotlightMap(ctrl.date, true);
           m.set(ctrl.sym, { tradeId: sp.tradeId, zoomToTrade: false });
         }
-        applyViewport("reset", { preset: "trades" });
+        applyViewport("reset");
         renderToolbarAndSubtitle();
         scheduleDraw();
       } else if (act === "set_bar_scope") {
@@ -30005,7 +30106,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const m = getBoundedSpotlightMap(ctrl.date, true);
           m.set(ctrl.sym, { tradeId: sp.tradeId, zoomToTrade: false });
         }
-        applyViewport("reset", { preset: "trades" });
+        applyViewport("reset");
         renderToolbarAndSubtitle();
         scheduleDraw();
       });
@@ -31621,66 +31722,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.fillRect(xForSec(ahStart), padT, xForSec(vEnd) - xForSec(ahStart), priceH);
         }
 
-        const slopS = visSec * 0.05;
-        let autoMin = Infinity;
-        let autoMax = -Infinity;
-        (comp.markers || []).forEach(function(m) {
-          const s = m.min_et * 60 + m.sec_et;
-          if (s >= vStart - slopS && s <= vEnd + slopS) {
-            if (m.price < autoMin) autoMin = m.price;
-            if (m.price > autoMax) autoMax = m.price;
-          }
-        });
-        if (!Number.isFinite(autoMin) || !Number.isFinite(autoMax)) {
-          (comp.markers || []).forEach(function(m) {
-            if (m.price < autoMin) autoMin = m.price;
-            if (m.price > autoMax) autoMax = m.price;
-          });
-        }
-        if (!Number.isFinite(autoMin) || !Number.isFinite(autoMax)) {
-          autoMin = 0; autoMax = 1;
-        }
         const isFxCfdExec = Boolean(
           (dCur && dCur.instrument_spec && dCur.instrument_spec.is_fx_cfd)
           || (dCur && ["FOREX", "CFD", "FUTURE"].indexOf(String(dCur.asset_type || "").toUpperCase()) >= 0)
         );
-        const minExecSpan = isFxCfdExec
-          ? Math.max(0.0001, autoMax * 0.0003)
-          : Math.max(0.02, autoMax * 0.005);
-        const coreR = Math.max(autoMax - autoMin, minExecSpan);
-        if (ctrl.showStopLine && Array.isArray(comp.activePlannedStops)) {
-          comp.activePlannedStops.forEach(function(stopVal) {
-            const nMin = Math.min(autoMin, stopVal);
-            const nMax = Math.max(autoMax, stopVal);
-            if ((nMax - nMin) <= coreR * 1.85) {
-              autoMin = nMin; autoMax = nMax;
-            }
-          });
-        }
-        (comp.bridges || []).forEach(function(br) {
-          if (br.carried_in && !br.still_open_or_future_exit && br.exit_min_et !== null && br.entry_price > 0) {
-            const exSec = br.exit_min_et * 60 + (br.exit_sec_et || 0);
-            if (exSec >= vStart - slopS && exSec <= vEnd + slopS) {
-              const nMin = Math.min(autoMin, br.entry_price);
-              const nMax = Math.max(autoMax, br.entry_price);
-              if ((nMax - nMin) <= coreR * 1.85) {
-                autoMin = nMin; autoMax = nMax;
-              }
-            }
-          }
-        });
-        if (autoMax <= autoMin) {
-          const bump = isFxCfdExec
-            ? Math.max(0.0002, autoMin * 0.0005)
-            : Math.max(0.05, autoMin * 0.015);
-          autoMin -= bump; autoMax += bump;
-        } else {
-          const pPad = (autoMax - autoMin) * 0.18;
-          autoMin = Math.max(0, autoMin - pPad);
-          autoMax += pPad;
-        }
-        const minP = ctrl.yView ? ctrl.yView.min : autoMin;
-        const maxP = ctrl.yView ? ctrl.yView.max : autoMax;
+        const autoExecY = computeExecMapYBounds(comp, vStart, vEnd, ctrl.showStopLine, isFxCfdExec);
+        const minP = ctrl.yView ? ctrl.yView.min : autoExecY.min;
+        const maxP = ctrl.yView ? ctrl.yView.max : autoExecY.max;
         g.lastYBounds = { min: minP, max: maxP };
 
         const yForPrice = function(p) {

@@ -9,7 +9,7 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
-## [Unreleased]
+## [2.10.0] - 2026-12-27
 
 ### Friendly Summary
 - **MetaTrader 5 (`MT5`) `ReportHistory` Importer (`.xlsx`, `.html`, `.csv`):** Drag-and-drop or folder-scan MT5 `ReportHistory` exports directly in PnL Journal using 100% Python standard library parsing (zero third-party dependencies). Supports both standard `Positions` layouts and desktop builds that stack `Orders` and `Deals` above `Positions`, silently ignores unrelated `.xlsx`/`.html`/`.csv` files in `~/Downloads`, guides users cleanly when MT5's visual `Report -> Overview` HTML is uploaded, and preserves hedging accounts (overlapping opposite tickets), cross-currency `Profit`, positive carry `Swap` credits, and fractional `Lots` / 2–5 decimal Forex prices.
@@ -31,7 +31,7 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
 - **Offline `FX:` Chart Gate, Privacy/Tailscale Allowlists & Dashboard UI (`journal_server.py`, `test_journal.py`):**
   - Added `FX:` bar-cache namespace isolation (`FX:GOLD` vs. Equity `GOLD`), `VENUE:`-prefixed OHLCV CSV matching (`OANDA:XAUUSD`), account-scoped `/api/chart-bars/fetch` & `/api/chart-bars/import-csv` routing, `get_underlying_chart_day_aux` FX short-circuit, and zero-network offline Execution Timeline mode for `FOREX`/`CFD`/`FUTURE` & `MT5_*` accounts.
   - Added 5+ digit filename scrubbing (`ReportHistory-[ACCT].xlsx`), closed Support Packet MT5 enums/account redaction, AI prompt `mask_dollars` positive carry-swap sign formatting + `"lots"` + `"$"`-free Forex prices, and Tailscale POST/preference allowlists (`/api/trades/:id/risk`, `/api/trades/batch-risk`, `pnl_unit_mode`, `default_risk_dollars`, `mt5_server_tz`, `mt5_account_timezones`, `mt5_seed_sl_as_1r`).
-  - Built dashboard UI for `[ $ | R ]` toggle, Calendar R tiles, Day Detail inline `1R` editor (`data-orig` diffing) + `Batch 1R` + `Lots` / `Fees / Swap` headers, Detailed Stats R-Multiple Strip + Zero-`1R` Hero CTA + `Strategy Tag` tab, Import Modal MT5 options + actionable warning display, Settings General MT5/1R & per-account timezone overrides (with explicit `null` clear), pip-scale `fmtAxisPrice(v, step)` & `fmtPrice(val, assetType)`, and dashed coral `Planned Stop` chart line (`Stop` toolbar pill), verified by `TestMT5ReportImporterTimezonesAndHedging` and `TestPlannedRiskRMultiplesAndDisplayToggle`.
+  - Built dashboard UI for `[ $ | R ]` toggle, Calendar R tiles, Day Detail inline `1R` editor (`data-orig` diffing) + `Batch 1R` + `Lots` / `Fees / Swap` headers, Detailed Stats R-Multiple Strip + Zero-`1R` Hero CTA + `Strategy Tag` tab, Import Modal MT5 options + actionable warning display, Settings General MT5/1R & per-account timezone overrides (with explicit `null` clear), pip-scale `fmtAxisPrice(v, step)` & `fmtPrice(val, assetType)`, full-span default viewport framing + `Planned Stop`-inclusive Y-bounds (with manual `< Cluster 1/N >` navigation & `Reset`) in 0-bar `Execution Timeline` mode, and dashed coral `Planned Stop` chart line (`Stop` toolbar pill), verified by `TestMT5ReportImporterTimezonesAndHedging` and `TestPlannedRiskRMultiplesAndDisplayToggle`.
 
 ## [2.9.3] - 2026-12-23
 

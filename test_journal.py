@@ -6510,7 +6510,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.9.3")
+        self.assertEqual(APP_VERSION, "2.10.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -37164,6 +37164,328 @@ class TestPlannedRiskRMultiplesAndDisplayToggle(SandboxedJournalTestCase):
         self.assertIn('data-act="toggle_stop"', full_js)
         self.assertIn("rgba(251, 113, 133, 0.85)", full_js)
         self.assertEqual(full_js.count('const pillTxt = "Stop " + stopStr'), 2)
+
+    def test_node_js_exec_timeline_initial_viewport_full_span_and_stop_ybounds(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available in PATH")
+
+        html = (
+            journal_server.DASHBOARD_HTML_TEMPLATE
+            .replace("__CSRF_TOKEN__", "test_tok")
+            .replace("__APP_VERSION__", journal_server.APP_VERSION)
+            .replace("__IS_REMOTE_SESSION__", "false")
+        )
+        m_script = re.search(r"<script[^>]*>(.*)</script>", html, re.S)
+        self.assertIsNotNone(m_script)
+        js_code = m_script.group(1)
+
+        def _extract_fn(src: str, sig: str) -> str:
+            idx = src.index(sig)
+            brace_pos = src.index("{", idx)
+            depth = 0
+            in_str = None
+            in_sl = False
+            in_ml = False
+            i = brace_pos
+            n = len(src)
+            while i < n:
+                ch = src[i]
+                nxt = src[i + 1] if i + 1 < n else ""
+                if in_sl:
+                    if ch == "\n":
+                        in_sl = False
+                elif in_ml:
+                    if ch == "*" and nxt == "/":
+                        in_ml = False
+                        i += 1
+                elif in_str is not None:
+                    if ch == "\\":
+                        i += 1
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch == "/" and nxt == "/":
+                        in_sl = True
+                        i += 1
+                    elif ch == "/" and nxt == "*":
+                        in_ml = True
+                        i += 1
+                    elif ch in ("'", '"', "`"):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return src[idx : i + 1]
+                i += 1
+            raise AssertionError(f"Could not extract {sig}")
+
+        consts_start = js_code.index("const CHART_IND_TYPES =")
+        consts_end = js_code.index("function cloneDefaultDayChartPrefs()")
+        consts_js = js_code[consts_start:consts_end]
+        fns_js = "\n\n".join(
+            _extract_fn(js_code, sig)
+            for sig in (
+                "function cloneDefaultDayChartPrefs(",
+                "function getEffectiveChartHeightPx(",
+                "function formatIsoMmDd(",
+                "function fmtCompactStrike(",
+                "function fmtAxisPrice(",
+                "function computeNiceTicks(",
+                "function pickNiceSecStep(",
+                "function buildAggregatedMarkersForFills(",
+                "function computeIndicatorsOnComputed(",
+                "function createIntradayTickerChart(",
+            )
+        )
+        harness_js = (
+            "const assert = require('assert');\n"
+            + consts_js + "\n"
+            "class FakeClassList {\n"
+            "  constructor() { this.s = new Set(); }\n"
+            "  add(c) { this.s.add(c); }\n"
+            "  remove(c) { this.s.delete(c); }\n"
+            "  contains(c) { return this.s.has(c); }\n"
+            "  toggle(c, f) { const on = (f === undefined) ? !this.s.has(c) : Boolean(f); if (on) this.s.add(c); else this.s.delete(c); return on; }\n"
+            "}\n"
+            "function makeMockCtx() {\n"
+            "  const log = { texts: [], fills: [], strokes: [] };\n"
+            "  return {\n"
+            "    _log: log, fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1, font: '', textAlign: 'left', textBaseline: 'top',\n"
+            "    setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, closePath() {}, clip() {}, rect() {}, arc() {}, setLineDash() {},\n"
+            "    moveTo() {}, lineTo() {}, fillRect() {}, strokeRect() {},\n"
+            "    fill() { log.fills.push({ style: this.fillStyle, alpha: this.globalAlpha }); },\n"
+            "    stroke() { log.strokes.push({ style: this.strokeStyle, alpha: this.globalAlpha }); },\n"
+            "    fillText(t, x, y) { log.texts.push({ text: String(t), x, y, style: this.fillStyle }); },\n"
+            "    strokeText() {},\n"
+            "    measureText(t) { return { width: String(t).length * 6.5 }; },\n"
+            "  };\n"
+            "}\n"
+            "class FakeDomNode {\n"
+            "  constructor(role) {\n"
+            "    this.role = role || ''; this.style = {}; this.className = ''; this.textContent = ''; this.innerHTML = '';\n"
+            "    this.classList = new FakeClassList(); this._listeners = new Map(); this.captured = new Set();\n"
+            "    this.clientWidth = 900; this.clientHeight = 320; this.width = 0; this.height = 0; this._children = [];\n"
+            "    this._ctx = role === 'canvas' ? makeMockCtx() : null;\n"
+            "  }\n"
+            "  getContext() { return this._ctx; }\n"
+            "  addEventListener(t, fn) { if (!this._listeners.has(t)) this._listeners.set(t, []); this._listeners.get(t).push(fn); }\n"
+            "  removeEventListener(t, fn) { const a = this._listeners.get(t); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } }\n"
+            "  dispatch(t, ev) { const a = (this._listeners.get(t) || []).slice(); a.forEach(fn => fn(ev)); }\n"
+            "  setPointerCapture(id) { this.captured.add(id); }\n"
+            "  hasPointerCapture(id) { return this.captured.has(id); }\n"
+            "  releasePointerCapture(id) { this.captured.delete(id); }\n"
+            "  getBoundingClientRect() { return { left: 0, top: 0, width: 900, height: 320 }; }\n"
+            "  contains(target) { return target === this || this._children.includes(target); }\n"
+            "  querySelector(sel) { return this._roles && this._roles[sel] ? this._roles[sel] : null; }\n"
+            "  querySelectorAll() { return []; }\n"
+            "}\n"
+            "const winNode = new FakeDomNode('window');\n"
+            "const docNode = new FakeDomNode('document');\n"
+            "const window = {\n"
+            "  innerWidth: 1280, innerHeight: 900, devicePixelRatio: 1,\n"
+            "  matchMedia: () => ({ matches: false }),\n"
+            "  addEventListener: (t, fn) => winNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => winNode.removeEventListener(t, fn),\n"
+            "  requestAnimationFrame: (fn) => { fn(); return 0; }, cancelAnimationFrame: () => {},\n"
+            "};\n"
+            "const document = {\n"
+            "  addEventListener: (t, fn) => docNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => docNode.removeEventListener(t, fn),\n"
+            "  getElementById: () => null,\n"
+            "};\n"
+            "let lastAnyScrollMs = 0; let autoLoadToggleInFlight = false;\n"
+            "const dayChartRegistry = new Map(); const spotMaps = new Map();\n"
+            "function getBoundedSpotlightMap(d, create) { if (!spotMaps.has(d) && create) spotMaps.set(d, new Map()); return spotMaps.get(d) || new Map(); }\n"
+            "function syncSubTableSpotlightClasses() {}\n"
+            "function scrollSubTableRowIntoViewLocal() {}\n"
+            "function saveDayChartPrefs() {}\n"
+            "function appendPriceFilterToParams() {}\n"
+            "function assignPriceFilterToBody(b) { return b; }\n"
+            "function readBlobAsBase64() { return Promise.resolve(''); }\n"
+            "function hexToRgba(h, a) { return 'rgba(56,189,248,' + a + ')'; }\n"
+            "function fmtShares(v) { return String(v || 0); }\n"
+            "function fmtMoney(v, sign) { const n = Number(v || 0); return (sign && n > 0 ? '+' : '') + '$' + n.toFixed(2); }\n"
+            "function fmtPrice(v) { return Number(v || 0).toFixed(3); }\n"
+            "function fmtHold(s) { return String(s || 0) + 's'; }\n"
+            "function fmtCompactVol(v) { return String(v || 0); }\n"
+            "function fmtSecEtFull(s) { const hh = Math.floor(s / 3600); const mm = Math.floor((s % 3600) / 60); const ss = s % 60; return String(hh).padStart(2,'0')+':'+String(mm).padStart(2,'0')+':'+String(ss).padStart(2,'0'); }\n"
+            "function formatMinEtLabel(m) { return String(Math.floor(m / 60)).padStart(2,'0')+':'+String(m % 60).padStart(2,'0'); }\n"
+            "function getLocalTzLabelForEpoch() { return 'Local'; }\n"
+            "function mapExecSecToUtc() { return null; }\n"
+            "function fmtLocalHmFromTs() { return '00:00'; }\n"
+            "function fmtLocalHmsFromTs() { return '00:00:00'; }\n"
+            "function pnlClass(v) { return Number(v || 0) >= 0 ? 'pos' : 'neg'; }\n"
+            "function traceRoundRect() {}\n"
+            "function positionAnchoredMarkerTooltip(w, tip) { tip.style.display = 'block'; }\n"
+            "function esc(s) { return String(s == null ? '' : s); }\n"
+            "const state = {\n"
+            "  accountFilter: 'ALL', pnlMode: 'net', navActionSeq: 1, openIndConfigChartKey: null,\n"
+            "  dayChartPrefs: null, dayChartViewports: new Map(),\n"
+            "  currentDayTradesBySymbol: new Map([\n"
+            "    ['USDJPY', [{ trade_id: 't_jpy', side: 'LONG', hold_seconds: 2520, display_pnl: 80.84, day_closed_shares: 1.0 }]],\n"
+            "    ['EURUSD', [{ trade_id: 't_eur', side: 'SHORT', hold_seconds: 600, display_pnl: 25.0, day_closed_shares: 1.0 }]],\n"
+            "    ['AAPL', [{ trade_id: 't_aapl', side: 'LONG', hold_seconds: 2520, display_pnl: 120.0, day_closed_shares: 100 }]],\n"
+            "  ]),\n"
+            "  autoFetchChartBars: false,\n"
+            "};\n"
+            "const apiPayloads = new Map();\n"
+            "async function apiCall(url) {\n"
+            "  const m = url.match(/symbol=([^&]+)/);\n"
+            "  const sym = m ? decodeURIComponent(m[1]).replace(/\\+/g, ' ') : '';\n"
+            "  return apiPayloads.get(sym);\n"
+            "}\n"
+            + fns_js + "\n"
+            "function makeHost() {\n"
+            "  const host = new FakeDomNode('host');\n"
+            "  const toolbar = new FakeDomNode('toolbar'); const indTray = new FakeDomNode('indTray');\n"
+            "  const subMsg = new FakeDomNode('subMsg'); const subHint = new FakeDomNode('subHint');\n"
+            "  const wrap = new FakeDomNode('wrap'); const cvs = new FakeDomNode('canvas');\n"
+            "  const overlay = new FakeDomNode('overlay'); const tip = new FakeDomNode('tip');\n"
+            "  const grip = new FakeDomNode('grip'); const csvInput = new FakeDomNode('csvInput');\n"
+            "  wrap._children.push(cvs, overlay, tip);\n"
+            "  host._roles = {\n"
+            "    '[data-role=\"toolbar\"]': toolbar, '[data-role=\"indTray\"]': indTray,\n"
+            "    '[data-role=\"subMsg\"]': subMsg, '[data-role=\"subHint\"]': subHint,\n"
+            "    '[data-role=\"wrap\"]': wrap, '[data-role=\"canvas\"]': cvs,\n"
+            "    '[data-role=\"overlay\"]': overlay, '[data-role=\"tip\"]': tip,\n"
+            "    '[data-role=\"grip\"]': grip, '[data-role=\"csvInput\"]': csvInput\n"
+            "  };\n"
+            "  return { host, toolbar, cvs, tip };\n"
+            "}\n"
+            "function clickAct(toolbar, act, val) {\n"
+            "  toolbar.dispatch('click', {\n"
+            "    stopPropagation() {},\n"
+            "    target: { closest: () => ({ getAttribute: (k) => (k === 'data-act' ? act : (val !== undefined ? String(val) : null)) }) }\n"
+            "  });\n"
+            "}\n"
+            "(async () => {\n"
+            "  state.dayChartPrefs = cloneDefaultDayChartPrefs();\n"
+            "  // 1. Offline FOREX USDJPY 42-minute hold (0 bars, 2 clusters >30m apart, Planned Stop below entry)\n"
+            "  apiPayloads.set('USDJPY', {\n"
+            "    ok: true, symbol: 'USDJPY', bar_symbol: 'FX:USDJPY', asset_type: 'FOREX',\n"
+            "    instrument_spec: { is_fx_cfd: true, is_option: false, cache_symbol: 'FX:USDJPY' },\n"
+            "    date: '2026-05-11', bar_interval_min: 1, has_volume: false, bars: [], prior_sessions: [],\n"
+            "    fills: [\n"
+            "      { exec_id: 'e1', trade_id: 't_jpy', symbol: 'USDJPY', asset_type: 'FOREX', leg_role: 'ENTRY', side: 'BUY', matched_qty: 1.0, price: 154.500, exec_ts_utc: 1778504400, time_et: '09:00:00', min_et: 540, sec_et: 0 },\n"
+            "      { exec_id: 'e2', trade_id: 't_jpy', symbol: 'USDJPY', asset_type: 'FOREX', leg_role: 'EXIT', side: 'SELL', matched_qty: 1.0, price: 154.625, exec_ts_utc: 1778506920, time_et: '09:42:00', min_et: 582, sec_et: 0 },\n"
+            "    ],\n"
+            "    trade_bridges: [\n"
+            "      { trade_id: 't_jpy', symbol: 'USDJPY', asset_type: 'FOREX', carried_in: false, still_open_or_future_exit: false, entry_price: 154.500, exit_price: 154.625, entry_min_et: 540, entry_sec_et: 0, exit_min_et: 582, exit_sec_et: 0, entry_exec_ids: ['e1'], exit_exec_ids: ['e2'], day_pnl: 80.84, planned_stop_price: 154.250 }\n"
+            "    ],\n"
+            "    can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false,\n"
+            "    subtitle: 'Forex / CFD instrument — showing Execution Timeline'\n"
+            "  });\n"
+            "  const hJpy = makeHost();\n"
+            "  const ctrlJpy = createIntradayTickerChart(hJpy.host, 0, 'USDJPY', '2026-05-11', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  assert.strictEqual(ctrlJpy.computed.mode, 'exec_map');\n"
+            "  assert.strictEqual(ctrlJpy.computed.clusters.length, 2, '42-min hold must create 2 clusters');\n"
+            "  assert.strictEqual(ctrlJpy.scopePreset, 'full', '0-bar Execution Timeline must open in full span, not Cluster 1/2');\n"
+            "  assert.strictEqual(ctrlJpy.viewStart, ctrlJpy.computed.defaultMinSec);\n"
+            "  assert.strictEqual(ctrlJpy.viewEnd, ctrlJpy.computed.defaultMaxSec);\n"
+            "  assert.ok(ctrlJpy.viewStart < 540 * 60 && ctrlJpy.viewEnd > 582 * 60, 'Both entry & exit fills must be cleanly padded in initial viewport');\n"
+            "  // Verify both entry and exit markers laid out inside plot X-bounds and Planned Stop inside Y-bounds with padding\n"
+            "  const gJpy = ctrlJpy.geom;\n"
+            "  assert.strictEqual(ctrlJpy.hitMarkers.length, 2);\n"
+            "  ctrlJpy.hitMarkers.forEach(m => {\n"
+            "    assert.ok(m.fx > gJpy.padL && m.fx < gJpy.padL + gJpy.plotW, 'Marker X must be inside visible plot: ' + m.fx);\n"
+            "  });\n"
+            "  assert.ok(gJpy.lastYBounds.min < 154.250, 'Y-min must include Planned Stop 154.250 with padding: ' + JSON.stringify(gJpy.lastYBounds));\n"
+            "  assert.ok(gJpy.lastYBounds.max > 154.625, 'Y-max must include exit 154.625 with padding: ' + JSON.stringify(gJpy.lastYBounds));\n"
+            "  assert.ok(hJpy.cvs._ctx._log.texts.some(t => t.text.startsWith('Stop 154.25')), 'Expected in-bounds Stop pill: ' + JSON.stringify(hJpy.cvs._ctx._log.texts.map(x => x.text)));\n"
+            "  assert.ok(!hJpy.cvs._ctx._log.texts.some(t => t.text.includes('▼ Stop')), 'Stop must not be pushed to out-of-bounds edge tag');\n"
+            "  // Toolbar keeps < Cluster 1/2 > buttons and hides Reset in default full view\n"
+            "  assert.ok(hJpy.toolbar.innerHTML.includes('data-act=\"cluster_prev\"'));\n"
+            "  assert.ok(hJpy.toolbar.innerHTML.includes('Cluster 1/2'));\n"
+            "  assert.ok(hJpy.toolbar.innerHTML.includes('data-act=\"cluster_next\"'));\n"
+            "  assert.ok(!hJpy.toolbar.innerHTML.includes('data-act=\"reset_zoom\"'), 'Reset hidden in default full view');\n"
+            "  // Toggling Stop off tightens Y-bounds to markers only, toggling back on restores Planned Stop in Y-bounds\n"
+            "  clickAct(hJpy.toolbar, 'toggle_stop');\n"
+            "  assert.strictEqual(ctrlJpy.showStopLine, false);\n"
+            "  assert.ok(ctrlJpy.geom.lastYBounds.min > 154.250 && ctrlJpy.geom.lastYBounds.min < 154.500);\n"
+            "  clickAct(hJpy.toolbar, 'toggle_stop');\n"
+            "  assert.strictEqual(ctrlJpy.showStopLine, true);\n"
+            "  assert.ok(ctrlJpy.geom.lastYBounds.min < 154.250);\n"
+            "  // Manual < Cluster 1/2 > navigation works and exposes Reset button back to full span\n"
+            "  clickAct(hJpy.toolbar, 'cluster_next');\n"
+            "  assert.strictEqual(ctrlJpy.scopePreset, 'trades');\n"
+            "  assert.strictEqual(ctrlJpy.clusterIdx, 0);\n"
+            "  assert.ok((ctrlJpy.viewEnd - ctrlJpy.viewStart) <= 60, 'Manual Cluster 1/2 click should zoom to Cluster 1');\n"
+            "  assert.ok(ctrlJpy.viewStart <= 540 * 60 && ctrlJpy.viewEnd >= 540 * 60);\n"
+            "  assert.ok(hJpy.toolbar.innerHTML.includes('data-act=\"reset_zoom\"'), 'Reset pill must appear after zooming into a cluster');\n"
+            "  clickAct(hJpy.toolbar, 'cluster_next');\n"
+            "  assert.strictEqual(ctrlJpy.clusterIdx, 1);\n"
+            "  assert.ok(hJpy.toolbar.innerHTML.includes('Cluster 2/2'));\n"
+            "  assert.ok(ctrlJpy.viewStart <= 582 * 60 && ctrlJpy.viewEnd >= 582 * 60);\n"
+            "  clickAct(hJpy.toolbar, 'reset_zoom');\n"
+            "  assert.strictEqual(ctrlJpy.scopePreset, 'full');\n"
+            "  assert.strictEqual(ctrlJpy.clusterIdx, 0);\n"
+            "  assert.strictEqual(ctrlJpy.viewStart, ctrlJpy.computed.defaultMinSec);\n"
+            "  assert.strictEqual(ctrlJpy.viewEnd, ctrlJpy.computed.defaultMaxSec);\n"
+            "  assert.ok(!hJpy.toolbar.innerHTML.includes('data-act=\"reset_zoom\"'));\n"
+            "  // cluster_prev from full view wraps to Cluster 2/2, then dblclick resets back to full span\n"
+            "  clickAct(hJpy.toolbar, 'cluster_prev');\n"
+            "  assert.strictEqual(ctrlJpy.scopePreset, 'trades');\n"
+            "  assert.strictEqual(ctrlJpy.clusterIdx, 1);\n"
+            "  hJpy.cvs.dispatch('dblclick', { clientX: 50, clientY: 50 });\n"
+            "  assert.strictEqual(ctrlJpy.scopePreset, 'full');\n"
+            "  assert.strictEqual(ctrlJpy.clusterIdx, 0);\n"
+            "  assert.strictEqual(ctrlJpy.viewStart, ctrlJpy.computed.defaultMinSec);\n"
+            "  assert.strictEqual(ctrlJpy.viewEnd, ctrlJpy.computed.defaultMaxSec);\n"
+            "  // Window resize preserves full span\n"
+            "  winNode.dispatch('resize', {});\n"
+            "  assert.strictEqual(ctrlJpy.scopePreset, 'full');\n"
+            "  assert.strictEqual(ctrlJpy.viewStart, ctrlJpy.computed.defaultMinSec);\n"
+            "  assert.strictEqual(ctrlJpy.viewEnd, ctrlJpy.computed.defaultMaxSec);\n"
+            "  // 2. Extreme outlier Planned Stop still guarded -> out-of-bounds ▲ Stop edge tag without crushing Y-axis\n"
+            "  apiPayloads.set('EURUSD', {\n"
+            "    ok: true, symbol: 'EURUSD', bar_symbol: 'FX:EURUSD', asset_type: 'FOREX',\n"
+            "    instrument_spec: { is_fx_cfd: true, is_option: false, cache_symbol: 'FX:EURUSD' },\n"
+            "    date: '2026-05-11', bar_interval_min: 1, has_volume: false, bars: [], prior_sessions: [],\n"
+            "    fills: [\n"
+            "      { exec_id: 'eu1', trade_id: 't_eur', symbol: 'EURUSD', asset_type: 'FOREX', leg_role: 'ENTRY', side: 'SELL', matched_qty: 1.0, price: 1.08500, exec_ts_utc: 1778504400, time_et: '09:00:00', min_et: 540, sec_et: 0 },\n"
+            "      { exec_id: 'eu2', trade_id: 't_eur', symbol: 'EURUSD', asset_type: 'FOREX', leg_role: 'EXIT', side: 'BUY', matched_qty: 1.0, price: 1.08350, exec_ts_utc: 1778505000, time_et: '09:10:00', min_et: 550, sec_et: 0 },\n"
+            "    ],\n"
+            "    trade_bridges: [\n"
+            "      { trade_id: 't_eur', symbol: 'EURUSD', asset_type: 'FOREX', carried_in: false, still_open_or_future_exit: false, entry_price: 1.08500, exit_price: 1.08350, entry_min_et: 540, entry_sec_et: 0, exit_min_et: 550, exit_sec_et: 0, entry_exec_ids: ['eu1'], exit_exec_ids: ['eu2'], day_pnl: 25.0, planned_stop_price: 99.0 }\n"
+            "    ],\n"
+            "    can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hEur = makeHost();\n"
+            "  const ctrlEur = createIntradayTickerChart(hEur.host, 1, 'EURUSD', '2026-05-11', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  assert.ok(ctrlEur.geom.lastYBounds.max < 1.15, 'Extreme typo stop must not blow out FX Y-axis: ' + JSON.stringify(ctrlEur.geom.lastYBounds));\n"
+            "  assert.ok(hEur.cvs._ctx._log.texts.some(t => t.text.includes('▲ Stop')), 'Expected out-of-bounds ▲ Stop edge tag');\n"
+            "  // 3. Candlestick mode (bars.length > 0) keeps default Trades cluster preset & Reset parity\n"
+            "  const aaplBars = [];\n"
+            "  for (let m = 540; m <= 600; m++) aaplBars.push({ min_et: m, o: 200, h: 201, l: 199, c: 200.5, v: 1000 });\n"
+            "  apiPayloads.set('AAPL', {\n"
+            "    ok: true, symbol: 'AAPL', bar_symbol: 'AAPL', asset_type: 'EQUITY',\n"
+            "    date: '2026-05-11', bar_interval_min: 1, has_volume: true, bars: aaplBars, prior_sessions: [],\n"
+            "    fills: [\n"
+            "      { exec_id: 'a1', trade_id: 't_aapl', symbol: 'AAPL', asset_type: 'EQUITY', leg_role: 'ENTRY', side: 'BUY', matched_qty: 100, price: 200.0, exec_ts_utc: 1778504400, time_et: '09:00:00', min_et: 540, sec_et: 0 },\n"
+            "      { exec_id: 'a2', trade_id: 't_aapl', symbol: 'AAPL', asset_type: 'EQUITY', leg_role: 'EXIT', side: 'SELL', matched_qty: 100, price: 201.2, exec_ts_utc: 1778506920, time_et: '09:42:00', min_et: 582, sec_et: 0 },\n"
+            "    ],\n"
+            "    trade_bridges: [], can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hAapl = makeHost();\n"
+            "  const ctrlAapl = createIntradayTickerChart(hAapl.host, 2, 'AAPL', '2026-05-11', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  assert.strictEqual(ctrlAapl.computed.mode, 'candles');\n"
+            "  assert.strictEqual(ctrlAapl.scopePreset, 'trades', 'Candlestick charts must still open in trades preset');\n"
+            "  clickAct(hAapl.toolbar, 'preset', 'full');\n"
+            "  assert.strictEqual(ctrlAapl.scopePreset, 'full');\n"
+            "  hAapl.cvs.dispatch('dblclick', { clientX: 50, clientY: 50 });\n"
+            "  assert.strictEqual(ctrlAapl.scopePreset, 'trades', 'Candlestick reset must still return to trades preset');\n"
+            "  console.log('EXEC_TIMELINE_VIEWPORT_OK');\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n"
+        )
+        res = _run_node_harness(node_bin, self.tmp_path, "exec_timeline_viewport_harness.js", harness_js)
+        self.assertEqual(res.returncode, 0, msg=f"Execution Timeline viewport harness failed:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("EXEC_TIMELINE_VIEWPORT_OK", res.stdout)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):
