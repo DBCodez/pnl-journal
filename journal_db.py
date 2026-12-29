@@ -1614,6 +1614,8 @@ LEGACY_PNL_DB_PATH = os.path.join(USER_HOME, JOURNAL_DB_FILENAME)
 NEW_DEFAULT_DB_PATH = resolve_default_db_path(USER_HOME)
 DEFAULT_DB_PATH = NEW_DEFAULT_DB_PATH
 SCHEMA_VERSION = 2
+CURRENT_IMPORT_PARSER_VER = 2
+CURRENT_FIFO_ENGINE_VER = "v2_11"
 
 DEC_ZERO = Decimal("0")
 DEC_ONE = Decimal("1")
@@ -2326,11 +2328,12 @@ def resolve_latest_completed_rth_date_et(now_utc: Optional[dt.datetime] = None) 
 
 
 def normalize_chart_symbol(raw_sym: Any) -> str:
-    """Normalizes a chart symbol (equity/ETF, FX/CFD symbol, or canonical option contract string)."""
+    """Normalizes a chart symbol (equity/ETF, FX/CFD symbol, canonical option contract string,
+    or canonical multi-leg spread display symbol up to 64 chars)."""
     if not isinstance(raw_sym, str):
         raise ValueError("Symbol must be a string.")
     collapsed = " ".join(raw_sym.strip().upper().split())
-    if not collapsed or len(collapsed) > 32:
+    if not collapsed or len(collapsed) > 64:
         raise ValueError("Invalid symbol.")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
         raise ValueError("Invalid symbol.")
@@ -2413,13 +2416,13 @@ def normalize_bar_cache_symbol(raw_sym: Any) -> str:
     if not isinstance(raw_sym, str):
         raise ValueError("Symbol must be a string.")
     collapsed = " ".join(raw_sym.strip().upper().split())
-    if not collapsed or len(collapsed) > 32:
+    if not collapsed or len(collapsed) > 64:
         raise ValueError("Invalid symbol.")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
         raise ValueError("Invalid symbol.")
     if collapsed in _ALLOWED_INDEX_CACHE_SYMBOLS:
         return collapsed
-    if collapsed.startswith("FX:") and len(collapsed) > 3 and is_equity_chart_symbol(collapsed[3:]):
+    if collapsed.startswith("FX:") and len(collapsed) > 3 and len(collapsed) <= 32 and is_equity_chart_symbol(collapsed[3:]):
         return collapsed
     return normalize_chart_symbol(collapsed)
 
@@ -3056,6 +3059,505 @@ def extract_canonical_option_expiry_date(symbol: Any, asset_type: Any = "OPTION"
         return None
 
 
+def canonical_option_underlying_family(underlying: Any, symbol: Any = "") -> str:
+    """Canonicalizes an option root/underlying into its shared underlying family:
+    strips leading '$', trailing '.X' (Schwab '$SPX.X' -> 'SPX', '$NDX.X' -> 'NDX'),
+    trailing corporate-action adjustment digits ('TSLA1' -> 'TSLA'), normalizes share-class
+    separators ('BRK.B'/'BRK-B'/'BRKB' -> 'BRK/B'), and maps weekly/sister index roots via
+    CASH_INDEX_ROOT_MAP ('SPXW' -> 'SPX', 'NDXP' -> 'NDX', 'RUTW' -> 'RUT', 'VIXW' -> 'VIX',
+    'XEO' -> 'OEX')."""
+    raw_u = str(underlying or "").strip().upper()
+    raw_s = str(symbol or "").strip().upper()
+    tok = ""
+    if raw_u:
+        tok = raw_u.split()[0]
+    elif raw_s:
+        tok = raw_s.split()[0]
+    if not tok:
+        return ""
+    tok = tok.lstrip("$")
+    if tok.endswith(".X") and len(tok) > 2:
+        tok = tok[:-2]
+    if re.fullmatch(r"[A-Z]{1,6}[0-9]+", tok):
+        stripped = tok.rstrip("0123456789")
+        if stripped:
+            tok = stripped
+    if tok in CASH_INDEX_ROOT_MAP:
+        return CASH_INDEX_ROOT_MAP[tok][1]
+    sc_pair = _normalize_share_class_pair(tok)
+    if sc_pair is not None:
+        return f"{sc_pair[0]}/{sc_pair[1]}"
+    return tok
+
+
+def make_opaque_combo_group_id(seed: str) -> str:
+    """Returns an opaque deterministic combo group identifier (`cg1_<sha256[:20]>`)
+    containing zero raw broker order IDs, activity IDs, or account strings."""
+    return "cg1_" + hashlib.sha256(str(seed).encode("utf-8")).hexdigest()[:20]
+
+
+_NON_COMBO_STRATEGY_LABELS = frozenset({
+    "",
+    "NONE",
+    "SINGLE",
+    "STOCK",
+    "EQUITY",
+    "FUTURE",
+    "FOREX",
+    "MUTUAL FUND SWAP",
+})
+
+
+def normalize_raw_combo_strategy(raw_label: Any) -> str:
+    """Normalizes Thinkorswim space/tilde spread labels and Schwab/Webull underscore
+    `complexOrderStrategyType` enums into canonical strategy names (or '' for non-combos)."""
+    s = str(raw_label or "").strip().upper()
+    if not s:
+        return ""
+    s = s.lstrip("~").strip()
+    s = re.sub(r"[_-]+", " ", s)
+    s = " ".join(s.split())
+    if s in _NON_COMBO_STRATEGY_LABELS:
+        return ""
+    if s == "ROLL":
+        return "CUSTOM"
+    if s.endswith(" ROLL"):
+        s = s[:-5].strip()
+    if s in ("VERTICAL", "UNBALANCED VERTICAL"):
+        return "VERTICAL"
+    if s in ("IRON CONDOR", "UNBALANCED IRON CONDOR"):
+        return "IRON CONDOR"
+    if s in ("CONDOR", "UNBALANCED CONDOR"):
+        return "CONDOR"
+    if s in ("BUTTERFLY", "UNBALANCED BUTTERFLY"):
+        return "BUTTERFLY"
+    if s == "CALENDAR":
+        return "CALENDAR"
+    if s == "DIAGONAL":
+        return "DIAGONAL"
+    if s in ("DOUBLE DIAGONAL", "DBL DIAG"):
+        return "DOUBLE DIAGONAL"
+    if s in ("DOUBLE CALENDAR", "DBL CAL"):
+        return "DOUBLE CALENDAR"
+    if s == "STRADDLE":
+        return "STRADDLE"
+    if s == "STRANGLE":
+        return "STRANGLE"
+    if s in ("COLLAR", "COLLAR SYNTHETIC", "COLLAR WITH STOCK"):
+        return "COLLAR"
+    if s in ("BACKRATIO", "BACK RATIO", "RATIO", "RATIO SPREAD"):
+        return "BACKRATIO"
+    if s in ("COVERED", "COVERED CALL", "COVERED PUT"):
+        return "COVERED"
+    return "CUSTOM"
+
+
+def finalize_parsed_combo_blocks(
+    execs: List[Dict[str, Any]],
+    raw_block_errors: Set[Any],
+    warnings_out: List[str],
+) -> None:
+    """Finalizes multi-leg option combo blocks across ToS, Schwab, and Webull parsers:
+      - Strips non-OPTION legs out of combo grouping (e.g. COVERED/COLLAR stock legs).
+      - Partitions OPTION legs in each raw block by (account, canonical_option_underlying_family).
+      - Fail-closed clears combo_group_id across all surviving legs of any block in raw_block_errors.
+      - Requires >= 2 distinct canonical OPTION contract symbols per partitioned block.
+      - Stamps opaque cg1_<sha256[:20]> combo_group_id and normalized combo_strategy."""
+    by_block: "collections.OrderedDict[Any, List[Dict[str, Any]]]" = collections.OrderedDict()
+    for ex in execs:
+        ex.setdefault("combo_group_id", None)
+        ex.setdefault("combo_strategy", None)
+        blk_key = ex.get("_combo_block_key")
+        if str(ex.get("asset_type") or "").upper() != "OPTION":
+            ex["combo_group_id"] = None
+            ex["combo_strategy"] = None
+            continue
+        if blk_key is not None:
+            by_block.setdefault(blk_key, []).append(ex)
+        else:
+            ex["combo_group_id"] = None
+            ex["combo_strategy"] = None
+
+    ts_und_occ: Dict[Tuple[str, str, str], int] = collections.Counter()
+
+    for blk_key, blk_execs in by_block.items():
+        if blk_key in raw_block_errors:
+            for ex in blk_execs:
+                ex["combo_group_id"] = None
+                ex["combo_strategy"] = None
+            warnings_out.append(
+                f"Multi-leg option combo block had an incomplete/unparseable sibling leg; "
+                f"cleared combo grouping for {len(blk_execs)} surviving leg(s)."
+            )
+            continue
+
+        by_acct_und: "collections.OrderedDict[Tuple[str, str], List[Dict[str, Any]]]" = collections.OrderedDict()
+        for ex in blk_execs:
+            und_fam = canonical_option_underlying_family(ex.get("underlying"), ex.get("symbol"))
+            by_acct_und.setdefault((str(ex.get("account") or ""), und_fam), []).append(ex)
+
+        for (acct_k, und_fam), part_execs in by_acct_und.items():
+            distinct_syms = {str(ex.get("symbol") or "") for ex in part_execs if ex.get("symbol")}
+            if len(distinct_syms) < 2:
+                for ex in part_execs:
+                    ex["combo_group_id"] = None
+                    ex["combo_strategy"] = None
+                continue
+
+            norm_strat: Optional[str] = None
+            for ex in part_execs:
+                cand_s = normalize_raw_combo_strategy(ex.get("_combo_raw_strategy"))
+                if cand_s and (norm_strat is None or (norm_strat == "CUSTOM" and cand_s != "CUSTOM")):
+                    norm_strat = cand_s
+
+            seed_base = next(
+                (str(ex.get("_combo_seed_base")) for ex in part_execs if ex.get("_combo_seed_base")),
+                None,
+            )
+            if seed_base:
+                cgid = make_opaque_combo_group_id(f"{seed_base}|{und_fam}")
+            else:
+                min_utc = min(str(ex.get("exec_time_utc") or "") for ex in part_execs)
+                occ_key = (acct_k, min_utc, und_fam)
+                block_occ_idx = ts_und_occ[occ_key]
+                ts_und_occ[occ_key] += 1
+                leg_sigs = sorted(
+                    f"{ex.get('symbol')}|{ex.get('side')}|{dec_str(to_decimal(ex.get('qty'), DEC_ZERO), QTY_QUANT) or '0'}|"
+                    f"{dec_str(to_decimal(ex.get('price'), DEC_ZERO), PRICE_QUANT) or '0'}|{ex.get('pos_effect') or ''}"
+                    for ex in part_execs
+                )
+                sorted_leg_tuple_sig = ";".join(leg_sigs)
+                cgid = make_opaque_combo_group_id(
+                    f"tos_cg1|{min_utc}|{und_fam}|{block_occ_idx}|{sorted_leg_tuple_sig}"
+                )
+
+            for ex in part_execs:
+                ex["combo_group_id"] = cgid
+                ex["combo_strategy"] = norm_strat
+
+    for ex in execs:
+        ex.pop("_combo_block_key", None)
+        ex.pop("_combo_raw_strategy", None)
+        ex.pop("_combo_seed_base", None)
+        ex.pop("_combo_net_price", None)
+
+
+_CANON_OPTION_PARTS_RE = re.compile(r"^([A-Z0-9./]+)\s+(\d{6})([CP])(\d+(?:\.\d+)?)$")
+
+
+def parse_canonical_option_parts(symbol: Any) -> Optional[Tuple[str, str, str, Decimal, str]]:
+    """Parses canonical option symbol `'SPY 261120C600'` into
+    `(root, yymmdd, right, strike_dec, expiry_iso)` or None."""
+    s = str(symbol or "").strip().upper()
+    m = _CANON_OPTION_PARTS_RE.fullmatch(s)
+    if not m:
+        return None
+    root = m.group(1)
+    yymmdd = m.group(2)
+    right = m.group(3)
+    try:
+        strike_d = Decimal(m.group(4))
+        exp_iso = dt.date(2000 + int(yymmdd[0:2]), int(yymmdd[2:4]), int(yymmdd[4:6])).isoformat()
+    except (decimal.InvalidOperation, ValueError):
+        return None
+    return root, yymmdd, right, strike_d, exp_iso
+
+
+def parse_trade_legs_json(legs_json: Any) -> Optional[Dict[str, Any]]:
+    """Safely parses a `trades.legs_json` string into a dict if it describes a valid multi-leg spread."""
+    if not legs_json or not isinstance(legs_json, str):
+        return None
+    s = legs_json.strip()
+    if not s or not s.startswith("{"):
+        return None
+    try:
+        doc = json.loads(s)
+    except Exception:
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("legs"), list) or not doc["legs"]:
+        return None
+    return doc
+
+
+def classify_spread_strategy_from_legs(
+    ordered_legs: Sequence[Dict[str, Any]],
+    broker_hint: Optional[str] = None,
+) -> str:
+    """Structural multi-leg option spread classifier operating on sorted leg descriptors."""
+    n = len(ordered_legs)
+    hint_norm = normalize_raw_combo_strategy(broker_hint) if broker_hint else ""
+    if n == 2:
+        l0, l1 = ordered_legs[0], ordered_legs[1]
+        same_exp = l0["expiry_yymmdd"] == l1["expiry_yymmdd"]
+        same_right = l0["right"] == l1["right"]
+        same_dir = l0["dir"] == l1["dir"]
+        eq_ratio = l0["ratio"] == l1["ratio"]
+        same_strike = l0["strike_dec"] == l1["strike_dec"]
+        if same_exp:
+            if same_right and not same_dir:
+                return "VERTICAL" if eq_ratio else "BACKRATIO"
+            if not same_right:
+                if same_dir and eq_ratio:
+                    return "STRADDLE" if same_strike else "STRANGLE"
+                if not same_dir:
+                    return "COLLAR" if hint_norm == "COLLAR" else "CUSTOM"
+        else:
+            if not same_dir and eq_ratio and same_right:
+                return "CALENDAR" if same_strike else "DIAGONAL"
+    elif n == 3:
+        exps = {lg["expiry_yymmdd"] for lg in ordered_legs}
+        rights = {lg["right"] for lg in ordered_legs}
+        if len(exps) == 1 and len(rights) == 1:
+            by_k = sorted(ordered_legs, key=lambda x: (x["strike_dec"], x["symbol"]))
+            s0, s1, s2 = by_k[0], by_k[1], by_k[2]
+            if s0["dir"] == s2["dir"] and s1["dir"] != s0["dir"]:
+                if s0["ratio"] == s2["ratio"] and s1["ratio"] == (Decimal("2") * s0["ratio"]):
+                    return "BUTTERFLY"
+                return "BUTTERFLY" if hint_norm == "BUTTERFLY" else "CUSTOM"
+    elif n == 4:
+        exps = {lg["expiry_yymmdd"] for lg in ordered_legs}
+        puts = [lg for lg in ordered_legs if lg["right"] == "P"]
+        calls = [lg for lg in ordered_legs if lg["right"] == "C"]
+        if len(exps) == 1:
+            if len(puts) == 2 and len(calls) == 2:
+                if {p["dir"] for p in puts} == {"Long", "Short"} and {c["dir"] for c in calls} == {"Long", "Short"}:
+                    return "IRON CONDOR"
+            if len(puts) == 4 or len(calls) == 4:
+                longs = sum(1 for lg in ordered_legs if lg["dir"] == "Long")
+                shorts = sum(1 for lg in ordered_legs if lg["dir"] == "Short")
+                if longs == 2 and shorts == 2:
+                    return "CONDOR"
+        elif len(exps) == 2:
+            if (
+                len(puts) == 2
+                and len(calls) == 2
+                and {p["expiry_yymmdd"] for p in puts} == exps
+                and {c["expiry_yymmdd"] for c in calls} == exps
+                and {p["dir"] for p in puts} == {"Long", "Short"}
+                and {c["dir"] for c in calls} == {"Long", "Short"}
+            ):
+                if puts[0]["strike_dec"] == puts[1]["strike_dec"] and calls[0]["strike_dec"] == calls[1]["strike_dec"]:
+                    return "DOUBLE CALENDAR"
+                return "DOUBLE DIAGONAL"
+    return hint_norm if hint_norm else "CUSTOM"
+
+
+def format_spread_display_symbol(
+    ordered_legs: Sequence[Dict[str, Any]],
+    underlying_family: str,
+) -> str:
+    """Formats canonical display-only `trades.symbol` (`<= 60` chars) for a multi-leg spread."""
+    if not ordered_legs:
+        return str(underlying_family or "COMBO")[:60]
+    root_counts = collections.Counter(str(lg["root"]) for lg in ordered_legs if lg.get("root"))
+    distinct_roots = set(root_counts.keys())
+    if len(distinct_roots) > 1 and underlying_family in distinct_roots:
+        primary_root = underlying_family
+    elif root_counts:
+        primary_root = sorted(root_counts.items(), key=lambda kv: (-kv[1], 0 if kv[0] == underlying_family else 1, kv[0]))[0][0]
+    else:
+        primary_root = str(underlying_family or "OPT")
+
+    min_exp = min(str(lg["expiry_yymmdd"]) for lg in ordered_legs)
+    fallback_sym = f"{primary_root} {min_exp} {len(ordered_legs)}-LEG COMBO"
+
+    if len(ordered_legs) > 4:
+        return fallback_sym[:60]
+
+    def _fmt_ratio_pfx(ratio_d: Decimal) -> str:
+        if ratio_d == DEC_ONE:
+            return ""
+        r_s = _format_strike_compact(ratio_d)
+        return f"{r_s}X"
+
+    def _leg_tok(lg: Dict[str, Any]) -> str:
+        return f"{_fmt_ratio_pfx(lg['ratio'])}{_format_strike_compact(lg['strike_dec'])}{lg['right']}"
+
+    exps_unique = sorted({str(lg["expiry_yymmdd"]) for lg in ordered_legs})
+    if len(exps_unique) == 1:
+        cand = f"{primary_root} {exps_unique[0]} " + "/".join(_leg_tok(lg) for lg in ordered_legs)
+    elif (
+        len(ordered_legs) == 2
+        and ordered_legs[0]["strike_dec"] == ordered_legs[1]["strike_dec"]
+        and ordered_legs[0]["right"] == ordered_legs[1]["right"]
+        and ordered_legs[0]["ratio"] == DEC_ONE
+        and ordered_legs[1]["ratio"] == DEC_ONE
+    ):
+        cand = (
+            f"{primary_root} {ordered_legs[0]['expiry_yymmdd']}/{ordered_legs[1]['expiry_yymmdd']} "
+            f"{_format_strike_compact(ordered_legs[0]['strike_dec'])}{ordered_legs[0]['right']}"
+        )
+    else:
+        cand = f"{primary_root} " + "/".join(
+            f"{lg['expiry_yymmdd']} {_leg_tok(lg)}" for lg in ordered_legs
+        )
+    return cand if len(cand) <= 60 else fallback_sym[:60]
+
+
+def compute_spread_defined_max_loss(
+    ordered_legs: Sequence[Dict[str, Any]],
+    c_open_dollars: Decimal,
+    had_scale_in_after_exit: bool,
+) -> Optional[str]:
+    """Exact piecewise-linear expiry payoff solver for single-expiry multi-leg option spreads.
+    Returns positive Decimal string (`FEE_QUANT`) for defined maximum loss, or `None` for
+    recycled containers (`had_scale_in_after_exit`), multi-expiry calendars/diagonals,
+    uncapped short call/put tails, or risk-free payoffs."""
+    if had_scale_in_after_exit or not ordered_legs:
+        return None
+    if len({lg["expiry_yymmdd"] for lg in ordered_legs}) != 1:
+        return None
+
+    net_call_qty = DEC_ZERO
+    net_put_qty = DEC_ZERO
+    knots_set: Set[Decimal] = {DEC_ZERO}
+    for lg in ordered_legs:
+        s_i = DEC_ONE if lg["dir"] == "Long" else Decimal("-1")
+        q_i: Decimal = lg["entry_qty"]
+        if lg["right"] == "C":
+            net_call_qty += s_i * q_i
+        else:
+            net_put_qty += s_i * q_i
+        knots_set.add(lg["strike_dec"])
+
+    if net_call_qty < DEC_ZERO or net_put_qty < DEC_ZERO:
+        return None
+
+    min_payoff: Optional[Decimal] = None
+    for st in sorted(knots_set):
+        intrinsic_sum = DEC_ZERO
+        for lg in ordered_legs:
+            s_i = DEC_ONE if lg["dir"] == "Long" else Decimal("-1")
+            q_i = lg["entry_qty"]
+            k_i = lg["strike_dec"]
+            if lg["right"] == "C":
+                intr = st - k_i if st > k_i else DEC_ZERO
+            else:
+                intr = k_i - st if k_i > st else DEC_ZERO
+            intrinsic_sum += s_i * q_i * intr
+        payoff = -c_open_dollars + (DEC_HUNDRED * intrinsic_sum)
+        if min_payoff is None or payoff < min_payoff:
+            min_payoff = payoff
+
+    if min_payoff is not None and min_payoff < DEC_ZERO:
+        return dec_str(-min_payoff, FEE_QUANT)
+    return None
+
+
+def inspect_trade_option_expiry(
+    tr_row: Any,
+    *,
+    today_et_str: str,
+    open_rem_entry_notional: Optional[Decimal] = None,
+) -> Dict[str, Any]:
+    """All-broker, calendar-aware manual `$0.00` option expiry inspector for both single-leg
+    OPTION trades and multi-leg `SpreadContainer` trades."""
+    asset_t = str(tr_row["asset_type"] or "").strip().upper()
+    status_s = str(tr_row["status"] or "").strip().upper()
+    excl_reason = str(tr_row["exclude_reason"] or "").strip().lower()
+    sym_s = str(tr_row["symbol"] or "").strip()
+    side_s = str(tr_row["side"] or "").strip()
+    mult_d = to_decimal(tr_row["multiplier"], DEC_HUNDRED) or DEC_HUNDRED
+    legs_raw = tr_row["legs_json"] if "legs_json" in tr_row.keys() else ""
+    legs_doc = parse_trade_legs_json(legs_raw)
+
+    empty_res: Dict[str, Any] = {
+        "is_spread": bool(legs_doc is not None),
+        "expiry_date_et": None,
+        "is_past_expiry": False,
+        "can_expire_worthless": False,
+        "is_partial_calendar_expiry": False,
+        "has_short_leg": bool(legs_doc.get("has_short_leg")) if legs_doc is not None else (side_s == "Short"),
+        "expirable_legs": [],
+        "estimated_expiry_pnl": None,
+    }
+    if asset_t != "OPTION" or status_s != "OPEN" or excl_reason == "deleted":
+        return empty_res
+
+    if legs_doc is not None:
+        all_legs = legs_doc.get("legs") or []
+        open_legs = [
+            lg for lg in all_legs
+            if isinstance(lg, dict) and (to_decimal(lg.get("open_qty"), DEC_ZERO) or DEC_ZERO) > DEC_ZERO
+        ]
+        expirable_legs: List[Dict[str, Any]] = []
+        est_pnl_d = DEC_ZERO
+        for lg in open_legs:
+            exp_d = str(lg.get("expiry_date_et") or "").strip()
+            if not exp_d:
+                exp_d = extract_canonical_option_expiry_date(lg.get("symbol"), "OPTION") or ""
+            if exp_d and exp_d < today_et_str:
+                oq_d = to_decimal(lg.get("open_qty"), DEC_ZERO) or DEC_ZERO
+                rem_not = to_decimal(lg.get("open_rem_entry_notional"), None)
+                if rem_not is None:
+                    ae_d = to_decimal(lg.get("avg_entry"), DEC_ZERO) or DEC_ZERO
+                    rem_not = oq_d * ae_d
+                sign = Decimal("-1") if str(lg.get("dir") or "") == "Long" else DEC_ONE
+                est_pnl_d += sign * rem_not * mult_d
+                expirable_legs.append(
+                    {
+                        "symbol": str(lg.get("symbol") or ""),
+                        "root": str(lg.get("root") or ""),
+                        "dir": str(lg.get("dir") or ""),
+                        "open_qty": oq_d,
+                        "expiry_date_et": exp_d,
+                    }
+                )
+        can_exp = len(expirable_legs) > 0
+        all_open_exps = [str(lg.get("expiry_date_et") or "") for lg in open_legs if lg.get("expiry_date_et")]
+        eff_exp_date = (
+            min(lg["expiry_date_et"] for lg in expirable_legs)
+            if can_exp
+            else (min(all_open_exps) if all_open_exps else None)
+        )
+        has_short_any = bool(legs_doc.get("has_short_leg")) or any(
+            str(lg.get("dir") or "") == "Short" for lg in open_legs
+        )
+        return {
+            "is_spread": True,
+            "expiry_date_et": eff_exp_date,
+            "is_past_expiry": can_exp,
+            "can_expire_worthless": can_exp,
+            "is_partial_calendar_expiry": bool(can_exp and len(expirable_legs) < len(open_legs)),
+            "has_short_leg": has_short_any,
+            "expirable_legs": expirable_legs,
+            "estimated_expiry_pnl": dec_money_float(est_pnl_d) if can_exp else None,
+        }
+
+    exp_d = extract_canonical_option_expiry_date(sym_s, asset_t)
+    open_qty_d = to_decimal(tr_row["open_shares"], DEC_ZERO) or DEC_ZERO
+    is_past = bool(exp_d is not None and exp_d < today_et_str)
+    can_exp = bool(is_past and open_qty_d > DEC_ZERO)
+    est_pnl_out: Optional[float] = None
+    exp_legs_out: List[Dict[str, Any]] = []
+    if can_exp:
+        assert exp_d is not None
+        rem_not = open_rem_entry_notional
+        if rem_not is None:
+            rem_not = open_qty_d * (to_decimal(tr_row["avg_entry"], DEC_ZERO) or DEC_ZERO)
+        sign = Decimal("-1") if side_s == "Long" else DEC_ONE
+        est_pnl_out = dec_money_float(sign * rem_not * mult_d)
+        exp_legs_out.append(
+            {
+                "symbol": sym_s,
+                "root": str(tr_row["underlying"] or sym_s.split()[0]),
+                "dir": side_s,
+                "open_qty": open_qty_d,
+                "expiry_date_et": exp_d,
+            }
+        )
+    return {
+        "is_spread": False,
+        "expiry_date_et": exp_d,
+        "is_past_expiry": is_past,
+        "can_expire_worthless": can_exp,
+        "is_partial_calendar_expiry": False,
+        "has_short_leg": (side_s == "Short"),
+        "expirable_legs": exp_legs_out,
+        "estimated_expiry_pnl": est_pnl_out,
+    }
+
+
 _CHART_OCC_OPTION_RE = re.compile(
     r"^([A-Z]{1,5}[0-9]?|[A-Z]{1,4}[./-][A-Z]|[A-Z]{6})\s*(\d{2})(\d{2})(\d{2})([CP])(\d{8})$"
 )
@@ -3072,6 +3574,114 @@ def _format_strike_compact(strike_dec: Decimal) -> str:
     return s
 
 
+_CHART_SPREAD_ROOT_RE = re.compile(r"^([A-Z]{1,5}[0-9]?|[A-Z]{1,4}[./-][A-Z]|[A-Z]{6})\s+(.+)$")
+_CHART_SPREAD_LEG_TOK_RE = re.compile(r"^(?:(?:\d+(?:\.\d+)?X))?(\d+(?:\.\d+)?)([CP])$")
+
+
+def _parse_canonical_spread_chart_symbol(
+    raw_sym: str,
+) -> Optional[Tuple[str, str, str, List[float], str]]:
+    """Parses canonical multi-leg spread display symbols:
+      1. `<ROOT> <YYMMDD> <leg1>/<leg2>[...]`
+      2. `<ROOT> <YYMMDD1>/<YYMMDD2> <STRIKE><R>`
+      3. `<ROOT> <YYMMDD1> <leg1>/<YYMMDD2> <leg2>[...]`
+      4. `<ROOT> <MIN_YYMMDD> <N>-LEG COMBO`
+    Returns `(opt_root, first_exp_iso, first_exp_short, sorted_unique_strikes, contract_label)` or None."""
+    m_head = _CHART_SPREAD_ROOT_RE.fullmatch(raw_sym)
+    if not m_head:
+        return None
+    opt_root = m_head.group(1)
+    rest = m_head.group(2).strip()
+
+    def _valid_yymmdd(s6: str) -> Optional[Tuple[str, str]]:
+        if len(s6) != 6 or not s6.isdigit():
+            return None
+        try:
+            d_o = dt.date(2000 + int(s6[0:2]), int(s6[2:4]), int(s6[4:6]))
+        except ValueError:
+            return None
+        return d_o.isoformat(), f"{d_o.month:02d}/{d_o.day:02d}"
+
+    # Shape 4: `<ROOT> <MIN_YYMMDD> <N>-LEG COMBO`
+    m4 = re.fullmatch(r"(\d{6})\s+(\d+)-LEG COMBO", rest)
+    if m4:
+        d_info = _valid_yymmdd(m4.group(1))
+        if d_info is None:
+            return None
+        return opt_root, d_info[0], d_info[1], [], rest
+
+    # Shape 2: `<ROOT> <YYMMDD1>/<YYMMDD2> <STRIKE><R>`
+    m2 = re.fullmatch(r"(\d{6})/(\d{6})\s+(?:(?:\d+(?:\.\d+)?X))?(\d+(?:\.\d+)?)([CP])", rest)
+    if m2:
+        d1 = _valid_yymmdd(m2.group(1))
+        d2 = _valid_yymmdd(m2.group(2))
+        if d1 is None or d2 is None:
+            return None
+        try:
+            st_d = Decimal(m2.group(3))
+        except (decimal.InvalidOperation, ValueError):
+            return None
+        if not st_d.is_finite() or st_d <= DEC_ZERO:
+            return None
+        return opt_root, d1[0], d1[1], [float(st_d)], rest
+
+    # Shape 1: `<ROOT> <YYMMDD> <leg1>/<leg2>[...]`
+    m1 = re.fullmatch(r"(\d{6})\s+([^\s]+)", rest)
+    if m1 and "/" in m1.group(2):
+        d_info = _valid_yymmdd(m1.group(1))
+        if d_info is None:
+            return None
+        parts = m1.group(2).split("/")
+        if len(parts) < 2:
+            return None
+        strikes_s: Set[float] = set()
+        for pt in parts:
+            ml = _CHART_SPREAD_LEG_TOK_RE.fullmatch(pt)
+            if not ml:
+                return None
+            try:
+                st_d = Decimal(ml.group(1))
+            except (decimal.InvalidOperation, ValueError):
+                return None
+            if not st_d.is_finite() or st_d <= DEC_ZERO:
+                return None
+            strikes_s.add(float(st_d))
+        return opt_root, d_info[0], d_info[1], sorted(strikes_s), rest
+
+    # Shape 3: `<ROOT> <YYMMDD1> <leg1>/<YYMMDD2> <leg2>[...]`
+    if "/" in rest:
+        chunks = rest.split("/")
+        if len(chunks) >= 2:
+            first_d: Optional[Tuple[str, str]] = None
+            strikes_s3: Set[float] = set()
+            ok_all = True
+            for ch in chunks:
+                mc = re.fullmatch(r"(\d{6})\s+([^\s]+)", ch.strip())
+                if not mc:
+                    ok_all = False
+                    break
+                di = _valid_yymmdd(mc.group(1))
+                ml = _CHART_SPREAD_LEG_TOK_RE.fullmatch(mc.group(2))
+                if di is None or not ml:
+                    ok_all = False
+                    break
+                try:
+                    st_d = Decimal(ml.group(1))
+                except (decimal.InvalidOperation, ValueError):
+                    ok_all = False
+                    break
+                if not st_d.is_finite() or st_d <= DEC_ZERO:
+                    ok_all = False
+                    break
+                if first_d is None:
+                    first_d = di
+                strikes_s3.add(float(st_d))
+            if ok_all and first_d is not None:
+                return opt_root, first_d[0], first_d[1], sorted(strikes_s3), rest
+
+    return None
+
+
 def resolve_chart_instrument_spec(
     symbol: Any,
     underlying_hint: Any = "",
@@ -3079,7 +3689,8 @@ def resolve_chart_instrument_spec(
 ) -> Dict[str, Any]:
     """Read-side chart instrument & underlying resolver.
     Parses canonical option symbols (`SPY 261120C600`, `SPXW 261204P5950`, `TSLA1 261218C400`,
-    `BRK/B 261218C450`), padded/unpadded 18-21 char OCC strings (`AAPL 261218C00230000`), and
+    `BRK/B 261218C450`), canonical multi-leg spread symbols (`SPX 261120 6000C/6005C`,
+    `SPXW 261120 5950P/5960P/6040C/6050C`), padded/unpadded 18-21 char OCC strings, and
     standard equity/share-class/index symbols without mutating any stored execution rows."""
     raw_sym = " ".join(str(symbol or "").strip().upper().split())
     at_up = str(asset_type or "").strip().upper()
@@ -3089,6 +3700,7 @@ def resolve_chart_instrument_spec(
         return {
             "resolvable": False,
             "is_option": True,
+            "is_spread": False,
             "is_index": False,
             "is_fx_cfd": False,
             "is_adjusted_root": False,
@@ -3106,6 +3718,7 @@ def resolve_chart_instrument_spec(
             "put_call": "",
             "right": "",
             "strike": None,
+            "strikes": [],
             "contract_label": "",
         }
 
@@ -3116,6 +3729,7 @@ def resolve_chart_instrument_spec(
             return {
                 "resolvable": False,
                 "is_option": False,
+                "is_spread": False,
                 "is_index": False,
                 "is_fx_cfd": True,
                 "is_adjusted_root": False,
@@ -3133,6 +3747,7 @@ def resolve_chart_instrument_spec(
                 "put_call": "",
                 "right": "",
                 "strike": None,
+                "strikes": [],
                 "contract_label": "",
             }
         base_root = und_hint_up if (und_hint_up and is_equity_chart_symbol(und_hint_up)) else extract_mt5_base_symbol(raw_sym)
@@ -3145,6 +3760,7 @@ def resolve_chart_instrument_spec(
         return {
             "resolvable": True,
             "is_option": False,
+            "is_spread": False,
             "is_index": False,
             "is_fx_cfd": True,
             "is_adjusted_root": False,
@@ -3162,33 +3778,52 @@ def resolve_chart_instrument_spec(
             "put_call": "",
             "right": "",
             "strike": None,
+            "strikes": [],
             "contract_label": "",
         }
 
     m_occ = _CHART_OCC_OPTION_RE.fullmatch(raw_sym) if raw_sym else None
     m_can = _CHART_CANON_OPTION_RE.fullmatch(raw_sym) if (raw_sym and m_occ is None) else None
     m_opt = m_occ or m_can
+    spread_parsed = _parse_canonical_spread_chart_symbol(raw_sym) if (raw_sym and m_opt is None) else None
 
-    is_option_hint = bool(at_up == "OPTION" or (" " in raw_sym) or m_opt is not None)
+    is_option_hint = bool(at_up == "OPTION" or (" " in raw_sym) or m_opt is not None or spread_parsed is not None)
     if is_option_hint:
-        if m_opt is None:
+        if m_opt is None and spread_parsed is None:
             return _unresolvable_option()
-        opt_root = m_opt.group(1)
-        yy, mm, dd = int(m_opt.group(2)), int(m_opt.group(3)), int(m_opt.group(4))
-        right = m_opt.group(5)
-        try:
-            exp_d = dt.date(2000 + yy, mm, dd)
-        except ValueError:
-            return _unresolvable_option()
-        try:
-            if m_occ is not None:
-                strike_dec = Decimal(int(m_occ.group(6))) / Decimal("1000")
-            else:
-                strike_dec = Decimal(m_opt.group(6))
-        except (InvalidOperation, ValueError):
-            return _unresolvable_option()
-        if not strike_dec.is_finite() or strike_dec <= DEC_ZERO:
-            return _unresolvable_option()
+
+        if spread_parsed is not None:
+            opt_root, expiry_iso, expiry_short, strikes_list, contract_label = spread_parsed
+            is_spread_flag = True
+            put_call = ""
+            right = ""
+            strike_f: Optional[float] = strikes_list[0] if len(strikes_list) == 1 else None
+        else:
+            assert m_opt is not None
+            opt_root = m_opt.group(1)
+            yy, mm, dd = int(m_opt.group(2)), int(m_opt.group(3)), int(m_opt.group(4))
+            right = m_opt.group(5)
+            try:
+                exp_d = dt.date(2000 + yy, mm, dd)
+            except ValueError:
+                return _unresolvable_option()
+            try:
+                if m_occ is not None:
+                    strike_dec = Decimal(int(m_occ.group(6))) / Decimal("1000")
+                else:
+                    strike_dec = Decimal(m_opt.group(6))
+            except (decimal.InvalidOperation, ValueError):
+                return _unresolvable_option()
+            if not strike_dec.is_finite() or strike_dec <= DEC_ZERO:
+                return _unresolvable_option()
+            is_spread_flag = False
+            expiry_iso = exp_d.isoformat()
+            expiry_short = f"{mm:02d}/{dd:02d}"
+            put_call = "CALL" if right == "C" else "PUT"
+            strike_f = float(strike_dec)
+            strikes_list = [strike_f]
+            strike_s = _format_strike_compact(strike_dec)
+            contract_label = f"{expiry_short} {strike_s}{right}"
 
         is_adjusted_root = False
         base_root = opt_root
@@ -3198,18 +3833,12 @@ def resolve_chart_instrument_spec(
                 base_root = stripped
                 is_adjusted_root = True
 
-        expiry_iso = exp_d.isoformat()
-        expiry_short = f"{mm:02d}/{dd:02d}"
-        put_call = "CALL" if right == "C" else "PUT"
-        strike_f = float(strike_dec)
-        strike_s = _format_strike_compact(strike_dec)
-        contract_label = f"{expiry_short} {strike_s}{right}"
-
         if base_root in CASH_INDEX_ROOT_MAP:
             cache_sym, disp_u = CASH_INDEX_ROOT_MAP[base_root]
             return {
                 "resolvable": True,
                 "is_option": True,
+                "is_spread": is_spread_flag,
                 "is_index": True,
                 "is_adjusted_root": is_adjusted_root,
                 "symbol": raw_sym,
@@ -3226,6 +3855,7 @@ def resolve_chart_instrument_spec(
                 "put_call": put_call,
                 "right": right,
                 "strike": strike_f,
+                "strikes": strikes_list,
                 "contract_label": contract_label,
             }
 
@@ -3236,6 +3866,7 @@ def resolve_chart_instrument_spec(
             return {
                 "resolvable": True,
                 "is_option": True,
+                "is_spread": is_spread_flag,
                 "is_index": False,
                 "is_adjusted_root": is_adjusted_root,
                 "symbol": raw_sym,
@@ -3252,6 +3883,7 @@ def resolve_chart_instrument_spec(
                 "put_call": put_call,
                 "right": right,
                 "strike": strike_f,
+                "strikes": strikes_list,
                 "contract_label": contract_label,
             }
 
@@ -3261,6 +3893,7 @@ def resolve_chart_instrument_spec(
         return {
             "resolvable": True,
             "is_option": True,
+            "is_spread": is_spread_flag,
             "is_index": False,
             "is_adjusted_root": is_adjusted_root,
             "symbol": raw_sym,
@@ -3277,6 +3910,7 @@ def resolve_chart_instrument_spec(
             "put_call": put_call,
             "right": right,
             "strike": strike_f,
+            "strikes": strikes_list,
             "contract_label": contract_label,
         }
 
@@ -3286,6 +3920,7 @@ def resolve_chart_instrument_spec(
         return {
             "resolvable": True,
             "is_option": False,
+            "is_spread": False,
             "is_index": True,
             "is_adjusted_root": False,
             "symbol": raw_sym,
@@ -3302,6 +3937,7 @@ def resolve_chart_instrument_spec(
             "put_call": "",
             "right": "",
             "strike": None,
+            "strikes": [],
             "contract_label": "",
         }
 
@@ -3309,6 +3945,7 @@ def resolve_chart_instrument_spec(
         return {
             "resolvable": False,
             "is_option": False,
+            "is_spread": False,
             "is_index": False,
             "is_adjusted_root": False,
             "symbol": raw_sym,
@@ -3325,6 +3962,7 @@ def resolve_chart_instrument_spec(
             "put_call": "",
             "right": "",
             "strike": None,
+            "strikes": [],
             "contract_label": "",
         }
 
@@ -3335,6 +3973,7 @@ def resolve_chart_instrument_spec(
         return {
             "resolvable": True,
             "is_option": False,
+            "is_spread": False,
             "is_index": False,
             "is_adjusted_root": False,
             "symbol": raw_sym,
@@ -3351,12 +3990,14 @@ def resolve_chart_instrument_spec(
             "put_call": "",
             "right": "",
             "strike": None,
+            "strikes": [],
             "contract_label": "",
         }
 
     return {
         "resolvable": True,
         "is_option": False,
+        "is_spread": False,
         "is_index": False,
         "is_adjusted_root": False,
         "symbol": raw_sym,
@@ -3373,6 +4014,7 @@ def resolve_chart_instrument_spec(
         "put_call": "",
         "right": "",
         "strike": None,
+        "strikes": [],
         "contract_label": "",
     }
 
@@ -4219,11 +4861,40 @@ def _parse_tos_time_str(hms_str: str) -> str:
 
 
 _TOS_SPREAD_STRATEGY_PREFIX_RE = re.compile(
-    r"^(?:IRON\s+CONDOR|DBL\s+DIAG|DOUBLE\s+DIAGONAL|BACK\s+RATIO|"
+    r"^~?(?:UNBALANCED\s+IRON\s+CONDOR|UNBALANCED\s+BUTTERFLY|UNBALANCED\s+CONDOR|UNBALANCED\s+VERTICAL|"
+    r"IRON\s+CONDOR|DOUBLE\s+DIAGONAL|DBL\s+DIAG|DOUBLE\s+CALENDAR|DBL\s+CAL|BACK\s+RATIO|RATIO\s+SPREAD|"
     r"VERTICAL|CONDOR|BUTTERFLY|STRADDLE|STRANGLE|CALENDAR|DIAGONAL|"
-    r"BACKRATIO|COVERED|CUSTOM|COMBO|COLLAR|ROLL)\s+",
+    r"BACKRATIO|RATIO|COVERED|CUSTOM|COMBO|COLLAR|ROLL)(?:\s+ROLL)?\s+",
     re.IGNORECASE,
 )
+
+_NON_MULTILEG_TOS_SPREADS = frozenset({"", "SINGLE", "STOCK", "FUTURE", "FOREX"})
+
+
+def _tos_spread_implied_leg_cap(spread_u: str) -> Optional[int]:
+    """Returns the implied leg cap for Case-B flat-repeated ToS multi-leg CSV rows,
+    or None for variable-leg strategies (where grouping breaks on duplicate leg signature)."""
+    s = str(spread_u or "").strip().upper().lstrip("~").strip()
+    s = re.sub(r"[_-]+", " ", s)
+    s = " ".join(s.split())
+    if not s or s in _NON_MULTILEG_TOS_SPREADS:
+        return 1
+    if "ROLL" in s.split():
+        if s == "ROLL":
+            return None
+        if "CONDOR" in s or "DOUBLE" in s or "DBL" in s:
+            return 8
+        if "BUTTERFLY" in s or "COLLAR" in s:
+            return 6
+        return 4
+    norm = normalize_raw_combo_strategy(s)
+    if norm in ("VERTICAL", "CALENDAR", "DIAGONAL", "STRADDLE", "STRANGLE", "COVERED"):
+        return 2
+    if norm in ("BUTTERFLY", "COLLAR"):
+        return 3
+    if norm in ("IRON CONDOR", "CONDOR", "DOUBLE DIAGONAL", "DOUBLE CALENDAR"):
+        return 4
+    return None
 
 
 def _parse_cb_trd_description(desc: str) -> Optional[Tuple[str, str, str, str]]:
@@ -4469,6 +5140,7 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
                         "pos_effect": _cell("Pos Effect"),
                         "symbol": sym_raw,
                         "price": price_raw,
+                        "net_price": _cell("Net Price"),
                         "exp": _cell("Exp"),
                         "strike": _cell("Strike"),
                         "type": _cell("Type"),
@@ -4477,26 +5149,132 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
                 )
             )
 
-    # Handle blank continuation Exec Time on multi-leg spreads (inheriting from parent row in file order)
-    last_seen_exec_time = ""
-    filled_ath_items: List[Tuple[int, Dict[str, str]]] = []
+    # Group raw Account Trade History rows in file order BEFORE `.reverse()`:
+    #   Case A: Blank `Exec Time` continuation rows inherit lead `exec_time`, `block_id`,
+    #           `block_spread_raw`, and `block_net_price` while leaving `item["spread"]` untouched
+    #           so `tos1|` `source_key`s remain 100% byte-identical to v2.10.0.
+    #   Case B: Resaved flat-repeated ToS CSVs where consecutive non-blank `Exec Time` multi-leg rows
+    #           share `(exec_time, spread_u, canonical_root_sym, net_price)` up to the strategy leg cap
+    #           (breaking early if an identical `(sym, exp, strike, type, side, pos_effect)` leg repeats).
+    ath_blocks: List[Dict[str, Any]] = []
+    cur_blk: Optional[Dict[str, Any]] = None
+    next_blk_id = 0
+
     for line_no, item in raw_ath_items:
-        if item["exec_time"]:
-            last_seen_exec_time = item["exec_time"]
-        elif last_seen_exec_time:
-            item = dict(item)
-            item["exec_time"] = last_seen_exec_time
-        filled_ath_items.append((line_no, item))
+        et_s = item["exec_time"]
+        sp_u = item["spread"].strip().upper()
+        np_s = item["net_price"].strip()
+        root_fam = canonical_option_underlying_family(item["symbol"], "")
+        leg_sig = (
+            item["symbol"].strip().upper(),
+            item["exp"].strip().upper(),
+            item["strike"].strip().upper(),
+            item["type"].strip().upper(),
+            item["side"].strip().upper(),
+            item["pos_effect"].strip().upper(),
+        )
+
+        if not et_s:
+            if cur_blk is not None:
+                it_copy = dict(item)
+                it_copy["exec_time"] = cur_blk["lead_exec_time"]
+                cur_blk["rows"].append((line_no, it_copy))
+                cur_blk["seen_legs"].add(leg_sig)
+                cur_blk["mode"] = "case_a"
+            else:
+                ath_blocks.append(
+                    {
+                        "block_id": next_blk_id,
+                        "lead_exec_time": "",
+                        "lead_spread_raw": sp_u,
+                        "lead_root_fam": root_fam,
+                        "lead_net_price": np_s,
+                        "mode": "single",
+                        "seen_legs": {leg_sig},
+                        "rows": [(line_no, dict(item))],
+                    }
+                )
+                next_blk_id += 1
+            continue
+
+        can_join_case_b = False
+        if (
+            cur_blk is not None
+            and cur_blk["mode"] != "case_a"
+            and sp_u not in _NON_MULTILEG_TOS_SPREADS
+            and cur_blk["lead_spread_raw"] not in _NON_MULTILEG_TOS_SPREADS
+            and et_s == cur_blk["lead_exec_time"]
+            and sp_u == cur_blk["lead_spread_raw"]
+            and root_fam == cur_blk["lead_root_fam"]
+            and np_s == cur_blk["lead_net_price"]
+            and leg_sig not in cur_blk["seen_legs"]
+        ):
+            cap = _tos_spread_implied_leg_cap(sp_u)
+            if cap is None or len(cur_blk["rows"]) < cap:
+                can_join_case_b = True
+
+        if can_join_case_b and cur_blk is not None:
+            cur_blk["rows"].append((line_no, dict(item)))
+            cur_blk["seen_legs"].add(leg_sig)
+            cur_blk["mode"] = "case_b"
+        else:
+            if cur_blk is not None:
+                ath_blocks.append(cur_blk)
+            cur_blk = {
+                "block_id": next_blk_id,
+                "lead_exec_time": et_s,
+                "lead_spread_raw": sp_u,
+                "lead_root_fam": root_fam,
+                "lead_net_price": np_s,
+                "mode": "single",
+                "seen_legs": {leg_sig},
+                "rows": [(line_no, dict(item))],
+            }
+            next_blk_id += 1
+
+    if cur_blk is not None:
+        ath_blocks.append(cur_blk)
+
+    filled_ath_items: List[Tuple[int, Dict[str, Any]]] = []
+    for blk in ath_blocks:
+        is_ml = len(blk["rows"]) >= 2
+        b_id = blk["block_id"] if is_ml else None
+        b_spread_raw = blk["lead_spread_raw"] if is_ml else ""
+        b_net_price = blk["lead_net_price"] if is_ml else ""
+        for line_no, it_d in blk["rows"]:
+            it_d["_block_id"] = b_id
+            it_d["_block_spread_raw"] = b_spread_raw
+            it_d["_block_net_price"] = b_net_price
+            it_d["_is_multileg_block"] = is_ml
+            filled_ath_items.append((line_no, it_d))
 
     # TOS Account Trade History is listed NEWEST-FIRST; reverse to chronological OLDEST-FIRST!
     filled_ath_items.reverse()
 
     executions: List[Dict[str, Any]] = []
     quarantined: List[Dict[str, Any]] = []
+    raw_block_errors: Set[Any] = set()
+    blk_had_non_option: Set[Any] = set()
+    blk_net_price_map: Dict[Any, str] = {}
 
     for seq_idx, (line_no, item) in enumerate(filled_ath_items):
+        blk_id = item.get("_block_id")
+        is_multileg_block = bool(item.get("_is_multileg_block"))
+        blk_spread_raw = str(item.get("_block_spread_raw") or "")
+        blk_net_price = str(item.get("_block_net_price") or "")
+        if blk_id is not None and blk_net_price and blk_id not in blk_net_price_map:
+            blk_net_price_map[blk_id] = blk_net_price
+
+        type_u = item["type"].upper()
+        spread_u = item["spread"].upper()
+        sym_u = item["symbol"].upper()
+        pos_effect_u = item["pos_effect"].upper() or "AUTO"
+        looks_like_option = bool(type_u in ("CALL", "PUT", "C", "P") or (item["exp"] and item["strike"]))
+
         et_raw = item["exec_time"]
         if not et_raw or " " not in et_raw:
+            if blk_id is not None and looks_like_option:
+                raw_block_errors.add(blk_id)
             warnings.append(f"{safe_name}:{line_no}: missing/invalid Exec Time {et_raw!r}")
             continue
         try:
@@ -4506,6 +5284,8 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
             exec_time_et = f"{date_et} {time_et}"
             exec_time_utc = et_str_to_utc_iso(exec_time_et)
         except Exception as exc:
+            if blk_id is not None and looks_like_option:
+                raw_block_errors.add(blk_id)
             warnings.append(f"{safe_name}:{line_no}: failed parsing Exec Time {et_raw!r} ({exc})")
             continue
 
@@ -4515,32 +5295,39 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
         elif side_u in ("SELL", "SLD", "SOLD"):
             side = "SELL"
         else:
+            if blk_id is not None and looks_like_option:
+                raw_block_errors.add(blk_id)
             warnings.append(f"{safe_name}:{line_no}: unrecognized Side {item['side']!r}")
             continue
 
         qty_d = to_decimal(item["qty"])
         price_d = to_decimal(item["price"])
         if qty_d is None or abs(qty_d) <= DEC_ZERO or price_d is None:
+            if blk_id is not None and looks_like_option:
+                raw_block_errors.add(blk_id)
             warnings.append(f"{safe_name}:{line_no}: invalid Qty/Price ({item['qty']!r} / {item['price']!r})")
             continue
         qty_abs = abs(qty_d)
 
-        type_u = item["type"].upper()
-        spread_u = item["spread"].upper()
-        sym_u = item["symbol"].upper()
-        pos_effect_u = item["pos_effect"].upper() or "AUTO"
-
         # Single-leg TOS "By Order" exports print negative credit signs on multi-fill SELL rows
-        # (e.g. '-7.87171'); normalize strictly on single-leg rows while leaving multi-leg spreads intact.
-        is_single_leg_ath = spread_u in ("", "STOCK", "SINGLE")
+        # (e.g. '-7.87171'); normalize strictly on standalone single-leg rows while rejecting
+        # negative leg prices inside multi-leg blocks (fail-closed) and allowing $0.00 option wings.
+        is_single_leg_ath = (not is_multileg_block) and spread_u in ("", "STOCK", "SINGLE")
         if is_single_leg_ath:
             price_d = abs(price_d)
             if price_d <= DEC_ZERO:
                 warnings.append(f"{safe_name}:{line_no}: skipped zero-price single-leg Trade History row")
                 continue
+        elif price_d < DEC_ZERO or (price_d == DEC_ZERO and not (is_multileg_block and looks_like_option)):
+            if blk_id is not None and looks_like_option:
+                raw_block_errors.add(blk_id)
+            warnings.append(f"{safe_name}:{line_no}: skipped non-positive price Trade History row")
+            continue
 
         # Quarantine futures (/MES, FUTURE) cleanly rather than polluting equity P&L with multiplier=1
         if type_u == "FUTURE" or spread_u == "FUTURE" or sym_u.startswith("/"):
+            if blk_id is not None:
+                raw_block_errors.add(blk_id)
             quarantined.append(
                 {
                     "account": account,
@@ -4559,7 +5346,7 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
             )
             continue
 
-        if type_u in ("CALL", "PUT", "C", "P") or (item["exp"] and item["strike"]):
+        if looks_like_option:
             try:
                 exp_yymmdd = parse_option_exp_to_yymmdd(item["exp"])
                 strike_d = to_decimal(item["strike"])
@@ -4569,6 +5356,8 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
                 asset_type = "OPTION"
                 multiplier = DEC_HUNDRED
             except Exception as exc:
+                if blk_id is not None:
+                    raw_block_errors.add(blk_id)
                 warnings.append(f"{safe_name}:{line_no}: skipped malformed option row ({exc})")
                 continue
         elif type_u in ("STOCK", "ETF", "EQUITY", ""):
@@ -4581,7 +5370,11 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
             underlying = sym_u
             asset_type = "EQUITY"
             multiplier = DEC_ONE
+            if blk_id is not None:
+                blk_had_non_option.add(blk_id)
         else:
+            if blk_id is not None:
+                raw_block_errors.add(blk_id)
             quarantined.append(
                 {
                     "account": account,
@@ -4668,6 +5461,9 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
                 "matched_exact_cb": matched_exact_cb,
                 "source": "tos_csv",
                 "raw_ref": f"{safe_name}:L{line_no}",
+                "_combo_block_key": blk_id if (is_multileg_block and asset_type == "OPTION") else None,
+                "_combo_raw_strategy": blk_spread_raw if (is_multileg_block and asset_type == "OPTION") else None,
+                "_combo_net_price": blk_net_price if (is_multileg_block and asset_type == "OPTION") else "",
             }
         )
 
@@ -4737,6 +5533,36 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
                     t_ex["commission"] = (t_ex["commission"] or DEC_ZERO) + ca
                     t_ex["fees"] = (t_ex["fees"] or DEC_ZERO) + fa
 
+    # Optional non-fatal sanity check comparing unit-normalized signed sum of leg prices
+    # against ToS `Net Price` on pure-option multi-leg blocks (never used for P&L math).
+    tos_blk_preview: Dict[Any, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for ex in executions:
+        bk = ex.get("_combo_block_key")
+        if bk is not None and bk not in raw_block_errors and bk not in blk_had_non_option:
+            tos_blk_preview[bk].append(ex)
+    for bk, bk_execs in tos_blk_preview.items():
+        np_raw = blk_net_price_map.get(bk, "")
+        np_d = to_decimal(np_raw) if np_raw else None
+        if np_d is not None and len({e["symbol"] for e in bk_execs}) >= 2:
+            int_qtys = [int(e["qty"]) for e in bk_execs if e["qty"] == int(e["qty"]) and e["qty"] > DEC_ZERO]
+            unit_g = math.gcd(*int_qtys) if len(int_qtys) == len(bk_execs) and int_qtys else 1
+            unit_d = Decimal(unit_g) if unit_g > 0 else DEC_ONE
+            signed_unit_sum = sum(
+                (
+                    e["price"]
+                    * (e["qty"] / unit_d)
+                    * (DEC_ONE if e["side"] == "BUY" else Decimal("-1"))
+                )
+                for e in bk_execs
+            )
+            if abs(abs(signed_unit_sum) - abs(np_d)) > Decimal("0.05"):
+                warnings.append(
+                    f"{safe_name}: multi-leg Net Price ({np_d}) differs from leg price sum "
+                    f"({signed_unit_sum}) at {bk_execs[0]['exec_time_et']} (leg prices preserved for FIFO math)."
+                )
+
+    finalize_parsed_combo_blocks(executions, raw_block_errors, warnings)
+
     # Append any RAD option expirations at end of their respective date chronology
     base_seq = len(executions)
     for r_i, rad_ev in enumerate(rad_expirations):
@@ -4760,6 +5586,8 @@ def parse_tos_statement_bytes(raw_bytes: bytes, file_name: str = "tos_statement.
                 "fees_status": "final",
                 "source": "tos_csv",
                 "raw_ref": rad_ev["raw_ref"],
+                "combo_group_id": None,
+                "combo_strategy": None,
             }
         )
 
@@ -8410,7 +9238,7 @@ class JournalDB:
         `pre-v2_9.bak` / `pre-v2_10.bak` before additive v2-compatible migrations) BEFORE
         executing any migration DDL."""
         needs_v2_heal = False
-        needs_v2_10_fifo_heal = False
+        needs_v2_11_fifo_heal = False
         target_version = int(SCHEMA_VERSION)
         with self._write_lock:
             conn = self._connect()
@@ -8481,6 +9309,17 @@ class JournalDB:
                     if has_ohlcv_days_table
                     else set()
                 )
+                has_import_files_table = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_files'"
+                    ).fetchone()
+                    is not None
+                )
+                existing_import_files_cols = (
+                    {str(r["name"]) for r in conn.execute("PRAGMA table_info(import_files)").fetchall()}
+                    if has_import_files_table
+                    else set()
+                )
 
                 needs_exec_rebuild = bool(
                     has_exec_table
@@ -8493,6 +9332,18 @@ class JournalDB:
                     needs_exec_rebuild
                     or (has_trades_table and "planned_risk_dollars" not in existing_trade_cols)
                     or (has_ann_table and "planned_risk_dollars" not in existing_ann_cols)
+                )
+                needs_v2_11_cols = bool(
+                    has_exec_table
+                    and (
+                        "combo_group_id" not in existing_exec_cols
+                        or "combo_strategy" not in existing_exec_cols
+                        or (
+                            has_trades_table
+                            and ("strategy_type" not in existing_trade_cols or "legs_json" not in existing_trade_cols)
+                        )
+                        or (has_import_files_table and "parser_ver" not in existing_import_files_cols)
+                    )
                 )
 
                 # Universal pre-migration SQLite backup gate (runs inside BEGIN IMMEDIATE BEFORE any DDL)
@@ -8513,6 +9364,9 @@ class JournalDB:
                 elif has_exec_table and needs_v2_10_cols:
                     # One-time verified backup before v2.10 executions rebuild + 1R columns
                     self._create_verified_backup(conn, "pre-v2_10.bak")
+                elif has_exec_table and needs_v2_11_cols:
+                    # One-time verified backup before v2.11 additive multi-leg option spread columns
+                    self._create_verified_backup(conn, "pre-v2_11.bak")
 
                 # Safe in-place `executions` table rebuild (BEFORE _CORE_SCHEMA_DDL creates indexes):
                 # NEVER rename the old `executions` table first (SQLite >= 3.26 rewrites FK targets in `exec_aliases`).
@@ -8600,8 +9454,16 @@ class JournalDB:
                             f"Foreign key check failed after executions v2.10 rebuild ({len(fk_violations)} violation(s))."
                         )
 
-                # Add `is_excluded` / `exclude_reason` / `is_flip_origin` / v2.10 1R columns strictly via
-                # ALTER TABLE so fresh and upgraded DBs share identical trailing column order.
+                # Add v2.11 multi-leg combo columns strictly via ALTER TABLE so fresh and upgraded DBs
+                # share identical trailing column order and preserve v2.10.0 `.prev` explicit-column INSERTs.
+                exec_cols_now = {str(r["name"]) for r in conn.execute("PRAGMA table_info(executions)").fetchall()}
+                if "combo_group_id" not in exec_cols_now:
+                    conn.execute("ALTER TABLE executions ADD COLUMN combo_group_id TEXT DEFAULT NULL")
+                if "combo_strategy" not in exec_cols_now:
+                    conn.execute("ALTER TABLE executions ADD COLUMN combo_strategy TEXT DEFAULT NULL")
+
+                # Add `is_excluded` / `exclude_reason` / `is_flip_origin` / v2.10 1R / v2.11 spread columns
+                # strictly via ALTER TABLE so fresh and upgraded DBs share identical trailing column order.
                 trade_cols_now = {str(r["name"]) for r in conn.execute("PRAGMA table_info(trades)").fetchall()}
                 if "is_excluded" not in trade_cols_now:
                     conn.execute("ALTER TABLE trades ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0")
@@ -8615,6 +9477,16 @@ class JournalDB:
                     conn.execute("ALTER TABLE trades ADD COLUMN planned_risk_dollars REAL DEFAULT NULL")
                 if "broker_reported_sl" not in trade_cols_now:
                     conn.execute("ALTER TABLE trades ADD COLUMN broker_reported_sl REAL DEFAULT NULL")
+                if "strategy_type" not in trade_cols_now:
+                    conn.execute("ALTER TABLE trades ADD COLUMN strategy_type TEXT NOT NULL DEFAULT ''")
+                if "legs_json" not in trade_cols_now:
+                    conn.execute("ALTER TABLE trades ADD COLUMN legs_json TEXT NOT NULL DEFAULT ''")
+
+                imp_files_cols_now = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(import_files)").fetchall()
+                }
+                if "parser_ver" not in imp_files_cols_now:
+                    conn.execute("ALTER TABLE import_files ADD COLUMN parser_ver INTEGER NOT NULL DEFAULT 1")
 
                 ann_cols_now = {str(r["name"]) for r in conn.execute("PRAGMA table_info(trade_annotations)").fetchall()}
                 if "planned_stop_price" not in ann_cols_now:
@@ -8662,18 +9534,20 @@ class JournalDB:
                 elif cur_version < target_version:
                     conn.execute(f"PRAGMA user_version = {target_version};")
 
-                # Detect post-rollback condition where MT5 `position_id` executions exist while
-                # `fifo_engine_ver != 'v2_10'` (e.g. after rolling back and re-upgrading).
-                has_pos_id_exec = (
-                    conn.execute("SELECT 1 FROM executions WHERE position_id IS NOT NULL LIMIT 1").fetchone()
+                # Detect post-rollback condition where MT5 `position_id` or multi-leg `combo_group_id`
+                # executions exist while `fifo_engine_ver != CURRENT_FIFO_ENGINE_VER`.
+                has_v2_11_fifo_exec = (
+                    conn.execute(
+                        "SELECT 1 FROM executions WHERE position_id IS NOT NULL OR combo_group_id IS NOT NULL LIMIT 1"
+                    ).fetchone()
                     is not None
                 )
-                if has_pos_id_exec:
+                if has_v2_11_fifo_exec:
                     ver_meta = conn.execute(
                         "SELECT meta_value FROM journal_meta WHERE meta_key = 'fifo_engine_ver'"
                     ).fetchone()
-                    if not ver_meta or str(ver_meta["meta_value"] or "") != "v2_10":
-                        needs_v2_10_fifo_heal = True
+                    if not ver_meta or str(ver_meta["meta_value"] or "") != CURRENT_FIFO_ENGINE_VER:
+                        needs_v2_11_fifo_heal = True
 
                 conn.execute("COMMIT;")
                 conn.execute("PRAGMA foreign_keys = ON;")
@@ -8693,7 +9567,7 @@ class JournalDB:
             self._heal_duplicate_schwab_tx_on_startup()
             self._heal_duplicate_webull_cross_source_on_startup()
             self._heal_overrides_on_startup()
-            if needs_v2_10_fifo_heal:
+            if needs_v2_11_fifo_heal:
                 self.rebuild_trades()
 
     def _migrate_v1_to_v2(self) -> Dict[str, Any]:
@@ -9082,6 +9956,27 @@ class JournalDB:
                             keep_fee_state[keep_eid] = "final"
                             keep["commission"] = dup["commission"] or "0"
                             keep["fees"] = dup["fees"] or "0"
+
+                        dup_combo_r = conn.execute(
+                            "SELECT combo_group_id, combo_strategy FROM executions WHERE exec_id = ?",
+                            (dup_eid,),
+                        ).fetchone()
+                        if dup_combo_r and (dup_combo_r["combo_group_id"] or dup_combo_r["combo_strategy"]):
+                            d_cgid = dup_combo_r["combo_group_id"]
+                            d_cstrat = dup_combo_r["combo_strategy"]
+                            conn.execute(
+                                """
+                                UPDATE executions
+                                   SET combo_group_id = COALESCE(combo_group_id, ?),
+                                       combo_strategy = CASE
+                                           WHEN combo_strategy IS NULL OR combo_strategy = '' THEN ?
+                                           WHEN combo_strategy = 'CUSTOM' AND ? IS NOT NULL AND ? != '' AND ? != 'CUSTOM' THEN ?
+                                           ELSE combo_strategy
+                                       END
+                                 WHERE exec_id = ?
+                                """,
+                                (d_cgid, d_cstrat, d_cstrat, d_cstrat, d_cstrat, d_cstrat, keep_eid),
+                            )
 
                         cur_del = conn.execute("DELETE FROM executions WHERE exec_id = ?", (dup_eid,))
                         if int(cur_del.rowcount or 0) > 0:
@@ -10237,6 +11132,26 @@ class JournalDB:
                                     keep_eid,
                                 ),
                             )
+                        dup_wb_combo_r = conn.execute(
+                            "SELECT combo_group_id, combo_strategy FROM executions WHERE exec_id = ?",
+                            (dup_eid,),
+                        ).fetchone()
+                        if dup_wb_combo_r and (dup_wb_combo_r["combo_group_id"] or dup_wb_combo_r["combo_strategy"]):
+                            d_cgid = dup_wb_combo_r["combo_group_id"]
+                            d_cstrat = dup_wb_combo_r["combo_strategy"]
+                            conn.execute(
+                                """
+                                UPDATE executions
+                                   SET combo_group_id = COALESCE(combo_group_id, ?),
+                                       combo_strategy = CASE
+                                           WHEN combo_strategy IS NULL OR combo_strategy = '' THEN ?
+                                           WHEN combo_strategy = 'CUSTOM' AND ? IS NOT NULL AND ? != '' AND ? != 'CUSTOM' THEN ?
+                                           ELSE combo_strategy
+                                       END
+                                 WHERE exec_id = ?
+                                """,
+                                (d_cgid, d_cstrat, d_cstrat, d_cstrat, d_cstrat, d_cstrat, keep_eid),
+                            )
                         conn.execute(
                             "UPDATE OR IGNORE exec_aliases SET exec_id = ? WHERE exec_id = ?",
                             (keep_eid, dup_eid),
@@ -10643,6 +11558,37 @@ class JournalDB:
                     if cur.rowcount > 0:
                         quarantined_added += 1
 
+                # Track incoming multi-leg option combo groups for atomic whole-group stamping/upgrades
+                incoming_combo_keys: Dict[str, Set[Tuple[str, str]]] = collections.defaultdict(set)
+                incoming_combo_strategies: Dict[str, Optional[str]] = {}
+                incoming_combo_partial_ids: Set[str] = set()
+                for ex_meta in executions:
+                    cg_v = ex_meta.get("combo_group_id")
+                    if cg_v and str(ex_meta.get("asset_type") or "").upper() == "OPTION":
+                        cg_s = str(cg_v)
+                        s_lbl = str(ex_meta.get("source") or source_label)
+                        incoming_combo_keys[cg_s].add((s_lbl, str(ex_meta["source_key"])))
+                        if ex_meta.get("_combo_group_partial"):
+                            incoming_combo_partial_ids.add(cg_s)
+                        cs_v = ex_meta.get("combo_strategy")
+                        if cs_v:
+                            prev_cs = incoming_combo_strategies.get(cg_s)
+                            if not prev_cs or (prev_cs == "CUSTOM" and str(cs_v) != "CUSTOM"):
+                                incoming_combo_strategies[cg_s] = str(cs_v)
+                group_resolutions: Dict[str, Set[str]] = collections.defaultdict(set)
+                newly_inserted_eids: Set[str] = set()
+                already_upgraded_eids: Set[str] = set()
+                skipped_only_eids: Set[str] = set()
+                combo_upgraded_fills = 0
+                combo_distinct_new_upgrades = 0
+
+                def _track_combo_resolution(ex_d: Dict[str, Any], resolved_eid: str) -> None:
+                    cg_val = ex_d.get("combo_group_id")
+                    if cg_val and str(ex_d.get("asset_type") or "").upper() == "OPTION":
+                        cg_str = str(cg_val)
+                        if cg_str not in incoming_combo_partial_ids and not ex_d.get("_combo_group_partial"):
+                            group_resolutions[cg_str].add(resolved_eid)
+
                 # Normalize batch fields once:
                 # Pass 0: Exact `(source, source_key)` alias matches across the ENTIRE batch first so
                 #         an un-aliased row can never steal an `exec_id` belonging to a later exact-aliased leg!
@@ -10702,11 +11648,12 @@ class JournalDB:
                     if existing_alias is not None:
                         eid = str(existing_alias["exec_id"])
                         claimed_eids_by_src[src].add(eid)
+                        _track_combo_resolution(ex, eid)
                         cur_ex = conn.execute(
                             """
                             SELECT account, symbol, source, fees_status, qty, price, multiplier,
                                    commission, fees, raw_ref, exec_time_utc, exec_time_et, trade_date_et,
-                                   position_id, realized_gross_pnl, broker_sl
+                                   position_id, realized_gross_pnl, broker_sl, combo_group_id, combo_strategy
                               FROM executions
                              WHERE exec_id = ?
                             """,
@@ -10904,8 +11851,11 @@ class JournalDB:
                             conn.execute("UPDATE executions SET price = ? WHERE exec_id = ?", (price_s, eid))
                             price_upgraded_fills += 1
                             did_upg = True
-                        if not did_upg:
+                        if did_upg:
+                            already_upgraded_eids.add(eid)
+                        else:
                             skipped_fills += 1
+                            skipped_only_eids.add(eid)
                         continue
 
                     unmatched_pass1.append((ex, src, src_key, qty_s, price_s, mult_s, comm_s, fees_s, f_status))
@@ -10961,6 +11911,7 @@ class JournalDB:
                             if sc_hit is not None:
                                 eid = str(sc_hit["exec_id"])
                                 claimed_eids_by_src[src].add(eid)
+                                _track_combo_resolution(ex, eid)
                                 conn.execute(
                                     "INSERT OR IGNORE INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
                                     (src, src_key, eid, ts_now),
@@ -10986,8 +11937,10 @@ class JournalDB:
                                         (comm_s or "0", fees_s or "0", eid),
                                     )
                                     upgraded_fills += 1
+                                    already_upgraded_eids.add(eid)
                                 else:
                                     skipped_fills += 1
+                                    skipped_only_eids.add(eid)
                                 continue
 
                     # Webull cross-source matching always goes directly to Pass 2's Two-Tier matcher
@@ -11043,6 +11996,7 @@ class JournalDB:
                     if exact_cand is not None:
                         matched_eid = str(exact_cand["exec_id"])
                         claimed_eids_by_src[src].add(matched_eid)
+                        _track_combo_resolution(ex, matched_eid)
                         conn.execute(
                             "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
                             (src, src_key, matched_eid, ts_now),
@@ -11053,8 +12007,10 @@ class JournalDB:
                                 (comm_s or "0", fees_s or "0", matched_eid),
                             )
                             upgraded_fills += 1
+                            already_upgraded_eids.add(matched_eid)
                         else:
                             skipped_fills += 1
+                            skipped_only_eids.add(matched_eid)
                         continue
 
                     unmatched_pass2.append((ex, src, src_key, qty_s, price_s, mult_s, comm_s, fees_s, f_status))
@@ -11413,6 +12369,7 @@ class JournalDB:
                     if best_cand is not None:
                         matched_eid = str(best_cand["exec_id"])
                         claimed_eids_by_src[src].add(matched_eid)
+                        _track_combo_resolution(ex, matched_eid)
                         conn.execute(
                             "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES (?, ?, ?, ?)",
                             (src, src_key, matched_eid, ts_now),
@@ -11526,8 +12483,11 @@ class JournalDB:
                                     "UPDATE executions SET raw_ref = ? WHERE exec_id = ?",
                                     (new_cand_rr, matched_eid),
                                 )
-                        if not did_any_upg:
+                        if did_any_upg:
+                            already_upgraded_eids.add(matched_eid)
+                        else:
                             skipped_fills += 1
+                            skipped_only_eids.add(matched_eid)
                         continue
 
                     # Detect potential corporate ticker rename across exports (same account, timestamp, asset, side, qty, price, different symbol)
@@ -11571,8 +12531,9 @@ class JournalDB:
                             exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
                             source_seq, symbol, underlying, asset_type, multiplier,
                             side, pos_effect, qty, price, commission, fees, fees_status,
-                            source, raw_ref, position_id, realized_gross_pnl, broker_sl
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            source, raw_ref, position_id, realized_gross_pnl, broker_sl,
+                            combo_group_id, combo_strategy
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             exec_id,
@@ -11597,6 +12558,8 @@ class JournalDB:
                             pos_id_val,
                             rgp_val,
                             bsl_val,
+                            None,
+                            None,
                         ),
                     )
                     conn.execute(
@@ -11604,6 +12567,8 @@ class JournalDB:
                         (src, src_key, exec_id, ts_now),
                     )
                     claimed_eids_by_src[src].add(exec_id)
+                    newly_inserted_eids.add(exec_id)
+                    _track_combo_resolution(ex, exec_id)
                     next_seq += 1
                     new_fills += 1
                     if src in ("webull_csv", "webull_api"):
@@ -11678,14 +12643,110 @@ class JournalDB:
                                     (json.dumps(win_doc, separators=(",", ":")), ts_now),
                                 )
 
+                # Atomic whole-group combo stamping & upgrade before COMMIT
+                def _should_upg_combo_strat(cur_s: Optional[str], inc_s: Optional[str]) -> bool:
+                    cur_clean = str(cur_s or "").strip()
+                    inc_clean = str(inc_s or "").strip()
+                    if not inc_clean:
+                        return False
+                    return (not cur_clean) or (cur_clean == "CUSTOM" and inc_clean != "CUSTOM")
+
+                for inc_cgid, res_eids_set in group_resolutions.items():
+                    if inc_cgid in incoming_combo_partial_ids:
+                        continue
+                    expected_legs = len(incoming_combo_keys.get(inc_cgid) or ())
+                    distinct_resolved_eids = sorted(res_eids_set)
+                    if expected_legs < 2 or len(distinct_resolved_eids) != expected_legs:
+                        continue
+                    g_ph = ",".join("?" for _ in distinct_resolved_eids)
+                    g_rows = conn.execute(
+                        f"""
+                        SELECT exec_id, symbol, exec_time_utc, combo_group_id, combo_strategy
+                          FROM executions
+                         WHERE exec_id IN ({g_ph})
+                        """,
+                        distinct_resolved_eids,
+                    ).fetchall()
+                    if len(g_rows) != expected_legs:
+                        continue
+                    if len({str(r["symbol"]) for r in g_rows}) < 2:
+                        continue
+                    db_cgids = {str(r["combo_group_id"]) for r in g_rows if r["combo_group_id"]}
+                    inc_strat = incoming_combo_strategies.get(inc_cgid)
+
+                    def _apply_row_combo(r_row: sqlite3.Row, final_cgid: str) -> None:
+                        nonlocal combo_upgraded_fills, combo_distinct_new_upgrades, skipped_fills
+                        r_eid = str(r_row["exec_id"])
+                        need_cg = str(r_row["combo_group_id"] or "") != final_cgid
+                        need_st = _should_upg_combo_strat(r_row["combo_strategy"], inc_strat)
+                        if not need_cg and not need_st:
+                            return
+                        new_st = inc_strat if need_st else r_row["combo_strategy"]
+                        conn.execute(
+                            "UPDATE executions SET combo_group_id = ?, combo_strategy = ? WHERE exec_id = ?",
+                            (final_cgid, new_st, r_eid),
+                        )
+                        if r_eid not in newly_inserted_eids:
+                            combo_upgraded_fills += 1
+                            if r_eid not in already_upgraded_eids:
+                                already_upgraded_eids.add(r_eid)
+                                combo_distinct_new_upgrades += 1
+                            if r_eid in skipped_only_eids:
+                                skipped_only_eids.discard(r_eid)
+                                skipped_fills = max(0, skipped_fills - 1)
+
+                    if len(db_cgids) == 0:
+                        # Case 1: All NULL -> stamp (inc_cgid, inc_strat) atomically onto all members
+                        for r_row in g_rows:
+                            _apply_row_combo(r_row, inc_cgid)
+                    elif len(db_cgids) == 1:
+                        # Case 2: Single existing DB combo_group_id
+                        target_cgid = next(iter(db_cgids))
+                        if target_cgid == inc_cgid:
+                            # Same-order multi-minute partial fills sharing identical inc_cgid;
+                            # outside rows on earlier timestamps with combo_group_id == inc_cgid are permitted.
+                            for r_row in g_rows:
+                                _apply_row_combo(r_row, target_cgid)
+                        else:
+                            # Cross-source merge (e.g. tos_csv matching schwab_orders/schwab_tx)
+                            null_members = [r for r in g_rows if not r["combo_group_id"]]
+                            if not null_members:
+                                for r_row in g_rows:
+                                    _apply_row_combo(r_row, target_cgid)
+                            else:
+                                parsed_dts = [_parse_utc_naive_dt_safe(r["exec_time_utc"]) for r in g_rows]
+                                if all(d is not None for d in parsed_dts):
+                                    dt_min = min(d for d in parsed_dts if d is not None)
+                                    dt_max = max(d for d in parsed_dts if d is not None)
+                                    if (dt_max - dt_min).total_seconds() <= 60.0:
+                                        win_lo = (dt_min - dt.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                        win_hi = (dt_max + dt.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                        outside_row = conn.execute(
+                                            f"""
+                                            SELECT 1
+                                              FROM executions
+                                             WHERE combo_group_id = ?
+                                               AND exec_id NOT IN ({g_ph})
+                                               AND exec_time_utc BETWEEN ? AND ?
+                                             LIMIT 1
+                                            """,
+                                            [target_cgid, *distinct_resolved_eids, win_lo, win_hi],
+                                        ).fetchone()
+                                        if outside_row is None:
+                                            for r_row in g_rows:
+                                                _apply_row_combo(r_row, target_cgid)
+                    # Case 3 (len(db_cgids) >= 2): fail-closed, leave existing combo_group_ids untouched
+
+                upgraded_fills += combo_distinct_new_upgrades
+
                 for f_sha, f_name, f_cnt in file_hashes_to_record:
                     clean_fn = _scrub_filename_account_digits(f_name, "imported.csv")
                     conn.execute(
                         """
-                        INSERT OR REPLACE INTO import_files (file_sha256, file_name, imported_at_utc, fills_count)
-                        VALUES (?, ?, ?, ?)
+                        INSERT OR REPLACE INTO import_files (file_sha256, file_name, imported_at_utc, fills_count, parser_ver)
+                        VALUES (?, ?, ?, ?, ?)
                         """,
-                        (f_sha, clean_fn, ts_now, f_cnt),
+                        (f_sha, clean_fn, ts_now, f_cnt, CURRENT_IMPORT_PARSER_VER),
                     )
 
                 conn.execute("COMMIT;")
@@ -11706,6 +12767,7 @@ class JournalDB:
             any_mutation = (
                 (new_fills > 0)
                 or (upgraded_fills > 0)
+                or (combo_upgraded_fills > 0)
                 or (price_upgraded_fills > 0)
                 or (time_repaired_fills > 0)
                 or (superseded_manual_expiry > 0)
@@ -11737,6 +12799,7 @@ class JournalDB:
                 "new_fills": new_fills,
                 "skipped_fills": skipped_fills,
                 "upgraded_fills": upgraded_fills,
+                "combo_upgraded_fills": combo_upgraded_fills,
                 "price_upgraded_fills": price_upgraded_fills,
                 "time_repaired_fills": time_repaired_fills,
                 "healed_duplicates": healed_dups,
@@ -12266,8 +13329,23 @@ class JournalDB:
                         pre_upgraded += self._harvest_schwab_tx_fees_onto_provisional_day(
                             db_rows, inc_list, paired_db, paired_inc
                         )
+                    skipped_cgids = {
+                        str(inc_list[idx]["combo_group_id"])
+                        for idx in range(len(inc_list))
+                        if idx not in paired_inc
+                        and str(inc_list[idx].get("asset_type") or "").upper() == "OPTION"
+                        and inc_list[idx].get("combo_group_id")
+                    }
                     for i_idx in sorted(paired_inc):
-                        chosen_execs.append(inc_list[i_idx])
+                        e_item = inc_list[i_idx]
+                        if (
+                            skipped_cgids
+                            and e_item.get("combo_group_id")
+                            and str(e_item["combo_group_id"]) in skipped_cgids
+                        ):
+                            e_item = dict(e_item)
+                            e_item["_combo_group_partial"] = True
+                        chosen_execs.append(e_item)
                     pre_skipped += len(inc_list) - len(paired_inc)
                     continue
 
@@ -12288,8 +13366,23 @@ class JournalDB:
                     )
                     if pooled_cb:
                         pre_upgraded += self._harvest_cb_onto_db_provisional_day(acct, d_et, pooled_cb)
+                    skipped_cgids_sf = {
+                        str(inc_list[idx]["combo_group_id"])
+                        for idx in range(len(inc_list))
+                        if idx not in paired_inc
+                        and str(inc_list[idx].get("asset_type") or "").upper() == "OPTION"
+                        and inc_list[idx].get("combo_group_id")
+                    }
                     for i_idx in sorted(paired_inc):
-                        chosen_execs.append(inc_list[i_idx])
+                        e_item = inc_list[i_idx]
+                        if (
+                            skipped_cgids_sf
+                            and e_item.get("combo_group_id")
+                            and str(e_item["combo_group_id"]) in skipped_cgids_sf
+                        ):
+                            e_item = dict(e_item)
+                            e_item["_combo_group_partial"] = True
+                        chosen_execs.append(e_item)
                     pre_skipped += len(inc_list) - len(paired_inc)
                     continue
 
@@ -12405,14 +13498,19 @@ class JournalDB:
         and MetaTrader 5 `ReportHistory` (`.xlsx` / `.html` / `.htm` / `.csv`) byte payloads.
         Deduplicates unchanged files via SHA-256, reconciles TOS day snapshots + Webull terminal fills
         + MT5 paired positions, and performs a single deferred FIFO rebuild at the end of the batch."""
-        known_hashes: set[str] = set()
+        known_hashes_current: set[str] = set()
+        known_hashes_legacy: set[str] = set()
         if not force_rescan:
             conn = self._connect()
             try:
-                known_hashes = {
-                    row["file_sha256"]
-                    for row in conn.execute("SELECT file_sha256 FROM import_files").fetchall()
-                }
+                for row in conn.execute(
+                    "SELECT file_sha256, COALESCE(parser_ver, 1) AS parser_ver FROM import_files"
+                ).fetchall():
+                    f_h = str(row["file_sha256"])
+                    if int(row["parser_ver"] or 1) >= CURRENT_IMPORT_PARSER_VER:
+                        known_hashes_current.add(f_h)
+                    else:
+                        known_hashes_legacy.add(f_h)
             finally:
                 conn.close()
 
@@ -12429,6 +13527,7 @@ class JournalDB:
         all_warnings: List[str] = []
         pending_partials: List[Dict[str, Any]] = []
         hashes_to_record: List[Tuple[str, str, int]] = []
+        legacy_non_tos_hashes_to_graduate: List[str] = []
 
         tos_day_candidates: Dict[Tuple[str, str], List[List[Dict[str, Any]]]] = collections.defaultdict(list)
         tos_cb_entries: Dict[Tuple[str, str], List[Tuple[str, str, str, str, str, str, Decimal, Decimal]]] = {}
@@ -12443,7 +13542,12 @@ class JournalDB:
             scrubbed_name = _scrub_filename_account_digits(safe_name, "upload.csv")
             files_scanned += 1
             f_sha = hashlib.sha256(raw_bytes).hexdigest()
-            if f_sha in known_hashes:
+            if f_sha in known_hashes_current:
+                files_unchanged_skipped += 1
+                continue
+            if f_sha in known_hashes_legacy and sniff_import_bytes(raw_bytes) != "tos_csv":
+                legacy_non_tos_hashes_to_graduate.append(f_sha)
+                known_hashes_current.add(f_sha)
                 files_unchanged_skipped += 1
                 continue
 
@@ -12480,7 +13584,7 @@ class JournalDB:
                 all_quarantined.extend(parsed["quarantined"])
                 all_warnings.extend(parsed["warnings"])
                 hashes_to_record.append((f_sha, scrubbed_name, len(parsed["executions"])))
-                known_hashes.add(f_sha)
+                known_hashes_current.add(f_sha)
 
             elif fmt == "webull_csv":
                 webull_files += 1
@@ -12489,7 +13593,7 @@ class JournalDB:
                 all_warnings.extend(parsed["warnings"])
                 pending_partials.extend(parsed.get("pending_partials") or [])
                 hashes_to_record.append((f_sha, scrubbed_name, len(parsed["executions"])))
-                known_hashes.add(f_sha)
+                known_hashes_current.add(f_sha)
 
             elif fmt in ("mt5_xlsx", "mt5_html", "mt5_csv"):
                 all_quarantined.extend(parsed["quarantined"])
@@ -12501,7 +13605,7 @@ class JournalDB:
                         mt5_accounts_seen.add(str(parsed["account"]))
                     mt5_execs.extend(parsed["executions"])
                     hashes_to_record.append((f_sha, scrubbed_name, len(parsed["executions"])))
-                    known_hashes.add(f_sha)
+                    known_hashes_current.add(f_sha)
                 else:
                     unrecognized_files += 1
             else:
@@ -12573,6 +13677,25 @@ class JournalDB:
                 pre_delete_exec_ids=deferred_delete_eids,
             )
 
+            if legacy_non_tos_hashes_to_graduate:
+                conn_grad = self._connect()
+                try:
+                    conn_grad.execute("BEGIN IMMEDIATE;")
+                    conn_grad.executemany(
+                        "UPDATE import_files SET parser_ver = ? WHERE file_sha256 = ? AND COALESCE(parser_ver, 1) < ?",
+                        [(CURRENT_IMPORT_PARSER_VER, h_g, CURRENT_IMPORT_PARSER_VER) for h_g in legacy_non_tos_hashes_to_graduate],
+                    )
+                    conn_grad.execute("COMMIT;")
+                except Exception:
+                    try:
+                        if conn_grad.in_transaction:
+                            conn_grad.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn_grad.close()
+
             if expected_supersede:
                 post_warns: List[str] = []
                 self._verify_superseded_day_totals(expected_supersede, post_warns)
@@ -12586,6 +13709,7 @@ class JournalDB:
             did_change = (
                 result["new_fills"] > 0
                 or result["upgraded_fills"] > 0
+                or result.get("combo_upgraded_fills", 0) > 0
                 or result.get("price_upgraded_fills", 0) > 0
                 or result.get("time_repaired_fills", 0) > 0
                 or result.get("healed_duplicates", 0) > 0
@@ -12698,6 +13822,53 @@ class JournalDB:
             mt5_account_timezones=mt5_account_timezones,
             mt5_seed_sl_as_1r=mt5_seed_sl_as_1r,
         )
+
+    def has_legacy_unparsed_tos_options(self) -> bool:
+        """Returns True iff at least one legacy `.csv` `import_files` row still has `parser_ver < 2`
+        AND at least one pre-v2.11 multi-leg `tos_csv` OPTION candidate (`>= 2` distinct non-RAD
+        option symbols sharing `(account, exec_time_et)` with `combo_group_id IS NULL`) exists."""
+        conn = self._connect()
+        try:
+            has_legacy_file = (
+                conn.execute(
+                    """
+                    SELECT 1
+                      FROM import_files
+                     WHERE COALESCE(parser_ver, 1) < ?
+                       AND LOWER(file_name) LIKE '%.csv'
+                     LIMIT 1
+                    """,
+                    (CURRENT_IMPORT_PARSER_VER,),
+                ).fetchone()
+                is not None
+            )
+            if not has_legacy_file:
+                return False
+            has_unparsed_opt = (
+                conn.execute(
+                    """
+                    SELECT 1
+                      FROM executions e
+                     WHERE e.asset_type = 'OPTION'
+                       AND e.combo_group_id IS NULL
+                       AND NOT (e.price = '0' AND COALESCE(e.pos_effect, '') = 'TO CLOSE')
+                       AND (
+                           e.source = 'tos_csv'
+                           OR EXISTS (
+                               SELECT 1 FROM exec_aliases a
+                                WHERE a.exec_id = e.exec_id AND a.source = 'tos_csv'
+                           )
+                       )
+                     GROUP BY e.account, e.exec_time_et
+                    HAVING COUNT(DISTINCT e.symbol) >= 2
+                     LIMIT 1
+                    """
+                ).fetchone()
+                is not None
+            )
+            return has_unparsed_opt
+        finally:
+            conn.close()
 
     def reproject_mt5_account_timezone(
         self,
@@ -13190,6 +14361,7 @@ class JournalDB:
         track_state: str,
         ignored_symbol_map: Dict[str, set[str]],
         ignore_swing_trades: bool,
+        asset_type: str = "",
     ) -> Tuple[int, str]:
         st = (track_state or "default").strip().lower()
         if st == "deleted":
@@ -13201,6 +14373,7 @@ class JournalDB:
         acct_u = (account or "").strip().upper()
         sym_u = (symbol or "").strip().upper()
         und_u = (underlying or "").strip().upper()
+        at_u = (asset_type or "").strip().upper()
         global_syms = ignored_symbol_map.get("ALL", set())
         acct_syms = ignored_symbol_map.get(acct_u, set())
         if (
@@ -13208,6 +14381,10 @@ class JournalDB:
             or (und_u and (und_u in global_syms or und_u in acct_syms))
         ):
             return 1, "ticker_rule"
+        if at_u == "OPTION" or (" " in sym_u) or und_u.startswith("$") or und_u.endswith(".X") or und_u in CASH_INDEX_ROOT_MAP:
+            fam_u = canonical_option_underlying_family(und_u, sym_u)
+            if fam_u and (fam_u in global_syms or fam_u in acct_syms):
+                return 1, "ticker_rule"
         if ignore_swing_trades and has_multiday_lot:
             return 1, "swing_rule"
         return 0, ""
@@ -13227,7 +14404,7 @@ class JournalDB:
             ).fetchall()
         }
         trade_rows = conn.execute(
-            "SELECT trade_id, account, symbol, underlying, status, is_excluded, exclude_reason FROM trades"
+            "SELECT trade_id, account, symbol, underlying, asset_type, status, is_excluded, exclude_reason FROM trades"
         ).fetchall()
 
         updates: List[Tuple[int, str, str]] = []
@@ -13245,6 +14422,7 @@ class JournalDB:
                 track_state=ov_state_by_tid.get(tid, "default"),
                 ignored_symbol_map=ignored_map,
                 ignore_swing_trades=ignore_swings,
+                asset_type=str(tr["asset_type"] or ""),
             )
             if excl_int:
                 excluded_total += 1
@@ -13480,7 +14658,8 @@ class JournalDB:
                     SELECT exec_id, account, exec_time_utc, exec_time_et, trade_date_et,
                            source, source_seq, symbol, underlying, asset_type, multiplier,
                            side, pos_effect, qty, price, commission, fees, fees_status,
-                           position_id, realized_gross_pnl, broker_sl
+                           position_id, realized_gross_pnl, broker_sl,
+                           combo_group_id, combo_strategy
                       FROM executions
                      ORDER BY account ASC, symbol ASC, asset_type ASC, COALESCE(position_id, '') ASC,
                               exec_time_utc ASC, source_seq ASC, exec_id ASC
@@ -13526,13 +14705,67 @@ class JournalDB:
                 orphan_closes = 0
                 manual_expiry_clamped = 0
 
-                # Group executions by (account, symbol, asset_type, position_id) so MT5 hedging
-                # tickets on the same symbol never cross-net against each other.
-                grouped: Dict[Tuple[str, str, str, str], List[sqlite3.Row]] = collections.defaultdict(list)
-                for row in raw_execs:
-                    grouped[(row["account"], row["symbol"], row["asset_type"], str(row["position_id"] or ""))].append(row)
+                def _record_trade_exec_global(
+                    tid: str,
+                    ex_row: sqlite3.Row,
+                    role: str,
+                    m_qty: Decimal,
+                    alloc_comm: Decimal,
+                    alloc_fees: Decimal,
+                    ex_fmode: str,
+                ) -> None:
+                    key = (tid, ex_row["exec_id"], role)
+                    if key not in trade_execs_agg:
+                        trade_execs_agg[key] = {
+                            "trade_id": tid,
+                            "exec_id": ex_row["exec_id"],
+                            "leg_role": role,
+                            "matched_qty": DEC_ZERO,
+                            "price": Decimal(ex_row["price"]),
+                            "exec_time_et": ex_row["exec_time_et"],
+                            "side": ex_row["side"],
+                            "pos_effect": ex_row["pos_effect"],
+                            "allocated_commission": DEC_ZERO,
+                            "allocated_fees": DEC_ZERO,
+                            "fees_status": ex_fmode,
+                        }
+                    rec = trade_execs_agg[key]
+                    rec["matched_qty"] += m_qty
+                    rec["allocated_commission"] += alloc_comm
+                    rec["allocated_fees"] += alloc_fees
+                    rec["fees_status"] = _merge_fee_modes(rec["fees_status"], ex_fmode)
 
-                for (acct, sym, asset_t, _pos_id_key), sym_execs in grouped.items():
+                # Partition executions:
+                # 1. Non-OPTION or `position_id IS NOT NULL` -> Golden v2.10.0 single-stream FIFO.
+                # 2. OPTION (`position_id IS NULL`) grouped by `(account, canonical_option_underlying_family)`:
+                #    - Zero `combo_group_id IS NOT NULL` rows -> Golden v2.10.0 per-contract FIFO (100% parity).
+                #    - Any `combo_group_id IS NOT NULL` rows -> Spread-Container FIFO engine.
+                fast_grouped: Dict[Tuple[str, str, str, str], List[sqlite3.Row]] = collections.defaultdict(list)
+                opt_family_buckets: Dict[Tuple[str, str], List[sqlite3.Row]] = collections.defaultdict(list)
+                opt_family_has_combo: Set[Tuple[str, str]] = set()
+
+                for row in raw_execs:
+                    pos_k = str(row["position_id"] or "")
+                    if row["asset_type"] == "OPTION" and not pos_k:
+                        fam_k = (str(row["account"]), canonical_option_underlying_family(row["underlying"], row["symbol"]))
+                        opt_family_buckets[fam_k].append(row)
+                        if row["combo_group_id"]:
+                            opt_family_has_combo.add(fam_k)
+                    else:
+                        fast_grouped[(row["account"], row["symbol"], row["asset_type"], pos_k)].append(row)
+
+                combo_opt_buckets: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
+                for fam_k, fam_rows in opt_family_buckets.items():
+                    if fam_k in opt_family_has_combo:
+                        combo_opt_buckets[fam_k] = fam_rows
+                    else:
+                        for row in fam_rows:
+                            fast_grouped[(row["account"], row["symbol"], "OPTION", "")].append(row)
+
+                # ------------------------------------------------------------------
+                # Path A: Golden Single-Leg Flat-to-Flat FIFO Loop (verbatim v2.10.0)
+                # ------------------------------------------------------------------
+                for (acct, sym, asset_t, _pos_id_key), sym_execs in fast_grouped.items():
                     # Partition synthetic `manual_expiry` executions to the END of each stream so real broker
                     # fills (e.g., an earlier close arriving later via CSV) always match first cleanly.
                     real_execs = [r for r in sym_execs if str(r["source"] or "") != "manual_expiry"]
@@ -13603,6 +14836,9 @@ class JournalDB:
                                     if (bsl_d is not None and bsl_d > DEC_ZERO)
                                     else None
                                 ),
+                                "strategy_type": "",
+                                "legs_json": "",
+                                "opening_leg_symbols": None,
                             }
                         )
 
@@ -13615,26 +14851,7 @@ class JournalDB:
                         alloc_fees: Decimal,
                         ex_fmode: str,
                     ) -> None:
-                        key = (tid, ex_row["exec_id"], role)
-                        if key not in trade_execs_agg:
-                            trade_execs_agg[key] = {
-                                "trade_id": tid,
-                                "exec_id": ex_row["exec_id"],
-                                "leg_role": role,
-                                "matched_qty": DEC_ZERO,
-                                "price": Decimal(ex_row["price"]),
-                                "exec_time_et": ex_row["exec_time_et"],
-                                "side": ex_row["side"],
-                                "pos_effect": ex_row["pos_effect"],
-                                "allocated_commission": DEC_ZERO,
-                                "allocated_fees": DEC_ZERO,
-                                "fees_status": ex_fmode,
-                            }
-                        rec = trade_execs_agg[key]
-                        rec["matched_qty"] += m_qty
-                        rec["allocated_commission"] += alloc_comm
-                        rec["allocated_fees"] += alloc_fees
-                        rec["fees_status"] = _merge_fee_modes(rec["fees_status"], ex_fmode)
+                        _record_trade_exec_global(tid, ex_row, role, m_qty, alloc_comm, alloc_fees, ex_fmode)
 
                     for ex in ordered_execs:
                         ex_qty = Decimal(ex["qty"])
@@ -13935,6 +15152,983 @@ class JournalDB:
                         active_rt["fees"] += open_f
                         _finalize_active_rt(active_rt, is_closed=False)
 
+                # ------------------------------------------------------------------
+                # Path B: Per-(account, underlying_family) Spread-Container FIFO Engine
+                # ------------------------------------------------------------------
+                for (acct_c, und_fam), fam_execs in combo_opt_buckets.items():
+                    real_fam = sorted(
+                        [r for r in fam_execs if str(r["source"] or "") != "manual_expiry"],
+                        key=lambda r: (str(r["exec_time_utc"]), int(r["source_seq"] or 0), str(r["exec_id"])),
+                    )
+                    manual_fam = sorted(
+                        [r for r in fam_execs if str(r["source"] or "") == "manual_expiry"],
+                        key=lambda r: (str(r["exec_time_utc"]), int(r["source_seq"] or 0), str(r["exec_id"])),
+                    )
+
+                    # Cluster non-null `combo_group_id` fills within <= 60s of previous fill in same group
+                    by_cgid_real: Dict[str, List[sqlite3.Row]] = collections.defaultdict(list)
+                    raw_events: List[Dict[str, Any]] = []
+                    for r in real_fam:
+                        cg = r["combo_group_id"]
+                        if cg:
+                            by_cgid_real[str(cg)].append(r)
+                        else:
+                            raw_events.append(
+                                {
+                                    "is_combo": False,
+                                    "anchor": (str(r["exec_time_utc"]), int(r["source_seq"] or 0), str(r["exec_id"])),
+                                    "execs": [r],
+                                    "combo_strategy": None,
+                                }
+                            )
+
+                    for cg_id, cg_rows in by_cgid_real.items():
+                        clusters: List[List[sqlite3.Row]] = []
+                        cur_cl: List[sqlite3.Row] = []
+                        prev_dt: Optional[dt.datetime] = None
+                        for r in cg_rows:
+                            r_dt = _parse_utc_naive_dt_safe(r["exec_time_utc"])
+                            if (
+                                cur_cl
+                                and prev_dt is not None
+                                and r_dt is not None
+                                and (r_dt - prev_dt).total_seconds() > 60.0
+                            ):
+                                clusters.append(cur_cl)
+                                cur_cl = [r]
+                            else:
+                                cur_cl.append(r)
+                            prev_dt = r_dt
+                        if cur_cl:
+                            clusters.append(cur_cl)
+
+                        for cl in clusters:
+                            if len({str(x["symbol"]) for x in cl}) >= 2:
+                                best_cs: Optional[str] = None
+                                for x in cl:
+                                    xs = str(x["combo_strategy"] or "").strip()
+                                    if xs and (not best_cs or (best_cs == "CUSTOM" and xs != "CUSTOM")):
+                                        best_cs = xs
+                                anchor = min(
+                                    (str(x["exec_time_utc"]), int(x["source_seq"] or 0), str(x["exec_id"]))
+                                    for x in cl
+                                )
+                                raw_events.append(
+                                    {
+                                        "is_combo": True,
+                                        "anchor": anchor,
+                                        "execs": cl,
+                                        "combo_strategy": best_cs,
+                                    }
+                                )
+                            else:
+                                for x in cl:
+                                    raw_events.append(
+                                        {
+                                            "is_combo": False,
+                                            "anchor": (str(x["exec_time_utc"]), int(x["source_seq"] or 0), str(x["exec_id"])),
+                                            "execs": [x],
+                                            "combo_strategy": None,
+                                        }
+                                    )
+
+                    raw_events.sort(key=lambda ev: ev["anchor"])
+                    for m_r in manual_fam:
+                        raw_events.append(
+                            {
+                                "is_combo": False,
+                                "anchor": (str(m_r["exec_time_utc"]), int(m_r["source_seq"] or 0), str(m_r["exec_id"])),
+                                "execs": [m_r],
+                                "combo_strategy": None,
+                                "is_manual_expiry": True,
+                            }
+                        )
+
+                    contract_queues: Dict[str, collections.deque[Dict[str, Any]]] = collections.defaultdict(
+                        collections.deque
+                    )
+                    open_spread_containers: List[Dict[str, Any]] = []
+                    open_single_by_sym: Dict[str, Dict[str, Any]] = {}
+
+                    def _finalize_single_container(sc: Dict[str, Any], is_closed: bool) -> None:
+                        total_entry_qty: Decimal = sc["entry_qty"]
+                        total_exit_qty: Decimal = sc["exit_qty"]
+                        open_rem_qty = sum((lot["rem_qty"] for lot in sc["open_lots"]), DEC_ZERO)
+                        avg_entry_d = (sc["entry_notional"] / total_entry_qty) if total_entry_qty > DEC_ZERO else DEC_ZERO
+                        avg_exit_d = (sc["exit_notional"] / total_exit_qty) if total_exit_qty > DEC_ZERO else None
+                        if is_closed:
+                            status_s = "CLOSED"
+                            exit_utc = sc["last_exit_utc"]
+                            exit_et = sc["last_exit_et"]
+                            trade_date = exit_et[:10] if exit_et else sc["entry_time_et"][:10]
+                            t0 = dt.datetime.strptime(sc["entry_time_utc"], "%Y-%m-%dT%H:%M:%SZ")
+                            t1 = dt.datetime.strptime(exit_utc, "%Y-%m-%dT%H:%M:%SZ")
+                            hold_sec: Optional[int] = max(0, int((t1 - t0).total_seconds()))
+                        else:
+                            status_s = "OPEN"
+                            exit_utc = None
+                            exit_et = None
+                            trade_date = None
+                            hold_sec = None
+                            sc["commissions"] += sum((lot["rem_comm"] for lot in sc["open_lots"]), DEC_ZERO)
+                            sc["fees"] += sum((lot["rem_fees"] for lot in sc["open_lots"]), DEC_ZERO)
+
+                        lots_list = list(sc["lots"])
+                        has_multiday_lot = any(ld["entry_date_et"] != ld["close_date_et"] for ld in lots_list)
+                        finalized_rts.append(
+                            {
+                                "trade_id": sc["trade_id"],
+                                "account": acct_c,
+                                "symbol": sc["symbol"],
+                                "underlying": sc["underlying"],
+                                "asset_type": "OPTION",
+                                "multiplier": sc["multiplier"],
+                                "status": status_s,
+                                "side": sc["side"],
+                                "entry_time_utc": sc["entry_time_utc"],
+                                "exit_time_utc": exit_utc,
+                                "entry_time_et": sc["entry_time_et"],
+                                "exit_time_et": exit_et,
+                                "entry_date_et": sc["entry_time_et"][:10],
+                                "trade_date_et": trade_date,
+                                "hold_seconds": hold_sec,
+                                "entry_qty": total_entry_qty,
+                                "day1_entry_qty": sc["day1_entry_qty"],
+                                "open_rem_qty": max(DEC_ZERO, open_rem_qty),
+                                "avg_entry_d": avg_entry_d,
+                                "avg_exit_d": avg_exit_d,
+                                "gross_d": sc["gross_pnl"],
+                                "broker_comm_d": sc["commissions"],
+                                "broker_fees_d": sc["fees"],
+                                "broker_fee_mode": sc["fee_mode"],
+                                "lots": lots_list,
+                                "has_multiday_lot": has_multiday_lot,
+                                "is_flip_origin": bool(sc.get("is_flip_origin", False)),
+                                "broker_reported_sl": None,
+                                "strategy_type": "",
+                                "legs_json": "",
+                                "opening_leg_symbols": None,
+                            }
+                        )
+
+                    def _finalize_spread_container(sp: Dict[str, Any], is_closed: bool) -> None:
+                        ratio_map = {sym_k: rat_k for sym_k, _dir_k, rat_k in sp["leg_signature"]}
+                        ordered_legs: List[Dict[str, Any]] = []
+                        for leg_sym, leg_ent_q in sp["leg_entry_qty"].items():
+                            parts = parse_canonical_option_parts(leg_sym)
+                            if parts is not None:
+                                l_root, l_yymmdd, l_right, l_strike, l_exp_iso = parts
+                            else:
+                                l_root = leg_sym.split()[0] if leg_sym else und_fam
+                                l_yymmdd = "991231"
+                                l_right = "C"
+                                l_strike = DEC_ZERO
+                                l_exp_iso = ""
+                            l_dir = sp["leg_dir"][leg_sym]
+                            l_rat = ratio_map.get(leg_sym, DEC_ONE)
+                            l_ent_not = sp["leg_entry_notional"][leg_sym]
+                            l_ext_q = sp["leg_exit_qty"].get(leg_sym, DEC_ZERO)
+                            l_ext_not = sp["leg_exit_notional"].get(leg_sym, DEC_ZERO)
+                            l_open_q = (
+                                DEC_ZERO
+                                if is_closed
+                                else sum((lt["rem_qty"] for lt in sp["open_lots"] if lt["symbol"] == leg_sym), DEC_ZERO)
+                            )
+                            l_open_rem_not = (
+                                DEC_ZERO
+                                if is_closed
+                                else sum(
+                                    (lt["rem_qty"] * lt["price"] for lt in sp["open_lots"] if lt["symbol"] == leg_sym and lt["rem_qty"] > DEC_ZERO),
+                                    DEC_ZERO,
+                                )
+                            )
+                            ordered_legs.append(
+                                {
+                                    "symbol": leg_sym,
+                                    "root": l_root,
+                                    "expiry_yymmdd": l_yymmdd,
+                                    "expiry_date_et": l_exp_iso,
+                                    "right": l_right,
+                                    "strike_dec": l_strike,
+                                    "dir": l_dir,
+                                    "ratio": l_rat,
+                                    "entry_qty": leg_ent_q,
+                                    "open_qty": l_open_q,
+                                    "open_rem_entry_notional": l_open_rem_not,
+                                    "avg_entry": (l_ent_not / leg_ent_q) if leg_ent_q > DEC_ZERO else DEC_ZERO,
+                                    "avg_exit": (l_ext_not / l_ext_q) if l_ext_q > DEC_ZERO else None,
+                                }
+                            )
+
+                        ordered_legs.sort(
+                            key=lambda lg: (lg["expiry_yymmdd"], 0 if lg["right"] == "P" else 1, lg["strike_dec"], lg["symbol"])
+                        )
+                        strategy_type = classify_spread_strategy_from_legs(ordered_legs, broker_hint=sp.get("broker_strategy"))
+                        display_symbol = format_spread_display_symbol(ordered_legs, und_fam)
+
+                        entry_spread_qty: Decimal = sp["entry_spread_qty"]
+                        c_open: Decimal = sp["c_open_signed"]
+                        if c_open >= DEC_ZERO:
+                            final_side = "Long"
+                            net_kind = "even" if c_open == DEC_ZERO else "debit"
+                            avg_entry_d = (c_open / entry_spread_qty) if entry_spread_qty > DEC_ZERO else DEC_ZERO
+                            if is_closed:
+                                avg_exit_d: Optional[Decimal] = (
+                                    sp["c_close_debit_signed"] / entry_spread_qty
+                                    if entry_spread_qty > DEC_ZERO
+                                    else DEC_ZERO
+                                )
+                            else:
+                                avg_exit_d = None
+                        else:
+                            final_side = "Short"
+                            net_kind = "credit"
+                            avg_entry_d = ((-c_open) / entry_spread_qty) if entry_spread_qty > DEC_ZERO else DEC_ZERO
+                            if is_closed:
+                                avg_exit_d = (
+                                    (-sp["c_close_debit_signed"]) / entry_spread_qty
+                                    if entry_spread_qty > DEC_ZERO
+                                    else DEC_ZERO
+                                )
+                            else:
+                                avg_exit_d = None
+
+                        if is_closed:
+                            status_s = "CLOSED"
+                            exit_utc = sp["last_exit_utc"]
+                            exit_et = sp["last_exit_et"]
+                            trade_date = exit_et[:10] if exit_et else sp["entry_time_et"][:10]
+                            t0 = dt.datetime.strptime(sp["entry_time_utc"], "%Y-%m-%dT%H:%M:%SZ")
+                            t1 = dt.datetime.strptime(exit_utc, "%Y-%m-%dT%H:%M:%SZ")
+                            hold_sec: Optional[int] = max(0, int((t1 - t0).total_seconds()))
+                            open_rem_spread_qty = DEC_ZERO
+                        else:
+                            status_s = "OPEN"
+                            exit_utc = None
+                            exit_et = None
+                            trade_date = None
+                            hold_sec = None
+                            sp["commissions"] += sum((lt["rem_comm"] for lt in sp["open_lots"]), DEC_ZERO)
+                            sp["fees"] += sum((lt["rem_fees"] for lt in sp["open_lots"]), DEC_ZERO)
+                            open_units_per_leg = [
+                                (lg["open_qty"] / lg["ratio"]) for lg in ordered_legs if lg["ratio"] > DEC_ZERO
+                            ]
+                            open_rem_spread_qty = max(open_units_per_leg) if open_units_per_leg else DEC_ZERO
+
+                        # Post-sync lot_matches metadata to finalized spread side/symbol/underlying
+                        for ld in sp["lots"]:
+                            ld["side"] = final_side
+                            ld["symbol"] = display_symbol
+                            ld["underlying"] = und_fam
+
+                        defined_max_loss = compute_spread_defined_max_loss(
+                            ordered_legs,
+                            c_open * DEC_HUNDRED,
+                            bool(sp.get("had_scale_in_after_exit")),
+                        )
+                        contracts_per_unit = sum((lg["ratio"] for lg in ordered_legs), DEC_ZERO)
+                        total_entry_contracts = sum((lg["entry_qty"] for lg in ordered_legs), DEC_ZERO)
+                        has_short_leg = any(lg["dir"] == "Short" for lg in ordered_legs)
+
+                        legs_doc = {
+                            "contracts_per_unit": dec_str(contracts_per_unit, QTY_QUANT) or "0",
+                            "defined_max_loss": defined_max_loss,
+                            "has_short_leg": has_short_leg,
+                            "is_legged_out": bool(sp.get("is_legged_out")),
+                            "net_kind": net_kind,
+                            "total_entry_contracts": dec_str(total_entry_contracts, QTY_QUANT) or "0",
+                            "legs": [
+                                {
+                                    "avg_entry": dec_str(lg["avg_entry"], AVG_PRICE_QUANT) or "0",
+                                    "avg_exit": (
+                                        dec_str(lg["avg_exit"], AVG_PRICE_QUANT)
+                                        if lg["avg_exit"] is not None
+                                        else None
+                                    ),
+                                    "dir": lg["dir"],
+                                    "entry_qty": dec_str(lg["entry_qty"], QTY_QUANT) or "0",
+                                    "expiry_date_et": lg["expiry_date_et"],
+                                    "open_qty": dec_str(lg["open_qty"], QTY_QUANT) or "0",
+                                    "open_rem_entry_notional": dec_str(lg["open_rem_entry_notional"], PRICE_QUANT) or "0",
+                                    "ratio": dec_str(lg["ratio"], QTY_QUANT) or "1",
+                                    "right": lg["right"],
+                                    "root": lg["root"],
+                                    "strike": dec_str(lg["strike_dec"], Decimal("0.0001")) or "0",
+                                    "symbol": lg["symbol"],
+                                }
+                                for lg in ordered_legs
+                            ],
+                        }
+                        legs_json_s = json.dumps(legs_doc, sort_keys=True, separators=(",", ":"))
+                        lots_list = list(sp["lots"])
+                        has_multiday_lot = any(ld["entry_date_et"] != ld["close_date_et"] for ld in lots_list)
+
+                        finalized_rts.append(
+                            {
+                                "trade_id": sp["trade_id"],
+                                "account": acct_c,
+                                "symbol": display_symbol,
+                                "underlying": und_fam,
+                                "asset_type": "OPTION",
+                                "multiplier": DEC_HUNDRED,
+                                "status": status_s,
+                                "side": final_side,
+                                "entry_time_utc": sp["entry_time_utc"],
+                                "exit_time_utc": exit_utc,
+                                "entry_time_et": sp["entry_time_et"],
+                                "exit_time_et": exit_et,
+                                "entry_date_et": sp["entry_time_et"][:10],
+                                "trade_date_et": trade_date,
+                                "hold_seconds": hold_sec,
+                                "entry_qty": entry_spread_qty,
+                                "day1_entry_qty": sp["day1_entry_spread_qty"],
+                                "open_rem_qty": max(DEC_ZERO, open_rem_spread_qty),
+                                "avg_entry_d": avg_entry_d,
+                                "avg_exit_d": avg_exit_d,
+                                "gross_d": sp["gross_pnl"],
+                                "broker_comm_d": sp["commissions"],
+                                "broker_fees_d": sp["fees"],
+                                "broker_fee_mode": sp["fee_mode"],
+                                "lots": lots_list,
+                                "has_multiday_lot": has_multiday_lot,
+                                "is_flip_origin": False,
+                                "broker_reported_sl": None,
+                                "strategy_type": strategy_type,
+                                "legs_json": legs_json_s,
+                                "opening_leg_symbols": set(sp["opening_leg_symbols"]),
+                            }
+                        )
+
+                    def _check_spread_proportional(sp: Dict[str, Any]) -> bool:
+                        rem_by_sym: Dict[str, Decimal] = collections.defaultdict(lambda: DEC_ZERO)
+                        for lt in sp["open_lots"]:
+                            if lt["rem_qty"] > DEC_ZERO:
+                                rem_by_sym[lt["symbol"]] += lt["rem_qty"]
+                        if not rem_by_sym:
+                            return True
+                        unit_val: Optional[Decimal] = None
+                        for sym_k, _dir_k, rat_k in sp["leg_signature"]:
+                            rq = rem_by_sym.get(sym_k, DEC_ZERO)
+                            if rq <= DEC_ZERO or rat_k <= DEC_ZERO:
+                                return False
+                            cur_u = rq / rat_k
+                            if unit_val is None:
+                                unit_val = cur_u
+                            elif cur_u != unit_val:
+                                return False
+                        return True
+
+                    def _pos_eff_sort_rank(r_ex: sqlite3.Row) -> int:
+                        pe_u = (r_ex["pos_effect"] or "AUTO").upper()
+                        return 0 if pe_u == "TO CLOSE" else (2 if pe_u == "TO OPEN" else 1)
+
+                    for ev in raw_events:
+                        # Stably order `TO CLOSE` legs ahead of `AUTO` / `TO OPEN` legs inside
+                        # each event so adjacent-strike rolls (e.g. 300C/305C -> 305C/310C where
+                        # ToS `.reverse()` puts TO OPEN ahead of TO CLOSE) always close the prior
+                        # shared-strike leg cleanly before opening the new leg.
+                        ev_execs: List[sqlite3.Row] = sorted(
+                            ev["execs"],
+                            key=lambda r_ex: (
+                                _pos_eff_sort_rank(r_ex),
+                                str(r_ex["exec_time_utc"]),
+                                int(r_ex["source_seq"] or 0),
+                                str(r_ex["exec_id"]),
+                            ),
+                        )
+                        is_combo_ev = bool(ev["is_combo"])
+                        is_me_ev = bool(ev.get("is_manual_expiry"))
+
+                        # Determine container-affinity ranking for multi-leg combo closing events:
+                        # full-container exact match > subset exact match > >=2-contract overlap (all FIFO).
+                        closing_contracts_dirs: Dict[str, str] = {}
+                        for ex in ev_execs:
+                            sym_e = str(ex["symbol"])
+                            f_dir_e = "Long" if ex["side"] == "BUY" else "Short"
+                            q_e = contract_queues[sym_e]
+                            if q_e and q_e[0]["dir"] != f_dir_e:
+                                closing_contracts_dirs[sym_e] = f_dir_e
+
+                        preferred_container_ids: List[str] = []
+                        if is_combo_ev and len(closing_contracts_dirs) >= 2 and open_spread_containers:
+                            target_syms = set(closing_contracts_dirs.keys())
+                            full_exact_matches: List[str] = []
+                            subset_exact_matches: List[str] = []
+                            overlap_matches: List[str] = []
+                            for sp_cand in open_spread_containers:
+                                all_open_syms_in_c: Set[str] = set()
+                                opp_syms_in_c: Set[str] = set()
+                                for lt in sp_cand["open_lots"]:
+                                    if lt["rem_qty"] > DEC_ZERO:
+                                        lsym = lt["symbol"]
+                                        all_open_syms_in_c.add(lsym)
+                                        if lsym in closing_contracts_dirs and lt["dir"] != closing_contracts_dirs[lsym]:
+                                            opp_syms_in_c.add(lsym)
+                                if opp_syms_in_c == target_syms and all_open_syms_in_c == target_syms:
+                                    full_exact_matches.append(sp_cand["trade_id"])
+                                elif opp_syms_in_c == target_syms:
+                                    subset_exact_matches.append(sp_cand["trade_id"])
+                                elif len(opp_syms_in_c) >= 2:
+                                    overlap_matches.append(sp_cand["trade_id"])
+                            preferred_container_ids = full_exact_matches + subset_exact_matches + overlap_matches
+
+                        touched_containers: List[Dict[str, Any]] = []
+                        touched_c_ids: Set[str] = set()
+                        opening_slices: List[Dict[str, Any]] = []
+
+                        for ex in ev_execs:
+                            sym_e = str(ex["symbol"])
+                            ex_qty = Decimal(ex["qty"])
+                            ex_price = Decimal(ex["price"])
+                            ex_mult = Decimal(ex["multiplier"])
+                            ex_comm = Decimal(ex["commission"]) if ex["commission"] is not None else DEC_ZERO
+                            ex_fees = Decimal(ex["fees"]) if ex["fees"] is not None else DEC_ZERO
+                            ex_fmode = _exec_fee_mode(ex, acct_c)
+                            ex_side = str(ex["side"])
+                            pos_eff = (ex["pos_effect"] or "AUTO").upper()
+                            fill_dir = "Long" if ex_side == "BUY" else "Short"
+                            q_sym = contract_queues[sym_e]
+
+                            # Strict closing-only clamping for synthetic `manual_expiry`
+                            if is_me_ev or str(ex["source"] or "") == "manual_expiry":
+                                if not q_sym or q_sym[0]["dir"] == fill_dir:
+                                    manual_expiry_clamped += 1
+                                    continue
+                                opp_open_qty = sum((lt["rem_qty"] for lt in q_sym), DEC_ZERO)
+                                if opp_open_qty <= DEC_ZERO:
+                                    manual_expiry_clamped += 1
+                                    continue
+                                if ex_qty > opp_open_qty:
+                                    ex_qty = opp_open_qty
+                                    manual_expiry_clamped += 1
+
+                            # Case A: Opposite open lots exist on `sym_e` -> Closing Phase
+                            if q_sym and q_sym[0]["dir"] != fill_dir:
+                                opp_open_qty = sum((lt["rem_qty"] for lt in q_sym), DEC_ZERO)
+                                close_total = min(ex_qty, opp_open_qty)
+                                remainder_qty = ex_qty - close_total
+
+                                # Build priority-ordered lot sequence (container-affinity first, FIFO fallback)
+                                if preferred_container_ids:
+                                    pref_rank = {cid: idx for idx, cid in enumerate(preferred_container_ids)}
+                                    prioritized_lots = sorted(
+                                        enumerate(q_sym),
+                                        key=lambda pair: (
+                                            0 if pair[1]["container"]["trade_id"] in pref_rank else 1,
+                                            pref_rank.get(pair[1]["container"]["trade_id"], 0),
+                                            pair[0],
+                                        ),
+                                    )
+                                    lot_order = [lt for _, lt in prioritized_lots]
+                                else:
+                                    lot_order = list(q_sym)
+
+                                matched_slices: List[Tuple[Dict[str, Any], Decimal]] = []
+                                still_to_close = close_total
+                                for cand_lt in lot_order:
+                                    if still_to_close <= DEC_ZERO:
+                                        break
+                                    if cand_lt["rem_qty"] <= DEC_ZERO:
+                                        continue
+                                    take = min(still_to_close, cand_lt["rem_qty"])
+                                    matched_slices.append((cand_lt, take))
+                                    still_to_close -= take
+
+                                slice_weights = [take for _, take in matched_slices]
+                                if remainder_qty > DEC_ZERO:
+                                    slice_weights.append(remainder_qty)
+                                exit_comm_splits = allocate_pro_rata(ex_comm, slice_weights, FEE_QUANT)
+                                exit_fees_splits = allocate_pro_rata(ex_fees, slice_weights, FEE_QUANT)
+
+                                per_container_exit: Dict[str, Tuple[Decimal, Decimal, Decimal]] = {}
+                                for idx_s, (lot, take) in enumerate(matched_slices):
+                                    if take == lot["rem_qty"]:
+                                        entry_c = lot["rem_comm"]
+                                        entry_f = lot["rem_fees"]
+                                        lot["rem_qty"] = DEC_ZERO
+                                        lot["rem_comm"] = DEC_ZERO
+                                        lot["rem_fees"] = DEC_ZERO
+                                    else:
+                                        rem_after = lot["rem_qty"] - take
+                                        entry_c = allocate_pro_rata(lot["rem_comm"], [take, rem_after], FEE_QUANT)[0]
+                                        entry_f = allocate_pro_rata(lot["rem_fees"], [take, rem_after], FEE_QUANT)[0]
+                                        lot["rem_qty"] = rem_after
+                                        lot["rem_comm"] -= entry_c
+                                        lot["rem_fees"] -= entry_f
+
+                                    exit_c = exit_comm_splits[idx_s]
+                                    exit_f = exit_fees_splits[idx_s]
+                                    dir_sign = DEC_ONE if lot["dir"] == "Long" else Decimal("-1")
+                                    lot_gross = take * ex_mult * (ex_price - lot["price"]) * dir_sign
+                                    lot_comm = entry_c + exit_c
+                                    lot_fees = entry_f + exit_f
+                                    lot_net = lot_gross - lot_comm - lot_fees
+                                    lot_fmode = _merge_fee_modes(lot["fee_mode"], ex_fmode)
+
+                                    cont = lot["container"]
+                                    cid = cont["trade_id"]
+                                    if cid not in touched_c_ids:
+                                        touched_c_ids.add(cid)
+                                        touched_containers.append(cont)
+
+                                    cont["gross_pnl"] += lot_gross
+                                    cont["commissions"] += lot_comm
+                                    cont["fees"] += lot_fees
+                                    cont["any_exit_recorded"] = True
+                                    if cont["last_exit_utc"] is None or str(ex["exec_time_utc"]) >= str(cont["last_exit_utc"]):
+                                        cont["last_exit_utc"] = ex["exec_time_utc"]
+                                        cont["last_exit_et"] = ex["exec_time_et"]
+                                    cont["fee_mode"] = _merge_fee_modes(cont["fee_mode"], lot_fmode)
+
+                                    if cont["kind"] == "spread":
+                                        cont["leg_exit_qty"][sym_e] = cont["leg_exit_qty"].get(sym_e, DEC_ZERO) + take
+                                        cont["leg_exit_notional"][sym_e] = (
+                                            cont["leg_exit_notional"].get(sym_e, DEC_ZERO) + (take * ex_price)
+                                        )
+                                        close_cf_sign = DEC_ONE if ex_side == "SELL" else Decimal("-1")
+                                        cont["c_close_debit_signed"] += close_cf_sign * take * ex_price
+                                    else:
+                                        cont["exit_qty"] += take
+                                        cont["exit_notional"] += take * ex_price
+
+                                    cont["lots"].append(
+                                        {
+                                            "trade_id": cid,
+                                            "account": acct_c,
+                                            "symbol": sym_e,
+                                            "underlying": ex["underlying"],
+                                            "asset_type": "OPTION",
+                                            "side": lot["dir"],
+                                            "open_exec_id": lot["exec_id"],
+                                            "close_exec_id": ex["exec_id"],
+                                            "matched_qty": take,
+                                            "entry_price": lot["price"],
+                                            "exit_price": ex_price,
+                                            "entry_time_et": lot["time_et"],
+                                            "close_time_et": ex["exec_time_et"],
+                                            "entry_date_et": lot["date_et"],
+                                            "close_date_et": ex["trade_date_et"],
+                                            "gross_d": lot_gross,
+                                            "comm_d": lot_comm,
+                                            "fees_d": lot_fees,
+                                            "net_d": lot_net,
+                                            "fee_mode": lot_fmode,
+                                        }
+                                    )
+                                    prev_q, prev_c, prev_f = per_container_exit.get(cid, (DEC_ZERO, DEC_ZERO, DEC_ZERO))
+                                    per_container_exit[cid] = (prev_q + take, prev_c + exit_c, prev_f + exit_f)
+
+                                for cid_k, (cq, cc, cf) in per_container_exit.items():
+                                    _record_trade_exec_global(cid_k, ex, "EXIT", cq, cc, cf, ex_fmode)
+
+                                # Prune exhausted lots from `contract_queues[sym_e]`
+                                contract_queues[sym_e] = collections.deque(
+                                    lt for lt in q_sym if lt["rem_qty"] > DEC_ZERO
+                                )
+
+                                if remainder_qty > DEC_ZERO and not is_me_ev:
+                                    rem_comm = exit_comm_splits[-1]
+                                    rem_fees = exit_fees_splits[-1]
+                                    if pos_eff == "TO CLOSE":
+                                        orphan_closes += 1
+                                        q_raw = f"orphan_excess1|{ex['exec_id']}"
+                                        qid = hashlib.sha256(q_raw.encode("utf-8")).hexdigest()
+                                        orphan_quarantines.append(
+                                            (
+                                                qid,
+                                                acct_c,
+                                                ex["exec_time_et"],
+                                                ex["trade_date_et"],
+                                                sym_e,
+                                                "OPTION",
+                                                ex_side,
+                                                pos_eff,
+                                                dec_str(remainder_qty, QTY_QUANT) or "0",
+                                                ex["price"],
+                                                "orphan_excess_close_exceeded_open_qty",
+                                                "fifo_engine",
+                                                ex["exec_id"],
+                                            )
+                                        )
+                                    else:
+                                        opening_slices.append(
+                                            {
+                                                "ex": ex,
+                                                "sym": sym_e,
+                                                "dir": fill_dir,
+                                                "side": ex_side,
+                                                "qty": remainder_qty,
+                                                "price": ex_price,
+                                                "mult": ex_mult,
+                                                "comm": rem_comm,
+                                                "fees": rem_fees,
+                                                "fmode": ex_fmode,
+                                                "is_flip": True,
+                                            }
+                                        )
+                            else:
+                                # Case B: Queue empty OR same direction -> quarantine explicit TO CLOSE, else Opening Phase
+                                if pos_eff == "TO CLOSE":
+                                    orphan_closes += 1
+                                    q_raw = f"orphan1|{ex['exec_id']}"
+                                    qid = hashlib.sha256(q_raw.encode("utf-8")).hexdigest()
+                                    orphan_quarantines.append(
+                                        (
+                                            qid,
+                                            acct_c,
+                                            ex["exec_time_et"],
+                                            ex["trade_date_et"],
+                                            sym_e,
+                                            "OPTION",
+                                            ex_side,
+                                            pos_eff,
+                                            ex["qty"],
+                                            ex["price"],
+                                            "orphan_close_without_prior_open",
+                                            "fifo_engine",
+                                            ex["exec_id"],
+                                        )
+                                    )
+                                else:
+                                    opening_slices.append(
+                                        {
+                                            "ex": ex,
+                                            "sym": sym_e,
+                                            "dir": fill_dir,
+                                            "side": ex_side,
+                                            "qty": ex_qty,
+                                            "price": ex_price,
+                                            "mult": ex_mult,
+                                            "comm": ex_comm,
+                                            "fees": ex_fees,
+                                            "fmode": ex_fmode,
+                                            "is_flip": False,
+                                        }
+                                    )
+
+                        # Post-Closing container finalization & leg-out check (AFTER entire event closes)
+                        for cont in touched_containers:
+                            cont["open_lots"] = [lt for lt in cont["open_lots"] if lt["rem_qty"] > DEC_ZERO]
+                            if not cont["open_lots"]:
+                                if cont["kind"] == "spread":
+                                    _finalize_spread_container(cont, is_closed=True)
+                                    open_spread_containers = [
+                                        x for x in open_spread_containers if x["trade_id"] != cont["trade_id"]
+                                    ]
+                                else:
+                                    _finalize_single_container(cont, is_closed=True)
+                                    if open_single_by_sym.get(cont["symbol"]) is cont:
+                                        open_single_by_sym.pop(cont["symbol"], None)
+                            elif cont["kind"] == "spread":
+                                if not _check_spread_proportional(cont):
+                                    cont["is_legged_out"] = True
+
+                        # Opening Phase
+                        if not opening_slices:
+                            continue
+
+                        open_syms = {sl["sym"] for sl in opening_slices}
+                        dirs_by_open_sym: Dict[str, Set[str]] = collections.defaultdict(set)
+                        for sl in opening_slices:
+                            dirs_by_open_sym[sl["sym"]].add(sl["dir"])
+                        has_same_sym_opp_dirs = any(len(ds) > 1 for ds in dirs_by_open_sym.values())
+
+                        if is_combo_ev and len(open_syms) >= 2 and not has_same_sym_opp_dirs:
+                            per_leg_qty: Dict[Tuple[str, str], Decimal] = collections.defaultdict(lambda: DEC_ZERO)
+                            for sl in opening_slices:
+                                per_leg_qty[(sl["sym"], sl["dir"])] += sl["qty"]
+                            int_qtys = [
+                                int(q) for q in per_leg_qty.values() if q == int(q) and q > DEC_ZERO
+                            ]
+                            unit_g = math.gcd(*int_qtys) if len(int_qtys) == len(per_leg_qty) and int_qtys else 1
+                            unit_g_d = Decimal(unit_g) if unit_g > 0 else DEC_ONE
+                            leg_sig = tuple(
+                                sorted((sk, dk, qk / unit_g_d) for (sk, dk), qk in per_leg_qty.items())
+                            )
+
+                            # Scale-in matching active OPEN SpreadContainer iff same signature and not legged out
+                            target_sp: Optional[Dict[str, Any]] = None
+                            for sp_cand in open_spread_containers:
+                                if sp_cand["leg_signature"] == leg_sig and not sp_cand["is_legged_out"]:
+                                    target_sp = sp_cand
+                                    break
+
+                            ev_min_date = min(str(sl["ex"]["trade_date_et"]) for sl in opening_slices)
+                            if target_sp is not None:
+                                target_sp["entry_spread_qty"] += unit_g_d
+                                if ev_min_date == target_sp["entry_time_et"][:10]:
+                                    target_sp["day1_entry_spread_qty"] += unit_g_d
+                                if target_sp["any_exit_recorded"]:
+                                    target_sp["had_scale_in_after_exit"] = True
+                                ev_cs = ev.get("combo_strategy")
+                                if ev_cs and (
+                                    not target_sp.get("broker_strategy")
+                                    or (target_sp["broker_strategy"] == "CUSTOM" and ev_cs != "CUSTOM")
+                                ):
+                                    target_sp["broker_strategy"] = ev_cs
+                            else:
+                                first_utc = min(str(sl["ex"]["exec_time_utc"]) for sl in opening_slices)
+                                first_et = min(str(sl["ex"]["exec_time_et"]) for sl in opening_slices)
+                                min_first_eid = min(str(sl["ex"]["exec_id"]) for sl in opening_slices)
+                                tid_seed = f"rt_sp1|{acct_c}|{und_fam}|OPTION|{first_utc}|{min_first_eid}"
+                                new_tid = hashlib.sha256(tid_seed.encode("utf-8")).hexdigest()[:24]
+                                target_sp = {
+                                    "kind": "spread",
+                                    "trade_id": new_tid,
+                                    "leg_signature": leg_sig,
+                                    "broker_strategy": ev.get("combo_strategy"),
+                                    "entry_time_utc": first_utc,
+                                    "entry_time_et": first_et,
+                                    "last_exit_utc": None,
+                                    "last_exit_et": None,
+                                    "entry_spread_qty": unit_g_d,
+                                    "day1_entry_spread_qty": unit_g_d,
+                                    "peak_open_spread_qty": unit_g_d,
+                                    "c_open_signed": DEC_ZERO,
+                                    "c_close_debit_signed": DEC_ZERO,
+                                    "leg_entry_qty": collections.defaultdict(lambda: DEC_ZERO),
+                                    "leg_entry_notional": collections.defaultdict(lambda: DEC_ZERO),
+                                    "leg_exit_qty": collections.defaultdict(lambda: DEC_ZERO),
+                                    "leg_exit_notional": collections.defaultdict(lambda: DEC_ZERO),
+                                    "leg_dir": {},
+                                    "opening_leg_symbols": set(open_syms),
+                                    "open_lots": [],
+                                    "gross_pnl": DEC_ZERO,
+                                    "commissions": DEC_ZERO,
+                                    "fees": DEC_ZERO,
+                                    "fee_mode": "final",
+                                    "lots": [],
+                                    "is_legged_out": False,
+                                    "any_exit_recorded": False,
+                                    "had_scale_in_after_exit": False,
+                                }
+                                open_spread_containers.append(target_sp)
+
+                            for sl in opening_slices:
+                                s_ex = sl["ex"]
+                                s_sym = sl["sym"]
+                                new_lot = {
+                                    "exec_id": s_ex["exec_id"],
+                                    "symbol": s_sym,
+                                    "dir": sl["dir"],
+                                    "orig_qty": sl["qty"],
+                                    "rem_qty": sl["qty"],
+                                    "price": sl["price"],
+                                    "time_et": s_ex["exec_time_et"],
+                                    "date_et": s_ex["trade_date_et"],
+                                    "rem_comm": sl["comm"],
+                                    "rem_fees": sl["fees"],
+                                    "fee_mode": sl["fmode"],
+                                    "container": target_sp,
+                                }
+                                contract_queues[s_sym].append(new_lot)
+                                target_sp["open_lots"].append(new_lot)
+                                target_sp["leg_dir"][s_sym] = sl["dir"]
+                                target_sp["leg_entry_qty"][s_sym] += sl["qty"]
+                                target_sp["leg_entry_notional"][s_sym] += sl["qty"] * sl["price"]
+                                open_cf_sign = DEC_ONE if sl["side"] == "BUY" else Decimal("-1")
+                                target_sp["c_open_signed"] += open_cf_sign * sl["qty"] * sl["price"]
+                                target_sp["fee_mode"] = _merge_fee_modes(target_sp["fee_mode"], sl["fmode"])
+                                _record_trade_exec_global(
+                                    target_sp["trade_id"], s_ex, "ENTRY", sl["qty"], sl["comm"], sl["fees"], sl["fmode"]
+                                )
+
+                            # Update peak_open_spread_qty
+                            rem_by_sym_now: Dict[str, Decimal] = collections.defaultdict(lambda: DEC_ZERO)
+                            for lt in target_sp["open_lots"]:
+                                rem_by_sym_now[lt["symbol"]] += lt["rem_qty"]
+                            cur_open_units = max(
+                                (rem_by_sym_now.get(sk, DEC_ZERO) / rk for sk, _dk, rk in target_sp["leg_signature"] if rk > DEC_ZERO),
+                                default=DEC_ZERO,
+                            )
+                            if cur_open_units > target_sp["peak_open_spread_qty"]:
+                                target_sp["peak_open_spread_qty"] = cur_open_units
+                        else:
+                            # Single-contract open/scale-in (standalone fill, 2-close+1-open roll,
+                            # or rare same-event opposite-direction same-contract netting guard)
+                            for sl in opening_slices:
+                                s_ex = sl["ex"]
+                                s_sym = sl["sym"]
+                                s_dir = sl["dir"]
+                                rem_open_q: Decimal = sl["qty"]
+                                rem_open_c: Decimal = sl["comm"]
+                                rem_open_f: Decimal = sl["fees"]
+
+                                # Preserve strict single-direction per-contract queue invariant
+                                q_now = contract_queues[s_sym]
+                                if q_now and q_now[0]["dir"] != s_dir:
+                                    opp_q = sum((lt["rem_qty"] for lt in q_now), DEC_ZERO)
+                                    c_tot = min(rem_open_q, opp_q)
+                                    r_left = rem_open_q - c_tot
+                                    m_sl: List[Tuple[Dict[str, Any], Decimal]] = []
+                                    s_left = c_tot
+                                    for clt in q_now:
+                                        if s_left <= DEC_ZERO:
+                                            break
+                                        if clt["rem_qty"] <= DEC_ZERO:
+                                            continue
+                                        tk = min(s_left, clt["rem_qty"])
+                                        m_sl.append((clt, tk))
+                                        s_left -= tk
+                                    wts = [tk for _, tk in m_sl] + ([r_left] if r_left > DEC_ZERO else [])
+                                    ec_sp = allocate_pro_rata(rem_open_c, wts, FEE_QUANT)
+                                    ef_sp = allocate_pro_rata(rem_open_f, wts, FEE_QUANT)
+                                    t_conts: List[Dict[str, Any]] = []
+                                    t_cids: Set[str] = set()
+                                    per_c_ex: Dict[str, Tuple[Decimal, Decimal, Decimal]] = {}
+                                    for idx_x, (lt_x, tk_x) in enumerate(m_sl):
+                                        if tk_x == lt_x["rem_qty"]:
+                                            e_c, e_f = lt_x["rem_comm"], lt_x["rem_fees"]
+                                            lt_x["rem_qty"] = DEC_ZERO
+                                            lt_x["rem_comm"] = DEC_ZERO
+                                            lt_x["rem_fees"] = DEC_ZERO
+                                        else:
+                                            ra = lt_x["rem_qty"] - tk_x
+                                            e_c = allocate_pro_rata(lt_x["rem_comm"], [tk_x, ra], FEE_QUANT)[0]
+                                            e_f = allocate_pro_rata(lt_x["rem_fees"], [tk_x, ra], FEE_QUANT)[0]
+                                            lt_x["rem_qty"] = ra
+                                            lt_x["rem_comm"] -= e_c
+                                            lt_x["rem_fees"] -= e_f
+                                        x_c, x_f = ec_sp[idx_x], ef_sp[idx_x]
+                                        ds_x = DEC_ONE if lt_x["dir"] == "Long" else Decimal("-1")
+                                        lg_x = tk_x * sl["mult"] * (sl["price"] - lt_x["price"]) * ds_x
+                                        lc_x, lf_x = e_c + x_c, e_f + x_f
+                                        ln_x = lg_x - lc_x - lf_x
+                                        lm_x = _merge_fee_modes(lt_x["fee_mode"], sl["fmode"])
+                                        ct_x = lt_x["container"]
+                                        cid_x = ct_x["trade_id"]
+                                        if cid_x not in t_cids:
+                                            t_cids.add(cid_x)
+                                            t_conts.append(ct_x)
+                                        ct_x["gross_pnl"] += lg_x
+                                        ct_x["commissions"] += lc_x
+                                        ct_x["fees"] += lf_x
+                                        ct_x["any_exit_recorded"] = True
+                                        if ct_x["last_exit_utc"] is None or str(s_ex["exec_time_utc"]) >= str(ct_x["last_exit_utc"]):
+                                            ct_x["last_exit_utc"] = s_ex["exec_time_utc"]
+                                            ct_x["last_exit_et"] = s_ex["exec_time_et"]
+                                        ct_x["fee_mode"] = _merge_fee_modes(ct_x["fee_mode"], lm_x)
+                                        if ct_x["kind"] == "spread":
+                                            ct_x["leg_exit_qty"][s_sym] = ct_x["leg_exit_qty"].get(s_sym, DEC_ZERO) + tk_x
+                                            ct_x["leg_exit_notional"][s_sym] = ct_x["leg_exit_notional"].get(s_sym, DEC_ZERO) + (tk_x * sl["price"])
+                                            ct_x["c_close_debit_signed"] += (DEC_ONE if sl["side"] == "SELL" else Decimal("-1")) * tk_x * sl["price"]
+                                        else:
+                                            ct_x["exit_qty"] += tk_x
+                                            ct_x["exit_notional"] += tk_x * sl["price"]
+                                        ct_x["lots"].append(
+                                            {
+                                                "trade_id": cid_x,
+                                                "account": acct_c,
+                                                "symbol": s_sym,
+                                                "underlying": s_ex["underlying"],
+                                                "asset_type": "OPTION",
+                                                "side": lt_x["dir"],
+                                                "open_exec_id": lt_x["exec_id"],
+                                                "close_exec_id": s_ex["exec_id"],
+                                                "matched_qty": tk_x,
+                                                "entry_price": lt_x["price"],
+                                                "exit_price": sl["price"],
+                                                "entry_time_et": lt_x["time_et"],
+                                                "close_time_et": s_ex["exec_time_et"],
+                                                "entry_date_et": lt_x["date_et"],
+                                                "close_date_et": s_ex["trade_date_et"],
+                                                "gross_d": lg_x,
+                                                "comm_d": lc_x,
+                                                "fees_d": lf_x,
+                                                "net_d": ln_x,
+                                                "fee_mode": lm_x,
+                                            }
+                                        )
+                                        pq, pc, pf = per_c_ex.get(cid_x, (DEC_ZERO, DEC_ZERO, DEC_ZERO))
+                                        per_c_ex[cid_x] = (pq + tk_x, pc + x_c, pf + x_f)
+                                    for cid_k, (cq, cc, cf) in per_c_ex.items():
+                                        _record_trade_exec_global(cid_k, s_ex, "EXIT", cq, cc, cf, sl["fmode"])
+                                    contract_queues[s_sym] = collections.deque(lt for lt in q_now if lt["rem_qty"] > DEC_ZERO)
+                                    for ct_x in t_conts:
+                                        ct_x["open_lots"] = [lt for lt in ct_x["open_lots"] if lt["rem_qty"] > DEC_ZERO]
+                                        if not ct_x["open_lots"]:
+                                            if ct_x["kind"] == "spread":
+                                                _finalize_spread_container(ct_x, is_closed=True)
+                                                open_spread_containers = [x for x in open_spread_containers if x["trade_id"] != ct_x["trade_id"]]
+                                            else:
+                                                _finalize_single_container(ct_x, is_closed=True)
+                                                if open_single_by_sym.get(ct_x["symbol"]) is ct_x:
+                                                    open_single_by_sym.pop(ct_x["symbol"], None)
+                                        elif ct_x["kind"] == "spread" and not _check_spread_proportional(ct_x):
+                                            ct_x["is_legged_out"] = True
+                                    if r_left <= DEC_ZERO:
+                                        continue
+                                    rem_open_q = r_left
+                                    rem_open_c = ec_sp[-1]
+                                    rem_open_f = ef_sp[-1]
+
+                                sc_cur = open_single_by_sym.get(s_sym)
+                                if sc_cur is None or sc_cur["side"] != s_dir:
+                                    sfx = "flip" if sl["is_flip"] else "0"
+                                    tid_seed = f"rt1|{acct_c}|{s_sym}|OPTION|{s_dir}|{s_ex['exec_time_utc']}|{s_ex['exec_id']}|{sfx}"
+                                    new_tid = hashlib.sha256(tid_seed.encode("utf-8")).hexdigest()[:24]
+                                    sc_cur = {
+                                        "kind": "single",
+                                        "trade_id": new_tid,
+                                        "symbol": s_sym,
+                                        "underlying": s_ex["underlying"],
+                                        "multiplier": sl["mult"],
+                                        "side": s_dir,
+                                        "entry_time_utc": s_ex["exec_time_utc"],
+                                        "entry_time_et": s_ex["exec_time_et"],
+                                        "last_exit_utc": None,
+                                        "last_exit_et": None,
+                                        "entry_qty": DEC_ZERO,
+                                        "day1_entry_qty": DEC_ZERO,
+                                        "exit_qty": DEC_ZERO,
+                                        "entry_notional": DEC_ZERO,
+                                        "exit_notional": DEC_ZERO,
+                                        "gross_pnl": DEC_ZERO,
+                                        "commissions": DEC_ZERO,
+                                        "fees": DEC_ZERO,
+                                        "fee_mode": "final",
+                                        "lots": [],
+                                        "open_lots": [],
+                                        "is_flip_origin": bool(sl["is_flip"]),
+                                        "any_exit_recorded": False,
+                                    }
+                                    open_single_by_sym[s_sym] = sc_cur
+
+                                new_lot = {
+                                    "exec_id": s_ex["exec_id"],
+                                    "symbol": s_sym,
+                                    "dir": s_dir,
+                                    "orig_qty": rem_open_q,
+                                    "rem_qty": rem_open_q,
+                                    "price": sl["price"],
+                                    "time_et": s_ex["exec_time_et"],
+                                    "date_et": s_ex["trade_date_et"],
+                                    "rem_comm": rem_open_c,
+                                    "rem_fees": rem_open_f,
+                                    "fee_mode": sl["fmode"],
+                                    "container": sc_cur,
+                                }
+                                contract_queues[s_sym].append(new_lot)
+                                sc_cur["open_lots"].append(new_lot)
+                                sc_cur["entry_qty"] += rem_open_q
+                                if s_ex["trade_date_et"] == sc_cur["entry_time_et"][:10]:
+                                    sc_cur["day1_entry_qty"] += rem_open_q
+                                sc_cur["entry_notional"] += rem_open_q * sl["price"]
+                                sc_cur["fee_mode"] = _merge_fee_modes(sc_cur["fee_mode"], sl["fmode"])
+                                _record_trade_exec_global(
+                                    sc_cur["trade_id"], s_ex, "ENTRY", rem_open_q, rem_open_c, rem_open_f, sl["fmode"]
+                                )
+
+                    # Finalize any OPEN containers remaining at end of underlying family stream
+                    for sc_open in open_single_by_sym.values():
+                        sc_open["open_lots"] = [lt for lt in sc_open["open_lots"] if lt["rem_qty"] > DEC_ZERO]
+                        if sc_open["open_lots"]:
+                            _finalize_single_container(sc_open, is_closed=False)
+                    for sp_open in open_spread_containers:
+                        sp_open["open_lots"] = [lt for lt in sp_open["open_lots"] if lt["rem_qty"] > DEC_ZERO]
+                        if sp_open["open_lots"]:
+                            _finalize_spread_container(sp_open, is_closed=False)
+
                 # Global 3-tier post-pass across ALL finalized round-trips (`OPEN` + `CLOSED`)
                 bound_anns, ann_reanchors = self._bind_records_3tier(
                     finalized_rts, annotation_rows, use_entry_qty=False
@@ -13942,6 +16136,86 @@ class JournalDB:
                 bound_ovs, ov_reanchors = self._bind_records_3tier(
                     finalized_rts, override_rows, use_entry_qty=True
                 )
+
+                # Lossless Tier-2B N:1 leg annotation merger for newly grouped SpreadContainers
+                claimed_ann_tids: Set[str] = {str(a["trade_id"]) for a in bound_anns.values()}
+                unclaimed_anns = [a for a in annotation_rows if str(a["trade_id"]) not in claimed_ann_tids]
+                used_n1_ann_tids: Set[str] = set()
+                ann_n1_merges: List[Tuple[List[str], Dict[str, Any], Dict[str, Any]]] = []
+                if unclaimed_anns:
+                    for rt_i, rt in enumerate(finalized_rts):
+                        if rt_i in bound_anns:
+                            continue
+                        leg_syms = rt.get("opening_leg_symbols")
+                        if not leg_syms:
+                            continue
+                        matched_leg_anns = [
+                            a
+                            for a in unclaimed_anns
+                            if str(a["trade_id"]) not in used_n1_ann_tids
+                            and str(a["account"] or "") == str(rt["account"])
+                            and str(a["entry_time_et"] or "") == str(rt["entry_time_et"])
+                            and str(a["symbol"] or "") in leg_syms
+                        ]
+                        if not matched_leg_anns:
+                            continue
+                        old_tids = [str(a["trade_id"]) for a in matched_leg_anns]
+                        used_n1_ann_tids.update(old_tids)
+
+                        notes_parts: List[str] = []
+                        seen_notes: Set[str] = set()
+                        merged_tags: List[str] = []
+                        seen_tags_low: Set[str] = set()
+                        pos_risks: List[Decimal] = []
+                        latest_upd = ""
+
+                        for a in matched_leg_anns:
+                            nt_s = str(a["notes"] or "").strip()
+                            if nt_s and nt_s not in seen_notes:
+                                seen_notes.add(nt_s)
+                                notes_parts.append(nt_s)
+                            try:
+                                a_tags = json.loads(a["tags_json"] or "[]")
+                            except Exception:
+                                a_tags = []
+                            if isinstance(a_tags, list):
+                                for tg in a_tags:
+                                    tg_s = str(tg or "").strip()
+                                    if tg_s and tg_s.lower() not in seen_tags_low:
+                                        seen_tags_low.add(tg_s.lower())
+                                        merged_tags.append(tg_s)
+                            if a["planned_risk_dollars"] is not None:
+                                pr_d = to_decimal(a["planned_risk_dollars"], DEC_ZERO) or DEC_ZERO
+                                if pr_d > DEC_ZERO:
+                                    pos_risks.append(pr_d)
+                            upd_s = str(a["updated_at_utc"] or "")
+                            if upd_s > latest_upd:
+                                latest_upd = upd_s
+
+                        merged_risk_f: Optional[float] = None
+                        merged_rsrc = ""
+                        if len(pos_risks) == 1:
+                            merged_risk_f = dec_money_float(pos_risks[0].quantize(FEE_QUANT, rounding=ROUND_HALF_UP))
+                            merged_rsrc = "manual_dollars"
+
+                        merged_ann: Dict[str, Any] = {
+                            "trade_id": rt["trade_id"],
+                            "account": rt["account"],
+                            "symbol": rt["symbol"],
+                            "side": rt["side"],
+                            "entry_time_et": rt["entry_time_et"],
+                            "mae": None,
+                            "mfe": None,
+                            "tags_json": json.dumps(merged_tags),
+                            "notes": " | ".join(notes_parts),
+                            "updated_at_utc": latest_upd or now_utc_iso(),
+                            "planned_stop_price": None,
+                            "planned_risk_dollars": merged_risk_f,
+                            "risk_source": merged_rsrc,
+                            "entry_qty": dec_str(rt["entry_qty"], QTY_QUANT) or "",
+                        }
+                        bound_anns[rt_i] = merged_ann  # type: ignore[assignment]
+                        ann_n1_merges.append((old_tids, rt, merged_ann))
 
                 # Pre-compute Tier-2 empirical `point_val_per_lot` benchmarks per `(account, symbol)`
                 # across all qualifying closed round-trips (up to 25 most recent) for noise-immune FX/CFD stop math.
@@ -14067,6 +16341,7 @@ class JournalDB:
                         track_state=ov_state,
                         ignored_symbol_map=ignored_symbol_map,
                         ignore_swing_trades=ignore_swing_trades_on,
+                        asset_type=rt["asset_type"],
                     )
                     if excl_int:
                         excluded_count += 1
@@ -14115,6 +16390,8 @@ class JournalDB:
                             planned_stop_out,
                             planned_risk_out,
                             rt.get("broker_reported_sl"),
+                            str(rt.get("strategy_type") or ""),
+                            str(rt.get("legs_json") or ""),
                         )
                     )
 
@@ -14181,6 +16458,35 @@ class JournalDB:
                             ),
                         )
 
+                if ann_n1_merges:
+                    for old_tids_m, rt_hit_m, merged_ann_m in ann_n1_merges:
+                        for old_t in old_tids_m:
+                            conn.execute("DELETE FROM trade_annotations WHERE trade_id = ?", (old_t,))
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO trade_annotations (
+                                trade_id, account, symbol, side, entry_time_et, mae, mfe, tags_json, notes, updated_at_utc,
+                                planned_stop_price, planned_risk_dollars, risk_source, entry_qty
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                rt_hit_m["trade_id"],
+                                rt_hit_m["account"],
+                                rt_hit_m["symbol"],
+                                rt_hit_m["side"],
+                                rt_hit_m["entry_time_et"],
+                                merged_ann_m["mae"],
+                                merged_ann_m["mfe"],
+                                merged_ann_m["tags_json"],
+                                merged_ann_m["notes"],
+                                merged_ann_m["updated_at_utc"],
+                                merged_ann_m["planned_stop_price"],
+                                merged_ann_m["planned_risk_dollars"],
+                                merged_ann_m["risk_source"] or "",
+                                merged_ann_m["entry_qty"] or (dec_str(rt_hit_m["entry_qty"], QTY_QUANT) or ""),
+                            ),
+                        )
+
                 if ov_reanchors:
                     for old_tid, _, _ in ov_reanchors:
                         conn.execute("DELETE FROM trade_overrides WHERE trade_id = ?", (old_tid,))
@@ -14216,8 +16522,9 @@ class JournalDB:
                             entry_date_et, trade_date_et, hold_seconds, total_shares, open_shares,
                             avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl, fees_status,
                             is_scratch, mae, mfe, entry_bucket_et, tags_json, notes, is_excluded, exclude_reason,
-                            is_flip_origin, planned_stop_price, planned_risk_dollars, broker_reported_sl
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            is_flip_origin, planned_stop_price, planned_risk_dollars, broker_reported_sl,
+                            strategy_type, legs_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         trades_to_insert,
                     )
@@ -14278,9 +16585,9 @@ class JournalDB:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
-                    VALUES ('fifo_engine_ver', 'v2_10', ?)
+                    VALUES ('fifo_engine_ver', ?, ?)
                     """,
-                    (now_utc_iso(),),
+                    (CURRENT_FIFO_ENGINE_VER, now_utc_iso()),
                 )
                 conn.execute("COMMIT;")
                 return {
@@ -14553,11 +16860,11 @@ class JournalDB:
         today_et_str: Optional[str] = None,
         lock_timeout_sec: float = 3.0,
     ) -> Dict[str, Any]:
-        """Manually expires one or more past-expiry OPEN Webull OPTION trades at `$0.00` by
-        upserting a deterministic synthetic execution (`source='manual_expiry'`,
-        `source_key='manual_expiry1|<account>|<symbol>'`) at `<exp_date_et> 16:15:00` ET with
-        `price='0'`, `commission='0'`, `fees='0'`, `fees_status='final'`, `pos_effect='TO CLOSE'`,
-        then rebuilding trades deterministically."""
+        """Manually expires one or more past-expiry OPEN OPTION trades (single-leg or multi-leg
+        spreads across all accounts) at `$0.00` by upserting deterministic synthetic executions
+        (`source='manual_expiry'`, `source_key='manual_expiry1|<account>|<leg_contract_symbol>'`)
+        at `<leg_exp_date_et> 16:15:00` ET with `price='0'`, `commission='0'`, `fees='0'`,
+        `fees_status='final'`, `pos_effect='TO CLOSE'`, then rebuilding trades deterministically."""
         if not isinstance(trade_ids, (list, tuple)) or not trade_ids:
             raise ValueError("Expected a non-empty list of trade_ids.")
         if len(trade_ids) > 200:
@@ -14594,12 +16901,15 @@ class JournalDB:
                         ) from oe
                     raise
 
-                validated_targets: List[Tuple[sqlite3.Row, str, Decimal, str]] = []
+                # Map unique `(account, leg_contract_symbol)` -> descriptor for all expirable legs
+                contract_targets: "collections.OrderedDict[Tuple[str, str], Dict[str, Any]]" = collections.OrderedDict()
+                touched_accounts: Set[str] = set()
+
                 for tid in clean_tids:
                     tr_row = conn.execute(
                         """
                         SELECT trade_id, account, symbol, underlying, asset_type, multiplier,
-                               status, side, open_shares, exclude_reason
+                               status, side, open_shares, avg_entry, exclude_reason, legs_json
                           FROM trades
                          WHERE trade_id = ?
                         """,
@@ -14611,37 +16921,92 @@ class JournalDB:
                         raise ValueError("Cannot expire a deleted trade.")
                     if str(tr_row["status"] or "") != "OPEN":
                         raise ValueError("Only OPEN positions can be expired at $0.00.")
-                    acct_s = str(tr_row["account"] or "")
-                    if not acct_s.upper().startswith("WEBULL_"):
-                        raise ValueError("Manual $0.00 expiration is strictly limited to Webull accounts.")
                     asset_t = str(tr_row["asset_type"] or "").upper()
                     if asset_t != "OPTION":
                         raise ValueError("Manual $0.00 expiration is strictly limited to OPTION positions.")
-                    exp_date_et = extract_canonical_option_expiry_date(tr_row["symbol"], asset_t)
-                    if not exp_date_et or not (exp_date_et < eff_today_et):
+
+                    insp = inspect_trade_option_expiry(tr_row, today_et_str=eff_today_et)
+                    if not insp["can_expire_worthless"] or not insp["expirable_legs"]:
                         raise ValueError(
                             "Option contract is not past expiration (expiration date must be before today ET)."
                         )
-                    open_qty_d = to_decimal(tr_row["open_shares"], DEC_ZERO) or DEC_ZERO
-                    if open_qty_d <= DEC_ZERO:
-                        raise ValueError("Position has zero open contracts remaining.")
-                    side_s = str(tr_row["side"] or "")
-                    if side_s == "Long":
-                        close_side = "SELL"
-                    elif side_s == "Short":
-                        close_side = "BUY"
-                    else:
-                        raise ValueError(f"Unsupported trade side: {side_s!r}")
-                    validated_targets.append((tr_row, exp_date_et, open_qty_d, close_side))
+
+                    acct_s = str(tr_row["account"] or "")
+                    touched_accounts.add(acct_s)
+                    mult_s = dec_str(to_decimal(tr_row["multiplier"], DEC_HUNDRED), QTY_QUANT) or "100"
+
+                    for leg_info in insp["expirable_legs"]:
+                        leg_sym_s = str(leg_info["symbol"])
+                        leg_dir_s = str(leg_info["dir"])
+                        if leg_dir_s == "Long":
+                            close_side = "SELL"
+                        elif leg_dir_s == "Short":
+                            close_side = "BUY"
+                        else:
+                            raise ValueError(f"Unsupported trade side: {leg_dir_s!r}")
+                        c_key = (acct_s, leg_sym_s)
+                        if c_key not in contract_targets:
+                            contract_targets[c_key] = {
+                                "account": acct_s,
+                                "symbol": leg_sym_s,
+                                "underlying": str(leg_info["root"] or leg_sym_s.split()[0]),
+                                "expiry_date_et": str(leg_info["expiry_date_et"]),
+                                "close_side": close_side,
+                                "multiplier": mult_s,
+                            }
+
+                    expired_items.append(
+                        {
+                            "trade_id": str(tr_row["trade_id"]),
+                            "symbol": str(tr_row["symbol"]),
+                            "expiry_date_et": insp["expiry_date_et"],
+                            "side": str(tr_row["side"]),
+                            "qty": float(to_decimal(tr_row["open_shares"], DEC_ZERO) or DEC_ZERO),
+                            "expirable_leg_count": len(insp["expirable_legs"]),
+                        }
+                    )
+
+                # Sum open contract quantity across ALL OPEN trades on each touched account (including
+                # any earlier soft-deleted OPEN lot ahead in the FIFO queue so manual_expiry clears
+                # past deleted lots cleanly and closes the targeted active trade).
+                open_contract_qty_map: Dict[Tuple[str, str], Decimal] = collections.defaultdict(lambda: DEC_ZERO)
+                if touched_accounts:
+                    a_ph = ",".join("?" for _ in touched_accounts)
+                    all_open_opt_rows = conn.execute(
+                        f"""
+                        SELECT account, symbol, open_shares, legs_json
+                          FROM trades
+                         WHERE status = 'OPEN'
+                           AND asset_type = 'OPTION'
+                           AND account IN ({a_ph})
+                        """,
+                        sorted(touched_accounts),
+                    ).fetchall()
+                    for opr in all_open_opt_rows:
+                        o_acct = str(opr["account"])
+                        ldoc = parse_trade_legs_json(opr["legs_json"])
+                        if ldoc is not None:
+                            for lg in ldoc.get("legs") or []:
+                                if isinstance(lg, dict):
+                                    oq = to_decimal(lg.get("open_qty"), DEC_ZERO) or DEC_ZERO
+                                    if oq > DEC_ZERO and lg.get("symbol"):
+                                        open_contract_qty_map[(o_acct, str(lg["symbol"]))] += oq
+                        else:
+                            oq = to_decimal(opr["open_shares"], DEC_ZERO) or DEC_ZERO
+                            if oq > DEC_ZERO:
+                                open_contract_qty_map[(o_acct, str(opr["symbol"]))] += oq
 
                 row_seq = conn.execute("SELECT COALESCE(MAX(source_seq), 0) AS m FROM executions").fetchone()
                 next_seq = int(row_seq["m"] if row_seq else 0) + 1
 
-                for tr_row, exp_date_et, open_qty_d, close_side in validated_targets:
-                    acct_s = str(tr_row["account"])
-                    sym_s = str(tr_row["symbol"])
-                    und_s = str(tr_row["underlying"] or sym_s.split()[0])
-                    mult_s = dec_str(to_decimal(tr_row["multiplier"], DEC_HUNDRED), QTY_QUANT) or "100"
+                for (acct_s, sym_s), c_tgt in contract_targets.items():
+                    open_qty_d = open_contract_qty_map.get((acct_s, sym_s), DEC_ZERO)
+                    if open_qty_d <= DEC_ZERO:
+                        continue
+                    exp_date_et = c_tgt["expiry_date_et"]
+                    close_side = c_tgt["close_side"]
+                    und_s = c_tgt["underlying"]
+                    mult_s = c_tgt["multiplier"]
                     exec_time_et = f"{exp_date_et} 16:15:00"
                     exec_time_utc = et_str_to_utc_iso(exec_time_et)
                     src = "manual_expiry"
@@ -14710,15 +17075,6 @@ class JournalDB:
                         VALUES (?, ?, ?, ?)
                         """,
                         (src, src_key, target_exec_id, ts_now),
-                    )
-                    expired_items.append(
-                        {
-                            "trade_id": str(tr_row["trade_id"]),
-                            "symbol": sym_s,
-                            "expiry_date_et": exp_date_et,
-                            "side": str(tr_row["side"]),
-                            "qty": float(open_qty_d),
-                        }
                     )
 
                 conn.execute("COMMIT;")
@@ -17181,7 +19537,8 @@ class JournalDB:
                        open_exec_id, close_exec_id, matched_qty, entry_price, exit_price,
                        entry_time_et, close_time_et, entry_date_et, close_date_et,
                        gross_pnl, commissions, fees, net_pnl, fees_status,
-                       (SELECT ec.exec_time_utc FROM executions ec WHERE ec.exec_id = lot_matches.close_exec_id) AS close_time_utc
+                       (SELECT ec.exec_time_utc FROM executions ec WHERE ec.exec_id = lot_matches.close_exec_id) AS close_time_utc,
+                       (SELECT eo.symbol FROM executions eo WHERE eo.exec_id = lot_matches.open_exec_id) AS leg_symbol
                   FROM lot_matches
                  WHERE is_excluded = 0
                    AND close_date_et = ?
@@ -17195,7 +19552,8 @@ class JournalDB:
                 f"""
                 SELECT match_id, trade_id, account, symbol, underlying, asset_type, side,
                        matched_qty, close_time_et, gross_pnl, commissions, fees, net_pnl,
-                       (SELECT ec.exec_time_utc FROM executions ec WHERE ec.exec_id = lot_matches.close_exec_id) AS close_time_utc
+                       (SELECT ec.exec_time_utc FROM executions ec WHERE ec.exec_id = lot_matches.close_exec_id) AS close_time_utc,
+                       (SELECT eo.symbol FROM executions eo WHERE eo.exec_id = lot_matches.open_exec_id) AS leg_symbol
                   FROM lot_matches
                  WHERE is_excluded = 1
                    AND close_date_et = ?
@@ -17252,6 +19610,7 @@ class JournalDB:
                     f"""
                     SELECT te.trade_id, te.exec_id, te.leg_role, te.matched_qty, te.price, te.exec_time_et,
                            te.side, te.pos_effect, te.allocated_commission, te.allocated_fees, te.fees_status,
+                           e.symbol AS exec_symbol,
                            e.source AS exec_source, e.price AS raw_exec_price, e.exec_time_utc AS raw_exec_time_utc,
                            EXISTS (
                                SELECT 1 FROM exec_aliases aa
@@ -17283,6 +19642,7 @@ class JournalDB:
                     execs_by_trade[te["trade_id"]].append(
                         {
                             "exec_id": te["exec_id"],
+                            "symbol": str(te["exec_symbol"] or ""),
                             "leg_role": te["leg_role"],
                             "matched_qty": round(float(te["matched_qty"]), 4),
                             "price": round(float(te["price"]), 10),
@@ -17312,13 +19672,13 @@ class JournalDB:
                 ).fetchall():
                     excl_manual_exp_tids.add(str(mr["trade_id"]))
 
-            # Exact FIFO remaining entry notional for any open past-expiry Webull option with partial exits
+            # Exact FIFO remaining entry notional for any single-leg open option with partial exits (all brokers)
             open_rem_entry_notional_map: Dict[str, Decimal] = {}
             partial_exp_open_tids = [
                 str(otr["trade_id"])
                 for otr in open_trade_rows
-                if str(otr["account"] or "").upper().startswith("WEBULL_")
-                and str(otr["asset_type"] or "").upper() == "OPTION"
+                if str(otr["asset_type"] or "").upper() == "OPTION"
+                and not (otr["legs_json"] if "legs_json" in otr.keys() else "")
                 and abs(float(otr["open_shares"] or 0.0) - float(otr["total_shares"] or 0.0)) > 1e-6
             ]
             if partial_exp_open_tids:
@@ -17345,6 +19705,42 @@ class JournalDB:
                     closed_notional[str(cr["trade_id"])] += Decimal(str(cr["matched_qty"])) * Decimal(str(cr["entry_price"]))
                 for otid_p in partial_exp_open_tids:
                     open_rem_entry_notional_map[otid_p] = max(DEC_ZERO, ent_notional[otid_p] - closed_notional[otid_p])
+
+            # Count how many OPEN OPTION trades share each `(account, contract_symbol)` for manual expiry transparency
+            open_contract_trade_count_map: Dict[Tuple[str, str], int] = collections.Counter()
+            open_opt_accts = sorted(
+                {
+                    str(otr["account"])
+                    for otr in open_trade_rows
+                    if str(otr["asset_type"] or "").upper() == "OPTION"
+                }
+            )
+            if open_opt_accts:
+                oa_ph = ",".join("?" for _ in open_opt_accts)
+                for opr in conn.execute(
+                    f"""
+                    SELECT account, symbol, open_shares, legs_json
+                      FROM trades
+                     WHERE status = 'OPEN'
+                       AND asset_type = 'OPTION'
+                       AND COALESCE(exclude_reason, '') != 'deleted'
+                       AND account IN ({oa_ph})
+                    """,
+                    open_opt_accts,
+                ).fetchall():
+                    o_a = str(opr["account"])
+                    ldoc_o = parse_trade_legs_json(opr["legs_json"])
+                    if ldoc_o is not None:
+                        seen_c_in_tr: Set[str] = set()
+                        for lg in ldoc_o.get("legs") or []:
+                            if isinstance(lg, dict) and (to_decimal(lg.get("open_qty"), DEC_ZERO) or DEC_ZERO) > DEC_ZERO:
+                                ls = str(lg.get("symbol") or "")
+                                if ls and ls not in seen_c_in_tr:
+                                    seen_c_in_tr.add(ls)
+                                    open_contract_trade_count_map[(o_a, ls)] += 1
+                    else:
+                        if (to_decimal(opr["open_shares"], DEC_ZERO) or DEC_ZERO) > DEC_ZERO:
+                            open_contract_trade_count_map[(o_a, str(opr["symbol"]))] += 1
 
             ignore_swings_active = bool(
                 (
@@ -17412,16 +19808,21 @@ class JournalDB:
                     "day_fees": DEC_ZERO,
                     "day_net_pnl": DEC_ZERO,
                     "day_closed_shares": DEC_ZERO,
+                    "day_closed_by_leg": collections.defaultdict(lambda: DEC_ZERO),
                     "first_close_et": lr["close_time_et"],
                     "last_close_et": lr["close_time_et"],
                     "last_close_ts_utc": lr_close_ts,
                 }
             tr_r = per_trade_day_rollup[tid]
+            mq_lot_d = Decimal(str(lr["matched_qty"]))
             tr_r["day_gross_pnl"] += g_d
             tr_r["day_commissions"] += c_d
             tr_r["day_fees"] += f_d
             tr_r["day_net_pnl"] += n_d
-            tr_r["day_closed_shares"] += Decimal(str(lr["matched_qty"]))
+            tr_r["day_closed_shares"] += mq_lot_d
+            leg_sym_lr = str(lr["leg_symbol"] or lr["symbol"] or "")
+            if leg_sym_lr:
+                tr_r["day_closed_by_leg"][leg_sym_lr] += mq_lot_d
             tr_r["last_close_et"] = lr["close_time_et"]
             tr_r["last_close_ts_utc"] = lr_close_ts
 
@@ -17430,6 +19831,7 @@ class JournalDB:
                 ticker_rollup[sym_k] = {
                     "symbol": sym_k,
                     "asset_type": lr["asset_type"],
+                    "strategy_types": set(),
                     "trade_ids": set(),
                     "win_tids": set(),
                     "loss_tids": set(),
@@ -17442,6 +19844,8 @@ class JournalDB:
                 }
             tk = ticker_rollup[sym_k]
             tk["trade_ids"].add(tid)
+            if tr_for_lot is not None and tr_for_lot["strategy_type"]:
+                tk["strategy_types"].add(str(tr_for_lot["strategy_type"]))
             tk["volume"] += vol_d
             tk["gross_pnl"] += g_d
             tk["fees_total"] += c_d + f_d
@@ -17496,10 +19900,101 @@ class JournalDB:
         best_trade_r: Optional[float] = None
         worst_trade_r: Optional[float] = None
 
+        def _unpack_trade_spread_meta(tr_row: sqlite3.Row) -> Dict[str, Any]:
+            st_str = str(tr_row["strategy_type"] or "") if "strategy_type" in tr_row.keys() else ""
+            ldoc = parse_trade_legs_json(tr_row["legs_json"] if "legs_json" in tr_row.keys() else "")
+            if ldoc is None:
+                return {
+                    "strategy_type": st_str,
+                    "is_spread": False,
+                    "net_kind": "",
+                    "contracts_per_unit": 1.0,
+                    "contracts_per_unit_d": DEC_ONE,
+                    "total_entry_contracts": round(float(tr_row["total_shares"] or 0.0), 4),
+                    "total_entry_contracts_d": to_decimal(tr_row["total_shares"], DEC_ZERO) or DEC_ZERO,
+                    "has_short_leg": (str(tr_row["side"] or "") == "Short"),
+                    "is_legged_out": False,
+                    "defined_max_loss": None,
+                    "legs": [],
+                    "legs_doc": None,
+                }
+            k_d = to_decimal(ldoc.get("contracts_per_unit"), DEC_ONE) or DEC_ONE
+            tot_ct_d = to_decimal(ldoc.get("total_entry_contracts"), DEC_ZERO) or DEC_ZERO
+            dml_raw = ldoc.get("defined_max_loss")
+            dml_f = dec_money_float(Decimal(str(dml_raw))) if dml_raw not in (None, "") else None
+            legs_pub: List[Dict[str, Any]] = []
+            for lg in ldoc.get("legs") or []:
+                if not isinstance(lg, dict):
+                    continue
+                legs_pub.append(
+                    {
+                        "symbol": str(lg.get("symbol") or ""),
+                        "root": str(lg.get("root") or ""),
+                        "expiry_date_et": str(lg.get("expiry_date_et") or ""),
+                        "right": str(lg.get("right") or ""),
+                        "strike": float(to_decimal(lg.get("strike"), DEC_ZERO) or DEC_ZERO),
+                        "dir": str(lg.get("dir") or ""),
+                        "ratio": round(float(to_decimal(lg.get("ratio"), DEC_ONE) or DEC_ONE), 4),
+                        "entry_qty": round(float(to_decimal(lg.get("entry_qty"), DEC_ZERO) or DEC_ZERO), 4),
+                        "open_qty": round(float(to_decimal(lg.get("open_qty"), DEC_ZERO) or DEC_ZERO), 4),
+                        "avg_entry": round(float(to_decimal(lg.get("avg_entry"), DEC_ZERO) or DEC_ZERO), 6),
+                        "avg_exit": (
+                            round(float(to_decimal(lg.get("avg_exit"), DEC_ZERO) or DEC_ZERO), 6)
+                            if lg.get("avg_exit") is not None
+                            else None
+                        ),
+                    }
+                )
+            return {
+                "strategy_type": st_str,
+                "is_spread": True,
+                "net_kind": str(ldoc.get("net_kind") or ""),
+                "contracts_per_unit": round(float(k_d), 4),
+                "contracts_per_unit_d": k_d,
+                "total_entry_contracts": round(float(tot_ct_d), 4),
+                "total_entry_contracts_d": tot_ct_d,
+                "has_short_leg": bool(ldoc.get("has_short_leg")),
+                "is_legged_out": bool(ldoc.get("is_legged_out")),
+                "defined_max_loss": dml_f,
+                "legs": legs_pub,
+                "legs_doc": ldoc,
+            }
+
+        def _compute_day_spread_qty(
+            sp_meta: Dict[str, Any],
+            day_leg_contracts_d: Decimal,
+            day_by_leg: Dict[str, Decimal],
+        ) -> Tuple[float, bool, float]:
+            if not sp_meta["is_spread"] or sp_meta["legs_doc"] is None:
+                v_f = round(float(day_leg_contracts_d), 4)
+                return v_f, False, v_f
+            k_d: Decimal = sp_meta["contracts_per_unit_d"]
+            legs_list = sp_meta["legs_doc"].get("legs") or []
+            balanced = True
+            unit_val: Optional[Decimal] = None
+            for lg in legs_list:
+                ls = str(lg.get("symbol") or "")
+                rat_d = to_decimal(lg.get("ratio"), DEC_ONE) or DEC_ONE
+                cq_d = day_by_leg.get(ls, DEC_ZERO)
+                if cq_d <= DEC_ZERO or rat_d <= DEC_ZERO:
+                    balanced = False
+                    break
+                cur_u = cq_d / rat_d
+                if unit_val is None:
+                    unit_val = cur_u
+                elif cur_u != unit_val:
+                    balanced = False
+                    break
+            if balanced and unit_val is not None:
+                return round(float(unit_val), 4), False, round(float(day_leg_contracts_d), 4)
+            norm_f = round(float(day_leg_contracts_d / k_d), 4) if k_d > DEC_ZERO else round(float(day_leg_contracts_d), 4)
+            return norm_f, True, round(float(day_leg_contracts_d), 4)
+
         for tid, day_r in per_trade_day_rollup.items():
             tr = trades_map.get(tid)
             if not tr:
                 continue
+            sp_meta = _unpack_trade_spread_meta(tr)
             day_active_d = day_r["day_gross_pnl"] if pnl_col == "gross_pnl" else day_r["day_net_pnl"]
             day_active_f = round(float(day_active_d), 2)
 
@@ -17522,10 +20017,17 @@ class JournalDB:
             if worst_trade is None or day_active_f < worst_trade:
                 worst_trade = day_active_f
 
+            day_closed_norm_f, is_legged_day_exit, day_closed_contracts_f = _compute_day_spread_qty(
+                sp_meta, day_r["day_closed_shares"], day_r["day_closed_by_leg"]
+            )
+            if sp_meta["is_spread"]:
+                qty_partial = abs(day_r["day_closed_shares"] - sp_meta["total_entry_contracts_d"]) > Decimal("0.000001")
+            else:
+                qty_partial = abs(float(day_r["day_closed_shares"]) - float(tr["total_shares"])) > 1e-6
             is_partial_multiday = (
                 tr["status"] != "CLOSED"
                 or tr["trade_date_et"] != trade_date_et
-                or abs(float(day_r["day_closed_shares"]) - float(tr["total_shares"])) > 1e-6
+                or qty_partial
             )
 
             ov_r = overrides_map.get(tid)
@@ -17578,8 +20080,19 @@ class JournalDB:
                     ),
                     "hold_seconds": tr["hold_seconds"],
                     "total_shares": round(float(tr["total_shares"]), 4),
-                    "day_closed_shares": round(float(day_r["day_closed_shares"]), 4),
+                    "day_closed_shares": day_closed_norm_f,
+                    "day_closed_contracts": day_closed_contracts_f,
+                    "is_legged_day_exit": is_legged_day_exit,
                     "is_partial_multiday": is_partial_multiday,
+                    "strategy_type": sp_meta["strategy_type"],
+                    "is_spread": sp_meta["is_spread"],
+                    "net_kind": sp_meta["net_kind"],
+                    "contracts_per_unit": sp_meta["contracts_per_unit"],
+                    "total_entry_contracts": sp_meta["total_entry_contracts"],
+                    "has_short_leg": sp_meta["has_short_leg"],
+                    "is_legged_out": sp_meta["is_legged_out"],
+                    "defined_max_loss": sp_meta["defined_max_loss"],
+                    "legs": sp_meta["legs"],
                     "avg_entry": round(float(tr["avg_entry"]), 6),
                     "avg_exit": round(float(tr["avg_exit"]), 6) if tr["avg_exit"] is not None else None,
                     "gross_pnl": round(float(day_r["day_gross_pnl"]), 2),
@@ -17630,10 +20143,13 @@ class JournalDB:
             denom = w_cnt + l_cnt
             active_tk = tk["gross_pnl"] if pnl_col == "gross_pnl" else tk["net_pnl"]
             tk_r_cov = len(tk["r_covered_tids"])
+            tk_strats = sorted(tk.get("strategy_types") or ())
             tickers_out.append(
                 {
                     "symbol": sym_k,
                     "asset_type": tk["asset_type"],
+                    "strategy_type": tk_strats[0] if len(tk_strats) == 1 else "",
+                    "is_spread": bool(tk_strats),
                     "trades": t_total,
                     "wins": w_cnt,
                     "losses": l_cnt,
@@ -17672,13 +20188,18 @@ class JournalDB:
                     "gross": DEC_ZERO,
                     "net": DEC_ZERO,
                     "shares": DEC_ZERO,
+                    "by_leg": collections.defaultdict(lambda: DEC_ZERO),
                     "last_close_et": str(elr["close_time_et"]),
                     "last_close_ts_utc": elr_close_ts,
                 }
             er = excl_rollup[etid]
+            emq_d = Decimal(str(elr["matched_qty"]))
             er["gross"] += Decimal(str(elr["gross_pnl"]))
             er["net"] += Decimal(str(elr["net_pnl"]))
-            er["shares"] += Decimal(str(elr["matched_qty"]))
+            er["shares"] += emq_d
+            eleg_s = str(elr["leg_symbol"] or elr["symbol"] or "")
+            if eleg_s:
+                er["by_leg"][eleg_s] += emq_d
             er["last_close_et"] = str(elr["close_time_et"])
             er["last_close_ts_utc"] = elr_close_ts
 
@@ -17687,6 +20208,10 @@ class JournalDB:
             etr = trades_map.get(etid)
             if not etr or str(etr["exclude_reason"] or "") == "deleted":
                 continue
+            esp_meta = _unpack_trade_spread_meta(etr)
+            eday_norm_f, eis_legged_day, eday_contracts_f = _compute_day_spread_qty(
+                esp_meta, er["shares"], er["by_leg"]
+            )
             eov = overrides_map.get(etid)
             e_act_d = er["gross"] if pnl_col == "gross_pnl" else er["net"]
             excluded_trades_out.append(
@@ -17706,8 +20231,19 @@ class JournalDB:
                         if etr["exit_time_et"]
                         else er.get("last_close_ts_utc")
                     ),
-                    "day_closed_shares": round(float(er["shares"]), 4),
+                    "day_closed_shares": eday_norm_f,
+                    "day_closed_contracts": eday_contracts_f,
+                    "is_legged_day_exit": eis_legged_day,
                     "total_shares": round(float(etr["total_shares"]), 4),
+                    "strategy_type": esp_meta["strategy_type"],
+                    "is_spread": esp_meta["is_spread"],
+                    "net_kind": esp_meta["net_kind"],
+                    "contracts_per_unit": esp_meta["contracts_per_unit"],
+                    "total_entry_contracts": esp_meta["total_entry_contracts"],
+                    "has_short_leg": esp_meta["has_short_leg"],
+                    "is_legged_out": esp_meta["is_legged_out"],
+                    "defined_max_loss": esp_meta["defined_max_loss"],
+                    "legs": esp_meta["legs"],
                     "avg_entry": round(float(etr["avg_entry"]), 6),
                     "avg_exit": round(float(etr["avg_exit"]), 6) if etr["avg_exit"] is not None else None,
                     "display_pnl": round(float(e_act_d), 2),
@@ -17721,6 +20257,7 @@ class JournalDB:
         open_positions_out: List[Dict[str, Any]] = []
         for otr in open_trade_rows:
             otid = str(otr["trade_id"])
+            osp_meta = _unpack_trade_spread_meta(otr)
             oov = overrides_map.get(otid)
             o_state = str(oov["track_state"] or "default") if oov else "default"
             o_excl = bool(int(otr["is_excluded"] or 0))
@@ -17734,22 +20271,25 @@ class JournalDB:
             o_sym_s = str(otr["symbol"])
             o_asset_s = str(otr["asset_type"])
             o_side_s = str(otr["side"])
-            o_exp_d = extract_canonical_option_expiry_date(o_sym_s, o_asset_s)
-            o_is_past_exp = bool(o_exp_d is not None and o_exp_d < today_et_now)
-            o_is_wb = o_acct_s.upper().startswith("WEBULL_")
-            o_open_qty_d = to_decimal(otr["open_shares"], DEC_ZERO) or DEC_ZERO
             o_mult_d = to_decimal(otr["multiplier"], DEC_ONE) or DEC_ONE
-            o_can_expire = bool(
-                o_is_wb and o_asset_s.upper() == "OPTION" and o_is_past_exp and o_open_qty_d > DEC_ZERO
+            exp_info = inspect_trade_option_expiry(
+                otr,
+                today_et_str=today_et_now,
+                open_rem_entry_notional=open_rem_entry_notional_map.get(otid),
             )
+            o_exp_d = exp_info["expiry_date_et"]
+            o_is_past_exp = bool(exp_info["is_past_expiry"])
+            o_can_expire = bool(exp_info["can_expire_worthless"])
+            o_is_partial_cal = bool(exp_info["is_partial_calendar_expiry"])
+            o_has_short_leg = bool(exp_info["has_short_leg"])
+            o_est_exp_pnl = exp_info["estimated_expiry_pnl"]
             o_is_flip = bool(int(otr["is_flip_origin"] or 0))
-            o_est_exp_pnl: Optional[float] = None
-            if o_can_expire:
-                rem_notional = open_rem_entry_notional_map.get(otid)
-                if rem_notional is None:
-                    rem_notional = o_open_qty_d * (to_decimal(otr["avg_entry"], DEC_ZERO) or DEC_ZERO)
-                exp_sign = Decimal("-1") if o_side_s == "Long" else DEC_ONE
-                o_est_exp_pnl = dec_money_float(exp_sign * rem_notional * o_mult_d)
+            shared_ct_cnt = 1
+            if o_can_expire and exp_info["expirable_legs"]:
+                shared_ct_cnt = max(
+                    open_contract_trade_count_map.get((o_acct_s, str(el["symbol"])), 1)
+                    for el in exp_info["expirable_legs"]
+                )
             open_positions_out.append(
                 {
                     "trade_id": otid,
@@ -17766,6 +20306,15 @@ class JournalDB:
                     "total_shares": round(float(otr["total_shares"]), 4),
                     "open_shares": round(float(otr["open_shares"]), 4),
                     "avg_entry": round(float(otr["avg_entry"]), 6),
+                    "strategy_type": osp_meta["strategy_type"],
+                    "is_spread": osp_meta["is_spread"],
+                    "net_kind": osp_meta["net_kind"],
+                    "contracts_per_unit": osp_meta["contracts_per_unit"],
+                    "total_entry_contracts": osp_meta["total_entry_contracts"],
+                    "has_short_leg": o_has_short_leg,
+                    "is_legged_out": osp_meta["is_legged_out"],
+                    "defined_max_loss": osp_meta["defined_max_loss"],
+                    "legs": osp_meta["legs"],
                     "opened_on_session": bool(str(otr["entry_date_et"]) == trade_date_et),
                     "is_overnight_swing": is_overnight,
                     "is_excluded": o_excl,
@@ -17774,6 +20323,8 @@ class JournalDB:
                     "expiry_date_et": o_exp_d,
                     "is_past_expiry": o_is_past_exp,
                     "can_expire_worthless": o_can_expire,
+                    "is_partial_calendar_expiry": o_is_partial_cal,
+                    "shared_contract_trade_count": shared_ct_cnt,
                     "is_flip_origin": o_is_flip,
                     "estimated_expiry_pnl": o_est_exp_pnl,
                     "planned_stop_price": (
@@ -17880,8 +20431,7 @@ class JournalDB:
         sym = normalize_chart_symbol(symbol)
         et_date_utc_bounds(trade_date_et)
         pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
-        acct_sql_e, acct_params_e = self._build_exact_account_clause("e.account", account)
-        acct_sql_l, acct_params_l = self._build_exact_account_clause("lm.account", account)
+        acct_sql_t, acct_params_t = self._build_exact_account_clause("t.account", account)
         price_sql_t, price_params_t = self._build_price_where_clause(
             "t.avg_entry",
             min_price=min_price,
@@ -17902,57 +20452,93 @@ class JournalDB:
                 == "1"
             )
 
-            exec_rows = conn.execute(
-                f"""
-                SELECT te.trade_id, te.exec_id, te.leg_role, te.matched_qty, te.price,
-                       e.symbol, e.underlying, e.source,
-                       e.exec_time_utc, e.exec_time_et, e.side, e.pos_effect, e.account,
-                       e.asset_type, t.status AS trade_status, t.side AS trade_side,
-                       t.entry_date_et, t.entry_time_utc AS trade_entry_time_utc,
-                       t.entry_time_et AS trade_entry_time_et,
-                       t.trade_date_et AS close_date_et,
-                       t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
-                       t.planned_stop_price, t.planned_risk_dollars, t.broker_reported_sl,
-                       t.is_excluded, t.exclude_reason,
-                       COALESCE(ov.track_state, 'default') AS track_state
-                  FROM trade_executions te
-                  JOIN trades t ON t.trade_id = te.trade_id
-                  JOIN executions e ON e.exec_id = te.exec_id
-                  LEFT JOIN trade_overrides ov ON ov.trade_id = t.trade_id
-                 WHERE e.trade_date_et = ?
-                   AND UPPER(e.symbol) = ?
-                   AND COALESCE(t.exclude_reason, '') != 'deleted'
-                   AND t.is_excluded = 0
-                   {acct_sql_e}
-                   {price_sql_t}
-                 ORDER BY e.exec_time_utc ASC, e.source_seq ASC, te.leg_role ASC, e.exec_id ASC
-                """,
-                [trade_date_et, sym, *acct_params_e, *price_params_t],
-            ).fetchall()
+            # Indexed lookup via `idx_trades_symbol` (`trades(symbol, underlying)`) so both
+            # single-leg symbols and multi-leg spread symbols fetch their exact `trade_executions`
+            # (`idx_trade_exec_tid`) and `lot_matches` (`idx_lot_matches_trade_id`) with zero
+            # unindexed `OR` table scan.
+            matched_tids = [
+                str(r["trade_id"])
+                for r in conn.execute(
+                    f"""
+                    SELECT t.trade_id
+                      FROM trades t
+                     WHERE t.symbol = ?
+                       AND t.is_excluded = 0
+                       AND COALESCE(t.exclude_reason, '') != 'deleted'
+                       {acct_sql_t}
+                       {price_sql_t}
+                    """,
+                    [sym, *acct_params_t, *price_params_t],
+                ).fetchall()
+            ]
+            if not matched_tids:
+                matched_tids = [
+                    str(r["trade_id"])
+                    for r in conn.execute(
+                        f"""
+                        SELECT t.trade_id
+                          FROM trades t
+                         WHERE UPPER(t.symbol) = ?
+                           AND t.is_excluded = 0
+                           AND COALESCE(t.exclude_reason, '') != 'deleted'
+                           {acct_sql_t}
+                           {price_sql_t}
+                        """,
+                        [sym, *acct_params_t, *price_params_t],
+                    ).fetchall()
+                ]
 
-            lot_rows = conn.execute(
-                f"""
-                SELECT lm.trade_id, lm.account, lm.symbol, lm.underlying, lm.asset_type, lm.side,
-                       lm.matched_qty, lm.entry_price, lm.exit_price,
-                       lm.entry_time_et, lm.close_time_et, lm.entry_date_et, lm.close_date_et,
-                       lm.gross_pnl, lm.net_pnl,
-                       t.status AS trade_status, t.side AS trade_side,
-                       t.entry_time_utc AS trade_entry_time_utc,
-                       t.entry_time_et AS trade_entry_time_et,
-                       t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
-                       t.planned_stop_price, t.planned_risk_dollars, t.broker_reported_sl,
-                       (SELECT eo.exec_time_utc FROM executions eo WHERE eo.exec_id = lm.open_exec_id) AS lot_open_time_utc
-                  FROM lot_matches lm
-                  JOIN trades t ON t.trade_id = lm.trade_id
-                 WHERE lm.is_excluded = 0
-                   AND lm.close_date_et = ?
-                   AND UPPER(lm.symbol) = ?
-                   {acct_sql_l}
-                   {price_sql_t}
-                 ORDER BY lm.close_time_et ASC, lm.match_id ASC
-                """,
-                [trade_date_et, sym, *acct_params_l, *price_params_t],
-            ).fetchall()
+            exec_rows: List[sqlite3.Row] = []
+            lot_rows: List[sqlite3.Row] = []
+            if matched_tids:
+                tid_ph = ",".join("?" for _ in matched_tids)
+                exec_rows = conn.execute(
+                    f"""
+                    SELECT te.trade_id, te.exec_id, te.leg_role, te.matched_qty, te.price,
+                           e.symbol, e.underlying, e.source,
+                           e.exec_time_utc, e.exec_time_et, e.side, e.pos_effect, e.account,
+                           e.asset_type, t.symbol AS trade_symbol, t.legs_json AS trade_legs_json,
+                           t.status AS trade_status, t.side AS trade_side,
+                           t.entry_date_et, t.entry_time_utc AS trade_entry_time_utc,
+                           t.entry_time_et AS trade_entry_time_et,
+                           t.trade_date_et AS close_date_et,
+                           t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
+                           t.planned_stop_price, t.planned_risk_dollars, t.broker_reported_sl,
+                           t.is_excluded, t.exclude_reason,
+                           COALESCE(ov.track_state, 'default') AS track_state
+                      FROM trade_executions te
+                      JOIN trades t ON t.trade_id = te.trade_id
+                      JOIN executions e ON e.exec_id = te.exec_id
+                      LEFT JOIN trade_overrides ov ON ov.trade_id = t.trade_id
+                     WHERE te.trade_id IN ({tid_ph})
+                       AND e.trade_date_et = ?
+                     ORDER BY e.exec_time_utc ASC, e.source_seq ASC, te.leg_role ASC, e.exec_id ASC
+                    """,
+                    [*matched_tids, trade_date_et],
+                ).fetchall()
+
+                lot_rows = conn.execute(
+                    f"""
+                    SELECT lm.trade_id, lm.account, lm.symbol, lm.underlying, lm.asset_type, lm.side,
+                           lm.matched_qty, lm.entry_price, lm.exit_price,
+                           lm.entry_time_et, lm.close_time_et, lm.entry_date_et, lm.close_date_et,
+                           lm.gross_pnl, lm.net_pnl,
+                           t.symbol AS trade_symbol, t.legs_json AS trade_legs_json,
+                           t.status AS trade_status, t.side AS trade_side,
+                           t.entry_time_utc AS trade_entry_time_utc,
+                           t.entry_time_et AS trade_entry_time_et,
+                           t.avg_entry, t.avg_exit, t.hold_seconds, t.total_shares,
+                           t.planned_stop_price, t.planned_risk_dollars, t.broker_reported_sl,
+                           (SELECT eo.exec_time_utc FROM executions eo WHERE eo.exec_id = lm.open_exec_id) AS lot_open_time_utc
+                      FROM lot_matches lm
+                      JOIN trades t ON t.trade_id = lm.trade_id
+                     WHERE lm.trade_id IN ({tid_ph})
+                       AND lm.is_excluded = 0
+                       AND lm.close_date_et = ?
+                     ORDER BY lm.close_time_et ASC, lm.match_id ASC
+                    """,
+                    [*matched_tids, trade_date_et],
+                ).fetchall()
         finally:
             conn.close()
 
@@ -18055,9 +20641,16 @@ class JournalDB:
                 day_exits_by_tid[tid].append(fill_item)
 
             if tid not in trade_meta:
+                tr_sym_disp = str(r["trade_symbol"] or row_sym).strip().upper()
+                ldoc_ctx = parse_trade_legs_json(r["trade_legs_json"])
+                k_ctx = (
+                    to_decimal(ldoc_ctx.get("contracts_per_unit"), DEC_ONE) or DEC_ONE
+                    if ldoc_ctx is not None
+                    else DEC_ONE
+                )
                 trade_meta[tid] = {
                     "trade_id": tid,
-                    "symbol": row_sym,
+                    "symbol": tr_sym_disp,
                     "asset_type": atype,
                     "account": acct_k,
                     "side": str(r["trade_side"]),
@@ -18078,6 +20671,7 @@ class JournalDB:
                     ),
                     "day_pnl": DEC_ZERO,
                     "day_closed_shares": DEC_ZERO,
+                    "contracts_per_unit_d": k_ctx,
                     "has_day_lots": False,
                 }
 
@@ -18100,9 +20694,16 @@ class JournalDB:
                 if prev_e is None or (lr_ent_d, lr_ent_t) < (prev_e[0], prev_e[1]):
                     earliest_lot_entry_by_tid[tid] = (lr_ent_d, lr_ent_t, lr_open_utc)
             if tid not in trade_meta:
+                tr_sym_disp_l = str(lr["trade_symbol"] or lr_sym).strip().upper()
+                ldoc_ctx_l = parse_trade_legs_json(lr["trade_legs_json"])
+                k_ctx_l = (
+                    to_decimal(ldoc_ctx_l.get("contracts_per_unit"), DEC_ONE) or DEC_ONE
+                    if ldoc_ctx_l is not None
+                    else DEC_ONE
+                )
                 trade_meta[tid] = {
                     "trade_id": tid,
-                    "symbol": lr_sym,
+                    "symbol": tr_sym_disp_l,
                     "asset_type": atype,
                     "account": acct_k,
                     "side": str(lr["trade_side"]),
@@ -18123,6 +20724,7 @@ class JournalDB:
                     ),
                     "day_pnl": DEC_ZERO,
                     "day_closed_shares": DEC_ZERO,
+                    "contracts_per_unit_d": k_ctx_l,
                     "has_day_lots": False,
                 }
             tm = trade_meta[tid]
@@ -18212,7 +20814,12 @@ class JournalDB:
                     "entry_exec_ids": [str(f["exec_id"]) for f in ent_fills],
                     "exit_exec_ids": [str(f["exec_id"]) for f in ext_fills],
                     "day_pnl": round(float(tm["day_pnl"]), 2),
-                    "day_closed_shares": round(float(tm["day_closed_shares"]), 4),
+                    "day_closed_shares": round(
+                        float(tm["day_closed_shares"] / tm["contracts_per_unit_d"])
+                        if tm.get("contracts_per_unit_d", DEC_ONE) > DEC_ONE
+                        else float(tm["day_closed_shares"]),
+                        4,
+                    ),
                     "hold_seconds": tm["hold_seconds"],
                     "planned_stop_price": tm.get("planned_stop_price"),
                     "planned_risk_dollars": tm.get("planned_risk_dollars"),
@@ -18376,7 +20983,9 @@ class JournalDB:
                     SELECT te.trade_id, te.exec_id, te.leg_role, te.matched_qty, te.price,
                            e.symbol, e.underlying, e.source,
                            e.exec_time_utc, e.exec_time_et, e.side, e.pos_effect, e.account,
-                           e.asset_type, t.status AS trade_status, t.side AS trade_side,
+                           e.asset_type, t.symbol AS trade_symbol, t.strategy_type AS trade_strategy_type,
+                           t.legs_json AS trade_legs_json,
+                           t.status AS trade_status, t.side AS trade_side,
                            t.entry_date_et, t.entry_time_utc AS trade_entry_time_utc,
                            t.entry_time_et AS trade_entry_time_et,
                            t.trade_date_et AS close_date_et,
@@ -18402,6 +21011,8 @@ class JournalDB:
                            lm.matched_qty, lm.entry_price, lm.exit_price,
                            lm.entry_time_et, lm.close_time_et, lm.entry_date_et, lm.close_date_et,
                            lm.gross_pnl, lm.net_pnl,
+                           t.symbol AS trade_symbol, t.strategy_type AS trade_strategy_type,
+                           t.legs_json AS trade_legs_json,
                            t.status AS trade_status, t.side AS trade_side,
                            t.entry_time_utc AS trade_entry_time_utc,
                            t.entry_time_et AS trade_entry_time_et,
@@ -18518,8 +21129,11 @@ class JournalDB:
                 str(r["exec_time_utc"] or "").strip(), str(r["exec_time_et"] or "").strip()
             )
             tid = str(r["trade_id"])
-            is_prim = (r_sym == primary_sym)
-            sib_symbols_set.add(r_sym)
+            trade_sym_u = str(r["trade_symbol"] or r_sym).strip().upper()
+            is_spread_tr = bool(str(r["trade_strategy_type"] or "").strip())
+            is_prim = (r_sym == primary_sym or trade_sym_u == primary_sym)
+            sib_key_sym = trade_sym_u if is_spread_tr else r_sym
+            sib_symbols_set.add(sib_key_sym)
             f_item = {
                 "exec_id": str(r["exec_id"]),
                 "trade_id": tid,
@@ -18552,11 +21166,22 @@ class JournalDB:
             else:
                 sib_exits_by_tid[tid].append(f_item)
             if tid not in sib_trade_meta:
+                ldoc_s = parse_trade_legs_json(r["trade_legs_json"])
+                k_sib = (
+                    to_decimal(ldoc_s.get("contracts_per_unit"), DEC_ONE) or DEC_ONE
+                    if ldoc_s is not None
+                    else DEC_ONE
+                )
+                sib_sp_for_lbl = _row_matches_target(sib_key_sym, r_und, r_at) if is_spread_tr else r_sp
                 sib_trade_meta[tid] = {
                     "trade_id": tid,
-                    "symbol": r_sym,
+                    "symbol": sib_key_sym,
                     "asset_type": r_at,
-                    "contract_label": r_sp["contract_label"] if r_sp["is_option"] else "",
+                    "contract_label": (
+                        sib_sp_for_lbl["contract_label"]
+                        if (sib_sp_for_lbl is not None and sib_sp_for_lbl["is_option"])
+                        else ""
+                    ),
                     "account": str(r["account"]),
                     "side": str(r["trade_side"]),
                     "status": str(r["trade_status"]),
@@ -18567,6 +21192,7 @@ class JournalDB:
                     "hold_seconds": r["hold_seconds"],
                     "day_pnl": DEC_ZERO,
                     "day_closed_shares": DEC_ZERO,
+                    "contracts_per_unit_d": k_sib,
                     "has_day_lots": False,
                     "is_primary_symbol": is_prim,
                 }
@@ -18579,8 +21205,11 @@ class JournalDB:
             if r_sp is None:
                 continue
             tid = str(lr["trade_id"])
-            is_prim = (r_sym == primary_sym)
-            sib_symbols_set.add(r_sym)
+            trade_sym_u = str(lr["trade_symbol"] or r_sym).strip().upper()
+            is_spread_tr = bool(str(lr["trade_strategy_type"] or "").strip())
+            is_prim = (r_sym == primary_sym or trade_sym_u == primary_sym)
+            sib_key_sym = trade_sym_u if is_spread_tr else r_sym
+            sib_symbols_set.add(sib_key_sym)
             lr_ed = str(lr["entry_date_et"] or "").strip()
             lr_et = str(lr["entry_time_et"] or "").strip()
             lr_open_utc = str(lr["lot_open_time_utc"] or "").strip() or None
@@ -18589,11 +21218,22 @@ class JournalDB:
                 if prev_le is None or (lr_ed, lr_et) < (prev_le[0], prev_le[1]):
                     sib_earliest_lot[tid] = (lr_ed, lr_et, lr_open_utc)
             if tid not in sib_trade_meta:
+                ldoc_sl = parse_trade_legs_json(lr["trade_legs_json"])
+                k_sib_l = (
+                    to_decimal(ldoc_sl.get("contracts_per_unit"), DEC_ONE) or DEC_ONE
+                    if ldoc_sl is not None
+                    else DEC_ONE
+                )
+                sib_sp_for_lbl_l = _row_matches_target(sib_key_sym, r_und, r_at) if is_spread_tr else r_sp
                 sib_trade_meta[tid] = {
                     "trade_id": tid,
-                    "symbol": r_sym,
+                    "symbol": sib_key_sym,
                     "asset_type": r_at,
-                    "contract_label": r_sp["contract_label"] if r_sp["is_option"] else "",
+                    "contract_label": (
+                        sib_sp_for_lbl_l["contract_label"]
+                        if (sib_sp_for_lbl_l is not None and sib_sp_for_lbl_l["is_option"])
+                        else ""
+                    ),
                     "account": str(lr["account"]),
                     "side": str(lr["trade_side"]),
                     "status": str(lr["trade_status"]),
@@ -18604,6 +21244,7 @@ class JournalDB:
                     "hold_seconds": lr["hold_seconds"],
                     "day_pnl": DEC_ZERO,
                     "day_closed_shares": DEC_ZERO,
+                    "contracts_per_unit_d": k_sib_l,
                     "has_day_lots": False,
                     "is_primary_symbol": is_prim,
                 }
@@ -18709,7 +21350,12 @@ class JournalDB:
                         "entry_exec_ids": [str(f["exec_id"]) for f in ent_f],
                         "exit_exec_ids": [str(f["exec_id"]) for f in ext_f],
                         "day_pnl": round(float(tm["day_pnl"]), 2),
-                        "day_closed_shares": round(float(tm["day_closed_shares"]), 4),
+                        "day_closed_shares": round(
+                            float(tm["day_closed_shares"] / tm["contracts_per_unit_d"])
+                            if tm.get("contracts_per_unit_d", DEC_ONE) > DEC_ONE
+                            else float(tm["day_closed_shares"]),
+                            4,
+                        ),
                         "hold_seconds": tm["hold_seconds"],
                         "is_primary_symbol": tm["is_primary_symbol"],
                     }
@@ -19941,12 +22587,16 @@ class JournalDB:
         t_params: Sequence[Any],
     ) -> Dict[str, Dict[str, Any]]:
         """Single linear pass over `trade_executions` for filtered CLOSED non-excluded trades.
-        Computes per-trade `(min_fill, max_fill, peak_qty, cluster_count)` collapsing same-second
-        partial fills with the same `(leg_role, exec_time_et)` into a single order cluster."""
+        Computes per-trade `(min_fill, max_fill, max_leg_span, peak_qty, cluster_count)`
+        computing price span per contract leg (never cross-leg price diff on spreads) and
+        normalizing `peak_qty` by `contracts_per_unit` on multi-leg spreads."""
         exec_rows = conn.execute(
             f"""
-            SELECT te.trade_id, te.leg_role, te.matched_qty, te.price, te.exec_time_et
+            SELECT te.trade_id, te.leg_role, te.matched_qty, te.price, te.exec_time_et,
+                   e.symbol AS exec_symbol, t.legs_json AS trade_legs_json
               FROM trade_executions te
+              JOIN trades t ON t.trade_id = te.trade_id
+              LEFT JOIN executions e ON e.exec_id = te.exec_id
              WHERE te.trade_id IN (
                    SELECT trade_id FROM trades
                     WHERE status = 'CLOSED' AND is_excluded = 0 {t_where}
@@ -19958,6 +22608,9 @@ class JournalDB:
 
         out: Dict[str, Dict[str, Any]] = {}
         cur_tid: Optional[str] = None
+        cur_legs_json: str = ""
+        per_leg_min: Dict[str, Decimal] = {}
+        per_leg_max: Dict[str, Decimal] = {}
         min_f: Optional[Decimal] = None
         max_f: Optional[Decimal] = None
         open_q = DEC_ZERO
@@ -19967,10 +22620,24 @@ class JournalDB:
 
         def _flush() -> None:
             if cur_tid is not None:
+                ldoc = parse_trade_legs_json(cur_legs_json)
+                k_d = (
+                    to_decimal(ldoc.get("contracts_per_unit"), DEC_ONE) or DEC_ONE
+                    if ldoc is not None
+                    else DEC_ONE
+                )
+                norm_peak = (peak_q / k_d) if k_d > DEC_ONE else peak_q
+                max_span: Optional[Decimal] = None
+                for ls, mn_v in per_leg_min.items():
+                    mx_v = per_leg_max.get(ls, mn_v)
+                    sp_v = max(DEC_ZERO, mx_v - mn_v)
+                    if max_span is None or sp_v > max_span:
+                        max_span = sp_v
                 out[cur_tid] = {
                     "min_fill": min_f,
                     "max_fill": max_f,
-                    "peak_qty": peak_q,
+                    "max_leg_span": max_span,
+                    "peak_qty": norm_peak,
                     "cluster_count": clusters,
                 }
 
@@ -19979,6 +22646,9 @@ class JournalDB:
             if tid != cur_tid:
                 _flush()
                 cur_tid = tid
+                cur_legs_json = str(r["trade_legs_json"] or "")
+                per_leg_min = {}
+                per_leg_max = {}
                 min_f = None
                 max_f = None
                 open_q = DEC_ZERO
@@ -19992,6 +22662,11 @@ class JournalDB:
                     min_f = p_d
                 if max_f is None or p_d > max_f:
                     max_f = p_d
+                lsym = str(r["exec_symbol"] or "")
+                if lsym not in per_leg_min or p_d < per_leg_min[lsym]:
+                    per_leg_min[lsym] = p_d
+                if lsym not in per_leg_max or p_d > per_leg_max[lsym]:
+                    per_leg_max[lsym] = p_d
 
             q_d = to_decimal(r["matched_qty"], DEC_ZERO) or DEC_ZERO
             role = str(r["leg_role"] or "").strip().upper()
@@ -20257,7 +22932,8 @@ class JournalDB:
                        entry_date_et, trade_date_et, hold_seconds, total_shares,
                        avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl,
                        fees_status, mae, mfe, entry_bucket_et,
-                       tags_json, planned_stop_price, planned_risk_dollars, broker_reported_sl
+                       tags_json, planned_stop_price, planned_risk_dollars, broker_reported_sl,
+                       strategy_type, legs_json
                   FROM trades
                  WHERE status = 'CLOSED'
                    AND is_excluded = 0
@@ -20626,7 +23302,12 @@ class JournalDB:
                 else:
                     dr_day["scratches"] += 1
 
-            rt_vol_d = sh_d * Decimal("2")
+            ldoc_st = parse_trade_legs_json(tr["legs_json"])
+            if ldoc_st is not None:
+                tot_ct_st = to_decimal(ldoc_st.get("total_entry_contracts"), DEC_ZERO) or sh_d
+                rt_vol_d = tot_ct_st * Decimal("2")
+            else:
+                rt_vol_d = sh_d * Decimal("2")
             entry_et = tr["entry_time_et"]
             ent_hh, ent_mm = _parse_et_hhmm(entry_et)
             active_hours_1h.append(ent_hh)
@@ -20683,20 +23364,24 @@ class JournalDB:
             if not seen_trade_tags_low:
                 _acc_bucket(bd_strategy_tag, "Untagged", p_dec, outcome, rt_vol_d, r_dec)
 
-            # Indexed execution scan metrics: fill span, peak position size, scale in/out clusters
+            # Indexed execution scan metrics: fill span (per-leg on spreads), peak position size, scale in/out clusters
             scan_info = exec_scan_map.get(tid_s)
             if scan_info is not None:
+                max_leg_span_v = scan_info.get("max_leg_span")
                 min_fill_v = scan_info["min_fill"]
                 max_fill_v = scan_info["max_fill"]
                 peak_qty_d = scan_info["peak_qty"] if scan_info["peak_qty"] > DEC_ZERO else sh_d
                 cluster_cnt = int(scan_info["cluster_count"])
             else:
+                max_leg_span_v = None
                 min_fill_v = None
                 max_fill_v = None
                 peak_qty_d = sh_d
                 cluster_cnt = 2
 
-            if min_fill_v is not None and max_fill_v is not None:
+            if max_leg_span_v is not None:
+                span_d = max(DEC_ZERO, max_leg_span_v)
+            elif min_fill_v is not None and max_fill_v is not None:
                 span_d = max(DEC_ZERO, max_fill_v - min_fill_v)
             elif tr["avg_exit"] is not None:
                 span_d = abs(Decimal(str(tr["avg_exit"])) - Decimal(str(tr["avg_entry"])))
@@ -20713,7 +23398,7 @@ class JournalDB:
 
             mult_d = to_decimal(tr["multiplier"], Decimal("1")) or Decimal("1")
             avg_ent_d = to_decimal(tr["avg_entry"], DEC_ZERO) or DEC_ZERO
-            entry_notional_d = sh_d * avg_ent_d * mult_d
+            entry_notional_d = sh_d * abs(avg_ent_d) * mult_d
             all_notionals.append(entry_notional_d)
             notionals_by_asset[asset_lbl].append(entry_notional_d)
             trade_notional_meta.append((asset_lbl, entry_notional_d, p_dec, outcome))
@@ -21502,7 +24187,7 @@ class JournalDB:
                 SELECT trade_id, account, symbol, underlying, asset_type, side,
                        entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
                        entry_date_et, trade_date_et, hold_seconds, total_shares,
-                       avg_entry, avg_exit, gross_pnl, net_pnl
+                       avg_entry, avg_exit, gross_pnl, net_pnl, strategy_type, legs_json
                   FROM trades
                  WHERE status = 'CLOSED'
                    AND is_excluded = 0
@@ -21558,6 +24243,7 @@ class JournalDB:
 
         def _make_item(tr: sqlite3.Row, p_dec: Decimal, badge: str) -> Dict[str, Any]:
             exit_d = str(tr["trade_date_et"] or tr["entry_date_et"] or "")
+            ldoc_dd = parse_trade_legs_json(tr["legs_json"])
             return {
                 "trade_id": str(tr["trade_id"]),
                 "date": exit_d,
@@ -21568,6 +24254,9 @@ class JournalDB:
                 "underlying": str(tr["underlying"] or tr["symbol"] or ""),
                 "side": str(tr["side"] or "Long"),
                 "asset_type": _normalize_asset_type_label(tr["asset_type"]),
+                "strategy_type": str(tr["strategy_type"] or ""),
+                "is_spread": bool(ldoc_dd is not None),
+                "net_kind": str(ldoc_dd.get("net_kind") or "") if ldoc_dd is not None else "",
                 "shares": round(float(tr["total_shares"] or 0.0), 4),
                 "avg_entry": round(float(tr["avg_entry"] or 0.0), 6),
                 "avg_exit": round(float(tr["avg_exit"]), 6) if tr["avg_exit"] is not None else None,
@@ -22499,8 +25188,11 @@ class JournalDB:
                     except Exception:
                         last_close_utc_s = ""
 
+                is_sp_item = bool(t_item.get("is_spread"))
+                sp_strat_s = str(t_item.get("strategy_type") or "")
+                sp_leg_cnt = len(t_item.get("legs") or []) if is_sp_item else 0
                 lot_q = lot_m.get("qty", DEC_ZERO)
-                if isinstance(lot_q, Decimal) and lot_q > DEC_ZERO:
+                if not is_sp_item and isinstance(lot_q, Decimal) and lot_q > DEC_ZERO:
                     day_avg_entry_f = float(lot_m["entry_notional_raw"] / lot_q)
                     day_avg_exit_f: Optional[float] = float(lot_m["exit_notional_raw"] / lot_q)
                 else:
@@ -22518,6 +25210,9 @@ class JournalDB:
                         "trade_id": tid_k,
                         "symbol": str(t_item["symbol"]),
                         "asset_type": str(t_item["asset_type"]),
+                        "strategy_type": sp_strat_s,
+                        "is_spread": is_sp_item,
+                        "leg_count": sp_leg_cnt,
                         "multiplier": mult_f,
                         "side": str(t_item["side"]),
                         "entry_date_et": entry_date_s,
@@ -22532,7 +25227,7 @@ class JournalDB:
                         "shares": shares_f,
                         "avg_entry": day_avg_entry_f,
                         "avg_exit": day_avg_exit_f,
-                        "entry_notional": round(shares_f * day_avg_entry_f * mult_f, 2),
+                        "entry_notional": round(shares_f * abs(day_avg_entry_f) * mult_f, 2),
                         "gross_pnl": float(t_item["gross_pnl"]),
                         "commissions": float(t_item["commissions"]),
                         "fees": float(t_item["fees"]),
@@ -22610,7 +25305,7 @@ class JournalDB:
                            entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
                            entry_date_et, trade_date_et, hold_seconds, total_shares,
                            avg_entry, avg_exit, gross_pnl, commissions, fees, net_pnl,
-                           fees_status, tags_json, notes
+                           fees_status, tags_json, notes, strategy_type, legs_json
                       FROM trades
                      WHERE status = 'CLOSED'
                        AND is_excluded = 0
@@ -22661,12 +25356,18 @@ class JournalDB:
                     t_tags = json.loads(r["tags_json"] or "[]")
                 except Exception:
                     t_tags = []
+                ldoc_bd = parse_trade_legs_json(r["legs_json"])
+                is_sp_bd = bool(ldoc_bd is not None)
+                sp_legs_cnt_bd = len(ldoc_bd.get("legs") or []) if ldoc_bd is not None else 0
                 is_multiday_closed = bool(r["entry_date_et"] and r["trade_date_et"] and r["entry_date_et"] != r["trade_date_et"])
                 normalized_trades.append(
                     {
                         "trade_id": str(r["trade_id"]),
                         "symbol": str(r["symbol"]),
                         "asset_type": str(r["asset_type"]),
+                        "strategy_type": str(r["strategy_type"] or ""),
+                        "is_spread": is_sp_bd,
+                        "leg_count": sp_legs_cnt_bd,
                         "multiplier": mult_f,
                         "side": str(r["side"]),
                         "entry_date_et": str(r["entry_date_et"]),
@@ -22681,7 +25382,7 @@ class JournalDB:
                         "shares": sh_f,
                         "avg_entry": ae_f,
                         "avg_exit": ax_f,
-                        "entry_notional": round(sh_f * ae_f * mult_f, 2),
+                        "entry_notional": round(sh_f * abs(ae_f) * mult_f, 2),
                         "gross_pnl": g_f,
                         "commissions": float(r["commissions"] or 0.0),
                         "fees": float(r["fees"] or 0.0),
@@ -22712,10 +25413,12 @@ class JournalDB:
             if nt["entry_notional"] > 0:
                 notionals_by_asset[nt["asset_type"]].append(nt["entry_notional"])
 
-            # Price move % (favorable positive, adverse negative)
+            # Price move % (favorable positive, adverse negative; None on multi-leg spreads)
             ae = nt["avg_entry"]
             ax = nt["avg_exit"]
-            if ae > 1e-9 and ax is not None:
+            if nt.get("is_spread"):
+                nt["price_move_pct"] = None
+            elif ae > 1e-9 and ax is not None:
                 raw_pct = ((ax - ae) / ae) * 100.0
                 nt["price_move_pct"] = round(raw_pct if nt["side"] == "Long" else -raw_pct, 2)
             else:
@@ -23030,6 +25733,9 @@ class JournalDB:
             return {
                 "symbol": nt["symbol"],
                 "asset_type": nt["asset_type"],
+                "strategy_type": str(nt.get("strategy_type") or ""),
+                "is_spread": bool(nt.get("is_spread")),
+                "leg_count": int(nt.get("leg_count") or 0),
                 "side": nt["side"],
                 "entry_time_et": nt["entry_time_et"],
                 "exit_time_et": nt["exit_time_et"],
@@ -23171,15 +25877,15 @@ class JournalDB:
             open_past_exp_cnt = 0
             for opt_r in conn.execute(
                 """
-                SELECT symbol, asset_type
+                SELECT symbol, underlying, asset_type, status, side, multiplier,
+                       open_shares, avg_entry, exclude_reason, legs_json
                   FROM trades
                  WHERE status = 'OPEN'
                    AND exclude_reason != 'deleted'
                    AND asset_type = 'OPTION'
                 """
             ).fetchall():
-                exp_d = extract_canonical_option_expiry_date(opt_r["symbol"], opt_r["asset_type"])
-                if exp_d is not None and exp_d < today_et_diag:
+                if inspect_trade_option_expiry(opt_r, today_et_str=today_et_diag)["can_expire_worthless"]:
                     open_past_exp_cnt += 1
 
             open_flip_origin_cnt = int(

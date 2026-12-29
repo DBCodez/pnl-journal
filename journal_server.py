@@ -400,7 +400,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.10.0"
+APP_VERSION = "2.10.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -4143,18 +4143,28 @@ def build_sanitized_ai_prompt(
         t_in = tr["entry_time_et"].split(" ")[1] if (scope["scope_type"] == "session" and not tr["carried_in"] and " " in tr["entry_time_et"]) else tr["entry_time_et"]
         t_out = tr["exit_time_et"].split(" ")[1] if (scope["scope_type"] == "session" and " " in tr["exit_time_et"]) else (tr["exit_time_et"] or "OPEN")
         hold_s = "carried-in/partial" if (scope["scope_type"] == "session" and tr["is_partial_multiday"]) else _fmt_hold_compact_py(tr["hold_seconds"])
+        is_sp = bool(tr.get("is_spread"))
+        sp_strat = str(tr.get("strategy_type") or "").strip()
+        sp_legs = int(tr.get("leg_count") or 0)
+        sp_tag = (
+            f", {sp_strat} {sp_legs}-leg"
+            if (is_sp and sp_strat and sp_legs >= 2)
+            else (f", {sp_strat}" if (is_sp and sp_strat) else "")
+        )
         if mask_dollars:
             mv_s = f"{tr['price_move_pct']:+.2f}% move" if tr["price_move_pct"] is not None else "move N/A"
             sz_s = f", Size {tr['rel_notional_vs_median']:.2f}x med" if tr["rel_notional_vs_median"] is not None else ""
             res_s = _fmt_r_multiple_py(tr["pnl"], unit_val, unit_sym, signed=True)
             if res_s == "N/A":
                 res_s = tr["outcome"]
-            core = f"**{tr['symbol']}** ({tr['side']}) | {t_in} -> {t_out} ET ({hold_s}) | {mv_s}{sz_s} | Result: **{res_s}**"
+            core = f"**{tr['symbol']}** ({tr['side']}{sp_tag}) | {t_in} -> {t_out} ET ({hold_s}) | {mv_s}{sz_s} | Result: **{res_s}**"
         else:
             qty_f = float(tr["shares"] or 0.0)
             qty_s = f"{int(qty_f):,}" if qty_f.is_integer() else f"{qty_f:,.4f}".rstrip("0").rstrip(".")
             at_u = str(tr.get("asset_type") or "").upper()
-            if at_u == "OPTION":
+            if is_sp:
+                unit_noun = "sp"
+            elif at_u == "OPTION":
                 unit_noun = "ct"
             elif at_u in ("FOREX", "CFD", "FUTURE"):
                 unit_noun = "lots"
@@ -4162,10 +4172,13 @@ def build_sanitized_ai_prompt(
                 unit_noun = "sh"
             p_pfx = "" if at_u == "FOREX" else "$"
             p_prec = 5 if at_u == "FOREX" else 4
-            ex_p = f"{p_pfx}{tr['avg_exit']:,.{p_prec}f}".rstrip("0").rstrip(".") if tr["avg_exit"] is not None else "OPEN"
-            en_p = f"{p_pfx}{tr['avg_entry']:,.{p_prec}f}".rstrip("0").rstrip(".")
+            def _fmt_px_ai(pv: float) -> str:
+                s_v = f"{abs(pv):,.{p_prec}f}".rstrip("0").rstrip(".")
+                return f"{'-' if pv < 0 else ''}{p_pfx}{s_v}"
+            ex_p = _fmt_px_ai(float(tr["avg_exit"])) if tr["avg_exit"] is not None else "OPEN"
+            en_p = _fmt_px_ai(float(tr["avg_entry"]))
             core = (
-                f"**{tr['symbol']}** ({tr['side']}, {qty_s} {unit_noun}) | {t_in} -> {t_out} ET ({hold_s}) | "
+                f"**{tr['symbol']}** ({tr['side']}{sp_tag}, {qty_s} {unit_noun}) | {t_in} -> {t_out} ET ({hold_s}) | "
                 f"{en_p} -> {ex_p} | P&L: **{_fmt_pnl(tr['pnl'])}**"
             )
         if not exclude_notes:
@@ -9487,7 +9500,9 @@ class JournalAppContext:
                 "executions_count": ex_cnt,
                 "closed_trades_count": tr_cnt,
                 "excluded_trades_count": excl_cnt,
+                "has_legacy_unparsed_tos_options": self.db.has_legacy_unparsed_tos_options(),
             },
+            "has_legacy_unparsed_tos_options": self.db.has_legacy_unparsed_tos_options(),
             "schwab": {
                 "status": sc_status,
                 "has_app_key": sc_meta["has_app_key"],
@@ -18977,6 +18992,7 @@ def make_request_handler(ctx: JournalAppContext):
                         "default_csv_account": wb_info["default_csv_account"],
                     },
                     "quarantined_count": int(q_cnt_row["c"] if q_cnt_row else 0),
+                    "has_legacy_unparsed_tos_options": ctx.db.has_legacy_unparsed_tos_options(),
                     "default_tos_folder": "",
                     "broker_mode": mode_info["mode"],
                     "enforcer_detected": mode_info["enforcer_detected"],
@@ -21756,6 +21772,59 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .r-sl-chip:hover {
     background: rgba(251, 113, 133, 0.22);
   }
+  .r-def-risk-chip {
+    background: rgba(56, 189, 248, 0.13);
+    border-color: rgba(125, 211, 252, 0.45);
+    color: #7dd3fc;
+  }
+  .r-def-risk-chip:hover {
+    background: rgba(56, 189, 248, 0.24);
+  }
+  .strat-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: #cbd5e1;
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    vertical-align: middle;
+  }
+  .spread-legs-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0 0 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .spread-leg-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: rgba(30, 41, 59, 0.9);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+  }
+  .legacy-tos-spread-hint {
+    display: none;
+    margin: 0 0 12px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(125, 211, 252, 0.35);
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.45;
+  }
   .r-metrics-strip {
     background: linear-gradient(180deg, rgba(16, 28, 45, 0.92), rgba(11, 18, 30, 0.96));
     border: 1px solid rgba(56, 189, 248, 0.28);
@@ -22534,6 +22603,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <p style="color:var(--text-muted);font-size:12.5px;margin:0 0 12px;">
       Auto-detects Thinkorswim statements, Webull order CSVs, and MetaTrader 5 <code>ReportHistory</code> exports (<code>.xlsx</code> / <code>.html</code> / <code>.csv</code>), skips duplicates, upgrades settled fees, and rebuilds FIFO round-trips.
     </p>
+
+    <div id="impLegacyTosSpreadHint" class="legacy-tos-spread-hint">
+      <strong style="color:var(--accent-sky);">Multi-Leg Spread Upgrade Available:</strong> Re-upload your Thinkorswim CSVs or run a Watched Folder scan once (no <em>Force re-parse</em> needed) to automatically group previously imported multi-leg option spreads.
+    </div>
 
     <div class="toggle-pill" style="margin-bottom:12px;">
       <button type="button" id="impModeFilesBtn" class="active">Upload File(s)</button>
@@ -24115,6 +24188,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     useEnforcerCredentials: false,
     brokerAlertTab: "",
     hasTrades: false,
+    hasLegacyUnparsedTosOptions: false,
     activeSettingsTab: "general",
     settingsSnap: null,
     dataEpoch: "",
@@ -24420,9 +24494,42 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const n = Number(val);
     if (!Number.isFinite(n)) return "—";
     const isFx = String(assetType || "").trim().toUpperCase() === "FOREX";
-    const dp = (n < 1 && n > 0) ? 4 : 2;
+    const absN = Math.abs(n);
+    const dp = (absN < 1 && absN > 0) ? 4 : 2;
     const maxDp = isFx ? 5 : 6;
-    return (isFx ? "" : "$") + n.toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: maxDp });
+    const sign = n < 0 ? "-" : "";
+    return sign + (isFx ? "" : "$") + absN.toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: maxDp });
+  }
+
+  function fmtSpreadPrice(val, tr, isExit) {
+    if (val === null || val === undefined) return "—";
+    const n = Number(val);
+    if (!Number.isFinite(n)) return "—";
+    if (!tr || !tr.is_spread) return fmtPrice(n, tr ? tr.asset_type : "");
+    if (!isExit) {
+      if (tr.net_kind === "credit") return fmtPrice(Math.abs(n), "OPTION") + " CR";
+      if (tr.net_kind === "debit") return fmtPrice(Math.abs(n), "OPTION") + " DR";
+      return fmtPrice(n, "OPTION");
+    }
+    if (Math.abs(n) < 1e-9) return fmtPrice(0, "OPTION");
+    if (tr.side === "Short") {
+      return fmtPrice(Math.abs(n), "OPTION") + (n > 0 ? " DR" : " CR");
+    }
+    return fmtPrice(Math.abs(n), "OPTION") + (n > 0 ? " CR" : " DR");
+  }
+
+  function fmtStrategyBadgeHtml(stratType) {
+    const s = String(stratType || "").trim();
+    if (!s) return "";
+    return '<span class="strat-badge">' + esc(s) + '</span>';
+  }
+
+  function fmtTradeDayQty(tr) {
+    if (tr && tr.is_spread && tr.is_legged_day_exit && tr.day_closed_contracts !== null && tr.day_closed_contracts !== undefined) {
+      const ctN = Number(tr.day_closed_contracts);
+      return fmtShares(ctN) + (ctN === 1 ? " leg" : " legs");
+    }
+    return fmtShares(tr ? tr.day_closed_shares : 0);
   }
 
   function fmtFeesCell(feeNum, feeStatus) {
@@ -28244,6 +28351,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const clInfo = computeClustersFromFills(fills);
       const plannedStopSet = new Set();
       bridges.forEach(function(br) {
+        if (effBarScope !== "contract" && rawBars.length > 0 && br && String(br.asset_type || "").toUpperCase() === "OPTION") {
+          return;
+        }
         const spv = Number(br && br.planned_stop_price);
         if (Number.isFinite(spv) && spv > 0) plannedStopSet.add(spv);
       });
@@ -28567,9 +28677,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         && !useAllUnderlying
         && primSpec && primSpec.is_option && primSpec.resolvable
         && !primIsAdj
-        && primSpec.strike !== null && primSpec.strike !== undefined && Number(primSpec.strike) > 0
       ) {
-        strikeSet.add(Number(primSpec.strike));
+        if (Array.isArray(primSpec.strikes) && primSpec.strikes.length > 0) {
+          primSpec.strikes.forEach(function(sv) {
+            const sn = Number(sv);
+            if (Number.isFinite(sn) && sn > 0) strikeSet.add(sn);
+          });
+        } else if (primSpec.strike !== null && primSpec.strike !== undefined && Number(primSpec.strike) > 0) {
+          strikeSet.add(Number(primSpec.strike));
+        }
       }
       const activeOptionStrikes = Array.from(strikeSet).sort(function(a, b) { return a - b; });
 
@@ -32673,10 +32789,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ? ((tk.r_covered > 0 && tk.total_r !== null && tk.total_r !== undefined) ? pnlClass(tk.total_r) : "flat")
           : pnlClass(tk.display_pnl);
 
+        const tkStratBadge = fmtStrategyBadgeHtml(tk.strategy_type);
         if (!hasChildren) {
           tickerRowsHtml += '<tr class="ticker-row">'
             + '<td class="chev" style="padding-right:0;"></td>'
-            + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + '</td>'
+            + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + tkStratBadge + '</td>'
             + '<td class="r num">' + esc(tk.trades) + '</td>'
             + '<td class="r num">' + esc(tk.win_rate.toFixed(1)) + '%</td>'
             + '<td class="r num">' + esc(fmtShares(tk.volume)) + '</td>'
@@ -32697,7 +32814,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           + '<td class="chev" style="padding-right:0;">'
           + '<button type="button" class="tk-exp-btn" data-tk-idx="' + idx + '" aria-expanded="' + (isOpen ? 'true' : 'false') + '" aria-controls="day-tk-trades-' + idx + '" aria-label="' + esc(expAria) + '">' + (isOpen ? '&#9662;' : '&#9656;') + '</button>'
           + '</td>'
-          + '<td><div class="tk-sym-cell"><span style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + '</span>'
+          + '<td><div class="tk-sym-cell"><span style="font-weight:700;color:var(--text-primary);">' + esc(tk.symbol) + tkStratBadge + '</span>'
           + '<button type="button" class="tk-chart-btn' + (isChartOpen ? ' active' : '') + '" data-tk-idx="' + idx + '" data-sym="' + esc(tk.symbol) + '" aria-pressed="' + (isChartOpen ? 'true' : 'false') + '" title="Toggle intraday execution chart for ' + esc(tk.symbol) + '">'
           + '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><line x1="4" y1="2" x2="4" y2="14"/><rect x="2.5" y="5" width="3" height="5" fill="currentColor"/><line x1="11.5" y1="2" x2="11.5" y2="14"/><rect x="10" y="3.5" width="3" height="6" fill="currentColor"/></svg>'
           + '<span>Chart</span></button></div></td>'
@@ -32730,9 +32847,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             + '<td class="num" data-tz-cell="day" data-et="' + esc(tr.entry_time_et || "") + '" data-ts-utc="' + esc(tr.entry_ts_utc !== null && tr.entry_ts_utc !== undefined ? tr.entry_ts_utc : "") + '" data-session-date="' + esc(data.date || "") + '">' + esc(fmtDayTime(tr.entry_time_et, data.date, tr.entry_ts_utc)) + '</td>'
             + '<td class="num" data-tz-cell="day" data-et="' + esc(tr.exit_time_et || "") + '" data-ts-utc="' + esc(tr.exit_time_et && tr.exit_ts_utc !== null && tr.exit_ts_utc !== undefined ? tr.exit_ts_utc : "") + '" data-session-date="' + esc(data.date || "") + '">' + esc(tr.exit_time_et ? fmtDayTime(tr.exit_time_et, data.date, tr.exit_ts_utc) : "OPEN") + '</td>'
             + '<td class="r num tk-sub-col-hold">' + esc(fmtHold(tr.hold_seconds)) + '</td>'
-            + '<td class="r num">' + esc(fmtShares(tr.day_closed_shares)) + '</td>'
-            + '<td class="r num">' + esc(fmtPrice(tr.avg_entry, tr.asset_type)) + '</td>'
-            + '<td class="r num">' + esc(tr.avg_exit !== null ? fmtPrice(tr.avg_exit, tr.asset_type) : "—") + '</td>'
+            + '<td class="r num">' + esc(fmtTradeDayQty(tr)) + '</td>'
+            + '<td class="r num">' + esc(fmtSpreadPrice(tr.avg_entry, tr, false)) + '</td>'
+            + '<td class="r num">' + esc(tr.avg_exit !== null ? fmtSpreadPrice(tr.avg_exit, tr, true) : "—") + '</td>'
             + '<td class="r num ' + (isRModeDay ? (tr.r_multiple !== null && tr.r_multiple !== undefined ? pnlClass(tr.r_multiple) : "flat") : pnlClass(tr.display_pnl)) + '" style="font-weight:700;">' + esc(isRModeDay ? (tr.r_multiple !== null && tr.r_multiple !== undefined ? fmtR(tr.r_multiple, true) : "— R") : fmtMoney(tr.display_pnl, true)) + '</td>'
             + '<td class="r"><button type="button" class="tk-jump-btn" data-tid="' + esc(tr.trade_id) + '" title="Open raw fills, trade notes &amp; fee overrides below">Fills &darr;</button></td>'
             + '</tr>';
@@ -32877,16 +32994,20 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ? ('<button type="button" class="r-pill-btn has-r num ' + pnlClass(tr.r_multiple) + ' tr-risk-btn" data-tid="' + esc(tr.trade_id) + '" title="' + esc(rBtnTitle) + '">' + esc(fmtR(tr.r_multiple, true)) + '</button>')
           : ('<button type="button" class="r-pill-btn tr-risk-btn" data-tid="' + esc(tr.trade_id) + '" title="' + esc(rBtnTitle) + '">+ Set 1R</button>');
 
+        const trStratBadge = fmtStrategyBadgeHtml(tr.strategy_type);
+        const leggedBadge = (tr.is_spread && tr.is_legged_out && !tr.is_partial_multiday)
+          ? ' <span style="font-size:10.5px;color:var(--text-muted);" title="Legs were closed separately">(legged)</span>'
+          : '';
         rowsHtml += '<tr class="trade-row" data-tid="' + esc(tr.trade_id) + '" tabindex="-1">'
                   + '<td class="chev" style="color:var(--accent-sky);font-weight:700;">' + (isFillOpen ? '&#9662;' : '&#9656;') + '</td>'
-                  + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tr.symbol) + partialBadge + noteDot + '</td>'
+                  + '<td style="font-weight:700;color:var(--text-primary);">' + esc(tr.symbol) + trStratBadge + partialBadge + leggedBadge + noteDot + '</td>'
                   + '<td><span class="side-pill ' + sideCls + '">' + esc(tr.side) + '</span></td>'
                   + '<td class="num" data-tz-cell="day" data-et="' + esc(tr.entry_time_et || "") + '" data-ts-utc="' + esc(tr.entry_ts_utc !== null && tr.entry_ts_utc !== undefined ? tr.entry_ts_utc : "") + '" data-session-date="' + esc(data.date || "") + '">' + esc(fmtDayTime(tr.entry_time_et, data.date, tr.entry_ts_utc)) + '</td>'
                   + '<td class="num" data-tz-cell="day" data-et="' + esc(tr.exit_time_et || "") + '" data-ts-utc="' + esc(tr.exit_time_et && tr.exit_ts_utc !== null && tr.exit_ts_utc !== undefined ? tr.exit_ts_utc : "") + '" data-session-date="' + esc(data.date || "") + '">' + esc(tr.exit_time_et ? fmtDayTime(tr.exit_time_et, data.date, tr.exit_ts_utc) : "OPEN") + '</td>'
                   + '<td class="r num">' + esc(fmtHold(tr.hold_seconds)) + '</td>'
-                  + '<td class="r num">' + esc(fmtShares(tr.day_closed_shares)) + '</td>'
-                  + '<td class="r num">' + esc(fmtPrice(tr.avg_entry, tr.asset_type)) + '</td>'
-                  + '<td class="r num">' + esc(tr.avg_exit !== null ? fmtPrice(tr.avg_exit, tr.asset_type) : "—") + '</td>'
+                  + '<td class="r num">' + esc(fmtTradeDayQty(tr)) + '</td>'
+                  + '<td class="r num">' + esc(fmtSpreadPrice(tr.avg_entry, tr, false)) + '</td>'
+                  + '<td class="r num">' + esc(tr.avg_exit !== null ? fmtSpreadPrice(tr.avg_exit, tr, true) : "—") + '</td>'
                   + '<td class="r num">' + fmtFeesCell(feeTot, tr.fees_status) + '</td>'
                   + '<td class="r num ' + pnlClass(tr.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tr.display_pnl, true)) + '</td>'
                   + '<td class="r num">' + rCellHtml + '</td>'
@@ -32908,22 +33029,48 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               slHintHtml = '<span style="font-size:11px;color:var(--text-muted);" title="MT5 reports only final S/L; this stop was trailed to breakeven or profit">Broker S/L (' + esc(fmtPrice(brSl, tr.asset_type)) + ') trailed/BE</span>';
             }
           }
+          const defMaxLoss = (tr.defined_max_loss !== null && tr.defined_max_loss !== undefined && Number(tr.defined_max_loss) > 0)
+            ? Number(tr.defined_max_loss)
+            : null;
+          const defRiskChipHtml = defMaxLoss !== null
+            ? ('<button type="button" class="r-sl-chip r-def-risk-chip tr-use-defined-risk-btn" data-tid="' + esc(tr.trade_id) + '" data-risk="' + esc(defMaxLoss) + '" title="Fill Initial Risk ($) with exact expiration defined max loss">Defined Max Risk: ' + esc(fmtMoney(defMaxLoss, false)) + '</button>')
+            : '';
+          const stopLbl = tr.is_spread ? "Net Spread Stop" : "Planned Stop";
+          const stopDisabled = Boolean(tr.is_spread && Math.abs(Number(tr.avg_entry || 0)) < 1e-9);
           const riskInVal = (tr.planned_risk_dollars !== null && tr.planned_risk_dollars !== undefined) ? String(tr.planned_risk_dollars) : "";
           const stopInVal = (tr.planned_stop_price !== null && tr.planned_stop_price !== undefined) ? String(tr.planned_stop_price) : "";
           rowsHtml += '<tr class="r-inline-editor-row" data-risk-editor-tid="' + esc(tr.trade_id) + '">'
                     + '<td colspan="12"><div class="r-inline-editor-box">'
-                    + '<span style="font-weight:700;color:var(--accent-sky);">1R Risk (' + esc(tr.symbol) + ' · ' + esc(tr.side) + ' @ ' + esc(fmtPrice(tr.avg_entry, tr.asset_type)) + '):</span>'
+                    + '<span style="font-weight:700;color:var(--accent-sky);">1R Risk (' + esc(tr.symbol) + ' · ' + esc(tr.side) + ' @ ' + esc(fmtSpreadPrice(tr.avg_entry, tr, false)) + '):</span>'
                     + '<label style="display:inline-flex;align-items:center;gap:5px;"><span class="ctrl-label" style="font-size:11px;">Initial Risk ($)</span>'
                     + '<input type="number" step="0.01" min="0.01" class="note-field num tr-risk-dollars-in" data-tid="' + esc(tr.trade_id) + '" data-orig="' + esc(riskInVal) + '" style="margin:0;width:105px;padding:4px 7px;font-size:12px;" placeholder="e.g. 100" value="' + esc(riskInVal) + '"></label>'
                     + '<span style="color:var(--text-muted);font-size:11px;">or</span>'
-                    + '<label style="display:inline-flex;align-items:center;gap:5px;"><span class="ctrl-label" style="font-size:11px;">Planned Stop</span>'
-                    + '<input type="number" step="any" min="0" class="note-field num tr-risk-stop-in" data-tid="' + esc(tr.trade_id) + '" data-orig="' + esc(stopInVal) + '" style="margin:0;width:115px;padding:4px 7px;font-size:12px;" placeholder="' + (tr.side === "Long" ? "< entry" : "> entry") + '" value="' + esc(stopInVal) + '"></label>'
+                    + '<label style="display:inline-flex;align-items:center;gap:5px;"><span class="ctrl-label" style="font-size:11px;">' + esc(stopLbl) + '</span>'
+                    + '<input type="number" step="any" min="0" class="note-field num tr-risk-stop-in" data-tid="' + esc(tr.trade_id) + '" data-orig="' + esc(stopInVal) + '" style="margin:0;width:115px;padding:4px 7px;font-size:12px;" placeholder="' + (stopDisabled ? "N/A ($0 entry)" : (tr.side === "Long" ? "< entry" : "> entry")) + '" value="' + esc(stopInVal) + '"' + (stopDisabled ? ' disabled title="Stop price unavailable on $0.00 even-entry spread — enter Initial Risk ($) directly"' : '') + '></label>'
+                    + defRiskChipHtml
                     + slHintHtml
                     + '<button type="button" class="btn tr-risk-save-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 10px;font-size:11.5px;">Save 1R</button>'
                     + (hasTrR || stopInVal ? '<button type="button" class="btn btn-subtle tr-risk-clear-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 8px;font-size:11px;">Clear 1R</button>' : '')
                     + '<button type="button" class="btn btn-subtle tr-risk-cancel-btn" data-tid="' + esc(tr.trade_id) + '" style="padding:4px 8px;font-size:11px;">Close</button>'
                     + '</div></td></tr>';
         }
+
+        const isSpreadFills = Boolean(tr.is_spread);
+        const spreadLegsSummaryHtml = (isSpreadFills && Array.isArray(tr.legs) && tr.legs.length > 0)
+          ? ('<div class="spread-legs-bar">'
+             + '<span style="font-weight:700;color:var(--text-primary);align-self:center;">Legs:</span>'
+             + tr.legs.map(function(lg) {
+                 const dirSign = lg.dir === "Long" ? "+" : "-";
+                 const dirCls = lg.dir === "Long" ? "pos" : "neg";
+                 const stDisp = Number.isFinite(Number(lg.strike)) ? String(lg.strike) : "";
+                 const expShort = lg.expiry_date_et ? String(lg.expiry_date_et).slice(5) : "";
+                 const pxPart = fmtPrice(lg.avg_entry, "OPTION") + (lg.avg_exit !== null && lg.avg_exit !== undefined ? (" → " + fmtPrice(lg.avg_exit, "OPTION")) : " (open)");
+                 return '<span class="spread-leg-pill"><strong class="' + dirCls + '">' + esc(dirSign + fmtShares(lg.entry_qty)) + '</strong>'
+                   + ' <span>' + esc((expShort ? expShort + " " : "") + stDisp + String(lg.right || "")) + '</span>'
+                   + ' <span style="color:var(--text-muted);" class="num">' + esc(pxPart) + '</span></span>';
+               }).join("")
+             + '</div>')
+          : '';
 
         const fillsRows = (tr.executions || []).map(function(ex) {
           const exFee = Number(ex.commission || 0) + Number(ex.fees || 0);
@@ -32933,6 +33080,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             : esc(ex.fees_status === "unavailable" ? "N/A (Webull)" : ex.fees_status);
           return '<tr>'
                + '<td>' + esc(ex.leg_role) + '</td>'
+               + (isSpreadFills ? ('<td class="num" style="font-weight:600;color:var(--text-primary);">' + esc(ex.symbol || "") + '</td>') : '')
                + '<td class="num" data-tz-cell="exec" data-et="' + esc(ex.exec_time_et || "") + '" data-ts-utc="' + esc(ex.exec_ts_utc !== null && ex.exec_ts_utc !== undefined ? ex.exec_ts_utc : "") + '">' + esc(fmtExecFullTime(ex.exec_time_et, ex.exec_ts_utc)) + '</td>'
                + '<td>' + esc(ex.side) + '</td>'
                + '<td>' + esc(ex.pos_effect) + '</td>'
@@ -32990,7 +33138,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                   + '<span style="font-size:11.5px;font-weight:700;color:var(--accent-sky);">Underlying Executions (' + esc((tr.executions || []).length) + ' fills — ' + esc(tr.account || "") + ')</span>'
                   + undoExpBtnHtml
                   + '</div>'
-                  + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th><th data-tz-subhdr="Exec Time">Exec Time (' + esc(activeDayTzLbl) + ')</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Broker Alloc Fees</th><th>Fee Status</th></tr></thead>'
+                  + spreadLegsSummaryHtml
+                  + '<table style="margin-bottom:10px;"><thead><tr><th>Role</th>' + (isSpreadFills ? '<th>Contract</th>' : '') + '<th data-tz-subhdr="Exec Time">Exec Time (' + esc(activeDayTzLbl) + ')</th><th>Side</th><th>Pos Effect</th><th class="r">Qty</th><th class="r">Price</th><th class="r">Broker Alloc Fees</th><th>Fee Status</th></tr></thead>'
                   + '<tbody>' + fillsRows + '</tbody></table>'
                   + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
                   + '<input type="text" class="note-field tr-tags-in" data-tid="' + esc(tr.trade_id) + '" style="margin:0;width:210px;padding:6px 9px;" placeholder="Trade tags (comma-sep)" value="' + esc(dispTrTags) + '">'
@@ -33043,6 +33192,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const dolIn = findElByAttr(trBody, ".tr-risk-dollars-in", "data-tid", tid);
           if (stopIn) stopIn.value = slVal;
           if (dolIn) dolIn.value = "";
+        });
+      });
+      trBody.querySelectorAll(".tr-use-defined-risk-btn").forEach(function(btn) {
+        btn.addEventListener("click", function(ev) {
+          ev.stopPropagation();
+          const tid = btn.getAttribute("data-tid");
+          const riskVal = btn.getAttribute("data-risk") || "";
+          const stopIn = findElByAttr(trBody, ".tr-risk-stop-in", "data-tid", tid);
+          const dolIn = findElByAttr(trBody, ".tr-risk-dollars-in", "data-tid", tid);
+          if (dolIn) dolIn.value = riskVal;
+          if (stopIn) stopIn.value = "";
         });
       });
       trBody.querySelectorAll(".tr-risk-save-btn").forEach(function(btn) {
@@ -33378,16 +33538,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return;
     }
 
-    const pastExpiryWbOpts = openList.filter(function(op) { return Boolean(op.can_expire_worthless); });
-    const batchLongEligible = pastExpiryWbOpts.filter(function(op) {
-      return op.side === "Long" && !op.is_flip_origin;
+    const pastExpiryOpts = openList.filter(function(op) { return Boolean(op.can_expire_worthless); });
+    const batchLongEligible = pastExpiryOpts.filter(function(op) {
+      return op.side === "Long" && !op.is_flip_origin && !op.has_short_leg;
     });
 
     if (noticeEl) {
-      if (pastExpiryWbOpts.length > 0) {
+      if (pastExpiryOpts.length > 0) {
         noticeEl.innerHTML =
-          '<span><strong style="color:var(--amber-fg);">' + esc(pastExpiryWbOpts.length)
-          + ' past-expiry Webull option' + (pastExpiryWbOpts.length === 1 ? '' : 's')
+          '<span><strong style="color:var(--amber-fg);">' + esc(pastExpiryOpts.length)
+          + ' past-expiry option' + (pastExpiryOpts.length === 1 ? '' : 's')
           + '</strong> remain open &mdash; review and expire worthless in Open / Carried Positions below.</span>'
           + '<button type="button" class="btn btn-subtle jump-open-positions-btn" style="padding:2px 9px;font-size:11px;">Review Open Options &darr;</button>';
         noticeEl.style.display = "flex";
@@ -33427,7 +33587,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               const ids = batchLongEligible.map(function(op) { return op.trade_id; });
               await executeExpireWorthless(
                 ids,
-                "Expired " + ids.length + " past-expiry Long Webull option(s) at $0.00."
+                "Expired " + ids.length + " past-expiry Long option(s) at $0.00."
               );
               cBtn.disabled = false;
             });
@@ -33440,7 +33600,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
         } else {
           batchWrap.innerHTML =
-            '<button type="button" class="btn btn-subtle arm-batch-expire-long-btn" style="padding:3px 9px;font-size:11px;" title="Excludes Short options and flip-origin positions for safety">'
+            '<button type="button" class="btn btn-subtle arm-batch-expire-long-btn" style="padding:3px 9px;font-size:11px;" title="Excludes short options, spreads with short legs, and flip-origin positions for safety">'
             + 'Expire All ' + esc(batchCount) + ' Past-Expiry Long Option' + (batchCount === 1 ? '' : 's') + ' @ $0.00</button>';
           const aBtn = batchWrap.querySelector(".arm-batch-expire-long-btn");
           if (aBtn) {
@@ -33466,6 +33626,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     body.innerHTML = openList.map(function(op) {
       const sideCls = op.side === "Long" ? "side-long" : "side-short";
       const undSym = op.underlying || op.symbol || "";
+      const opStratBadge = fmtStrategyBadgeHtml(op.strategy_type);
       const swTag = op.is_overnight_swing
         ? ' <span class="settings-badge warn" style="font-size:10px;padding:1px 6px;">Swing</span>'
         : ' <span class="settings-badge" style="font-size:10px;padding:1px 6px;">Open</span>';
@@ -33489,19 +33650,28 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ? (' <button type="button" class="btn btn-subtle arm-expire-trade-btn" data-tid="' + esc(op.trade_id) + '" style="padding:3px 8px;font-size:11px;">Expire @ $0.00</button>')
         : '';
       let rowHtml = '<tr>'
-        + '<td style="font-weight:700;color:var(--text-primary);">' + esc(op.symbol) + swTag + expTag + flipTag + '</td>'
+        + '<td style="font-weight:700;color:var(--text-primary);">' + esc(op.symbol) + opStratBadge + swTag + expTag + flipTag + '</td>'
         + '<td><span class="side-pill ' + sideCls + '">' + esc(op.side) + '</span></td>'
         + '<td class="num" data-tz-cell="day" data-et="' + esc(op.entry_time_et || "") + '" data-ts-utc="' + esc(op.entry_ts_utc !== null && op.entry_ts_utc !== undefined ? op.entry_ts_utc : "") + '" data-session-date="' + esc(sessionDate || "") + '">' + esc(fmtDayTime(op.entry_time_et, sessionDate, op.entry_ts_utc)) + '</td>'
         + '<td class="r num">' + esc(fmtShares(op.open_shares)) + '</td>'
-        + '<td class="r num">' + esc(fmtPrice(op.avg_entry, op.asset_type)) + '</td>'
+        + '<td class="r num">' + esc(fmtSpreadPrice(op.avg_entry, op, false)) + '</td>'
         + '<td>' + statusBadge + '</td>'
         + '<td class="r">' + expireBtn + ' ' + toggleBtn + tickerBtn + '</td>'
         + '</tr>';
       if (op.can_expire_worthless && state.confirmExpireTradeId === op.trade_id) {
         const estPnl = Number(op.estimated_expiry_pnl || 0);
         const cautions = [];
-        if (op.side === "Short") {
-          cautions.push("Short option &mdash; confirm it expired worthless without assignment.");
+        if (op.has_short_leg || op.side === "Short") {
+          cautions.push(op.is_spread
+            ? "Includes short option leg &mdash; confirm it expired worthless without assignment."
+            : "Short option &mdash; confirm it expired worthless without assignment.");
+        }
+        if (op.is_partial_calendar_expiry) {
+          cautions.push("Calendar/Diagonal spread &mdash; expires only the past-expiry leg(s); longer-dated leg(s) remain open.");
+        }
+        if (Number(op.shared_contract_trade_count || 1) > 1) {
+          const otherCnt = Number(op.shared_contract_trade_count) - 1;
+          cautions.push("Shared contract &mdash; also expires this contract across " + esc(otherCnt) + " other open trade" + (otherCnt === 1 ? "" : "s") + " in this account.");
         }
         if (op.is_flip_origin) {
           cautions.push("Opened via position flip &mdash; verify prior fills before expiring.");
@@ -33509,9 +33679,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const cautionHtml = cautions.length > 0
           ? (' <span style="color:var(--amber-fg);font-size:11px;">(' + cautions.join(" ") + ')</span>')
           : '';
+        const unitLbl = op.is_spread
+          ? (Number(op.open_shares) === 1 ? "spread" : "spreads")
+          : (Number(op.open_shares) === 1 ? "contract" : "contracts");
         rowHtml += '<tr class="expire-confirm-row"><td colspan="7"><div class="expire-confirm-box">'
           + '<span>Confirm <strong>' + esc(op.side) + '</strong> &middot; <strong>' + esc(fmtShares(op.open_shares))
-          + ' contract' + (Number(op.open_shares) === 1 ? '' : 's') + '</strong> &middot; Expire @ $0.00 on <strong>'
+          + ' ' + unitLbl + '</strong> &middot; Expire @ $0.00 on <strong>'
           + esc(op.expiry_date_et) + '</strong> &middot; P&amp;L impact: <strong class="num ' + pnlClass(estPnl) + '">'
           + esc(fmtMoney(estPnl, true)) + '</strong>' + cautionHtml + '</span>'
           + '<span style="display:inline-flex;align-items:center;gap:6px;">'
@@ -33579,11 +33752,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ? (' <button type="button" class="btn btn-subtle undo-expiry-btn" data-tid="' + esc(et.trade_id) + '" style="padding:3px 8px;font-size:11px;" title="Remove manual $0.00 expiration and restore position to Open">Undo $0.00 Expiry</button>')
         : '';
       return '<tr>'
-        + '<td style="font-weight:700;color:var(--text-secondary);">' + esc(et.symbol) + '</td>'
+        + '<td style="font-weight:700;color:var(--text-secondary);">' + esc(et.symbol) + fmtStrategyBadgeHtml(et.strategy_type) + '</td>'
         + '<td><span class="side-pill ' + sideCls + '">' + esc(et.side) + '</span></td>'
         + '<td class="num" data-tz-cell="day" data-et="' + esc(et.entry_time_et || "") + '" data-ts-utc="' + esc(et.entry_ts_utc !== null && et.entry_ts_utc !== undefined ? et.entry_ts_utc : "") + '" data-session-date="' + esc(sessionDate || "") + '">' + esc(fmtDayTime(et.entry_time_et, sessionDate, et.entry_ts_utc)) + '</td>'
         + '<td class="num" data-tz-cell="day" data-et="' + esc(et.exit_time_et || "") + '" data-ts-utc="' + esc(et.exit_time_et && et.exit_ts_utc !== null && et.exit_ts_utc !== undefined ? et.exit_ts_utc : "") + '" data-session-date="' + esc(sessionDate || "") + '">' + esc(et.exit_time_et ? fmtDayTime(et.exit_time_et, sessionDate, et.exit_ts_utc) : "OPEN") + '</td>'
-        + '<td class="r num">' + esc(fmtShares(et.day_closed_shares)) + '</td>'
+        + '<td class="r num">' + esc(fmtTradeDayQty(et)) + '</td>'
         + '<td class="r num ' + pnlClass(et.display_pnl) + '">' + esc(fmtMoney(et.display_pnl, true)) + '</td>'
         + '<td><span class="settings-badge warn">' + esc(formatExcludeReasonLabel(et.exclude_reason)) + '</span></td>'
         + '<td class="r"><button type="button" class="btn btn-subtle track-trade-btn" data-tid="' + esc(et.trade_id) + '" data-next-state="' + esc(nextTrackState) + '" style="padding:3px 8px;font-size:11px;">Track Trade</button>' + undoExpHtml + delHtml + '</td>'
@@ -35839,6 +36012,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.latestTradeDate = boot.latest_trade_date;
     state.activeDates = boot.active_dates || [];
     state.hasTrades = Boolean(boot.has_trades);
+    state.hasLegacyUnparsedTosOptions = Boolean(boot.has_legacy_unparsed_tos_options);
+    const legTosHintEl = document.getElementById("impLegacyTosSpreadHint");
+    if (legTosHintEl) {
+      legTosHintEl.style.display = state.hasLegacyUnparsedTosOptions ? "block" : "none";
+    }
     state.autoFetchChartBars = Boolean(boot.auto_fetch_chart_bars);
     state.autoStopOnTabClose = boot.auto_stop_on_tab_close !== false;
     state.allowTailscaleServe = Boolean(boot.allow_tailscale_serve);
@@ -36646,6 +36824,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       tdSym.style.fontWeight = "700";
       tdSym.style.color = "var(--text-primary)";
       tdSym.textContent = String(r.symbol || "");
+      if (r.strategy_type) {
+        const sb = document.createElement("span");
+        sb.className = "strat-badge";
+        sb.textContent = String(r.strategy_type);
+        tdSym.appendChild(sb);
+      }
       tr.appendChild(tdSym);
 
       const tdSide = document.createElement("td");
@@ -36659,7 +36843,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       const tdPx = document.createElement("td");
       tdPx.className = "r num";
-      tdPx.textContent = fmtPrice(r.avg_entry, r.asset_type);
+      tdPx.textContent = fmtSpreadPrice(r.avg_entry, r, false);
       tr.appendChild(tdPx);
 
       const tdHold = document.createElement("td");
@@ -37700,6 +37884,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   function openImportModal(returnFocusEl) {
     disarmQuitServerBtn();
     state.importReturnFocusEl = returnFocusEl || document.getElementById("openImportModalBtn");
+    const legTosHintEl = document.getElementById("impLegacyTosSpreadHint");
+    if (legTosHintEl) {
+      legTosHintEl.style.display = state.hasLegacyUnparsedTosOptions ? "block" : "none";
+    }
     importModal.classList.add("open");
     const focusEl = document.getElementById(state.importMode === "folder" ? "csvFolderInput" : "impModeFilesBtn");
     if (focusEl) {

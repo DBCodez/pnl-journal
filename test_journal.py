@@ -1168,18 +1168,21 @@ class TestAuditRegressionEdgeCases(SandboxedJournalTestCase):
         )
         res = self.db.import_tos_folder(str(d))
         self.assertEqual(res["warnings_count"], 0)
-        self.assertEqual(res["trades_built"], 3)  # NFLX + 2 expired SPX legs
+        self.assertEqual(res["trades_built"], 2)  # NFLX + 1 grouped expired SPX VERTICAL spread
         st = self.db.get_detailed_stats()["metrics"]
         # Commissions: 0.50 + 0.50 + 1.30 = 2.30; Reg fees: 0.15 + 0.04 = 0.19 => total 2.49
         self.assertAlmostEqual(st["total_commissions"], 2.30, places=2)
         self.assertAlmostEqual(st["total_fees"], 0.19, places=2)
-        # Verify BOTH legs of the SPX vertical spread received equal pro-rata split ($0.65 comm + $0.02 fee each)
+        # Verify grouped SPX VERTICAL container has combined $1.30 comm + $0.04 fee and canonical spread symbol
         day_detail = self.db.get_day_detail("2026-11-20")
-        spx_legs = [t for t in day_detail["trades"] if t["symbol"].startswith("SPX ")]
-        self.assertEqual(len(spx_legs), 2)
-        for leg in spx_legs:
-            self.assertAlmostEqual(leg["commissions"], 0.65, places=2)
-            self.assertAlmostEqual(leg["fees"], 0.02, places=2)
+        spx_trades = [t for t in day_detail["trades"] if t["symbol"].startswith("SPX ")]
+        self.assertEqual(len(spx_trades), 1)
+        spx_sp = spx_trades[0]
+        self.assertEqual(spx_sp["symbol"], "SPX 261120 6000C/6005C")
+        self.assertEqual(spx_sp["strategy_type"], "VERTICAL")
+        self.assertTrue(spx_sp["is_spread"])
+        self.assertAlmostEqual(spx_sp["commissions"], 1.30, places=2)
+        self.assertAlmostEqual(spx_sp["fees"], 0.04, places=2)
 
     def test_ticker_filter_does_not_collide_with_prefix_siblings(self) -> None:
         execs = []
@@ -6510,7 +6513,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.10.0")
+        self.assertEqual(APP_VERSION, "2.10.1")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -22066,14 +22069,16 @@ console.log(JSON.stringify(results));
         self.assertTrue(by_sym["QQQ 261120P500"]["can_expire_worthless"])
         self.assertAlmostEqual(by_sym["QQQ 261120P500"]["estimated_expiry_pnl"], 160.00, places=2)
         self.assertFalse(by_sym["IWM 291221C250"]["can_expire_worthless"])
-        self.assertFalse(by_sym["SPY 261120P580"]["can_expire_worthless"])
+        # v2.11 lifted WEBULL_-only restriction: past-expiry Schwab/ToS options are also eligible!
+        self.assertTrue(by_sym["SPY 261120P580"]["can_expire_worthless"])
+        self.assertAlmostEqual(by_sym["SPY 261120P580"]["estimated_expiry_pnl"], -100.00, places=2)
         self.assertFalse(by_sym["NVDA"]["can_expire_worthless"])
 
         spy_tid = by_sym["SPY 261120C600"]["trade_id"]
         self.db.save_trade_annotation(spy_tid, notes="Lotto call expired", tags=["0dte"])
 
-        # Strict validation rejects non-Webull, future-expiry, and equities
-        for bad_sym in ("IWM 291221C250", "SPY 261120P580", "NVDA"):
+        # Strict validation still rejects future-expiry options and equities
+        for bad_sym in ("IWM 291221C250", "NVDA"):
             with self.assertRaises(ValueError):
                 self.db.expire_open_option_trades([by_sym[bad_sym]["trade_id"]], today_et_str="2026-12-11")
 
@@ -36549,7 +36554,7 @@ class TestMT5ReportImporterTimezonesAndHedging(SandboxedJournalTestCase):
         cu2 = upgraded_db._connect()
         try:
             ver = cu2.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'fifo_engine_ver'").fetchone()[0]
-            self.assertEqual(ver, "v2_10")
+            self.assertEqual(ver, journal_db.CURRENT_FIFO_ENGINE_VER)
         finally:
             cu2.close()
 
@@ -37486,6 +37491,1619 @@ class TestPlannedRiskRMultiplesAndDisplayToggle(SandboxedJournalTestCase):
         res = _run_node_harness(node_bin, self.tmp_path, "exec_timeline_viewport_harness.js", harness_js)
         self.assertEqual(res.returncode, 0, msg=f"Execution Timeline viewport harness failed:\n{res.stdout}\n{res.stderr}")
         self.assertIn("EXEC_TIMELINE_VIEWPORT_OK", res.stdout)
+
+
+class TestV211MultiLegOptionSpreadsAndContainerFIFO(SandboxedJournalTestCase):
+    """Comprehensive verification suite for v2.11.0 Multi-Leg Option Spread Detection,
+    Spread-Container FIFO Engine, 1R Defined-Risk Math, All-Broker Expiry, and Underlying 1m Charts."""
+
+    def test_tos_multileg_parsers_case_a_case_b_zero_wings_incomplete_fail_closed_and_equity_stripping(self) -> None:
+        # 1. Case A (blank Exec Time continuation), Case B (flat-repeated), all strategy types,
+        # $0.00 closing wings, COVERED/COLLAR equity stripping, and zero false grouping on SINGLE fills.
+        ath_rows = [
+            # Same-second SINGLE fills -> MUST NEVER group!
+            ',11/20/26 15:50:00,SINGLE,BUY,+1,TO OPEN,SPY,2.10,20 NOV 26,612,CALL,2.10,LMT',
+            ',11/20/26 15:50:00,SINGLE,SELL,-1,TO OPEN,SPY,1.80,20 NOV 26,615,CALL,1.80,LMT',
+            # Standalone single-leg $0.00 row -> MUST be rejected!
+            ',11/20/26 15:45:00,SINGLE,SELL,-1,TO CLOSE,SPY,0.00,20 NOV 26,612,CALL,0.00,LMT',
+            # COLLAR: 100 shares + 2 options -> lead row FIRST, blank continuation rows BELOW!
+            ',11/20/26 15:30:00,COLLAR,BUY,+100,TO OPEN,AAPL,230.00,,,STOCK,229.70,LMT',
+            ',,COLLAR,BUY,+1,TO OPEN,AAPL,1.20,20 NOV 26,220,PUT,,LMT',
+            ',,COLLAR,SELL,-1,TO OPEN,AAPL,1.50,20 NOV 26,240,CALL,,LMT',
+            # COVERED: 100 shares + 1 option -> EQUITY stripped, 1 option cannot form combo -> standalone
+            ',11/20/26 15:20:00,COVERED,BUY,+100,TO OPEN,MSFT,440.00,,,STOCK,438.00,LMT',
+            ',,COVERED,SELL,-1,TO OPEN,MSFT,2.00,20 NOV 26,450,CALL,,LMT',
+            # Incomplete block (malformed strike on leg 2) -> fail-closed clears combo_group_id on surviving leg 1
+            ',11/20/26 15:10:00,VERTICAL,BUY,+1,TO OPEN,QQQ,2.50,20 NOV 26,500,CALL,1.40,LMT',
+            ',,VERTICAL,SELL,-1,TO OPEN,QQQ,1.10,20 NOV 26,BADSTRIKE,CALL,,LMT',
+            # DOUBLE CALENDAR (DBL CAL) Case A (lead row first, blank continuation legs below)
+            ',11/20/26 14:40:00,DBL CAL,BUY,+1,TO OPEN,IWM,1.80,27 NOV 26,210,PUT,1.40,LMT',
+            ',,,SELL,-1,TO OPEN,IWM,1.10,20 NOV 26,210,PUT,,LMT',
+            ',,,BUY,+1,TO OPEN,IWM,1.90,27 NOV 26,230,CALL,,LMT',
+            ',,,SELL,-1,TO OPEN,IWM,1.20,20 NOV 26,230,CALL,,LMT',
+            # DOUBLE DIAGONAL Case B (flat-repeated Exec Time)
+            ',11/20/26 14:30:00,DOUBLE DIAGONAL,SELL,-1,TO OPEN,DIA,1.00,20 NOV 26,445,CALL,1.20,LMT',
+            ',11/20/26 14:30:00,DOUBLE DIAGONAL,BUY,+1,TO OPEN,DIA,1.60,27 NOV 26,450,CALL,1.20,LMT',
+            ',11/20/26 14:30:00,DOUBLE DIAGONAL,SELL,-1,TO OPEN,DIA,0.90,20 NOV 26,425,PUT,1.20,LMT',
+            ',11/20/26 14:30:00,DOUBLE DIAGONAL,BUY,+1,TO OPEN,DIA,1.50,27 NOV 26,420,PUT,1.20,LMT',
+            # UNBALANCED BUTTERFLY (broken-wing) Case A
+            ',11/20/26 14:15:00,UNBALANCED BUTTERFLY,BUY,+1,TO OPEN,NVDA,3.70,20 NOV 26,140,CALL,0.50,LMT',
+            ',,,SELL,-2,TO OPEN,NVDA,1.80,20 NOV 26,145,CALL,,LMT',
+            ',,,BUY,+1,TO OPEN,NVDA,0.40,20 NOV 26,155,CALL,,LMT',
+            # STRANGLE + STRADDLE Case A
+            ',11/20/26 14:05:00,STRANGLE,BUY,+1,TO OPEN,AMD,1.40,20 NOV 26,155,PUT,2.90,LMT',
+            ',,,BUY,+1,TO OPEN,AMD,1.50,20 NOV 26,165,CALL,,LMT',
+            ',11/20/26 14:00:00,STRADDLE,BUY,+1,TO OPEN,META,3.90,20 NOV 26,600,PUT,8.00,LMT',
+            ',,,BUY,+1,TO OPEN,META,4.10,20 NOV 26,600,CALL,,LMT',
+            # Close UNBALANCED IRON CONDOR with $0.00 closing wings (Case A)
+            ',11/20/26 13:30:00,~UNBALANCED IRON CONDOR,SELL,-1,TO CLOSE,SPXW,0.00,20 NOV 26,5940,PUT,0.35,LMT',
+            ',,,BUY,+1,TO CLOSE,SPXW,0.15,20 NOV 26,5950,PUT,,LMT',
+            ',,,BUY,+1,TO CLOSE,SPXW,0.20,20 NOV 26,6050,CALL,,LMT',
+            ',,,SELL,-1,TO CLOSE,SPXW,0.00,20 NOV 26,6060,CALL,,LMT',
+            # ~VERTICAL ROLL (4 legs: close 300/305 + open 310/315)
+            ',11/20/26 11:00:00,~VERTICAL ROLL,SELL,-1,TO CLOSE,TSLA,2.50,20 NOV 26,300,CALL,-0.20,LMT',
+            ',,,BUY,+1,TO CLOSE,TSLA,0.80,20 NOV 26,305,CALL,,LMT',
+            ',,,BUY,+1,TO OPEN,TSLA,2.70,20 NOV 26,310,CALL,,LMT',
+            ',,,SELL,-1,TO OPEN,TSLA,1.20,20 NOV 26,315,CALL,,LMT',
+            # Open UNBALANCED IRON CONDOR (Case A)
+            ',11/20/26 10:00:00,~UNBALANCED IRON CONDOR,BUY,+1,TO OPEN,SPXW,0.50,20 NOV 26,5940,PUT,-2.60,LMT',
+            ',,,SELL,-1,TO OPEN,SPXW,1.80,20 NOV 26,5950,PUT,,LMT',
+            ',,,SELL,-1,TO OPEN,SPXW,1.90,20 NOV 26,6050,CALL,,LMT',
+            ',,,BUY,+1,TO OPEN,SPXW,0.60,20 NOV 26,6060,CALL,,LMT',
+            # Open TSLA VERTICAL (Case B flat-repeated)
+            ',11/20/26 09:35:00,VERTICAL,SELL,-1,TO OPEN,TSLA,1.00,20 NOV 26,305,CALL,1.10,LMT',
+            ',11/20/26 09:35:00,VERTICAL,BUY,+1,TO OPEN,TSLA,2.10,20 NOV 26,300,CALL,1.10,LMT',
+        ]
+        cb_rows = [
+            '11/20/26,10:00:00,TRD,="1","SOLD -1 ~UNBALANCED IRON CONDOR SPXW 100 20 NOV 26 5940/5950/6050/6060 @2.60 CBOE",-0.12,-2.60,260.00,10000.00',
+            '11/20/26,11:00:00,TRD,="2","BOT +1 ~VERTICAL ROLL TSLA 100 20 NOV 26 300/305/310/315 CALL @-.20 CBOE",-0.08,-2.00,20.00,10000.00',
+            '11/20/26,14:40:00,TRD,="3","BOT +1 DOUBLE CALENDAR IWM 100 27 NOV 26/20 NOV 26 210/230 @1.40 CBOE",-0.06,-2.60,-140.00,10000.00',
+        ]
+        raw_csv = _build_tos_csv(
+            "*****777SCHW",
+            "since 11/20/26 through 11/20/26",
+            cb_rows=cb_rows,
+            ath_rows_newest_first=ath_rows,
+        ).encode("utf-8-sig")
+
+        parsed = journal_db.parse_tos_statement_bytes(raw_csv, "2026-11-20-AccountStatement.csv")
+        execs = parsed["executions"]
+        # Cash Balance TRD regex must parse ~UNBALANCED IRON CONDOR, ~VERTICAL ROLL, DOUBLE CALENDAR as SPREAD with real root
+        cb_entries = parsed["cb_raw_entries"]
+        cb_by_root = {e[4]: e[2] for e in cb_entries}
+        self.assertEqual(cb_by_root.get("SPXW"), "SPREAD")
+        self.assertEqual(cb_by_root.get("TSLA"), "SPREAD")
+        self.assertEqual(cb_by_root.get("IWM"), "SPREAD")
+
+        # Verify $0.00 closing wings survived inside SPXW Iron Condor block, while standalone SPY $0.00 was skipped
+        spxw_close_zero = [e for e in execs if e["symbol"] in ("SPXW 261120P5940", "SPXW 261120C6060") and e["price"] == Decimal("0")]
+        self.assertEqual(len(spxw_close_zero), 2)
+        spy_close_zero = [e for e in execs if e["symbol"] == "SPY 261120C612" and e["price"] == Decimal("0")]
+        self.assertEqual(len(spy_close_zero), 0)
+
+        # Verify same-second SINGLE fills on SPY have combo_group_id is None
+        spy_singles = [e for e in execs if e["underlying"] == "SPY"]
+        self.assertEqual(len(spy_singles), 2)
+        for e in spy_singles:
+            self.assertIsNone(e["combo_group_id"])
+
+        # Verify incomplete QQQ block failed closed (surviving QQQ leg has combo_group_id is None + warning)
+        qqq_execs = [e for e in execs if e["underlying"] == "QQQ"]
+        self.assertEqual(len(qqq_execs), 1)
+        self.assertIsNone(qqq_execs[0]["combo_group_id"])
+        self.assertTrue(any("incomplete/unparseable sibling leg" in w for w in parsed["warnings"]))
+
+        # Verify COVERED stripped stock & single option has combo_group_id None; COLLAR stripped stock & 2 options share cg1_
+        msft_execs = [e for e in execs if e["underlying"] == "MSFT"]
+        self.assertEqual(len(msft_execs), 2)
+        self.assertTrue(all(e["combo_group_id"] is None for e in msft_execs))
+
+        aapl_eq = [e for e in execs if e["symbol"] == "AAPL"]
+        aapl_opts = [e for e in execs if e["underlying"] == "AAPL" and e["asset_type"] == "OPTION"]
+        self.assertEqual(len(aapl_eq), 1)
+        self.assertIsNone(aapl_eq[0]["combo_group_id"])
+        self.assertEqual(len(aapl_opts), 2)
+        self.assertIsNotNone(aapl_opts[0]["combo_group_id"])
+        self.assertEqual(aapl_opts[0]["combo_group_id"], aapl_opts[1]["combo_group_id"])
+        self.assertEqual(aapl_opts[0]["combo_strategy"], "COLLAR")
+
+        # Verify overlapping export produces identical cg1_ combo_group_id and tos1| source_keys
+        parsed2 = journal_db.parse_tos_statement_bytes(raw_csv, "2026-11-21-Overlap.csv")
+        self.assertEqual(
+            [(e["source_key"], e["combo_group_id"], e["combo_strategy"]) for e in execs],
+            [(e["source_key"], e["combo_group_id"], e["combo_strategy"]) for e in parsed2["executions"]],
+        )
+
+        # Ingest and check structural strategies in trades table!
+        self.db.import_csv_files([("2026-11-20-AccountStatement.csv", raw_csv)])
+        conn = self.db._connect()
+        try:
+            tr_rows = conn.execute("SELECT symbol, underlying, strategy_type, status, side, net_pnl FROM trades").fetchall()
+        finally:
+            conn.close()
+        by_und_strat = {(r["underlying"], r["strategy_type"]): r for r in tr_rows if r["strategy_type"]}
+        self.assertIn(("SPX", "IRON CONDOR"), by_und_strat)
+        self.assertEqual(by_und_strat[("SPX", "IRON CONDOR")]["status"], "CLOSED")
+        self.assertEqual(by_und_strat[("SPX", "IRON CONDOR")]["side"], "Short")
+        self.assertIn(("NVDA", "BUTTERFLY"), by_und_strat)
+        self.assertIn(("IWM", "DOUBLE CALENDAR"), by_und_strat)
+        self.assertIn(("DIA", "DOUBLE DIAGONAL"), by_und_strat)
+        self.assertIn(("META", "STRADDLE"), by_und_strat)
+        self.assertIn(("AMD", "STRANGLE"), by_und_strat)
+        self.assertIn(("AAPL", "COLLAR"), by_und_strat)
+        # TSLA roll closed old vertical (300/305) and opened new vertical (310/315)!
+        tsla_trades = [r for r in tr_rows if r["underlying"] == "TSLA"]
+        self.assertEqual(len(tsla_trades), 2)
+        self.assertEqual(sorted(r["status"] for r in tsla_trades), ["CLOSED", "OPEN"])
+        self.assertTrue(all(r["strategy_type"] == "VERTICAL" for r in tsla_trades))
+
+    def test_orphan_to_close_multileg_combos_and_post_rad_manual_expiry_silent_clamping(self) -> None:
+        # Reproduce SCHWAB_337678's 4 orphan TO CLOSE spread legs arriving with empty queue -> 4 quarantines, 0 phantom trades!
+        ath_orphans = [
+            ',11/20/26 11:00:00,IRON CONDOR,SELL,-1,TO CLOSE,SPXW,0.05,20 NOV 26,5940,PUT,0.35,LMT',
+            ',,,BUY,+1,TO CLOSE,SPXW,0.25,20 NOV 26,5950,PUT,,LMT',
+            ',,,BUY,+1,TO CLOSE,SPXW,0.20,20 NOV 26,6050,CALL,,LMT',
+            ',,,SELL,-1,TO CLOSE,SPXW,0.05,20 NOV 26,6060,CALL,,LMT',
+        ]
+        raw_orph = _build_tos_csv(
+            "*****337678",
+            "since 11/20/26 through 11/20/26",
+            cb_rows=[],
+            ath_rows_newest_first=ath_orphans,
+        ).encode("utf-8-sig")
+        res = self.db.import_csv_files([("orphans.csv", raw_orph)])
+        self.assertEqual(res["orphan_closes"], 4)
+        self.assertEqual(res["trades_built"], 0)
+        self.assertEqual(res["open_trades"], 0)
+
+        conn = self.db._connect()
+        try:
+            q_rows = conn.execute("SELECT reason, symbol FROM quarantined_fills WHERE source = 'fifo_engine'").fetchall()
+            self.assertEqual(len(q_rows), 4)
+            self.assertTrue(all(r["reason"] == "orphan_close_without_prior_open" for r in q_rows))
+        finally:
+            conn.close()
+
+        # Also test same-direction TO CLOSE + excess TO CLOSE + post-RAD leftover manual_expiry silent clamping
+        open_ath = [
+            ',11/20/26 09:30:00,VERTICAL,BUY,+1,TO OPEN,SPY,2.50,20 NOV 26,600,CALL,1.50,LMT',
+            ',,VERTICAL,SELL,-1,TO OPEN,SPY,1.00,20 NOV 26,605,CALL,,LMT',
+        ]
+        raw_open = _build_tos_csv(
+            "*****7679", "since 11/20/26 through 11/20/26", cb_rows=[], ath_rows_newest_first=open_ath
+        ).encode("utf-8-sig")
+        acct_spy = journal_db.canonicalize_account("*****7679", "SCHWAB")
+        self.db.import_csv_files([("spy_open.csv", raw_open)])
+        d_open = self.db.get_day_detail("2026-11-20", account=acct_spy)["open_positions"]
+        self.assertEqual(len(d_open), 1)
+        sp_tid = d_open[0]["trade_id"]
+
+        # Manually expire the SPY vertical at $0.00 first
+        self.db.expire_open_option_trades([sp_tid], today_et_str="2026-11-21")
+        # Now import a real ToS CSV that brings real RAD expiration rows
+        rad_ath = [
+            ',11/20/26 09:30:00,VERTICAL,BUY,+1,TO OPEN,SPY,2.50,20 NOV 26,600,CALL,1.50,LMT',
+            ',,VERTICAL,SELL,-1,TO OPEN,SPY,1.00,20 NOV 26,605,CALL,,LMT',
+        ]
+        rad_cb = [
+            '11/20/26,16:00:00,RAD,="91","REMOVAL OF OPTION DUE TO EXPIRATION -1.0 SPY 100 20 NOV 26 600 CALL",,,0.00,1000.00',
+            '11/20/26,16:00:00,RAD,="92","REMOVAL OF OPTION DUE TO EXPIRATION +1.0 SPY 100 20 NOV 26 605 CALL",,,0.00,1000.00',
+        ]
+        raw_rad = _build_tos_csv(
+            "*****7679", "since 11/20/26 through 11/20/26", cb_rows=rad_cb, ath_rows_newest_first=rad_ath
+        ).encode("utf-8-sig")
+        self.db.import_csv_files([("spy_rad.csv", raw_rad)])
+        # Verify manual_expiry was superseded/clamped silently (zero SPY quarantines, 1 CLOSED vertical with exact -$150 PnL)
+        d20 = self.db.get_day_detail("2026-11-20", account=acct_spy)
+        self.assertEqual(len(d20["trades"]), 1)
+        self.assertAlmostEqual(d20["trades"][0]["net_pnl"], -150.00, places=2)
+        conn = self.db._connect()
+        try:
+            spy_q = conn.execute("SELECT COUNT(*) FROM quarantined_fills WHERE symbol LIKE 'SPY %'").fetchone()[0]
+            self.assertEqual(spy_q, 0)
+        finally:
+            conn.close()
+
+    def test_schwab_webull_combo_parsers_partial_fills_mixed_spxw_spx_self_heal_and_opaque_tripwire(self) -> None:
+        # 1. Schwab /orders (with underscore complexOrderStrategyType + $0.00 leg + mixed SPXW+SPX calendar)
+        sc_acct = "SCHWAB_888111"
+        orders_p1 = [
+            {
+                "orderId": "900112233",
+                "complexOrderStrategyType": "CALENDAR",
+                "filledQuantity": 1,
+                "orderLegCollection": [
+                    {
+                        "legId": 1,
+                        "instruction": "SELL_TO_OPEN",
+                        "instrument": {"assetType": "OPTION", "symbol": "SPXW  261120C06000000", "underlyingSymbol": "$SPX.X"},
+                    },
+                    {
+                        "legId": 2,
+                        "instruction": "BUY_TO_OPEN",
+                        "instrument": {"assetType": "OPTION", "symbol": "SPX   261218C06000000", "underlyingSymbol": "$SPX.X"},
+                    },
+                ],
+                "orderActivityCollection": [
+                    {
+                        "activityType": "EXECUTION",
+                        "executionType": "FILL",
+                        "activityId": "5001",
+                        "executionLegs": [
+                            {"legId": 1, "quantity": 1, "price": 10.00, "time": "2026-11-18T14:30:00+0000"},
+                            {"legId": 2, "quantity": 1, "price": 25.00, "time": "2026-11-18T14:30:00+0000"},
+                        ],
+                    }
+                ],
+            },
+            # Multi-minute partial fill part 1 on orderId 900112244 (IRON_CONDOR)
+            {
+                "orderId": "900112244",
+                "complexOrderStrategyType": "IRON_CONDOR",
+                "filledQuantity": 1,
+                "orderLegCollection": [
+                    {"legId": 1, "instruction": "BUY_TO_OPEN", "instrument": {"assetType": "OPTION", "symbol": "SPY   261120P00590000", "underlyingSymbol": "SPY"}},
+                    {"legId": 2, "instruction": "SELL_TO_OPEN", "instrument": {"assetType": "OPTION", "symbol": "SPY   261120P00595000", "underlyingSymbol": "SPY"}},
+                    {"legId": 3, "instruction": "SELL_TO_OPEN", "instrument": {"assetType": "OPTION", "symbol": "SPY   261120C00605000", "underlyingSymbol": "SPY"}},
+                    {"legId": 4, "instruction": "BUY_TO_OPEN", "instrument": {"assetType": "OPTION", "symbol": "SPY   261120C00610000", "underlyingSymbol": "SPY"}},
+                ],
+                "orderActivityCollection": [
+                    {
+                        "activityType": "EXECUTION",
+                        "executionType": "FILL",
+                        "activityId": "5010",
+                        "executionLegs": [
+                            {"legId": 1, "quantity": 1, "price": 0.50, "time": "2026-11-18T15:00:00+0000"},
+                            {"legId": 2, "quantity": 1, "price": 1.50, "time": "2026-11-18T15:00:00+0000"},
+                            {"legId": 3, "quantity": 1, "price": 1.40, "time": "2026-11-18T15:00:00+0000"},
+                            {"legId": 4, "quantity": 1, "price": 0.40, "time": "2026-11-18T15:00:00+0000"},
+                        ],
+                    }
+                ],
+            },
+        ]
+        ord_execs1, _, _ = broker_sync._parse_schwab_orders(orders_p1, sc_acct)
+        self.assertEqual(len(ord_execs1), 6)
+        # Verify opaque cg1_ IDs contain NO raw orderId digits!
+        for ex in ord_execs1:
+            self.assertTrue(str(ex["combo_group_id"]).startswith("cg1_"))
+            self.assertNotIn("900112233", str(ex["combo_group_id"]))
+            self.assertNotIn("900112244", str(ex["combo_group_id"]))
+            self.assertNotIn("888111", str(ex["combo_group_id"]))
+        self.db.ingest_executions(ord_execs1, source_label="schwab_orders")
+
+        # Poll 2: 5 minutes later, second fill on SAME orderId 900112244 (db_cgid == inc_cgid -> scales into same IC!)
+        orders_p2 = copy.deepcopy(orders_p1[1:2])
+        orders_p2[0]["filledQuantity"] = 2
+        orders_p2[0]["orderActivityCollection"].append(
+            {
+                "activityType": "EXECUTION",
+                "executionType": "FILL",
+                "activityId": "5011",
+                "executionLegs": [
+                    {"legId": 1, "quantity": 1, "price": 0.50, "time": "2026-11-18T15:05:00+0000"},
+                    {"legId": 2, "quantity": 1, "price": 1.50, "time": "2026-11-18T15:05:00+0000"},
+                    {"legId": 3, "quantity": 1, "price": 1.40, "time": "2026-11-18T15:05:00+0000"},
+                    {"legId": 4, "quantity": 1, "price": 0.40, "time": "2026-11-18T15:05:00+0000"},
+                ],
+            }
+        )
+        ord_execs2, _, _ = broker_sync._parse_schwab_orders(orders_p2, sc_acct)
+        self.db.ingest_executions(ord_execs2, source_label="schwab_orders")
+
+        # Schwab /transactions closing SPY IC with $0.00 wings
+        tx_close = [
+            {
+                "type": "TRADE",
+                "activityId": "777001",
+                "orderId": "900112299",
+                "time": "2026-11-18T16:00:00+0000",
+                "fees": {"commission": 2.60, "optRegFee": 0.12},
+                "transferItems": [
+                    {"amount": -2, "price": 0.00, "positionEffect": "CLOSING", "instrument": {"assetType": "OPTION", "symbol": "SPY   261120P00590000", "underlyingSymbol": "SPY"}},
+                    {"amount": 2, "price": 0.30, "positionEffect": "CLOSING", "instrument": {"assetType": "OPTION", "symbol": "SPY   261120P00595000", "underlyingSymbol": "SPY"}},
+                    {"amount": 2, "price": 0.20, "positionEffect": "CLOSING", "instrument": {"assetType": "OPTION", "symbol": "SPY   261120C00605000", "underlyingSymbol": "SPY"}},
+                    {"amount": -2, "price": 0.00, "positionEffect": "CLOSING", "instrument": {"assetType": "OPTION", "symbol": "SPY   261120C00610000", "underlyingSymbol": "SPY"}},
+                ],
+            }
+        ]
+        tx_execs, _, _, _ = broker_sync._parse_schwab_transactions(tx_close, sc_acct)
+        self.assertEqual(len(tx_execs), 4)
+        self.assertEqual(len({e["combo_group_id"] for e in tx_execs}), 1)
+        self.db.ingest_executions(tx_execs, source_label="schwab_tx")
+
+        d18 = self.db.get_day_detail("2026-11-18", account=sc_acct)
+        # SPY IC scaled to 2 units, opened at $2.00 CR, closed at $0.50 DR -> gross = +$300, comm=$2.60, fees=$0.12
+        self.assertEqual(len(d18["trades"]), 1)
+        ic_tr = d18["trades"][0]
+        self.assertEqual(ic_tr["strategy_type"], "IRON CONDOR")
+        self.assertAlmostEqual(ic_tr["total_shares"], 2.0, places=4)
+        self.assertAlmostEqual(ic_tr["gross_pnl"], 300.00, places=2)
+        self.assertAlmostEqual(ic_tr["commissions"], 2.60, places=2)
+        self.assertAlmostEqual(ic_tr["fees"], 0.12, places=2)
+        # Mixed SPXW + SPX Calendar is 1 OPEN trade under underlying SPX!
+        self.assertEqual(len(d18["open_positions"]), 1)
+        cal_op = d18["open_positions"][0]
+        self.assertEqual(cal_op["strategy_type"], "CALENDAR")
+        self.assertEqual(cal_op["underlying"], "SPX")
+        self.assertEqual(cal_op["symbol"], "SPX 261120/261218 6000C")
+
+        # 2. Webull API multi-leg combo (with $0.00 closing wing) + OTO excluded from combo grouping
+        wb_acct = "WEBULL_AABBCC11"
+        wb_orders = [
+            {
+                "order_id": "WB_SP_101",
+                "status": "FILLED",
+                "filled_qty": "1",
+                "combo_type": "VERTICAL",
+                "filled_time": "2026-11-18T14:40:00Z",
+                "legs": [
+                    {"leg_id": "1", "side": "BUY", "symbol": "QQQ261120C00500000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "2.20", "position_intent": "BUY_TO_OPEN"},
+                    {"leg_id": "2", "side": "SELL", "symbol": "QQQ261120C00505000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "1.00", "position_intent": "SELL_TO_OPEN"},
+                ],
+            },
+            {
+                "order_id": "WB_SP_102",
+                "status": "FILLED",
+                "filled_qty": "1",
+                "combo_type": "VERTICAL",
+                "filled_time": "2026-11-18T15:40:00Z",
+                "legs": [
+                    {"leg_id": "1", "side": "SELL", "symbol": "QQQ261120C00500000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "0.40", "position_intent": "SELL_TO_CLOSE"},
+                    {"leg_id": "2", "side": "BUY", "symbol": "QQQ261120C00505000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "0.00", "position_intent": "BUY_TO_CLOSE"},
+                ],
+            },
+            # OTO parent container must NOT create a combo_group_id!
+            {
+                "order_id": "WB_OTO_200",
+                "combo_type": "OTO",
+                "status": "FILLED",
+                "orders": [
+                    {"order_id": "WB_OTO_200_A", "status": "FILLED", "side": "BUY", "symbol": "IWM261120C00220000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "1.50", "filled_time": "2026-11-18T14:45:00Z"},
+                    {"order_id": "WB_OTO_200_B", "status": "FILLED", "side": "SELL", "symbol": "IWM261120C00225000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "0.80", "filled_time": "2026-11-18T14:45:00Z"},
+                ],
+            },
+        ]
+        wb_execs, _, _, _, _ = broker_sync._parse_webull_api_orders(wb_orders, wb_acct, today_et_str="2026-11-21")
+        qqq_wb = [e for e in wb_execs if e["underlying"] == "QQQ"]
+        iwm_wb = [e for e in wb_execs if e["underlying"] == "IWM"]
+        self.assertEqual(len(qqq_wb), 4)
+        self.assertTrue(all(str(e["combo_group_id"]).startswith("cg1_") for e in qqq_wb))
+        self.assertEqual(len(iwm_wb), 2)
+        self.assertTrue(all(e["combo_group_id"] is None for e in iwm_wb))
+        self.db.ingest_executions(wb_execs, source_label="webull_api")
+        d18_wb = self.db.get_day_detail("2026-11-18", account=wb_acct)
+        self.assertEqual(len(d18_wb["trades"]), 1)
+        self.assertEqual(d18_wb["trades"][0]["strategy_type"], "VERTICAL")
+        self.assertAlmostEqual(d18_wb["trades"][0]["gross_pnl"], -80.00, places=2)
+
+        # 3. Duplicate self-heal COALESCE preservation (`_heal_duplicate_schwab_tx_on_startup`)
+        conn = self.db._connect()
+        try:
+            # Create shifted-index sc_tx1 dup carrying combo_group_id while keep has NULL
+            keep_eid = "aa" * 32
+            dup_eid = "bb" * 32
+            conn.execute("BEGIN IMMEDIATE;")
+            for eid_x, sk_x, cg_x, cs_x, seq_x, crt_x in [
+                (keep_eid, f"sc_tx1|{sc_acct}|999888|1", None, None, 9001, "2026-11-19T14:30:00Z"),
+                (dup_eid, f"sc_tx1|{sc_acct}|999888|4", "cg1_preserved1234567890", "VERTICAL", 9002, "2026-11-20T14:30:00Z"),
+            ]:
+                conn.execute(
+                    """
+                    INSERT INTO executions (
+                        exec_id, account, exec_time_utc, exec_time_et, trade_date_et, source_seq,
+                        symbol, underlying, asset_type, multiplier, side, pos_effect, qty, price,
+                        commission, fees, fees_status, source, raw_ref, combo_group_id, combo_strategy
+                    ) VALUES (?, ?, '2026-11-19T14:30:00Z', '2026-11-19 09:30:00', '2026-11-19', ?,
+                              'NVDA 261120C140', 'NVDA', 'OPTION', '100', 'BUY', 'TO OPEN', '1', '2.00',
+                              '0.65', '0.02', 'final', 'schwab_tx', 'test', ?, ?)
+                    """,
+                    (eid_x, sc_acct, seq_x, cg_x, cs_x),
+                )
+                conn.execute(
+                    "INSERT INTO exec_aliases (source, source_key, exec_id, created_at_utc) VALUES ('schwab_tx', ?, ?, ?)",
+                    (sk_x, eid_x, crt_x),
+                )
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+        heal_res = self.db._heal_duplicate_schwab_tx_on_startup()
+        self.assertEqual(heal_res["healed_duplicates"], 1)
+        conn = self.db._connect()
+        try:
+            kept_r = conn.execute("SELECT combo_group_id, combo_strategy FROM executions WHERE exec_id = ?", (keep_eid,)).fetchone()
+            self.assertEqual(kept_r["combo_group_id"], "cg1_preserved1234567890")
+            self.assertEqual(kept_r["combo_strategy"], "VERTICAL")
+        finally:
+            conn.close()
+
+        # 4. Mixed-granularity reconcile_schwab_days partial combo protection (_combo_group_partial never half-stamps)
+        cg_mix = journal_db.make_opaque_combo_group_id("mix_partial_guard")
+        # Seed existing DB day with 2 fills of 600C (split 1+1) + 1 fill of 605C (total qty 3)
+        self.db.ingest_executions(
+            [
+                {
+                    "account": sc_acct,
+                    "exec_time_utc": "2026-11-24T15:00:00Z",
+                    "exec_time_et": "2026-11-24 10:00:00",
+                    "trade_date_et": "2026-11-24",
+                    "symbol": "AMD 261127C160",
+                    "underlying": "AMD",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("2.00"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "mix_db_1",
+                },
+                {
+                    "account": sc_acct,
+                    "exec_time_utc": "2026-11-24T15:00:01Z",
+                    "exec_time_et": "2026-11-24 10:00:01",
+                    "trade_date_et": "2026-11-24",
+                    "symbol": "AMD 261127C160",
+                    "underlying": "AMD",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("2.00"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "mix_db_2",
+                },
+                {
+                    "account": sc_acct,
+                    "exec_time_utc": "2026-11-24T15:00:00Z",
+                    "exec_time_et": "2026-11-24 10:00:00",
+                    "trade_date_et": "2026-11-24",
+                    "symbol": "AMD 261127C165",
+                    "underlying": "AMD",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "SELL",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("2"),
+                    "price": Decimal("1.00"),
+                    "commission": Decimal("1.30"),
+                    "fees": Decimal("0.04"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "mix_db_3",
+                },
+            ],
+            source_label="schwab_tx",
+        )
+        # Incoming By-Order collapsed combo (qty 2 on 160C fails 1:1 pairing against split 1+1, while qty 2 on 165C pairs!)
+        inc_mix = [
+            {
+                "account": sc_acct,
+                "exec_time_utc": "2026-11-24T15:00:00Z",
+                "exec_time_et": "2026-11-24 10:00:00",
+                "trade_date_et": "2026-11-24",
+                "symbol": "AMD 261127C160",
+                "underlying": "AMD",
+                "asset_type": "OPTION",
+                "multiplier": Decimal("100"),
+                "side": "BUY",
+                "pos_effect": "TO OPEN",
+                "qty": Decimal("2"),
+                "price": Decimal("2.00"),
+                "commission": Decimal("1.30"),
+                "fees": Decimal("0.04"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "mix_inc_1",
+                "combo_group_id": cg_mix,
+                "combo_strategy": "VERTICAL",
+            },
+            {
+                "account": sc_acct,
+                "exec_time_utc": "2026-11-24T15:00:00Z",
+                "exec_time_et": "2026-11-24 10:00:00",
+                "trade_date_et": "2026-11-24",
+                "symbol": "AMD 261127C165",
+                "underlying": "AMD",
+                "asset_type": "OPTION",
+                "multiplier": Decimal("100"),
+                "side": "SELL",
+                "pos_effect": "TO OPEN",
+                "qty": Decimal("2"),
+                "price": Decimal("1.00"),
+                "commission": Decimal("1.30"),
+                "fees": Decimal("0.04"),
+                "fees_status": "final",
+                "source": "tos_csv",
+                "source_key": "mix_inc_2",
+                "combo_group_id": cg_mix,
+                "combo_strategy": "VERTICAL",
+            },
+        ]
+        chosen_m, _, _, _, _, _ = self.db.reconcile_schwab_days({(sc_acct, "2026-11-24"): inc_mix})
+        self.assertEqual(len(chosen_m), 1)
+        self.assertTrue(chosen_m[0].get("_combo_group_partial"))
+        self.db.ingest_executions(chosen_m, source_label="tos_csv")
+        conn = self.db._connect()
+        try:
+            amd_cgs = [r["combo_group_id"] for r in conn.execute("SELECT combo_group_id FROM executions WHERE underlying = 'AMD'").fetchall()]
+            self.assertTrue(all(x is None for x in amd_cgs))  # Never half-stamped!
+        finally:
+            conn.close()
+
+    def test_legacy_tos_parser_ver_reparse_gate_n1_annotation_merge_and_golden_single_leg_parity(self) -> None:
+        # Simulate a legacy v2.10 database: import ToS vertical CSV, then downgrade its executions to NULL
+        # combo_group_id and its import_files row to parser_ver=1 (plus a Webull CSV at parser_ver=1),
+        # save per-leg notes/tags/1R on the 2 ungrouped legs, and verify BOTH upload and folder scan upgrade once!
+        tos_bytes = _build_tos_csv(
+            "*****444SCHW",
+            "since 11/20/26 through 11/20/26",
+            cb_rows=[
+                '11/20/26,10:00:00,TRD,="1",BOT +1 VERTICAL SPY 100 20 NOV 26 600/605 CALL @1.40 CBOE,-0.04,-1.30,-140.00,5000.00',
+                '11/20/26,11:00:00,TRD,="2",SOLD -1 VERTICAL SPY 100 20 NOV 26 600/605 CALL @2.10 CBOE,-0.04,-1.30,210.00,5000.00',
+            ],
+            ath_rows_newest_first=[
+                ',11/20/26 11:00:00,VERTICAL,SELL,-1,TO CLOSE,SPY,3.50,20 NOV 26,600,CALL,2.10,LMT',
+                ',,VERTICAL,BUY,+1,TO CLOSE,SPY,1.40,20 NOV 26,605,CALL,,LMT',
+                ',11/20/26 10:00:00,VERTICAL,BUY,+1,TO OPEN,SPY,3.50,20 NOV 26,600,CALL,1.40,LMT',
+                ',,VERTICAL,SELL,-1,TO OPEN,SPY,2.10,20 NOV 26,605,CALL,,LMT',
+            ],
+        ).encode("utf-8-sig")
+        wb_bytes = (
+            "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n"
+            "APPLE,AAPL,Buy,Filled,10,10,220.00,220.00,DAY,11/20/2026 09:31:00 EST,11/20/2026 09:31:01 EST\n"
+            "APPLE,AAPL,Sell,Filled,10,10,221.00,221.00,DAY,11/20/2026 09:35:00 EST,11/20/2026 09:35:01 EST\n"
+        ).encode("utf-8")
+
+        self.db.import_csv_files([("tos_sp.csv", tos_bytes), ("wb_ord.csv", wb_bytes)])
+        # Downgrade DB to simulate pre-v2.11 state
+        conn = self.db._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("UPDATE executions SET combo_group_id = NULL, combo_strategy = NULL")
+            conn.execute("UPDATE import_files SET parser_ver = 1")
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+        self.db.rebuild_trades()
+        self.assertTrue(self.db.has_legacy_unparsed_tos_options())
+
+        # Ungrouped state has 2 SPY leg trades; attach per-leg notes/tags and 1R risk to leg 1
+        d_legacy = self.db.get_day_detail("2026-11-20")
+        spy_legs = sorted([t for t in d_legacy["trades"] if t["symbol"].startswith("SPY ")], key=lambda x: x["symbol"])
+        self.assertEqual(len(spy_legs), 2)
+        self.db.save_trade_annotation(spy_legs[0]["trade_id"], notes="Breakout vertical", tags=["Breakout", "SPY"])
+        self.db.save_trade_annotation(spy_legs[1]["trade_id"], notes="Short cap wing", tags=["SPY", "DefinedRisk"])
+        self.db.save_trade_risk(spy_legs[0]["trade_id"], planned_risk_dollars=140.00)
+
+        # Re-upload BOTH files WITHOUT force_rescan -> Webull stays skipped, ToS re-parses once!
+        up_res = self.db.import_csv_files([("tos_sp.csv", tos_bytes), ("wb_ord.csv", wb_bytes)], force_rescan=False)
+        self.assertEqual(up_res["files_unchanged_skipped"], 1)  # wb_ord.csv skipped!
+        self.assertEqual(up_res["tos_files"], 1)
+        self.assertGreaterEqual(up_res["combo_upgraded_fills"], 4)
+        self.assertFalse(self.db.has_legacy_unparsed_tos_options())
+
+        # Verify N:1 lossless annotation merge onto the new grouped SPY vertical!
+        d_after = self.db.get_day_detail("2026-11-20")
+        spy_grouped = [t for t in d_after["trades"] if t["symbol"].startswith("SPY ")]
+        self.assertEqual(len(spy_grouped), 1)
+        g_tr = spy_grouped[0]
+        self.assertEqual(g_tr["strategy_type"], "VERTICAL")
+        self.assertIn("Breakout vertical", g_tr["notes"])
+        self.assertIn("Short cap wing", g_tr["notes"])
+        self.assertEqual(g_tr["tags"], ["Breakout", "SPY", "DefinedRisk"])
+        self.assertAlmostEqual(g_tr["planned_risk_dollars"], 140.00, places=2)
+        self.assertEqual(g_tr["risk_source"], "manual_dollars")
+        self.assertIsNone(g_tr["planned_stop_price"])
+
+        # Subsequent upload skips BOTH files (O(1) SHA-256)
+        up_res2 = self.db.import_csv_files([("tos_sp.csv", tos_bytes), ("wb_ord.csv", wb_bytes)], force_rescan=False)
+        self.assertEqual(up_res2["files_unchanged_skipped"], 2)
+
+        # Verify Watched Folder Scan (`import_csv_folder`) ALSO bypasses legacy parser_ver=1 once without force_rescan!
+        conn = self.db._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("UPDATE executions SET combo_group_id = NULL, combo_strategy = NULL WHERE source = 'tos_csv'")
+            conn.execute("UPDATE import_files SET parser_ver = 1 WHERE file_name = 'tos_sp.csv'")
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+        self.db.rebuild_trades()
+        self.assertTrue(self.db.has_legacy_unparsed_tos_options())
+
+        fld = self.tmp_path / "watched_v211"
+        fld.mkdir()
+        (fld / "tos_sp.csv").write_bytes(tos_bytes)
+        (fld / "wb_ord.csv").write_bytes(wb_bytes)
+        fld_res = self.db.import_csv_folder(str(fld), force_rescan=False)
+        self.assertEqual(fld_res["tos_files"], 1)
+        self.assertEqual(fld_res["files_unchanged_skipped"], 1)
+        self.assertFalse(self.db.has_legacy_unparsed_tos_options())
+
+        # Golden single-leg parity: pure single-leg option bucket gets exact v2.10 trade_id (`rt1|...`)
+        self.db.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_444",
+                    "exec_time_utc": "2026-11-20T14:30:00Z",
+                    "exec_time_et": "2026-11-20 09:30:00",
+                    "trade_date_et": "2026-11-20",
+                    "symbol": "MSFT 261120C450",
+                    "underlying": "MSFT",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("3.00"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "golden_single_1",
+                },
+                {
+                    "account": "SCHWAB_444",
+                    "exec_time_utc": "2026-11-20T14:45:00Z",
+                    "exec_time_et": "2026-11-20 09:45:00",
+                    "trade_date_et": "2026-11-20",
+                    "symbol": "MSFT 261120C450",
+                    "underlying": "MSFT",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "SELL",
+                    "pos_effect": "TO CLOSE",
+                    "qty": Decimal("1"),
+                    "price": Decimal("4.20"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "golden_single_2",
+                },
+            ],
+            source_label="tos_csv",
+        )
+        msft_tr = next(t for t in self.db.get_day_detail("2026-11-20")["trades"] if t["symbol"] == "MSFT 261120C450")
+        eid1 = hashlib.sha256(b"tos_csv:golden_single_1").hexdigest()
+        exp_tid = hashlib.sha256(f"rt1|SCHWAB_444|MSFT 261120C450|OPTION|Long|2026-11-20T14:30:00Z|{eid1}|0".encode("utf-8")).hexdigest()[:24]
+        self.assertEqual(msft_tr["trade_id"], exp_tid)
+        self.assertFalse(msft_tr["is_spread"])
+
+    def test_spread_container_fifo_lifecycle_scale_in_flip_legout_rolls_and_affinity(self) -> None:
+        acct = "SCHWAB_FIFO1"
+
+        def _mk(ts_u, ts_e, sym, und, side, qty, px, sk, pe="AUTO", cg=None, cs=None):
+            return {
+                "account": acct,
+                "exec_time_utc": ts_u,
+                "exec_time_et": ts_e,
+                "trade_date_et": ts_e[:10],
+                "symbol": sym,
+                "underlying": und,
+                "asset_type": "OPTION",
+                "multiplier": Decimal("100"),
+                "side": side,
+                "pos_effect": pe,
+                "qty": Decimal(str(qty)),
+                "price": Decimal(str(px)),
+                "commission": Decimal("0.65"),
+                "fees": Decimal("0.02"),
+                "fees_status": "final",
+                "source": "schwab_tx",
+                "source_key": sk,
+                "combo_group_id": cg,
+                "combo_strategy": cs,
+            }
+
+        # Scenario 1: Container-affinity combo close over earlier same-strike single option!
+        # 09:30 standalone BUY +1 SPY 600C; 09:35 open SPY 600C/605C vertical; 10:00 close SPY 600C/605C vertical
+        cg_aff_o = journal_db.make_opaque_combo_group_id("aff_open")
+        cg_aff_c = journal_db.make_opaque_combo_group_id("aff_close")
+        self.db.ingest_executions(
+            [
+                _mk("2026-11-20T14:30:00Z", "2026-11-20 09:30:00", "SPY 261120C600", "SPY", "BUY", 1, "5.00", "aff1", "TO OPEN"),
+                _mk("2026-11-20T14:35:00Z", "2026-11-20 09:35:00", "SPY 261120C600", "SPY", "BUY", 1, "4.00", "aff2", "TO OPEN", cg_aff_o, "VERTICAL"),
+                _mk("2026-11-20T14:35:00Z", "2026-11-20 09:35:00", "SPY 261120C605", "SPY", "SELL", 1, "2.00", "aff3", "TO OPEN", cg_aff_o, "VERTICAL"),
+                _mk("2026-11-20T15:00:00Z", "2026-11-20 10:00:00", "SPY 261120C600", "SPY", "SELL", 1, "4.50", "aff4", "TO CLOSE", cg_aff_c, "VERTICAL"),
+                _mk("2026-11-20T15:00:00Z", "2026-11-20 10:00:00", "SPY 261120C605", "SPY", "BUY", 1, "1.80", "aff5", "TO CLOSE", cg_aff_c, "VERTICAL"),
+            ],
+            source_label="schwab_tx",
+        )
+        d20 = self.db.get_day_detail("2026-11-20", account=acct)
+        # The vertical closed cleanly (+$70 gross) and the earlier standalone 600C @ $5.00 stayed OPEN!
+        self.assertEqual(len(d20["trades"]), 1)
+        self.assertEqual(d20["trades"][0]["strategy_type"], "VERTICAL")
+        self.assertAlmostEqual(d20["trades"][0]["gross_pnl"], 70.00, places=2)
+        self.assertEqual(len(d20["open_positions"]), 1)
+        self.assertEqual(d20["open_positions"][0]["symbol"], "SPY 261120C600")
+        self.assertAlmostEqual(d20["open_positions"][0]["avg_entry"], 5.00, places=2)
+
+        # Scenario 2: Scale-in after partial exit flipping Net Debit -> Net Credit!
+        # Verifies side-invariant trade_id, lot_matches.side/symbol post-sync, and defined_max_loss = None!
+        cg_f1 = journal_db.make_opaque_combo_group_id("flip1")
+        cg_f2 = journal_db.make_opaque_combo_group_id("flip2")
+        cg_f3 = journal_db.make_opaque_combo_group_id("flip3")
+        cg_f4 = journal_db.make_opaque_combo_group_id("flip4")
+        # Open 2x QQQ Collar (+2 490P @ 1.20, -2 510C @ 1.00 -> net debit +$0.20/unit => Long)
+        self.db.ingest_executions(
+            [
+                _mk("2026-11-20T15:10:00Z", "2026-11-20 10:10:00", "QQQ 261120P490", "QQQ", "BUY", 2, "1.20", "fl1", "TO OPEN", cg_f1, "COLLAR"),
+                _mk("2026-11-20T15:10:00Z", "2026-11-20 10:10:00", "QQQ 261120C510", "QQQ", "SELL", 2, "1.00", "fl2", "TO OPEN", cg_f1, "COLLAR"),
+            ],
+            source_label="schwab_tx",
+        )
+        op_before = [o for o in self.db.get_day_detail("2026-11-20", account=acct)["open_positions"] if o["underlying"] == "QQQ"][0]
+        tid_before = op_before["trade_id"]
+        self.assertEqual(op_before["side"], "Long")
+        self.assertAlmostEqual(op_before["total_shares"], 2.0, places=4)
+        self.assertAlmostEqual(op_before["open_shares"], 2.0, places=4)
+
+        # Partial close 1x, then scale-in +2x at heavy Net Credit (490P @ 0.50, 510C @ 2.00 -> -$1.50/unit => cumulative credit!)
+        self.db.ingest_executions(
+            [
+                _mk("2026-11-20T15:15:00Z", "2026-11-20 10:15:00", "QQQ 261120P490", "QQQ", "SELL", 1, "0.90", "fl3", "TO CLOSE", cg_f2, "COLLAR"),
+                _mk("2026-11-20T15:15:00Z", "2026-11-20 10:15:00", "QQQ 261120C510", "QQQ", "BUY", 1, "1.10", "fl4", "TO CLOSE", cg_f2, "COLLAR"),
+                _mk("2026-11-20T15:20:00Z", "2026-11-20 10:20:00", "QQQ 261120P490", "QQQ", "BUY", 2, "0.50", "fl5", "TO OPEN", cg_f3, "COLLAR"),
+                _mk("2026-11-20T15:20:00Z", "2026-11-20 10:20:00", "QQQ 261120C510", "QQQ", "SELL", 2, "2.00", "fl6", "TO OPEN", cg_f3, "COLLAR"),
+                _mk("2026-11-20T15:30:00Z", "2026-11-20 10:30:00", "QQQ 261120P490", "QQQ", "SELL", 3, "0.40", "fl7", "TO CLOSE", cg_f4, "COLLAR"),
+                _mk("2026-11-20T15:30:00Z", "2026-11-20 10:30:00", "QQQ 261120C510", "QQQ", "BUY", 3, "1.60", "fl8", "TO CLOSE", cg_f4, "COLLAR"),
+            ],
+            source_label="schwab_tx",
+        )
+        qqq_tr = [t for t in self.db.get_day_detail("2026-11-20", account=acct)["trades"] if t["underlying"] == "QQQ"][0]
+        self.assertEqual(qqq_tr["trade_id"], tid_before)  # Side-invariant trade_id!
+        self.assertEqual(qqq_tr["side"], "Short")  # Flipped from Long -> Short!
+        self.assertEqual(qqq_tr["net_kind"], "credit")
+        self.assertAlmostEqual(qqq_tr["total_shares"], 4.0, places=4)
+        self.assertIsNone(qqq_tr["defined_max_loss"])  # Suppressed on recycled container!
+        conn = self.db._connect()
+        try:
+            lm_sides = {r["side"] for r in conn.execute("SELECT side FROM lot_matches WHERE trade_id = ?", (tid_before,)).fetchall()}
+            lm_syms = {r["symbol"] for r in conn.execute("SELECT symbol FROM lot_matches WHERE trade_id = ?", (tid_before,)).fetchall()}
+            self.assertEqual(lm_sides, {"Short"})
+            self.assertEqual(lm_syms, {qqq_tr["symbol"]})
+        finally:
+            conn.close()
+
+        # Scenario 3: Uneven legging out across 2 days (`is_legged_out` / `is_legged_day_exit`) + 2-close+1-open roll!
+        cg_lo = journal_db.make_opaque_combo_group_id("legout_o")
+        cg_rl = journal_db.make_opaque_combo_group_id("roll_2c_1o")
+        self.db.ingest_executions(
+            [
+                _mk("2026-11-20T16:00:00Z", "2026-11-20 11:00:00", "IWM 261127C220", "IWM", "BUY", 2, "3.00", "lo1", "TO OPEN", cg_lo, "VERTICAL"),
+                _mk("2026-11-20T16:00:00Z", "2026-11-20 11:00:00", "IWM 261127C225", "IWM", "SELL", 2, "1.50", "lo2", "TO OPEN", cg_lo, "VERTICAL"),
+                # Leg out ONLY 1x 220C on Nov 20 (uneven!)
+                _mk("2026-11-20T17:00:00Z", "2026-11-20 12:00:00", "IWM 261127C220", "IWM", "SELL", 1, "3.50", "lo3", "TO CLOSE"),
+                # Next day Nov 23: close remaining 1x 220C + 2x 225C + open 1x 230C (2-close + 1-open roll!)
+                _mk("2026-11-23T15:00:00Z", "2026-11-23 10:00:00", "IWM 261127C220", "IWM", "SELL", 1, "4.00", "lo4", "TO CLOSE", cg_rl, "ROLL"),
+                _mk("2026-11-23T15:00:00Z", "2026-11-23 10:00:00", "IWM 261127C225", "IWM", "BUY", 2, "2.00", "lo5", "TO CLOSE", cg_rl, "ROLL"),
+                _mk("2026-11-23T15:00:00Z", "2026-11-23 10:00:00", "IWM 261127C230", "IWM", "BUY", 1, "1.00", "lo6", "TO OPEN", cg_rl, "ROLL"),
+            ],
+            source_label="schwab_tx",
+        )
+        d20_iwm = [t for t in self.db.get_day_detail("2026-11-20", account=acct)["trades"] if t["underlying"] == "IWM"][0]
+        d23_iwm = [t for t in self.db.get_day_detail("2026-11-23", account=acct)["trades"] if t["underlying"] == "IWM"][0]
+        self.assertTrue(d20_iwm["is_legged_out"])
+        self.assertTrue(d20_iwm["is_legged_day_exit"])
+        self.assertAlmostEqual(d20_iwm["day_closed_contracts"], 1.0, places=4)
+        self.assertTrue(d23_iwm["is_legged_day_exit"])
+        self.assertAlmostEqual(d23_iwm["day_closed_contracts"], 3.0, places=4)
+        # 1-contract remainder opened a SingleContainer (`IWM 261127C230`)!
+        d23_open_iwm = [o for o in self.db.get_day_detail("2026-11-23", account=acct)["open_positions"] if o["underlying"] == "IWM"]
+        self.assertEqual(len(d23_open_iwm), 1)
+        self.assertEqual(d23_open_iwm[0]["symbol"], "IWM 261127C230")
+        self.assertFalse(d23_open_iwm[0]["is_spread"])
+
+    def test_all_broker_manual_expiry_calendar_front_leg_shared_contract_and_undo(self) -> None:
+        acct = "SCHWAB_EXP9"
+        cg_cal = journal_db.make_opaque_combo_group_id("cal_exp")
+        # Open a Calendar spread (Short 261120 600C + Long 261218 600C) AND a standalone Short 261120 600C!
+        self.db.ingest_executions(
+            [
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-11-18T14:30:00Z",
+                    "exec_time_et": "2026-11-18 09:30:00",
+                    "trade_date_et": "2026-11-18",
+                    "symbol": "SPY 261120C600",
+                    "underlying": "SPY",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "SELL",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("2.00"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "cal_e1",
+                    "combo_group_id": cg_cal,
+                    "combo_strategy": "CALENDAR",
+                },
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-11-18T14:30:00Z",
+                    "exec_time_et": "2026-11-18 09:30:00",
+                    "trade_date_et": "2026-11-18",
+                    "symbol": "SPY 261218C600",
+                    "underlying": "SPY",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("5.00"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "cal_e2",
+                    "combo_group_id": cg_cal,
+                    "combo_strategy": "CALENDAR",
+                },
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-11-18T14:35:00Z",
+                    "exec_time_et": "2026-11-18 09:35:00",
+                    "trade_date_et": "2026-11-18",
+                    "symbol": "SPY 261120C600",
+                    "underlying": "SPY",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "SELL",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("1.80"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "cal_e3",
+                },
+            ],
+            source_label="tos_csv",
+        )
+        # On 2026-11-25 (now_et_date_str in tests is 2026-12-29, so 261120 is past, 261218 is past in Dec 29;
+        # use an explicit 2029 back-leg to guarantee partial calendar expiry regardless of clock!)
+        self.db.ingest_executions(
+            [
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-11-18T14:40:00Z",
+                    "exec_time_et": "2026-11-18 09:40:00",
+                    "trade_date_et": "2026-11-18",
+                    "symbol": "QQQ 261120C500",
+                    "underlying": "QQQ",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "SELL",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("1.50"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "cal_q1",
+                    "combo_group_id": journal_db.make_opaque_combo_group_id("cal_q"),
+                    "combo_strategy": "CALENDAR",
+                },
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-11-18T14:40:00Z",
+                    "exec_time_et": "2026-11-18 09:40:00",
+                    "trade_date_et": "2026-11-18",
+                    "symbol": "QQQ 291221C500",
+                    "underlying": "QQQ",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("6.50"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "tos_csv",
+                    "source_key": "cal_q2",
+                    "combo_group_id": journal_db.make_opaque_combo_group_id("cal_q"),
+                    "combo_strategy": "CALENDAR",
+                },
+            ],
+            source_label="tos_csv",
+        )
+        ops = self.db.get_day_detail("2026-11-20", account=acct)["open_positions"]
+        by_sym = {o["symbol"]: o for o in ops}
+        # QQQ calendar has expired front leg (261120) and live back leg (291221) -> partial calendar expiry!
+        qqq_cal = by_sym["QQQ 261120/291221 500C"]
+        self.assertTrue(qqq_cal["can_expire_worthless"])
+        self.assertTrue(qqq_cal["is_partial_calendar_expiry"])
+        self.assertTrue(qqq_cal["has_short_leg"])
+        self.assertAlmostEqual(qqq_cal["estimated_expiry_pnl"], 150.00, places=2)  # Short front leg @ $1.50 -> +$150!
+
+        # SPY calendar & standalone share SPY 261120C600 -> shared_contract_trade_count == 2!
+        spy_cal = by_sym["SPY 261120/261218 600C"]
+        self.assertEqual(spy_cal["shared_contract_trade_count"], 2)
+
+        # Health diagnostics counts past-expiry spreads!
+        health = self.db.get_diagnostic_db_health()
+        self.assertEqual(health["open_past_expiry_options_count"], 3)
+
+        # Expire QQQ calendar front leg only (using today_et_str="2026-11-25") -> front leg closes (+$150), back leg stays OPEN!
+        self.db.expire_open_option_trades([qqq_cal["trade_id"]], today_et_str="2026-11-25")
+        d20_after = self.db.get_day_detail("2026-11-20", account=acct)
+        qqq_day_tr = [t for t in d20_after["trades"] if t["trade_id"] == qqq_cal["trade_id"]]
+        self.assertEqual(len(qqq_day_tr), 1)
+        self.assertAlmostEqual(qqq_day_tr[0]["gross_pnl"], 150.00, places=2)
+        self.assertTrue(qqq_day_tr[0]["has_manual_expiry"])
+        qqq_still_open = [o for o in d20_after["open_positions"] if o["trade_id"] == qqq_cal["trade_id"]]
+        self.assertEqual(len(qqq_still_open), 1)
+        self.assertFalse(qqq_still_open[0]["can_expire_worthless"])  # Only 291221 back leg remains!
+
+        # Undo restores QQQ calendar front leg cleanly!
+        self.db.undo_manual_option_expiry(qqq_cal["trade_id"])
+        qqq_restored = [o for o in self.db.get_day_detail("2026-11-20", account=acct)["open_positions"] if o["trade_id"] == qqq_cal["trade_id"]][0]
+        self.assertTrue(qqq_restored["can_expire_worthless"])
+
+        # Expiring SPY calendar closes BOTH shared SPY 261120C600 contracts (calendar + standalone) cleanly!
+        self.db.expire_open_option_trades([spy_cal["trade_id"]], today_et_str="2026-12-20")
+        d_spy_ops = [o for o in self.db.get_day_detail("2026-12-18", account=acct)["open_positions"] if o["underlying"] == "SPY"]
+        self.assertEqual(len(d_spy_ops), 0)
+
+    def test_defined_max_loss_solver_ignore_spx_family_4quadrant_r_parity_1m_chart_and_pnlbak(self) -> None:
+        # 1. Exact piecewise-linear defined_max_loss solver unit verification
+        def _lg(exp, right, strike, d, qty):
+            return {"expiry_yymmdd": exp, "right": right, "strike_dec": Decimal(str(strike)), "dir": d, "entry_qty": Decimal(str(qty))}
+
+        # Debit vertical: +1 600C, -1 605C for $1.40 debit ($140) -> max loss $140
+        self.assertEqual(
+            journal_db.compute_spread_defined_max_loss([_lg("261120", "C", 600, "Long", 1), _lg("261120", "C", 605, "Short", 1)], Decimal("140"), False),
+            "140",
+        )
+        # Credit put vertical: +1 595P, -1 600P for $1.40 credit (-$140) -> max loss $360
+        self.assertEqual(
+            journal_db.compute_spread_defined_max_loss([_lg("261120", "P", 595, "Long", 1), _lg("261120", "P", 600, "Short", 1)], Decimal("-140"), False),
+            "360",
+        )
+        # Broken-wing call butterfly: +1 600C, -2 605C, +1 615C for $0.50 credit (-$50) -> max loss $450
+        self.assertEqual(
+            journal_db.compute_spread_defined_max_loss(
+                [_lg("261120", "C", 600, "Long", 1), _lg("261120", "C", 605, "Short", 2), _lg("261120", "C", 615, "Long", 1)],
+                Decimal("-50"),
+                False,
+            ),
+            "450",
+        )
+        # Iron Condor: +1 5950P, -1 5960P, -1 6040C, +1 6050C for $2.50 credit (-$250) -> max loss $750
+        self.assertEqual(
+            journal_db.compute_spread_defined_max_loss(
+                [
+                    _lg("261120", "P", 5950, "Long", 1),
+                    _lg("261120", "P", 5960, "Short", 1),
+                    _lg("261120", "C", 6040, "Short", 1),
+                    _lg("261120", "C", 6050, "Long", 1),
+                ],
+                Decimal("-250"),
+                False,
+            ),
+            "750",
+        )
+        # Call ratio (+1 600C, -2 605C) -> None; Put ratio (+1 600P, -2 595P) -> None; Multi-expiry -> None; Recycled -> None
+        self.assertIsNone(journal_db.compute_spread_defined_max_loss([_lg("261120", "C", 600, "Long", 1), _lg("261120", "C", 605, "Short", 2)], Decimal("10"), False))
+        self.assertIsNone(journal_db.compute_spread_defined_max_loss([_lg("261120", "P", 600, "Long", 1), _lg("261120", "P", 595, "Short", 2)], Decimal("10"), False))
+        self.assertIsNone(journal_db.compute_spread_defined_max_loss([_lg("261120", "C", 600, "Short", 1), _lg("261218", "C", 600, "Long", 1)], Decimal("200"), False))
+        self.assertIsNone(journal_db.compute_spread_defined_max_loss([_lg("261120", "C", 600, "Long", 1), _lg("261120", "C", 605, "Short", 1)], Decimal("140"), True))
+
+        # 2. Full SPX Iron Condor + SPY Vertical across 2 sessions -> 4-quadrant R parity, By Ticker/Volume reconciliation,
+        # 64-char underlying 1m chart (sibling_count == 1, 4 strikes, OPTION stop line excluded), AI digest sanitization,
+        # Always Ignore SPX across SPX/SPXW/SPX.X, and .pnlbak + .prev compatibility!
+        ic_csv = _build_tos_csv(
+            "*****909SCHW",
+            "since 11/19/26 through 11/20/26",
+            cb_rows=[
+                '11/19/26,10:00:00,TRD,="1",SOLD -1 IRON CONDOR SPXW 100 20 NOV 26 5950/5960/6040/6050 @2.50 CBOE,-0.12,-2.60,250.00,50000.00',
+                '11/20/26,10:30:00,TRD,="2",BOT +1 IRON CONDOR SPXW 100 20 NOV 26 5950/5960/6040/6050 @1.00 CBOE,-0.12,-2.60,-100.00,50000.00',
+                '11/20/26,11:00:00,TRD,="3",BOT +1 VERTICAL SPY 100 20 NOV 26 600/605 CALL @1.40 CBOE,-0.04,-1.30,-140.00,50000.00',
+                '11/20/26,11:30:00,TRD,="4",SOLD -1 VERTICAL SPY 100 20 NOV 26 600/605 CALL @2.40 CBOE,-0.04,-1.30,240.00,50000.00',
+            ],
+            ath_rows_newest_first=[
+                ',11/20/26 11:30:00,VERTICAL,SELL,-1,TO CLOSE,SPY,3.50,20 NOV 26,600,CALL,2.40,LMT',
+                ',,VERTICAL,BUY,+1,TO CLOSE,SPY,1.10,20 NOV 26,605,CALL,,LMT',
+                ',11/20/26 11:00:00,VERTICAL,BUY,+1,TO OPEN,SPY,3.50,20 NOV 26,600,CALL,1.40,LMT',
+                ',,VERTICAL,SELL,-1,TO OPEN,SPY,2.10,20 NOV 26,605,CALL,,LMT',
+                ',11/20/26 10:30:00,IRON CONDOR,SELL,-1,TO CLOSE,SPXW,0.20,20 NOV 26,5950,PUT,1.00,LMT',
+                ',,IRON CONDOR,BUY,+1,TO CLOSE,SPXW,0.70,20 NOV 26,5960,PUT,,LMT',
+                ',,IRON CONDOR,BUY,+1,TO CLOSE,SPXW,0.70,20 NOV 26,6040,CALL,,LMT',
+                ',,IRON CONDOR,SELL,-1,TO CLOSE,SPXW,0.20,20 NOV 26,6050,CALL,,LMT',
+                ',11/19/26 10:00:00,IRON CONDOR,BUY,+1,TO OPEN,SPXW,0.50,20 NOV 26,5950,PUT,-2.50,LMT',
+                ',,IRON CONDOR,SELL,-1,TO OPEN,SPXW,1.75,20 NOV 26,5960,PUT,,LMT',
+                ',,IRON CONDOR,SELL,-1,TO OPEN,SPXW,1.75,20 NOV 26,6040,CALL,,LMT',
+                ',,IRON CONDOR,BUY,+1,TO OPEN,SPXW,0.50,20 NOV 26,6050,CALL,,LMT',
+            ],
+        ).encode("utf-8-sig")
+        self.db.import_csv_files([("spx_ic.csv", ic_csv)])
+        d20 = self.db.get_day_detail("2026-11-20")
+        self.assertEqual(len(d20["trades"]), 2)
+        ic_tr = next(t for t in d20["trades"] if t["strategy_type"] == "IRON CONDOR")
+        spy_tr = next(t for t in d20["trades"] if t["strategy_type"] == "VERTICAL")
+        self.assertEqual(ic_tr["symbol"], "SPXW 261120 5950P/5960P/6040C/6050C")
+        self.assertAlmostEqual(ic_tr["defined_max_loss"], 750.00, places=2)
+        self.assertAlmostEqual(spy_tr["defined_max_loss"], 140.00, places=2)
+
+        # Save 1R using defined_max_loss and verify 4-quadrant [Net | Gross] x [$ | R] parity + By Ticker volume parity
+        self.db.save_trade_risk(ic_tr["trade_id"], planned_risk_dollars=ic_tr["defined_max_loss"])
+        self.db.save_trade_risk(spy_tr["trade_id"], planned_risk_dollars=spy_tr["defined_max_loss"])
+        st_net = self.db.get_detailed_stats(pnl_mode="net")
+        st_gross = self.db.get_detailed_stats(pnl_mode="gross")
+        cal_net = self.db.get_calendar_month(2026, 11, pnl_mode="net")
+        d20_net = self.db.get_day_detail("2026-11-20", pnl_mode="net")
+        d20_gross = self.db.get_day_detail("2026-11-20", pnl_mode="gross")
+
+        self.assertAlmostEqual(st_net["metrics"]["total_pnl"], cal_net["monthly_pnl"], places=2)
+        self.assertAlmostEqual(st_net["metrics"]["total_pnl"], d20_net["summary"]["day_pnl"], places=2)
+        self.assertAlmostEqual(st_gross["metrics"]["total_pnl"], d20_gross["summary"]["day_pnl"], places=2)
+        self.assertAlmostEqual(st_net["r_metrics"]["total_r"], cal_net["monthly_r"], places=2)
+        self.assertAlmostEqual(st_net["r_metrics"]["total_r"], d20_net["summary"]["day_r"], places=2)
+        self.assertAlmostEqual(st_gross["r_metrics"]["total_r"], d20_gross["summary"]["day_r"], places=2)
+        # Contract volume: IC (4 entry contracts * 2 = 8) + SPY (2 entry contracts * 2 = 4) = 12 == lot_matches day_vol!
+        tk_vol_sum = sum(b["volume"] for b in st_net["breakdowns"]["ticker"])
+        self.assertAlmostEqual(tk_vol_sum, 12.0, places=2)
+        self.assertAlmostEqual(d20_net["summary"]["volume"], 12.0, places=2)
+
+        # 64-char SPX Iron Condor 1m underlying chart: spec, session context, aux (sibling_count == 1)
+        ic_sym = ic_tr["symbol"]
+        spec = journal_db.resolve_chart_instrument_spec(ic_sym, asset_type="OPTION")
+        self.assertTrue(spec["resolvable"])
+        self.assertTrue(spec["is_option"])
+        self.assertTrue(spec["is_spread"])
+        self.assertEqual(spec["cache_symbol"], "$SPX")
+        self.assertEqual(spec["display_underlying"], "SPX")
+        self.assertEqual(spec["strikes"], [5950.0, 5960.0, 6040.0, 6050.0])
+
+        # Also check 60-char Double Diagonal resolves cleanly
+        dd_sym = "SPXW 261120 5950P/261127 5960P/261120 6040C/261127 6050C"
+        self.assertLessEqual(len(dd_sym), 64)
+        self.assertEqual(journal_db.normalize_chart_symbol(dd_sym), dd_sym)
+        dd_spec = journal_db.resolve_chart_instrument_spec(dd_sym, asset_type="OPTION")
+        self.assertTrue(dd_spec["resolvable"])
+        self.assertEqual(dd_spec["cache_symbol"], "$SPX")
+        self.assertEqual(dd_spec["strikes"], [5950.0, 5960.0, 6040.0, 6050.0])
+
+        ctx_ic = self.db.get_chart_session_context(ic_sym, "2026-11-20")
+        self.assertTrue(ctx_ic["traded"])
+        self.assertEqual(len(ctx_ic["fills"]), 4)
+        self.assertEqual(sorted(f["strike"] for f in ctx_ic["fills"]), [5950.0, 5960.0, 6040.0, 6050.0])
+        aux_ic = self.db.get_underlying_chart_day_aux(spec, ic_sym, "2026-11-20")
+        self.assertEqual(aux_ic["sibling_overlay"]["sibling_count"], 1)
+
+        # AI behavioral digest & prompt sanitization: price_move_pct is None on spreads, no raw legs_json / cg1_
+        dig_s = self.db.build_behavioral_digest(scope_type="session", trade_date_et="2026-11-20")
+        for ti in dig_s["chronological_tape"]:
+            self.assertIsNone(ti["price_move_pct"])
+            self.assertNotIn("legs_json", ti)
+            self.assertNotIn("combo_group_id", ti)
+        prompt_out = journal_server.build_sanitized_ai_prompt(dig_s)
+        self.assertIn("IRON CONDOR", prompt_out["prompt_text"])
+        self.assertNotIn("cg1_", prompt_out["prompt_text"])
+        self.assertNotIn("defined_max_loss", prompt_out["prompt_text"])
+
+        # Always Ignore SPX excludes SPX, SPXW, and SPX.X spreads/options uniformly!
+        self.db.add_ignored_ticker("SPX", account_scope="ALL")
+        d20_ign = self.db.get_day_detail("2026-11-20")
+        self.assertEqual([t["underlying"] for t in d20_ign["trades"]], ["SPY"])
+        self.assertEqual([t["underlying"] for t in d20_ign["excluded_trades"]], ["SPX"])
+        self.db.remove_ignored_ticker("SPX", account_scope="ALL")
+
+        # .pnlbak export/restore compatibility + SCHEMA_VERSION == 2 + zero new tables/indexes
+        bak_path = str(self.tmp_path / "v211_test.pnlbak")
+        journal_db.write_journal_backup_file(
+            self.db,
+            bak_path,
+            passphrase="TestPassphrase2026!",
+            include_secrets=False,
+        )
+        stage_dir = str(self.tmp_path / "stage_v211")
+        staged = journal_db.stage_journal_backup_restore(
+            bak_path,
+            stage_dir,
+            passphrase="TestPassphrase2026!",
+        )
+        self.assertEqual(staged["header"]["schema_version"], 2)
+
+        # Verify additive pre-v2_11.bak upgrade backup on a v2.10-shaped DB (missing v2.11 cols)
+        v210_db_path = str(self.tmp_path / "upgrade_v210.db")
+        v210_conn = sqlite3.connect(v210_db_path)
+        try:
+            for ddl_s in JournalDB._CORE_SCHEMA_DDL:
+                v210_conn.execute(ddl_s)
+            for alter_s in (
+                "ALTER TABLE trades ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE trades ADD COLUMN exclude_reason TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE trades ADD COLUMN is_flip_origin INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE trades ADD COLUMN planned_stop_price REAL DEFAULT NULL",
+                "ALTER TABLE trades ADD COLUMN planned_risk_dollars REAL DEFAULT NULL",
+                "ALTER TABLE trades ADD COLUMN broker_reported_sl REAL DEFAULT NULL",
+                "ALTER TABLE trade_annotations ADD COLUMN planned_stop_price REAL DEFAULT NULL",
+                "ALTER TABLE trade_annotations ADD COLUMN planned_risk_dollars REAL DEFAULT NULL",
+                "ALTER TABLE trade_annotations ADD COLUMN risk_source TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE trade_annotations ADD COLUMN entry_qty TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE lot_matches ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE daily_notes ADD COLUMN tile_label TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE ohlcv_days ADD COLUMN lookback_attempted INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE ohlcv_days ADD COLUMN bars_zblob BLOB DEFAULT NULL",
+                "PRAGMA user_version = 2",
+            ):
+                v210_conn.execute(alter_s)
+            v210_conn.commit()
+        finally:
+            v210_conn.close()
+        upgraded_db = JournalDB(v210_db_path)
+        bak_expected = self.tmp_path / "backups" / "upgrade_v210.db.pre-v2_11.bak"
+        self.assertTrue(bak_expected.is_file(), msg=f"Expected verified upgrade backup at {bak_expected}")
+        # Verify v2.10 explicit-column INSERT compatibility on upgraded v2.11 DB
+        u_conn = upgraded_db._connect()
+        try:
+            u_conn.execute(
+                """
+                INSERT INTO executions (
+                    exec_id, account, exec_time_utc, exec_time_et, trade_date_et, source_seq,
+                    symbol, underlying, asset_type, multiplier, side, pos_effect, qty, price,
+                    commission, fees, fees_status, source, raw_ref, position_id, realized_gross_pnl, broker_sl
+                ) VALUES ('prev210_test', 'SCHWAB_1111', '2026-11-20T14:30:00Z', '2026-11-20 09:30:00',
+                          '2026-11-20', 1, 'AAPL', 'AAPL', 'EQUITY', '1', 'BUY', 'TO OPEN', '10', '220',
+                          '0', '0', 'final', 'tos_csv', 'prev_test', NULL, NULL, NULL)
+                """
+            )
+            u_conn.execute(
+                "INSERT INTO import_files (file_sha256, file_name, imported_at_utc, fills_count) VALUES ('deadbeef', 'prev.csv', '2026-11-20T14:30:00Z', 1)"
+            )
+            u_conn.commit()
+            pv_def = u_conn.execute("SELECT parser_ver FROM import_files WHERE file_sha256 = 'deadbeef'").fetchone()[0]
+            self.assertEqual(pv_def, 1)
+        finally:
+            u_conn.close()
+
+        # Verify post-rollback fifo_engine_ver rebuild trigger on combo_group_id rows
+        conn = self.db._connect()
+        try:
+            ver_u = conn.execute("PRAGMA user_version;").fetchone()[0]
+            self.assertEqual(ver_u, 2)
+            # Simulate v2.10 rollback setting fifo_engine_ver = 'v2_10' while combo_group_id rows exist
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("UPDATE journal_meta SET meta_value = 'v2_10' WHERE meta_key = 'fifo_engine_ver'")
+            conn.execute("DELETE FROM trades")
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+        reopened = JournalDB(self.db_path)
+        conn2 = reopened._connect()
+        try:
+            ver_f = conn2.execute("SELECT meta_value FROM journal_meta WHERE meta_key = 'fifo_engine_ver'").fetchone()[0]
+            tr_cnt_after = conn2.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+            self.assertEqual(ver_f, journal_db.CURRENT_FIFO_ENGINE_VER)
+            self.assertEqual(tr_cnt_after, 2)
+        finally:
+            conn2.close()
+
+    def test_audit_c1_adjacent_strike_tos_vertical_roll_and_same_event_opp_dir_guard(self) -> None:
+        # C1: ToS ~VERTICAL ROLL sharing an adjacent strike (300C/305C -> 305C/310C), where ToS CSV
+        # lists TO CLOSE legs first and TO OPEN legs below (so after .reverse(), TO OPEN arrives before
+        # TO CLOSE in file order). Engine must process TO CLOSE before TO OPEN with 0 orphan quarantines,
+        # close 300C/305C cleanly, and open 305C/310C cleanly.
+        roll_csv = _build_tos_csv(
+            "*****777SCHW",
+            "since 11/20/26 through 11/20/26",
+            cb_rows=[
+                '11/20/26,10:00:00,TRD,="1",BOT +1 VERTICAL MSFT 100 20 NOV 26 300/305 CALL @1.80 CBOE,-0.04,-1.30,-180.00,10000.00',
+                '11/20/26,11:00:00,TRD,="2",BOT +1 ~VERTICAL ROLL MSFT 100 20 NOV 26 305/310/300/305 CALL @0.40 CBOE,-0.08,-2.60,-40.00,9960.00',
+            ],
+            ath_rows_newest_first=[
+                # Lead row at 11:00:00 (TO CLOSE first, TO OPEN below — reversed into TO OPEN before TO CLOSE)
+                ',11/20/26 11:00:00,~VERTICAL ROLL,SELL,-1,TO CLOSE,MSFT,4.00,20 NOV 26,300,CALL,.40,LMT',
+                ',,~VERTICAL ROLL,BUY,+1,TO CLOSE,MSFT,2.10,20 NOV 26,305,CALL,,LMT',
+                ',,~VERTICAL ROLL,BUY,+1,TO OPEN,MSFT,2.10,20 NOV 26,305,CALL,,LMT',
+                ',,~VERTICAL ROLL,SELL,-1,TO OPEN,MSFT,0.60,20 NOV 26,310,CALL,,LMT',
+                # Initial vertical open at 10:00:00
+                ',11/20/26 10:00:00,VERTICAL,BUY,+1,TO OPEN,MSFT,3.20,20 NOV 26,300,CALL,1.80,LMT',
+                ',,VERTICAL,SELL,-1,TO OPEN,MSFT,1.40,20 NOV 26,305,CALL,,LMT',
+            ],
+        ).encode("utf-8-sig")
+        res = self.db.import_csv_files([("tos_adj_roll.csv", roll_csv)])
+        self.assertEqual(res["orphan_closes"], 0)
+        d20 = self.db.get_day_detail("2026-11-20")
+        closed_msft = [t for t in d20["trades"] if t["underlying"] == "MSFT"]
+        open_msft = [t for t in d20["open_positions"] if t["underlying"] == "MSFT"]
+        self.assertEqual(len(closed_msft), 1)
+        self.assertEqual(closed_msft[0]["symbol"], "MSFT 261120 300C/305C")
+        self.assertEqual(closed_msft[0]["strategy_type"], "VERTICAL")
+        self.assertAlmostEqual(closed_msft[0]["gross_pnl"], 10.00, places=2)  # (1.90 - 1.80)*100
+        self.assertEqual(len(open_msft), 1)
+        self.assertEqual(open_msft[0]["symbol"], "MSFT 261120 305C/310C")
+        self.assertEqual(open_msft[0]["strategy_type"], "VERTICAL")
+        self.assertAlmostEqual(open_msft[0]["avg_entry"], 1.50, places=4)
+
+        # Same-event opposite-direction same-contract guard (no pos_effect): must NOT corrupt
+        # contract_queues with mixed Long & Short lots on the same symbol!
+        cg_opp = journal_db.make_opaque_combo_group_id("c1_opp_dir_same_sym")
+        self.db.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_777",
+                    "exec_time_utc": "2026-11-21T15:00:00Z",
+                    "exec_time_et": "2026-11-21 10:00:00",
+                    "trade_date_et": "2026-11-21",
+                    "symbol": "AAPL 261127C220",
+                    "underlying": "AAPL",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "BUY",
+                    "pos_effect": "",
+                    "qty": Decimal("1"),
+                    "price": Decimal("3.00"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "c1_opp_1",
+                    "combo_group_id": cg_opp,
+                    "combo_strategy": "CUSTOM",
+                },
+                {
+                    "account": "SCHWAB_777",
+                    "exec_time_utc": "2026-11-21T15:00:00Z",
+                    "exec_time_et": "2026-11-21 10:00:00",
+                    "trade_date_et": "2026-11-21",
+                    "symbol": "AAPL 261127C220",
+                    "underlying": "AAPL",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "SELL",
+                    "pos_effect": "",
+                    "qty": Decimal("1"),
+                    "price": Decimal("3.10"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "c1_opp_2",
+                    "combo_group_id": cg_opp,
+                    "combo_strategy": "CUSTOM",
+                },
+                {
+                    "account": "SCHWAB_777",
+                    "exec_time_utc": "2026-11-21T15:00:00Z",
+                    "exec_time_et": "2026-11-21 10:00:00",
+                    "trade_date_et": "2026-11-21",
+                    "symbol": "AAPL 261127C225",
+                    "underlying": "AAPL",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "SELL",
+                    "pos_effect": "",
+                    "qty": Decimal("1"),
+                    "price": Decimal("1.50"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "c1_opp_3",
+                    "combo_group_id": cg_opp,
+                    "combo_strategy": "CUSTOM",
+                },
+            ],
+            source_label="schwab_tx",
+        )
+        d21 = self.db.get_day_detail("2026-11-21", account="SCHWAB_777")
+        # 220C BUY + 220C SELL netted cleanly into a closed $10 gross trade; 225C Short remains open.
+        aapl_closed = [t for t in d21["trades"] if t["underlying"] == "AAPL"]
+        aapl_open = [t for t in d21["open_positions"] if t["underlying"] == "AAPL"]
+        self.assertEqual(len(aapl_closed), 1)
+        self.assertEqual(aapl_closed[0]["symbol"], "AAPL 261127C220")
+        self.assertAlmostEqual(aapl_closed[0]["gross_pnl"], 10.00, places=2)
+        self.assertEqual(len(aapl_open), 1)
+        self.assertEqual(aapl_open[0]["symbol"], "AAPL 261127C225")
+
+    def test_audit_h1_webull_master_stop_profit_not_combo_and_zero_single_rejected(self) -> None:
+        # H1: Webull unwrapped parent containers with combo_type="MASTER" or "STOP_PROFIT" must NOT
+        # synthesize combo_group_id, and standalone $0.00 single-leg option fills must still be rejected.
+        wb_acct = "WEBULL_H1AUDIT"
+        wb_orders = [
+            {
+                "order_id": "WB_MASTER_1",
+                "combo_type": "MASTER",
+                "status": "FILLED",
+                "orders": [
+                    {"order_id": "WB_M_A", "status": "FILLED", "side": "BUY", "symbol": "SPY261120C00600000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "2.00", "filled_time": "2026-11-18T14:30:00Z"},
+                    {"order_id": "WB_M_B", "status": "FILLED", "side": "SELL", "symbol": "SPY261120C00605000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "1.00", "filled_time": "2026-11-18T14:30:00Z"},
+                ],
+            },
+            {
+                "order_id": "WB_SP_2",
+                "combo_type": "STOP_PROFIT",
+                "status": "FILLED",
+                "orders": [
+                    {"order_id": "WB_SP_A", "status": "FILLED", "side": "BUY", "symbol": "QQQ261120C00500000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "2.00", "filled_time": "2026-11-18T14:35:00Z"},
+                    {"order_id": "WB_SP_B", "status": "FILLED", "side": "SELL", "symbol": "QQQ261120C00505000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "1.00", "filled_time": "2026-11-18T14:35:00Z"},
+                ],
+            },
+            # Standalone single-leg option with $0.00 filled_price -> must still be rejected!
+            {
+                "order_id": "WB_SINGLE_ZERO",
+                "status": "FILLED",
+                "side": "SELL",
+                "symbol": "IWM261120C00220000",
+                "instrument_type": "OPTION",
+                "filled_qty": "1",
+                "filled_price": "0.00",
+                "filled_time": "2026-11-18T15:00:00Z",
+            },
+        ]
+        wb_execs, _, _, _, _ = broker_sync._parse_webull_api_orders(wb_orders, wb_acct, today_et_str="2026-11-21")
+        self.assertEqual(len(wb_execs), 4)
+        self.assertTrue(all(e["combo_group_id"] is None for e in wb_execs))
+        self.assertFalse(any(e["underlying"] == "IWM" for e in wb_execs))
+
+    def test_audit_h2_legacy_upgrade_banner_auto_clears_with_webull_and_single_tos(self) -> None:
+        # H2: Multi-broker user with legacy parser_ver=1 Webull CSV + single-leg ToS option CSV must NOT
+        # get stuck with has_legacy_unparsed_tos_options() == True, and skipped Webull CSVs graduate
+        # parser_ver from 1 -> 2 on folder scan without re-parsing.
+        single_tos = _build_tos_csv(
+            "*****888SCHW",
+            "since 11/20/26 through 11/20/26",
+            cb_rows=[
+                '11/20/26,10:00:00,TRD,="1",BOT +1 MSFT 100 20 NOV 26 450 CALL @2.50 CBOE,-0.02,-0.65,-250.00,10000.00',
+                '11/20/26,10:30:00,TRD,="2",SOLD -1 MSFT 100 20 NOV 26 450 CALL @3.10 CBOE,-0.02,-0.65,310.00,10310.00',
+            ],
+            ath_rows_newest_first=[
+                ',11/20/26 10:30:00,SINGLE,SELL,-1,TO CLOSE,MSFT,3.10,20 NOV 26,450,CALL,3.10,LMT',
+                ',11/20/26 10:00:00,SINGLE,BUY,+1,TO OPEN,MSFT,2.50,20 NOV 26,450,CALL,2.50,LMT',
+            ],
+        ).encode("utf-8-sig")
+        wb_bytes = (
+            "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n"
+            "APPLE,AAPL,Buy,Filled,5,5,220.00,220.00,DAY,11/20/2026 09:31:00 EST,11/20/2026 09:31:01 EST\n"
+            "APPLE,AAPL,Sell,Filled,5,5,222.00,222.00,DAY,11/20/2026 09:35:00 EST,11/20/2026 09:35:01 EST\n"
+        ).encode("utf-8")
+
+        self.db.import_csv_files([("tos_single.csv", single_tos), ("wb_legacy.csv", wb_bytes)])
+        conn = self.db._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("UPDATE import_files SET parser_ver = 1")
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+        # Only single-leg ToS options (no same-timestamp >=2-contract ToS options) -> banner must be False!
+        self.assertFalse(self.db.has_legacy_unparsed_tos_options())
+
+        # Now add an unparsed 2-leg ToS vertical at parser_ver=1 -> banner turns True
+        vert_tos = _build_tos_csv(
+            "*****888SCHW",
+            "since 11/21/26 through 11/21/26",
+            cb_rows=[
+                '11/21/26,10:00:00,TRD,="3",BOT +1 VERTICAL SPY 100 21 NOV 26 600/605 CALL @1.20 CBOE,-0.04,-1.30,-120.00,10190.00',
+            ],
+            ath_rows_newest_first=[
+                ',11/21/26 10:00:00,VERTICAL,BUY,+1,TO OPEN,SPY,3.00,21 NOV 26,600,CALL,1.20,LMT',
+                ',,VERTICAL,SELL,-1,TO OPEN,SPY,1.80,21 NOV 26,605,CALL,,LMT',
+            ],
+        ).encode("utf-8-sig")
+        self.db.import_csv_files([("tos_vert.csv", vert_tos)])
+        conn = self.db._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("UPDATE executions SET combo_group_id = NULL, combo_strategy = NULL WHERE underlying = 'SPY'")
+            conn.execute("UPDATE import_files SET parser_ver = 1 WHERE file_name IN ('tos_vert.csv', 'wb_legacy.csv')")
+            conn.execute("COMMIT;")
+        finally:
+            conn.close()
+        self.db.rebuild_trades()
+        self.assertTrue(self.db.has_legacy_unparsed_tos_options())
+
+        # Folder scan with force_rescan=False: skips wb_legacy.csv AND graduates its parser_ver to 2,
+        # re-parses tos_vert.csv once, and auto-clears the banner!
+        fld = self.tmp_path / "h2_watched"
+        fld.mkdir()
+        (fld / "tos_vert.csv").write_bytes(vert_tos)
+        (fld / "wb_legacy.csv").write_bytes(wb_bytes)
+        res = self.db.import_csv_folder(str(fld), force_rescan=False)
+        self.assertEqual(res["files_unchanged_skipped"], 1)
+        self.assertEqual(res["tos_files"], 1)
+        self.assertFalse(self.db.has_legacy_unparsed_tos_options())
+        conn = self.db._connect()
+        try:
+            pv_wb = conn.execute("SELECT parser_ver FROM import_files WHERE file_name = 'wb_legacy.csv'").fetchone()[0]
+            self.assertEqual(pv_wb, journal_db.CURRENT_IMPORT_PARSER_VER)
+        finally:
+            conn.close()
+
+    def test_audit_m1_manual_expiry_accounts_for_earlier_soft_deleted_open_lot(self) -> None:
+        # M1: Earlier soft-deleted OPEN single-leg trade holds 1 contract of SPY 261016C600;
+        # later active OPEN spread holds SPY 261016 600C/605C (1x). Manual expiry must include the
+        # soft-deleted FIFO lot's qty so the active spread closes completely (not stuck legged out).
+        acct = "SCHWAB_M1DEL"
+        cg_sp = journal_db.make_opaque_combo_group_id("m1_spy_vert")
+        self.db.ingest_executions(
+            [
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-10-16T13:35:00Z",
+                    "exec_time_et": "2026-10-16 09:35:00",
+                    "trade_date_et": "2026-10-16",
+                    "symbol": "SPY 261016C600",
+                    "underlying": "SPY",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("2.50"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "m1_del_single",
+                },
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-10-16T14:00:00Z",
+                    "exec_time_et": "2026-10-16 10:00:00",
+                    "trade_date_et": "2026-10-16",
+                    "symbol": "SPY 261016C600",
+                    "underlying": "SPY",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("2.20"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "m1_sp_1",
+                    "combo_group_id": cg_sp,
+                    "combo_strategy": "VERTICAL",
+                },
+                {
+                    "account": acct,
+                    "exec_time_utc": "2026-10-16T14:00:00Z",
+                    "exec_time_et": "2026-10-16 10:00:00",
+                    "trade_date_et": "2026-10-16",
+                    "symbol": "SPY 261016C605",
+                    "underlying": "SPY",
+                    "asset_type": "OPTION",
+                    "multiplier": Decimal("100"),
+                    "side": "SELL",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("1"),
+                    "price": Decimal("1.00"),
+                    "commission": Decimal("0.65"),
+                    "fees": Decimal("0.02"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "m1_sp_2",
+                    "combo_group_id": cg_sp,
+                    "combo_strategy": "VERTICAL",
+                },
+            ],
+            source_label="schwab_tx",
+        )
+        ops = self.db.get_day_detail("2026-10-16", account=acct)["open_positions"]
+        single_op = next(o for o in ops if not o["is_spread"])
+        spread_op = next(o for o in ops if o["is_spread"])
+        # Soft-delete the earlier single-leg OPEN trade
+        self.db.save_trade_override(single_op["trade_id"], track_state="deleted")
+        # Expire the active spread past expiration
+        self.db.expire_open_option_trades([spread_op["trade_id"]], today_et_str="2026-10-20")
+        d16 = self.db.get_day_detail("2026-10-16", account=acct)
+        self.assertEqual(len(d16["open_positions"]), 0)
+        self.assertEqual(len(d16["trades"]), 1)
+        self.assertEqual(d16["trades"][0]["trade_id"], spread_op["trade_id"])
+        self.assertEqual(d16["trades"][0]["status"], "CLOSED")
+        self.assertAlmostEqual(d16["trades"][0]["gross_pnl"], -120.00, places=2)
+
+    def test_audit_m2_full_container_affinity_closes_vertical_over_earlier_overlapping_ic(self) -> None:
+        # M2: Earlier 4-leg IC (5950P/5960P/6040C/6050C) + later 2-leg Call Vertical (6040C/6050C).
+        # Closing the 2-leg Call Vertical (6040C/6050C) must rank full-container match (the vertical)
+        # ahead of partial overlap (the earlier IC), closing the vertical and leaving the IC intact!
+        acct = "SCHWAB_M2AFF"
+        cg_ic = journal_db.make_opaque_combo_group_id("m2_ic_open")
+        cg_vo = journal_db.make_opaque_combo_group_id("m2_vert_open")
+        cg_vc = journal_db.make_opaque_combo_group_id("m2_vert_close")
+        self.db.ingest_executions(
+            [
+                # 09:35 — 4-leg Iron Condor
+                {"account": acct, "exec_time_utc": "2026-11-20T14:35:00Z", "exec_time_et": "2026-11-20 09:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120P5950", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("1.00"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m2_ic_1", "combo_group_id": cg_ic, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T14:35:00Z", "exec_time_et": "2026-11-20 09:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120P5960", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("2.50"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m2_ic_2", "combo_group_id": cg_ic, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T14:35:00Z", "exec_time_et": "2026-11-20 09:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6040", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("2.40"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m2_ic_3", "combo_group_id": cg_ic, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T14:35:00Z", "exec_time_et": "2026-11-20 09:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6050", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("0.90"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m2_ic_4", "combo_group_id": cg_ic, "combo_strategy": "IRON CONDOR"},
+                # 10:00 — 2-leg Call Vertical sharing 6040C & 6050C
+                {"account": acct, "exec_time_utc": "2026-11-20T15:00:00Z", "exec_time_et": "2026-11-20 10:00:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6040", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("2.80"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m2_vo_1", "combo_group_id": cg_vo, "combo_strategy": "VERTICAL"},
+                {"account": acct, "exec_time_utc": "2026-11-20T15:00:00Z", "exec_time_et": "2026-11-20 10:00:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6050", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("1.10"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m2_vo_2", "combo_group_id": cg_vo, "combo_strategy": "VERTICAL"},
+                # 11:00 — Close 2-leg Call Vertical
+                {"account": acct, "exec_time_utc": "2026-11-20T16:00:00Z", "exec_time_et": "2026-11-20 11:00:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6040", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("1.50"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m2_vc_1", "combo_group_id": cg_vc, "combo_strategy": "VERTICAL"},
+                {"account": acct, "exec_time_utc": "2026-11-20T16:00:00Z", "exec_time_et": "2026-11-20 11:00:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6050", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("0.50"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m2_vc_2", "combo_group_id": cg_vc, "combo_strategy": "VERTICAL"},
+            ],
+            source_label="schwab_tx",
+        )
+        d20 = self.db.get_day_detail("2026-11-20", account=acct)
+        self.assertEqual(len(d20["trades"]), 1)
+        self.assertEqual(d20["trades"][0]["strategy_type"], "VERTICAL")
+        self.assertEqual(d20["trades"][0]["symbol"], "SPX 261120 6040C/6050C")
+        self.assertAlmostEqual(d20["trades"][0]["gross_pnl"], 70.00, places=2)  # opened $1.70 CR, closed $1.00 DR
+        self.assertEqual(len(d20["open_positions"]), 1)
+        ic_open = d20["open_positions"][0]
+        self.assertEqual(ic_open["strategy_type"], "IRON CONDOR")
+        self.assertFalse(ic_open["is_legged_out"])
+        self.assertEqual(len(ic_open["legs"]), 4)
+        self.assertTrue(all(Decimal(str(lg["open_qty"])) == Decimal("1") for lg in ic_open["legs"]))
+
+    def test_audit_m3_m4_underlying_aux_normalized_spread_qty_and_butterfly_2x_uppercase_index(self) -> None:
+        # M3: get_underlying_chart_day_aux with sibling_count > 1 (SPX Iron Condor + SPX single option)
+        # must normalize IC day_closed_shares to 1.0 (not 4.0) and emit clean spread contract_label.
+        # M4: Butterfly 2X ratio uses uppercase 'X' so trades.symbol matches normalize_chart_symbol and
+        # hits the indexed lookup in get_chart_session_context.
+        acct = "SCHWAB_M3M4"
+        cg_ic_o = journal_db.make_opaque_combo_group_id("m3_ic_o")
+        cg_ic_c = journal_db.make_opaque_combo_group_id("m3_ic_c")
+        cg_bf_o = journal_db.make_opaque_combo_group_id("m4_bf_o")
+        cg_bf_c = journal_db.make_opaque_combo_group_id("m4_bf_c")
+        self.db.ingest_executions(
+            [
+                # Closed 1x SPX Iron Condor
+                {"account": acct, "exec_time_utc": "2026-11-20T14:35:00Z", "exec_time_et": "2026-11-20 09:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120P5950", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("1.00"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_ic_o1", "combo_group_id": cg_ic_o, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T14:35:00Z", "exec_time_et": "2026-11-20 09:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120P5960", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("2.50"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_ic_o2", "combo_group_id": cg_ic_o, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T14:35:00Z", "exec_time_et": "2026-11-20 09:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6040", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("2.40"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_ic_o3", "combo_group_id": cg_ic_o, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T14:35:00Z", "exec_time_et": "2026-11-20 09:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6050", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("0.90"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_ic_o4", "combo_group_id": cg_ic_o, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T15:35:00Z", "exec_time_et": "2026-11-20 10:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120P5950", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("0.40"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_ic_c1", "combo_group_id": cg_ic_c, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T15:35:00Z", "exec_time_et": "2026-11-20 10:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120P5960", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("1.10"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_ic_c2", "combo_group_id": cg_ic_c, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T15:35:00Z", "exec_time_et": "2026-11-20 10:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6040", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("1.00"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_ic_c3", "combo_group_id": cg_ic_c, "combo_strategy": "IRON CONDOR"},
+                {"account": acct, "exec_time_utc": "2026-11-20T15:35:00Z", "exec_time_et": "2026-11-20 10:35:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6050", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("0.20"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_ic_c4", "combo_group_id": cg_ic_c, "combo_strategy": "IRON CONDOR"},
+                # Sibling SPX single-leg option on same day
+                {"account": acct, "exec_time_utc": "2026-11-20T16:00:00Z", "exec_time_et": "2026-11-20 11:00:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6020", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("5.00"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_sib_1"},
+                {"account": acct, "exec_time_utc": "2026-11-20T16:10:00Z", "exec_time_et": "2026-11-20 11:10:00", "trade_date_et": "2026-11-20", "symbol": "SPX 261120C6020", "underlying": "SPX", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("6.20"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m3_sib_2"},
+                # 3-leg NVDA Butterfly (1:2:1) -> uppercase '2X'
+                {"account": acct, "exec_time_utc": "2026-11-20T14:40:00Z", "exec_time_et": "2026-11-20 09:40:00", "trade_date_et": "2026-11-20", "symbol": "NVDA 261120C140", "underlying": "NVDA", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("6.00"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m4_bf_o1", "combo_group_id": cg_bf_o, "combo_strategy": "BUTTERFLY"},
+                {"account": acct, "exec_time_utc": "2026-11-20T14:40:00Z", "exec_time_et": "2026-11-20 09:40:00", "trade_date_et": "2026-11-20", "symbol": "NVDA 261120C145", "underlying": "NVDA", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO OPEN", "qty": Decimal("2"), "price": Decimal("3.20"), "commission": Decimal("1.30"), "fees": Decimal("0.04"), "fees_status": "final", "source": "schwab_tx", "source_key": "m4_bf_o2", "combo_group_id": cg_bf_o, "combo_strategy": "BUTTERFLY"},
+                {"account": acct, "exec_time_utc": "2026-11-20T14:40:00Z", "exec_time_et": "2026-11-20 09:40:00", "trade_date_et": "2026-11-20", "symbol": "NVDA 261120C155", "underlying": "NVDA", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO OPEN", "qty": Decimal("1"), "price": Decimal("1.00"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m4_bf_o3", "combo_group_id": cg_bf_o, "combo_strategy": "BUTTERFLY"},
+                {"account": acct, "exec_time_utc": "2026-11-20T15:40:00Z", "exec_time_et": "2026-11-20 10:40:00", "trade_date_et": "2026-11-20", "symbol": "NVDA 261120C140", "underlying": "NVDA", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("7.00"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m4_bf_c1", "combo_group_id": cg_bf_c, "combo_strategy": "BUTTERFLY"},
+                {"account": acct, "exec_time_utc": "2026-11-20T15:40:00Z", "exec_time_et": "2026-11-20 10:40:00", "trade_date_et": "2026-11-20", "symbol": "NVDA 261120C145", "underlying": "NVDA", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "BUY", "pos_effect": "TO CLOSE", "qty": Decimal("2"), "price": Decimal("3.00"), "commission": Decimal("1.30"), "fees": Decimal("0.04"), "fees_status": "final", "source": "schwab_tx", "source_key": "m4_bf_c2", "combo_group_id": cg_bf_c, "combo_strategy": "BUTTERFLY"},
+                {"account": acct, "exec_time_utc": "2026-11-20T15:40:00Z", "exec_time_et": "2026-11-20 10:40:00", "trade_date_et": "2026-11-20", "symbol": "NVDA 261120C155", "underlying": "NVDA", "asset_type": "OPTION", "multiplier": Decimal("100"), "side": "SELL", "pos_effect": "TO CLOSE", "qty": Decimal("1"), "price": Decimal("0.80"), "commission": Decimal("0.65"), "fees": Decimal("0.02"), "fees_status": "final", "source": "schwab_tx", "source_key": "m4_bf_c3", "combo_group_id": cg_bf_c, "combo_strategy": "BUTTERFLY"},
+            ],
+            source_label="schwab_tx",
+        )
+        d20 = self.db.get_day_detail("2026-11-20", account=acct)
+        ic_tr = next(t for t in d20["trades"] if t["strategy_type"] == "IRON CONDOR")
+        bf_tr = next(t for t in d20["trades"] if t["strategy_type"] == "BUTTERFLY")
+        self.assertEqual(bf_tr["symbol"], "NVDA 261120 140C/2X145C/155C")
+        self.assertEqual(journal_db.normalize_chart_symbol(bf_tr["symbol"]), "NVDA 261120 140C/2X145C/155C")
+
+        # M3: Underlying chart day aux with sibling_count == 2 -> IC day_closed_shares == 1.0 (not 4.0)
+        ic_spec = journal_db.resolve_chart_instrument_spec(ic_tr["symbol"], underlying_hint="SPX", asset_type="OPTION")
+        aux = self.db.get_underlying_chart_day_aux(ic_spec, ic_tr["symbol"], "2026-11-20", account=acct)
+        ov = aux["sibling_overlay"]
+        self.assertEqual(ov["sibling_count"], 2)
+        ic_ov_tr = ov["trade_summaries"][ic_tr["trade_id"]]
+        self.assertAlmostEqual(ic_ov_tr["day_closed_shares"], 1.0, places=4)
+        self.assertIn("5950P", ic_ov_tr["contract_label"])
+
+        # M4: Butterfly 2X exact indexed lookup in get_chart_session_context
+        bf_ctx = self.db.get_chart_session_context(bf_tr["symbol"], "2026-11-20", account=acct)
+        self.assertEqual(len(bf_ctx["trade_bridges"]), 1)
+        self.assertEqual(bf_ctx["trade_bridges"][0]["trade_id"], bf_tr["trade_id"])
+        bf_spec = journal_db.resolve_chart_instrument_spec(bf_tr["symbol"], underlying_hint="NVDA", asset_type="OPTION")
+        self.assertEqual(bf_spec["strikes"], [140.0, 145.0, 155.0])
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):

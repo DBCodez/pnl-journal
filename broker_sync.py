@@ -88,6 +88,7 @@ from journal_db import (
     _strip_win_extended_prefix,
     allocate_pro_rata,
     assert_never_enforcer_path_base,
+    canonical_option_underlying_family,
     canonicalize_account,
     canonicalize_webull_account,
     classify_webull_symbol_fail_closed,
@@ -95,13 +96,16 @@ from journal_db import (
     ensure_private_dir,
     et_date_utc_bounds,
     et_naive_to_utc,
+    finalize_parsed_combo_blocks,
     format_canonical_option_symbol,
     format_home_relative_display_path,
     is_bar_cache_symbol,
     is_enforcer_protected_path,
     is_equity_chart_symbol,
+    make_opaque_combo_group_id,
     normalize_bar_cache_symbol,
     normalize_chart_symbol,
+    normalize_raw_combo_strategy,
     normalize_webull_side_fail_closed,
     now_et_date_str,
     parse_active_webull_fee_attempted_dates,
@@ -5396,6 +5400,7 @@ def _parse_schwab_transactions(
     quarantined: List[Dict[str, Any]] = []
     covered_order_ids: set[str] = set()
     warnings: List[str] = []
+    raw_block_errors: set[Any] = set()
 
     for tx in tx_list:
         if not isinstance(tx, dict):
@@ -5404,16 +5409,22 @@ def _parse_schwab_transactions(
             continue
         act_id = str(tx.get("activityId") or tx.get("transactionId") or "").strip()
         time_str = str(tx.get("time") or tx.get("tradeDate") or "").strip()
+        oid = str(tx.get("orderId") or "").strip()
+        tx_blk_key = (canon_acct, f"oid|{oid}" if oid else f"act|{act_id}")
         if not act_id or not time_str:
+            if oid:
+                raw_block_errors.add(tx_blk_key)
             continue
         try:
             utc_iso, et_str, date_et, epoch_us = parse_iso_to_utc_et_and_us(time_str)
         except Exception as exc:
+            if oid:
+                raw_block_errors.add(tx_blk_key)
             warnings.append(f"Skipped transaction with invalid timestamp ({exc})")
             continue
 
         act_id_int = int(act_id) if act_id.isdigit() else 0
-        oid = str(tx.get("orderId") or "").strip()
+        tx_seed_base = f"sc_cg1|oid|{oid}" if oid else f"sc_cg1|act|{act_id}"
         items = tx.get("transferItems") or []
         if not isinstance(items, list):
             continue
@@ -5461,19 +5472,25 @@ def _parse_schwab_transactions(
         fees_splits = allocate_pro_rata(reg_fees_total, leg_qtys, FEE_QUANT)
 
         for pos_idx, ((orig_idx, it), l_qty) in enumerate(zip(security_legs, leg_qtys)):
+            inst = it.get("instrument") if isinstance(it.get("instrument"), dict) else {}
+            sup_type, canon_sym, underlying, mult = _extract_schwab_instrument(inst)
+            pos_eff = _normalize_schwab_pos_effect(it.get("positionEffect"))
             if l_qty <= DEC_ZERO:
+                if sup_type == "OPTION":
+                    raw_block_errors.add(tx_blk_key)
                 continue
             raw_amt = to_decimal(it.get("amount"), DEC_ZERO) or DEC_ZERO
             price_d = to_decimal(it.get("price"))
-            if price_d is None or price_d <= DEC_ZERO:
+            allow_zero_opt = bool(sup_type == "OPTION" and (len(security_legs) >= 2 or pos_eff == "TO CLOSE"))
+            if price_d is None or price_d < DEC_ZERO or (price_d == DEC_ZERO and not allow_zero_opt):
+                if sup_type == "OPTION":
+                    raw_block_errors.add(tx_blk_key)
                 continue
             side = "BUY" if raw_amt > DEC_ZERO else "SELL"
-            pos_eff = _normalize_schwab_pos_effect(it.get("positionEffect"))
-            inst = it.get("instrument") or {}
-            sup_type, canon_sym, underlying, mult = _extract_schwab_instrument(inst)
             act_tail = act_id[-4:] if len(act_id) > 4 else act_id
 
             if sup_type is None:
+                raw_block_errors.add(tx_blk_key)
                 quarantined.append(
                     {
                         "account": canon_acct,
@@ -5516,11 +5533,15 @@ def _parse_schwab_transactions(
                     "source": "schwab_tx",
                     "source_key": f"sc_tx2|{canon_acct}|{act_id}|{pos_idx}",
                     "raw_ref": f"schwab_tx:...{act_tail}:{pos_idx}",
+                    "_combo_block_key": tx_blk_key if sup_type == "OPTION" else None,
+                    "_combo_seed_base": tx_seed_base if sup_type == "OPTION" else None,
+                    "_combo_raw_strategy": None,
                 }
             )
             if oid:
                 covered_order_ids.add(oid)
 
+    finalize_parsed_combo_blocks(execs, raw_block_errors, warnings)
     return execs, quarantined, covered_order_ids, warnings
 
 
@@ -5548,6 +5569,7 @@ def _parse_schwab_orders(
     quarantined: List[Dict[str, Any]] = []
     warnings: List[str] = []
     skip_ids = skip_order_ids or set()
+    raw_block_errors: set[Any] = set()
 
     for order in _walk_schwab_orders_recursive(orders_payload):
         oid = str(order.get("orderId") or "").strip()
@@ -5558,6 +5580,12 @@ def _parse_schwab_orders(
         activities = order.get("orderActivityCollection") or []
         if filled_q <= DEC_ZERO and not activities:
             continue
+
+        ord_blk_key = (canon_acct, f"oid|{oid}")
+        ord_seed_base = f"sc_cg1|oid|{oid}"
+        raw_complex_strat = str(order.get("complexOrderStrategyType") or "").strip().upper()
+        if raw_complex_strat in ("NONE", "SINGLE", "MUTUAL_FUND_SWAP"):
+            raw_complex_strat = ""
 
         leg_meta: Dict[int, Dict[str, Any]] = {}
         for idx_l, oleg in enumerate(order.get("orderLegCollection") or [], start=1):
@@ -5591,17 +5619,34 @@ def _parse_schwab_orders(
                 lid = int(eleg.get("legId") if eleg.get("legId") is not None else 1)
                 meta = leg_meta.get(lid) or (next(iter(leg_meta.values())) if len(leg_meta) == 1 else None)
                 if not meta:
+                    if len(leg_meta) >= 2:
+                        raw_block_errors.add(ord_blk_key)
                     continue
+
+                inst = meta.get("instrument") if isinstance(meta.get("instrument"), dict) else {}
+                sup_type, canon_sym, underlying, mult = _extract_schwab_instrument(inst)
 
                 qty_d = to_decimal(eleg.get("quantity"))
                 price_d = to_decimal(eleg.get("price"))
                 time_s = str(eleg.get("time") or "").strip()
-                if qty_d is None or qty_d <= DEC_ZERO or price_d is None or price_d <= DEC_ZERO or not time_s:
+                allow_zero_opt_ord = bool(sup_type == "OPTION" and len(leg_meta) >= 2)
+                if (
+                    qty_d is None
+                    or qty_d <= DEC_ZERO
+                    or price_d is None
+                    or price_d < DEC_ZERO
+                    or (price_d == DEC_ZERO and not allow_zero_opt_ord)
+                    or not time_s
+                ):
+                    if sup_type == "OPTION" and len(leg_meta) >= 2:
+                        raw_block_errors.add(ord_blk_key)
                     continue
 
                 try:
                     utc_iso, et_str, date_et, epoch_us = parse_iso_to_utc_et_and_us(time_s)
                 except Exception as exc:
+                    if sup_type == "OPTION" and len(leg_meta) >= 2:
+                        raw_block_errors.add(ord_blk_key)
                     warnings.append(f"Skipped order executionLeg with invalid time ({exc})")
                     continue
 
@@ -5614,6 +5659,8 @@ def _parse_schwab_orders(
                 elif instr_raw.startswith("SELL"):
                     side = "SELL"
                 else:
+                    if sup_type == "OPTION" and len(leg_meta) >= 2:
+                        raw_block_errors.add(ord_blk_key)
                     continue
 
                 if "TO_OPEN" in instr_raw or instr_raw == "SELL_SHORT":
@@ -5623,11 +5670,11 @@ def _parse_schwab_orders(
                 else:
                     pos_eff = _normalize_schwab_pos_effect(meta.get("positionEffect"))
 
-                inst = meta.get("instrument") if isinstance(meta.get("instrument"), dict) else {}
-                sup_type, canon_sym, underlying, mult = _extract_schwab_instrument(inst)
                 oid_tail = oid[-4:] if len(oid) > 4 else oid
 
                 if sup_type is None:
+                    if len(leg_meta) >= 2:
+                        raw_block_errors.add(ord_blk_key)
                     quarantined.append(
                         {
                             "account": canon_acct,
@@ -5667,9 +5714,13 @@ def _parse_schwab_orders(
                         "source": "schwab_orders",
                         "source_key": f"sc_ord1|{canon_acct}|{oid}|{act_id}|{lid}|{ex_idx}",
                         "raw_ref": f"schwab_ord:...{oid_tail}:{act_idx}:{ex_idx}",
+                        "_combo_block_key": ord_blk_key if sup_type == "OPTION" else None,
+                        "_combo_seed_base": ord_seed_base if sup_type == "OPTION" else None,
+                        "_combo_raw_strategy": raw_complex_strat if sup_type == "OPTION" else None,
                     }
                 )
 
+    finalize_parsed_combo_blocks(execs, raw_block_errors, warnings)
     return execs, quarantined, warnings
 
 
@@ -11643,14 +11694,39 @@ def _unwrap_webull_orders(
                         break
 
             pfg_descriptor: Optional[Dict[str, Any]] = None
+            p_oid = str(ord_obj.get("order_id") or ord_obj.get("client_order_id") or ord_idx).strip()
             if parent_has_fee_keys and not any_terminal_filled_child_has_fee:
-                p_oid = str(ord_obj.get("order_id") or ord_obj.get("client_order_id") or ord_idx).strip()
                 pfg_descriptor = {
                     "group_id": f"pfg|{ord_idx}|{p_oid}",
                     "parent_fee_carrier": {
                         k: ord_obj[k] for k in ("commission", "fees", "regulatory_fees") if k in ord_obj
                     },
                 }
+
+            raw_parent_combo = str(
+                ord_obj.get("combo_type")
+                or ord_obj.get("option_strategy")
+                or ""
+            ).strip().upper()
+            raw_parent_combo_norm = " ".join(re.sub(r"[_-]+", " ", raw_parent_combo).split())
+            pcg_descriptor: Optional[Dict[str, Any]] = None
+            _wb_non_spread_parents = {
+                "", "OTO", "OCO", "OTOCO", "BRACKET", "MASTER", "STOP LOSS", "STOP PROFIT",
+                "STOP LOSS PROFIT", "ONE TRIGGERS OTHER", "ONE CANCELS OTHER",
+                "FIRST TRIGGERS OCO", "SINGLE", "NORMAL", "EQUITY", "NONE",
+            }
+            _wb_explicit_custom_combos = {
+                "CUSTOM", "COMBO", "SPREAD", "MULTI LEG", "MULTILEG", "OPTION COMBO", "ROLL",
+            }
+            if raw_parent_combo_norm and raw_parent_combo_norm not in _wb_non_spread_parents:
+                norm_parent_strat = normalize_raw_combo_strategy(raw_parent_combo_norm)
+                if (norm_parent_strat and norm_parent_strat != "CUSTOM") or (
+                    raw_parent_combo_norm in _wb_explicit_custom_combos
+                ):
+                    pcg_descriptor = {
+                        "effective_oid": p_oid,
+                        "raw_strategy": raw_parent_combo,
+                    }
 
             for child in sub_orders:
                 if not isinstance(child, dict):
@@ -11677,6 +11753,8 @@ def _unwrap_webull_orders(
                                 break
                 if pfg_descriptor is not None:
                     merged["_parent_fee_group"] = pfg_descriptor
+                if pcg_descriptor is not None:
+                    merged["_parent_combo_group"] = pcg_descriptor
                 flat.append(merged)
         else:
             if (
@@ -11698,12 +11776,14 @@ def _unwrap_webull_orders(
     return flat
 
 
-def _extract_webull_best_fill_price(item: Dict[str, Any]) -> Optional[Decimal]:
+def _extract_webull_best_fill_price(item: Dict[str, Any], allow_zero: bool = False) -> Optional[Decimal]:
     """Extracts the highest-precision valid positive fill price from a Webull order/leg dict
     checking `_WEBULL_FILL_PRICE_KEYS`. Anchors to the first positive key (`filled_price` when
     present) and accepts a higher-scale sibling key ONLY when consistent within
     `< 10^-max(2, scale(anchor_price))` and `< 10^-max(2, scale(best_price))` (skipping
-    non-numeric secondary placeholders like `"-"` or `"MARKET"` without dropping the order)."""
+    non-numeric secondary placeholders like `"-"` or `"MARKET"` without dropping the order).
+    When `allow_zero=True`, returns `DEC_ZERO` if no positive fill price exists and an explicit
+    numeric `0` fill price is present (still returning `None` for missing/blank/unparseable)."""
     if not isinstance(item, dict):
         return None
     anchor_d: Optional[Decimal] = None
@@ -11711,13 +11791,17 @@ def _extract_webull_best_fill_price(item: Dict[str, Any]) -> Optional[Decimal]:
     best_d: Optional[Decimal] = None
     best_scale: int = 0
     tol: Optional[Decimal] = None
+    saw_explicit_zero = False
 
     for k in _WEBULL_FILL_PRICE_KEYS:
         try:
             d_val = to_decimal(item.get(k))
         except ValueError:
             continue
-        if d_val is None or d_val <= DEC_ZERO:
+        if d_val is None or d_val < DEC_ZERO:
+            continue
+        if d_val == DEC_ZERO:
+            saw_explicit_zero = True
             continue
         norm_s = dec_str(d_val, PRICE_QUANT) or str(d_val)
         sc = _decimal_frac_scale(norm_s)
@@ -11733,7 +11817,11 @@ def _extract_webull_best_fill_price(item: Dict[str, Any]) -> Optional[Decimal]:
             if sc > best_scale and abs(d_val - anchor_d) < tol and abs(d_val - best_d) < best_tol:
                 best_d = d_val
                 best_scale = sc
-    return best_d
+    if best_d is not None:
+        return best_d
+    if allow_zero and saw_explicit_zero:
+        return DEC_ZERO
+    return None
 
 
 def _resolve_webull_fill_ts_preferring_true(
@@ -11775,6 +11863,7 @@ def _parse_webull_api_orders(
     parent_fee_groups: Dict[str, Dict[str, Any]] = {}
     batch_any_explicit_fee_key = False
     aborted_exec_ids_local: set[int] = set()
+    raw_combo_block_errors: set[Any] = set()
 
     def _get_or_init_pfg(pfg: Dict[str, Any]) -> Dict[str, Any]:
         gid = str(pfg["group_id"])
@@ -11792,8 +11881,10 @@ def _parse_webull_api_orders(
     for order in _unwrap_webull_orders(orders, warnings_out=warnings, seen_warn_keys=seen_warn_keys):
         oid = str(order.get("order_id") or order.get("client_order_id") or "").strip()
         pfg_info = order.get("_parent_fee_group") if isinstance(order.get("_parent_fee_group"), dict) else None
+        pcg_info = order.get("_parent_combo_group") if isinstance(order.get("_parent_combo_group"), dict) else None
+        pcg_blk_key = (canon_acct, f"wb_oid|{pcg_info['effective_oid']}") if pcg_info is not None else None
         if not oid:
-            if pfg_info is not None:
+            if pfg_info is not None or pcg_blk_key is not None:
                 try:
                     no_oid_fq = to_decimal(
                         order.get("filled_qty")
@@ -11804,7 +11895,10 @@ def _parse_webull_api_orders(
                 except ValueError:
                     no_oid_fq = DEC_ZERO
                 if no_oid_fq > DEC_ZERO:
-                    _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                    if pfg_info is not None:
+                        _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                    if pcg_blk_key is not None:
+                        raw_combo_block_errors.add(pcg_blk_key)
             continue
         oid_tail = oid[-6:] if len(oid) > 6 else oid
 
@@ -11838,6 +11932,8 @@ def _parse_webull_api_orders(
                 if top_filled_q is not None and top_filled_q > DEC_ZERO:
                     if pfg_info is not None:
                         _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                    if pcg_blk_key is not None:
+                        raw_combo_block_errors.add(pcg_blk_key)
                     first_leg = sub_legs[0] if (sub_legs and len(sub_legs) == 1 and isinstance(sub_legs[0], dict)) else None
                     p_ts, _ = _resolve_webull_fill_ts_preferring_true(order, first_leg)
                     if p_ts is None:
@@ -11866,12 +11962,35 @@ def _parse_webull_api_orders(
             # Multi-leg order handling (`len(sub_legs) > 1`): check leg-level timestamps first before parent fallback
             if sub_legs and len(sub_legs) > 1:
                 valid_legs = [lg for lg in sub_legs if isinstance(lg, dict)]
-                leg_prices = [_extract_webull_best_fill_price(lg) for lg in valid_legs]
+                leg_prices = [_extract_webull_best_fill_price(lg, allow_zero=True) for lg in valid_legs]
                 parent_place_ts = _first_parseable_webull_timestamp(order, _WEBULL_PLACE_TIME_KEYS)
+                effective_oid = str(pcg_info["effective_oid"]) if pcg_info is not None else oid
+                raw_combo_strat = (
+                    str(pcg_info.get("raw_strategy") or "")
+                    if pcg_info is not None
+                    else str(order.get("combo_type") or order.get("option_strategy") or order.get("strategy_type") or "")
+                )
+                ml_blk_key = (canon_acct, f"wb_oid|{effective_oid}")
+                ml_seed_base = f"wb_cg1|oid|{effective_oid}"
 
-                if not valid_legs or any(lp is None or lp <= DEC_ZERO for lp in leg_prices):
+                leg_classes = [_classify_webull_api_instrument(lg) for lg in valid_legs]
+                any_missing_or_neg = any(lp is None or lp < DEC_ZERO for lp in leg_prices)
+                any_pos_leg = any(lp is not None and lp > DEC_ZERO for lp in leg_prices)
+                invalid_zero_leg = any(
+                    (
+                        lp == DEC_ZERO
+                        and (
+                            cls_t[0] != "OPTION"
+                            or (not any_pos_leg and status_u != "FILLED")
+                        )
+                    )
+                    for lp, cls_t in zip(leg_prices, leg_classes)
+                )
+
+                if not valid_legs or any_missing_or_neg or invalid_zero_leg:
                     if pfg_info is not None:
                         _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                    raw_combo_block_errors.add(ml_blk_key)
                     q_fill_ts, _ = _resolve_webull_fill_ts_preferring_true(order, *valid_legs)
                     if q_fill_ts is None:
                         warnings.append(f"Skipped Webull order ...{oid_tail} with missing/invalid filled_time")
@@ -11902,7 +12021,7 @@ def _parse_webull_api_orders(
                 any_leg_has_own_fees = False
                 any_leg_fee_abort = False
                 any_leg_unemitted = False
-                for l_idx, (lg, lp_d) in enumerate(zip(valid_legs, leg_prices)):
+                for l_idx, (lg, lp_d, cls_t) in enumerate(zip(valid_legs, leg_prices, leg_classes)):
                     assert lp_d is not None
                     l_id = str(lg.get("leg_id") or lg.get("id") or l_idx).strip()
                     l_qty = to_decimal(
@@ -11910,6 +12029,8 @@ def _parse_webull_api_orders(
                         top_filled_q,
                     ) or top_filled_q
                     if l_qty <= DEC_ZERO:
+                        if cls_t[0] == "OPTION":
+                            any_leg_unemitted = True
                         continue
 
                     leg_fill_ts, leg_used_upd = _resolve_webull_fill_ts_preferring_true(lg, order)
@@ -11924,7 +12045,7 @@ def _parse_webull_api_orders(
                     l_ft_upd_sfx = "|ft=update" if leg_used_upd else ""
 
                     l_side = normalize_webull_side_fail_closed(lg.get("side") or lg.get("action"))
-                    asset_t, canon_sym, underlying, mult, q_reason = _classify_webull_api_instrument(lg)
+                    asset_t, canon_sym, underlying, mult, q_reason = cls_t
                     if l_side is None or asset_t is None:
                         any_leg_unemitted = True
                         if not min_trade_date_et or l_date_et >= min_trade_date_et:
@@ -11986,10 +12107,16 @@ def _parse_webull_api_orders(
                         "source": "webull_api",
                         "source_key": f"wb_api1|{canon_acct}|{oid}|{l_id}",
                         "raw_ref": f"webull_api:...{oid_tail}:L{l_id}{l_placed_sfx}{l_ft_upd_sfx}",
+                        "_combo_block_key": ml_blk_key if asset_t == "OPTION" else None,
+                        "_combo_seed_base": ml_seed_base if asset_t == "OPTION" else None,
+                        "_combo_raw_strategy": raw_combo_strat if asset_t == "OPTION" else None,
                     }
                     if lg_abort[0]:
                         aborted_exec_ids_local.add(id(leg_exec))
                     emitted_legs.append(leg_exec)
+
+                if any_leg_unemitted:
+                    raw_combo_block_errors.add(ml_blk_key)
 
                 ord_allocated_fees = False
                 if emitted_legs and not any_leg_has_own_fees and not any_leg_fee_abort:
@@ -12041,6 +12168,7 @@ def _parse_webull_api_orders(
             # timestamps inside `legs[0]`/`items[0]` never miss `filled_time` or `|placed=`.
             eff_item = dict(order)
             eff_item.pop("_parent_fee_group", None)
+            eff_item.pop("_parent_combo_group", None)
             single_leg_dict: Optional[Dict[str, Any]] = None
             if sub_legs and len(sub_legs) == 1 and isinstance(sub_legs[0], dict):
                 single_leg_dict = sub_legs[0]
@@ -12071,6 +12199,8 @@ def _parse_webull_api_orders(
             if fill_ts_parsed is None:
                 if pfg_info is not None:
                     _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                if pcg_blk_key is not None:
+                    raw_combo_block_errors.add(pcg_blk_key)
                 warnings.append(f"Skipped Webull order ...{oid_tail} with missing/invalid filled_time")
                 continue
             utc_iso, et_str, date_et, epoch_us = fill_ts_parsed
@@ -12082,30 +12212,35 @@ def _parse_webull_api_orders(
             placed_sfx = f"|placed={placed_utc}" if placed_utc else ""
             ft_upd_sfx = "|ft=update" if used_update_fallback else ""
 
-            price_d = _extract_webull_best_fill_price(eff_item)
+            side = normalize_webull_side_fail_closed(eff_item.get("side") or eff_item.get("action"))
+            asset_t, canon_sym, underlying, mult, q_reason = _classify_webull_api_instrument(eff_item)
+            allow_zero_pcg = bool(pcg_info is not None and asset_t == "OPTION" and status_u == "FILLED")
+            price_d = _extract_webull_best_fill_price(eff_item, allow_zero=allow_zero_pcg)
             if single_leg_dict is not None:
-                leg_best_d = _extract_webull_best_fill_price(single_leg_dict)
-                if price_d is None:
+                leg_best_d = _extract_webull_best_fill_price(single_leg_dict, allow_zero=allow_zero_pcg)
+                if price_d is None or (price_d == DEC_ZERO and leg_best_d is not None and leg_best_d > DEC_ZERO):
                     price_d = leg_best_d
-                elif leg_best_d is not None:
+                elif leg_best_d is not None and leg_best_d > DEC_ZERO and price_d > DEC_ZERO:
                     p_sc = _decimal_frac_scale(dec_str(price_d, PRICE_QUANT) or str(price_d))
                     l_sc = _decimal_frac_scale(dec_str(leg_best_d, PRICE_QUANT) or str(leg_best_d))
                     if l_sc > p_sc and abs(leg_best_d - price_d) < (Decimal(10) ** (-max(2, p_sc))):
                         price_d = leg_best_d
-            if price_d is None or price_d <= DEC_ZERO:
+            if price_d is None or price_d < DEC_ZERO or (price_d == DEC_ZERO and not allow_zero_pcg):
                 if pfg_info is not None:
                     _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                if pcg_blk_key is not None:
+                    raw_combo_block_errors.add(pcg_blk_key)
                 if not min_trade_date_et or date_et >= min_trade_date_et:
                     warnings.append(
                         f"Skipped filled Webull order ...{oid_tail} with missing/non-positive fill price"
                     )
                 continue
 
-            side = normalize_webull_side_fail_closed(eff_item.get("side") or eff_item.get("action"))
-            asset_t, canon_sym, underlying, mult, q_reason = _classify_webull_api_instrument(eff_item)
             if side is None or asset_t is None:
                 if pfg_info is not None:
                     _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+                if pcg_blk_key is not None:
+                    raw_combo_block_errors.add(pcg_blk_key)
                 if not min_trade_date_et or date_et >= min_trade_date_et:
                     quarantined.append(
                         {
@@ -12162,6 +12297,17 @@ def _parse_webull_api_orders(
                 "source": "webull_api",
                 "source_key": f"wb_api1|{canon_acct}|{oid}",
                 "raw_ref": f"webull_api:...{oid_tail}{placed_sfx}{ft_upd_sfx}",
+                "_combo_block_key": pcg_blk_key if (pcg_info is not None and asset_t == "OPTION") else None,
+                "_combo_seed_base": (
+                    f"wb_cg1|oid|{pcg_info['effective_oid']}"
+                    if (pcg_info is not None and asset_t == "OPTION")
+                    else None
+                ),
+                "_combo_raw_strategy": (
+                    str(pcg_info.get("raw_strategy") or "")
+                    if (pcg_info is not None and asset_t == "OPTION")
+                    else None
+                ),
             }
             if ord_abort[0]:
                 aborted_exec_ids_local.add(id(single_exec))
@@ -12179,6 +12325,8 @@ def _parse_webull_api_orders(
             had_order_errors = True
             if pfg_info is not None:
                 _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
+            if pcg_blk_key is not None:
+                raw_combo_block_errors.add(pcg_blk_key)
             warnings.append(f"Skipped malformed Webull order ...{oid_tail} ({type(exc).__name__}: {exc})")
             continue
 
@@ -12251,6 +12399,7 @@ def _parse_webull_api_orders(
                 e["fees"] = DEC_ZERO
                 e["fees_status"] = "final"
 
+    finalize_parsed_combo_blocks(raw_emitted_execs, raw_combo_block_errors, warnings)
     execs = [
         e for e in raw_emitted_execs if not min_trade_date_et or e["trade_date_et"] >= min_trade_date_et
     ]
