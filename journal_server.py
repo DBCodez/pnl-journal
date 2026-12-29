@@ -400,7 +400,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.10.1"
+APP_VERSION = "2.11.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -27417,9 +27417,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         : (posUp.indexOf("OPEN") >= 0
             ? true
             : (posUp.indexOf("CLOSE") >= 0 ? false : (String(f.leg_role || "").toUpperCase() === "ENTRY")));
+      const minEtNum = Number(f.min_et || 0);
+      const secEtNum = Number(f.sec_et || 0);
+      const secOfDay = minEtNum * 60 + secEtNum;
+      const tsUtcNum = Number(f.exec_ts_utc || 0);
+      const posTsUtc = (Number.isFinite(tsUtcNum) && tsUtcNum > 0) ? tsUtcNum : 0;
+      const timeEtStr = String(f.time_et || fmtSecEtFull(secOfDay));
+      const ordId = String(f.order_id || "");
       const bKey = isOptFill
-        ? ("OPT|" + fSym + "|" + side + "|" + posEff + "|" + Number(f.min_et || 0) + "|" + Number(f.sec_et || 0) + "|" + priceNum.toFixed(6))
-        : (side + "|" + Number(f.min_et || 0) + "|" + Number(f.sec_et || 0) + "|" + priceNum.toFixed(6));
+        ? ("OPT|" + fSym + "|" + side + "|" + posEff + "|" + minEtNum + "|" + secEtNum + "|" + priceNum.toFixed(6))
+        : (side + "|" + minEtNum + "|" + secEtNum + "|" + priceNum.toFixed(6));
       const execMapKey = isOptFill ? (eid ? (eid + "|" + fSym + "|" + posEff) : "") : eid;
       let grp = (execMapKey && byExecKey.get(execMapKey)) || byBucketKey.get(bKey) || null;
       if (!grp) {
@@ -27433,6 +27440,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           plotPrice: priceNum,
           optionPrice: isOptFill ? priceNum : null,
           isOption: isOptFill,
+          assetType: String(f.asset_type || ""),
           symbol: fSym,
           underlying: String(f.underlying || ""),
           posEffect: posEff,
@@ -27446,19 +27454,32 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           expiryShort: String(f.expiry_short || ""),
           contractLabel: String(f.contract_label || ""),
           isPrimarySymbol: (f.is_primary_symbol === undefined ? true : Boolean(f.is_primary_symbol)),
-          min_et: Number(f.min_et || 0),
-          sec_et: Number(f.sec_et || 0),
-          time_et: String(f.time_et || fmtSecEtFull(Number(f.min_et || 0) * 60 + Number(f.sec_et || 0))),
-          exec_ts_utc: Number(f.exec_ts_utc || 0),
+          min_et: minEtNum,
+          sec_et: secEtNum,
+          time_et: timeEtStr,
+          exec_ts_utc: tsUtcNum,
+          minSecOfDay: secOfDay,
+          maxSecOfDay: secOfDay,
+          minTsUtc: posTsUtc,
+          maxTsUtc: posTsUtc,
+          minTimeEt: timeEtStr,
+          maxTimeEt: timeEtStr,
+          minPrice: priceNum,
+          maxPrice: priceNum,
+          orderIds: new Set(),
           totalQty: 0,
           fillCount: 0,
           execIds: new Set(),
           tradeIds: [],
           fills: [],
+          distinctContractCount: 1,
+          isCondensed: false,
           isOpen: false,
           fx: 0,
           fy: 0,
           exactFy: 0,
+          hitX: 0,
+          hitY: 0,
           isFanned: false,
           sz: 8
         };
@@ -27468,13 +27489,32 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (execMapKey) {
         byExecKey.set(execMapKey, grp);
       }
+      if (secOfDay < grp.minSecOfDay) {
+        grp.minSecOfDay = secOfDay;
+        grp.minTimeEt = timeEtStr;
+      }
+      if (secOfDay > grp.maxSecOfDay) {
+        grp.maxSecOfDay = secOfDay;
+        grp.maxTimeEt = timeEtStr;
+      }
+      if (posTsUtc > 0) {
+        if (!grp.minTsUtc || posTsUtc < grp.minTsUtc) grp.minTsUtc = posTsUtc;
+        if (posTsUtc > grp.maxTsUtc) grp.maxTsUtc = posTsUtc;
+      }
+      if (Number.isFinite(priceNum)) {
+        if (priceNum < grp.minPrice) grp.minPrice = priceNum;
+        if (priceNum > grp.maxPrice) grp.maxPrice = priceNum;
+      }
+      if (ordId) grp.orderIds.add(ordId);
       if (eid) {
         if (!grp.execIds.has(eid)) {
           grp.execIds.add(eid);
           grp.fillCount += 1;
           grp.totalQty += Number(f.matched_qty || 0);
         } else {
-          const dupSameTrade = grp.fills.some(function(x) { return x.exec_id === eid && x.trade_id === tid; });
+          const dupSameTrade = grp.fills.some(function(x) {
+            return String(x.exec_id || "") === eid && String(x.trade_id || "") === tid;
+          });
           if (!dupSameTrade) {
             grp.totalQty += Number(f.matched_qty || 0);
           }
@@ -27489,6 +27529,168 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       grp.fills.push(f);
     });
     return out;
+  }
+
+  function markerCompatKey(m, barScope) {
+    const isPrim = (m && m.isPrimarySymbol === false) ? "0" : "1";
+    const side = String((m && m.side) || "BUY");
+    if (!m || !m.isOption) {
+      return "EQ|" + side + "|" + isPrim + "|" + String((m && m.symbol) || "");
+    }
+    const eff = m.isEntryEffect ? "O" : "C";
+    const exp = m.isManualExpiry ? "X" : "N";
+    if (barScope === "contract") {
+      return "OPT_CON|" + String(m.symbol || "") + "|" + side + "|" + eff + "|" + exp + "|" + isPrim;
+    }
+    return "OPT_UND|" + side + "|" + eff + "|" + exp + "|" + isPrim;
+  }
+
+  function tradeSliceOfMarker(m, tid) {
+    if (!m) {
+      return { totalQty: 0, fillCount: 0, priceVwap: 0, plotVwap: 0, optionVwap: null, contracts: [] };
+    }
+    const tidStr = String(tid || "");
+    const mTrades = Array.isArray(m.tradeIds) ? m.tradeIds : [];
+    const distinctCnt = Number(m.distinctContractCount || 1);
+    const fmtStrk = (typeof fmtCompactStrike === "function") ? fmtCompactStrike : function(v) { return String(v); };
+
+    function fallbackFromMarker() {
+      const contracts = [];
+      if (m.isOption) {
+        const cStrike = (m.strike !== undefined && m.strike !== null && Number.isFinite(Number(m.strike))) ? Number(m.strike) : null;
+        const cRight = String(m.right || "");
+        const cLbl = String(m.contractLabel || ((cStrike !== null && cRight) ? (fmtStrk(cStrike) + cRight) : (m.symbol || "")));
+        contracts.push({
+          symbol: String(m.symbol || ""),
+          strike: cStrike,
+          right: cRight,
+          contractLabel: cLbl,
+          qty: Number(m.totalQty || 0),
+          priceVwap: Number(m.price || 0)
+        });
+      }
+      const pVwap = Number(m.price || 0);
+      const plVwap = Number.isFinite(m.plotPrice) ? Number(m.plotPrice) : pVwap;
+      const optVwap = m.isOption ? (Number.isFinite(m.optionPrice) ? Number(m.optionPrice) : pVwap) : null;
+      return {
+        totalQty: Number(m.totalQty || 0),
+        fillCount: Number(m.fillCount || 0),
+        priceVwap: pVwap,
+        plotVwap: plVwap,
+        optionVwap: optVwap,
+        contracts: contracts
+      };
+    }
+
+    const singleTradeMatch = (mTrades.length <= 1) && (!tidStr || !mTrades.length || String(mTrades[0]) === tidStr);
+    if (singleTradeMatch && distinctCnt <= 1) {
+      return fallbackFromMarker();
+    }
+
+    const rawFills = Array.isArray(m.fills) ? m.fills : [];
+    const matched = tidStr
+      ? rawFills.filter(function(f) { return String((f && f.trade_id) || "") === tidStr; })
+      : rawFills;
+    if (!matched.length) {
+      if (!tidStr || mTrades.indexOf(tidStr) >= 0) {
+        return fallbackFromMarker();
+      }
+      const fbPrice = Number(m.price || 0);
+      return {
+        totalQty: 0,
+        fillCount: 0,
+        priceVwap: fbPrice,
+        plotVwap: Number.isFinite(m.plotPrice) ? Number(m.plotPrice) : fbPrice,
+        optionVwap: m.isOption ? (Number.isFinite(m.optionPrice) ? Number(m.optionPrice) : null) : null,
+        contracts: []
+      };
+    }
+
+    const seenExecTrade = new Set();
+    const seenExecIds = new Set();
+    const contractMap = new Map();
+    const plotMap = (m._fillPlotPriceMap && typeof m._fillPlotPriceMap.get === "function") ? m._fillPlotPriceMap : null;
+    let totalQty = 0;
+    let fillCount = 0;
+    let priceSum = 0;
+    let plotSum = 0;
+    let wSum = 0;
+
+    matched.forEach(function(f) {
+      const eid = String(f.exec_id || "");
+      const ftid = String(f.trade_id || "");
+      const isOptFill = (String(f.asset_type || "").toUpperCase() === "OPTION") || Boolean(m.isOption);
+      const fSym = String(f.symbol || "");
+      const posEff = String(f.pos_effect || "");
+      if (eid) {
+        const execTradeKey = isOptFill ? (eid + "|" + fSym + "|" + posEff + "|" + ftid) : (eid + "|" + ftid);
+        if (seenExecTrade.has(execTradeKey)) return;
+        seenExecTrade.add(execTradeKey);
+        const execUniqueKey = isOptFill ? (eid + "|" + fSym + "|" + posEff) : eid;
+        if (!seenExecIds.has(execUniqueKey)) {
+          seenExecIds.add(execUniqueKey);
+          fillCount += 1;
+        }
+      } else {
+        fillCount += 1;
+      }
+      const qty = Number(f.matched_qty || 0);
+      const w = Math.max(0.0001, qty);
+      const pNum = Number(f.price || 0);
+      let ppNum = pNum;
+      if (isOptFill) {
+        if (plotMap && plotMap.has(f)) {
+          ppNum = Number(plotMap.get(f));
+        } else if (f.plot_price !== undefined && f.plot_price !== null && f.plot_price !== "" && Number.isFinite(Number(f.plot_price))) {
+          ppNum = Number(f.plot_price);
+        } else if (Number.isFinite(m.plotPrice)) {
+          ppNum = Number(m.plotPrice);
+        }
+      }
+      totalQty += qty;
+      priceSum += w * pNum;
+      plotSum += w * ppNum;
+      wSum += w;
+
+      if (isOptFill) {
+        const strikeNum = (f.strike !== undefined && f.strike !== null && Number.isFinite(Number(f.strike)))
+          ? Number(f.strike)
+          : null;
+        const rStr = String(f.right || "");
+        const cLbl = String(f.contract_label || ((strikeNum !== null && rStr) ? (fmtStrk(strikeNum) + rStr) : fSym));
+        const cKey = fSym || (String(strikeNum) + "|" + rStr + "|" + cLbl);
+        let cRec = contractMap.get(cKey);
+        if (!cRec) {
+          cRec = { symbol: fSym, strike: strikeNum, right: rStr, contractLabel: cLbl, qty: 0, pSum: 0, wSum: 0 };
+          contractMap.set(cKey, cRec);
+        }
+        cRec.qty += qty;
+        cRec.pSum += w * pNum;
+        cRec.wSum += w;
+      }
+    });
+
+    const priceVwap = wSum > 0 ? (priceSum / wSum) : Number(m.price || 0);
+    const plotVwap = wSum > 0 ? (plotSum / wSum) : (Number.isFinite(m.plotPrice) ? Number(m.plotPrice) : priceVwap);
+    const contracts = Array.from(contractMap.values()).map(function(c) {
+      return {
+        symbol: c.symbol,
+        strike: c.strike,
+        right: c.right,
+        contractLabel: c.contractLabel,
+        qty: c.qty,
+        priceVwap: c.wSum > 0 ? (c.pSum / c.wSum) : 0
+      };
+    });
+    const optionVwap = m.isOption ? (contracts.length <= 1 ? priceVwap : null) : null;
+    return {
+      totalQty: totalQty,
+      fillCount: fillCount,
+      priceVwap: priceVwap,
+      plotVwap: plotVwap,
+      optionVwap: optionVwap,
+      contracts: contracts
+    };
   }
 
   let autoLoadToggleInFlight = false;
@@ -27779,6 +27981,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return [s, e];
     }
 
+    function countDistinctSlotEvents(sl, barScope) {
+      if (!sl || !Array.isArray(sl.markers) || !sl.markers.length) return 0;
+      const seen = new Set();
+      for (let i = 0; i < sl.markers.length; i += 1) {
+        const m = sl.markers[i];
+        seen.add(markerCompatKey(m, barScope) + "|" + Number(m.min_et || 0) + ":" + Number(m.sec_et || 0));
+      }
+      return Math.max(1, seen.size);
+    }
+
     function computeTradesClusterBounds(comp, cIdx) {
       const plotW = computePlotWidthEstimate();
       if (comp.mode === "candles") {
@@ -27800,13 +28012,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (sl.dayOffset === 0 && sl.minOfDay + comp.tf > cl.minMinEt && sl.minOfDay <= cl.maxMinEt && sl.markers && sl.markers.length > 0) {
             if (i < cMinSlot) cMinSlot = i;
             if (i > cMaxSlot) cMaxSlot = i;
-            if (sl.markers.length > maxMarkersInSlot) maxMarkersInSlot = sl.markers.length;
+            const evCnt = countDistinctSlotEvents(sl, comp.barScope);
+            if (evCnt > maxMarkersInSlot) maxMarkersInSlot = evCnt;
           }
         }
         if (cMaxSlot < 0) return computeRthOrFullBounds(comp);
 
         const span = Math.max(1, cMaxSlot - cMinSlot + 1);
-        const neededPitch = Math.max(22, Math.min(130, (maxMarkersInSlot * 15) / 0.80));
+        const neededPitch = Math.max(22, Math.min(88, (maxMarkersInSlot * 15) / 0.80));
         const maxBarsForDensity = Math.max(5, Math.floor(plotW / neededPitch));
         const tfScale = comp.tf === 1 ? 1.0 : (comp.tf === 5 ? 2.2 : 3.5);
         let padB = Math.max(6, Math.round(Math.max(16 / tfScale, span * 0.50)));
@@ -27885,12 +28098,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (hasT) {
             if (i < lo) lo = i;
             if (i > hi) hi = i;
-            if (sl.markers.length > maxM) maxM = sl.markers.length;
+            const evCnt = countDistinctSlotEvents(sl, comp.barScope);
+            if (evCnt > maxM) maxM = evCnt;
           }
         }
         if (hi < 0) return null;
         const span = Math.max(1, hi - lo + 1);
-        const neededPitch = Math.max(32, Math.min(140, (maxM * 16) / 0.80));
+        const neededPitch = Math.max(32, Math.min(88, (maxM * 16) / 0.80));
         const maxBars = Math.max(5, Math.floor(plotW / neededPitch));
         let padB = Math.max(3, Math.round(span * 0.45));
         let padA = Math.max(2, Math.round(span * 0.35));
@@ -29697,7 +29911,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       for (let i = markers.length - 1; i >= 0; i -= 1) {
         const m = markers[i];
         const r = Math.max(baseMin, (m.sz || 8) + 6);
-        const d = Math.hypot(lx - m.fx, ly - m.fy);
+        const hx = Number.isFinite(m.hitX) ? m.hitX : m.fx;
+        const hy = Number.isFinite(m.hitY) ? m.hitY : m.fy;
+        const d = Math.hypot(lx - hx, ly - hy);
         if (d <= r && d < bestD) {
           bestD = d;
           best = m;
@@ -30100,8 +30316,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               if (ctrl.pinnedSiblingMarkerKey === hit.key) {
                 clearTouchCrosshairPin();
               } else {
-                ctrl.hoverX = hit.fx;
-                ctrl.hoverY = hit.fy;
+                const pinX = Number.isFinite(hit.hitX) ? hit.hitX : hit.fx;
+                const pinY = Number.isFinite(hit.hitY) ? hit.hitY : hit.fy;
+                const gPin = ctrl.geom;
+                ctrl.hoverX = gPin ? Math.max(gPin.padL, Math.min(gPin.padL + gPin.plotW, pinX)) : pinX;
+                ctrl.hoverY = gPin ? Math.max(gPin.padT, Math.min(gPin.padT + gPin.priceH, pinY)) : pinY;
                 ctrl.touchCrosshairPinned = true;
                 ctrl.pinnedSiblingMarkerKey = hit.key;
               }
@@ -30351,6 +30570,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const dirRight = m.side === "BUY";
       const isSibling = (m.isPrimarySymbol === false);
       const isOptM = Boolean(m.isOption);
+      const isHi = Boolean(isSpot || isRowHover);
+      const outerLW = Math.min(5.4, Math.max(3.6, sz * 0.68));
+      const innerLW = Math.min(2.4, Math.max(1.5, sz * 0.28));
+      const closeLW = Math.min(2.6, Math.max(1.7, sz * 0.32));
 
       ctx.save();
       if (m.isFanned && !isDim && Number.isFinite(m.exactFy)) {
@@ -30390,7 +30613,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           return;
         }
 
-        if (isSpot || isRowHover) {
+        if (isHi) {
           ctx.beginPath();
           ctx.arc(cx, cy, sz + 5.5, 0, Math.PI * 2);
           ctx.fillStyle = isSpot ? "rgba(56, 189, 248, 0.24)" : "rgba(251, 191, 36, 0.22)";
@@ -30414,23 +30637,32 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ctx.closePath();
         ctx.lineJoin = "round";
         ctx.strokeStyle = "#050a12";
-        ctx.lineWidth = 5.0;
+        ctx.lineWidth = outerLW;
         ctx.stroke();
         ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 2.4;
+        ctx.lineWidth = innerLW;
         ctx.stroke();
         ctx.fillStyle = coreCol;
         ctx.fill();
 
-        ctx.beginPath();
-        ctx.arc(cx, cy, 2.6, 0, Math.PI * 2);
-        ctx.fillStyle = "#ffffff";
-        ctx.fill();
-        ctx.strokeStyle = "#050a12";
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
+        if (sz >= 7.2) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, 2.6, 0, Math.PI * 2);
+          ctx.fillStyle = "#ffffff";
+          ctx.fill();
+          ctx.strokeStyle = "#050a12";
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          if (m.isCondensed) {
+            ctx.beginPath();
+            ctx.arc(cx, cy, 4.1, 0, Math.PI * 2);
+            ctx.strokeStyle = "#38bdf8";
+            ctx.lineWidth = 1.1;
+            ctx.stroke();
+          }
+        }
 
-        if (m.fillCount > 1) {
+        if (m.fillCount > 1 && !isHi && Boolean(m.showCountTag)) {
           ctx.font = "bold 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
           const tag = "×" + m.fillCount;
           const tx = dirRight ? (tipX - sz * 1.35 - 3) : (tipX + sz * 1.35 + 3);
@@ -30446,10 +30678,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
-      // Option marker: BOT (▶) vs SOLD (◀), Solid = Open vs Dark-Core Ringed = Close (× for manual_expiry), plus C/P micro-badge
+      // Option marker: BOT (▶) vs SOLD (◀), Solid = Open vs Dark-Core Ringed = Close (× for manual_expiry), plus C/P/M micro-badge
       const isCall = (m.right === "C" || m.putCall === "CALL");
       const isPut = (m.right === "P" || m.putCall === "PUT");
-      const rightCol = isCall ? "#00e599" : (isPut ? "#f59e0b" : (dirRight ? "#00e599" : "#ff4d6d"));
+      const isMixedRight = (m.right === "M" || m.putCall === "MIXED");
+      const rightCol = isCall ? "#00e599" : (isPut ? "#f59e0b" : (isMixedRight ? "#38bdf8" : (dirRight ? "#00e599" : "#ff4d6d")));
       const isOpenAct = Boolean(m.isEntryEffect && !m.isManualExpiry);
 
       if (isDim) {
@@ -30486,7 +30719,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
 
-      if (isSpot || isRowHover) {
+      if (isHi) {
         ctx.beginPath();
         ctx.arc(cx, cy, sz + 5.5, 0, Math.PI * 2);
         ctx.fillStyle = isSpot ? "rgba(56, 189, 248, 0.24)" : "rgba(251, 191, 36, 0.22)";
@@ -30528,34 +30761,43 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ctx.closePath();
         ctx.lineJoin = "round";
         ctx.strokeStyle = "#050a12";
-        ctx.lineWidth = 5.0;
+        ctx.lineWidth = outerLW;
         ctx.stroke();
         if (isOpenAct) {
           ctx.strokeStyle = "#ffffff";
-          ctx.lineWidth = 2.4;
+          ctx.lineWidth = innerLW;
           ctx.stroke();
           ctx.fillStyle = rightCol;
           ctx.fill();
         } else {
           // Dark-core ringed interior for TO CLOSE / EXIT
           ctx.strokeStyle = "#ff4d6d";
-          ctx.lineWidth = 2.6;
+          ctx.lineWidth = closeLW;
           ctx.stroke();
           ctx.fillStyle = "#0b1422";
           ctx.fill();
         }
 
-        ctx.beginPath();
-        ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
-        ctx.fillStyle = isOpenAct ? "#ffffff" : "#ff4d6d";
-        ctx.fill();
-        ctx.strokeStyle = "#050a12";
-        ctx.lineWidth = 1.3;
-        ctx.stroke();
+        if (sz >= 7.2) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+          ctx.fillStyle = isOpenAct ? "#ffffff" : "#ff4d6d";
+          ctx.fill();
+          ctx.strokeStyle = "#050a12";
+          ctx.lineWidth = 1.3;
+          ctx.stroke();
+          if (m.isCondensed) {
+            ctx.beginPath();
+            ctx.arc(cx, cy, 4.0, 0, Math.PI * 2);
+            ctx.strokeStyle = "#38bdf8";
+            ctx.lineWidth = 1.1;
+            ctx.stroke();
+          }
+        }
       }
 
-      // Crisp C / P micro-badge tucked cleanly behind tail (or beside × expiry badge)
-      const rightChar = isCall ? "C" : (isPut ? "P" : "");
+      // Crisp C / P / M micro-badge tucked cleanly behind tail (or beside × expiry badge)
+      const rightChar = isCall ? "C" : (isPut ? "P" : (isMixedRight ? "M" : ""));
       let badgeEdgeX = m.isManualExpiry
         ? (cx + Math.max(6.2, sz * 0.76) + 2)
         : (dirRight ? (tipX - sz * 1.35 - 2) : (tipX + sz * 1.35 + 2));
@@ -30578,7 +30820,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         badgeEdgeX = (!m.isManualExpiry && dirRight) ? (bx - 2) : (bx + bw + 2);
       }
 
-      if (m.fillCount > 1) {
+      if (m.fillCount > 1 && !isHi && Boolean(m.showCountTag)) {
         ctx.font = "bold 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
         const tag = "×" + m.fillCount;
         const tx = badgeEdgeX + ((!m.isManualExpiry && dirRight) ? -1 : 1);
@@ -30623,19 +30865,40 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       relevant.forEach(function(m) {
         const isBuy = m.side === "BUY";
+        const slc = tradeSliceOfMarker(m, activeTid);
+        const slcContracts = Array.isArray(slc.contracts) ? slc.contracts : [];
         const isLastExit = Boolean(lastExitExecId && m.execIds.has(lastExitExecId) && brObj && !brObj.still_open_or_future_exit);
         let txt = "";
         if (m.isOption) {
-          const optTag = (m.strike !== null && m.right) ? (fmtCompactStrike(m.strike) + m.right) : (m.contractLabel || "");
           if (m.isManualExpiry) {
-            txt = "EXP " + fmtShares(m.totalQty) + (optTag ? (" " + optTag) : "") + " @ $0.00";
+            if (slcContracts.length > 1) {
+              txt = "EXP " + fmtShares(slc.totalQty) + " (" + slcContracts.length + " legs) @ $0.00";
+            } else {
+              const c0 = slcContracts.length === 1 ? slcContracts[0] : null;
+              const optTag = c0
+                ? ((c0.strike !== null && c0.right) ? (fmtCompactStrike(c0.strike) + c0.right) : (c0.contractLabel || ""))
+                : ((m.strike !== null && m.right) ? (fmtCompactStrike(m.strike) + m.right) : (m.contractLabel || ""));
+              txt = "EXP " + fmtShares(slc.totalQty) + (optTag ? (" " + optTag) : "") + " @ $0.00";
+            }
+          } else if (slcContracts.length === 2) {
+            const c0 = slcContracts[0];
+            const c1 = slcContracts[1];
+            const tag0 = (c0.strike !== null && c0.right) ? (fmtCompactStrike(c0.strike) + c0.right) : (c0.contractLabel || c0.symbol || "");
+            const tag1 = (c1.strike !== null && c1.right) ? (fmtCompactStrike(c1.strike) + c1.right) : (c1.contractLabel || c1.symbol || "");
+            txt = (isBuy ? "B " : "S ") + fmtShares(c0.qty) + (tag0 ? (" " + tag0) : "") + " + " + fmtShares(c1.qty) + (tag1 ? (" " + tag1) : "");
+          } else if (slcContracts.length > 2) {
+            txt = (isBuy ? "B " : "S ") + fmtShares(slc.totalQty) + " (" + slcContracts.length + " legs)";
           } else {
-            txt = (isBuy ? "B " : "S ") + fmtShares(m.totalQty) + (optTag ? (" " + optTag) : "") + " @ " + fmtAxisPrice(m.price);
+            const c0 = slcContracts.length === 1 ? slcContracts[0] : null;
+            const optTag = c0
+              ? ((c0.strike !== null && c0.right) ? (fmtCompactStrike(c0.strike) + c0.right) : (c0.contractLabel || ""))
+              : ((m.strike !== null && m.right) ? (fmtCompactStrike(m.strike) + m.right) : (m.contractLabel || ""));
+            txt = (isBuy ? "B " : "S ") + fmtShares(slc.totalQty) + (optTag ? (" " + optTag) : "") + " @ " + fmtAxisPrice(slc.priceVwap);
           }
         } else {
-          txt = (isBuy ? "B " : "S ") + fmtShares(m.totalQty) + " @ " + fmtAxisPrice(m.price);
+          txt = (isBuy ? "B " : "S ") + fmtShares(slc.totalQty) + " @ " + fmtAxisPrice(slc.priceVwap);
         }
-        if (m.fillCount > 1) txt += " ×" + m.fillCount;
+        if (slc.fillCount > 1 && !(m.isOption && slcContracts.length >= slc.fillCount)) txt += " ×" + slc.fillCount;
         if (isLastExit) txt += " (" + fmtMoney(brObj.day_pnl, true) + ")";
         const tw = ctx.measureText(txt).width + 12;
         const th = 17;
@@ -30708,6 +30971,22 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       ctx.restore();
     }
 
+    function fmtMarkerTimeWindow(hitMarker, isLocalTz, includeTz) {
+      if (!hitMarker) return "";
+      const minTs = Number(hitMarker.minTsUtc || hitMarker.exec_ts_utc || 0);
+      const maxTs = Number(hitMarker.maxTsUtc || hitMarker.exec_ts_utc || 0);
+      if (isLocalTz && Number.isFinite(minTs) && minTs > 0) {
+        const t0 = fmtLocalHmsFromTs(minTs);
+        const t1 = (Number.isFinite(maxTs) && maxTs > minTs) ? fmtLocalHmsFromTs(maxTs) : t0;
+        const tzPart = includeTz ? (" " + getLocalTzLabelForEpoch(minTs)) : "";
+        return (t1 !== t0 ? (t0 + "–" + t1) : t0) + tzPart;
+      }
+      const e0 = String(hitMarker.minTimeEt || hitMarker.time_et || "");
+      const e1 = String(hitMarker.maxTimeEt || hitMarker.time_et || "");
+      const etPart = includeTz ? " ET" : "";
+      return (e0 && e1 && e1 !== e0 ? (e0 + "–" + e1) : (e0 || String(hitMarker.time_et || ""))) + etPart;
+    }
+
     function updateMarkerPopover(hitMarker) {
       if (!ctrl.tip || !ctrl.wrap) return;
       if (!hitMarker) {
@@ -30717,8 +30996,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         return;
       }
-      if (ctrl.hoveredMarkerKey !== hitMarker.key) {
-        ctrl.hoveredMarkerKey = hitMarker.key;
+      const spotSt = getSpotlightState();
+      const spotTid = spotSt ? spotSt.tradeId : "";
+      const isLocalTz = Boolean(state.dayChartPrefs && state.dayChartPrefs.tzMode === "local");
+      const scopeTag = (ctrl.computed && ctrl.computed.barScope === "contract") ? "C" : "U";
+      const popoverSig = hitMarker.key + "|" + hitMarker.fillCount + "|" + hitMarker.totalQty + "|" + (spotTid || "") + "|" + (isLocalTz ? "L" : "E") + "|" + scopeTag;
+      if (ctrl.hoveredMarkerKey !== popoverSig) {
+        ctrl.hoveredMarkerKey = popoverSig;
         const d = ctrl.data || {};
         const comp = ctrl.computed;
         const tkTrades = state.currentDayTradesBySymbol.get(ctrl.sym) || [];
@@ -30729,73 +31013,144 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const underName = (d.instrument_spec && (d.instrument_spec.is_index ? d.instrument_spec.cache_symbol : d.instrument_spec.display_underlying))
           || hitMarker.underlying || d.bar_symbol || ctrl.sym;
 
-        const mHasLocal = (
-          state.dayChartPrefs && state.dayChartPrefs.tzMode === "local"
-          && Number.isFinite(Number(hitMarker.exec_ts_utc))
-          && Number(hitMarker.exec_ts_utc) > 0
+        const mTimeWithTz = fmtMarkerTimeWindow(hitMarker, isLocalTz, true);
+        const mAssetType = hitMarker.assetType || hitMarker.asset_type || (d && d.asset_type) || "";
+        const hasPriceRange = Boolean(
+          hitMarker.isCondensed
+          && Number.isFinite(hitMarker.minPrice)
+          && Number.isFinite(hitMarker.maxPrice)
+          && (hitMarker.maxPrice - hitMarker.minPrice) > 1e-9
         );
-        const mTimeWithTz = mHasLocal
-          ? (fmtLocalHmsFromTs(hitMarker.exec_ts_utc) + " " + getLocalTzLabelForEpoch(hitMarker.exec_ts_utc))
-          : (hitMarker.time_et + " ET");
+        const isMultiContractOpt = Boolean(isOptM && Number(hitMarker.distinctContractCount || 1) > 1);
 
         let html = "";
         if (isOptM) {
           const isCall = (hitMarker.right === "C" || hitMarker.putCall === "CALL");
-          const fCol = hitMarker.isManualExpiry ? "#fca5a5" : (isCall ? "#00e599" : (hitMarker.right === "P" ? "#f59e0b" : (isBuy ? "#00e599" : "#ff4d6d")));
+          const isPut = (hitMarker.right === "P" || hitMarker.putCall === "PUT");
+          const isMixedRight = (hitMarker.right === "M" || hitMarker.putCall === "MIXED");
+          const fCol = hitMarker.isManualExpiry
+            ? "#fca5a5"
+            : (isCall ? "#00e599" : (isPut ? "#f59e0b" : (isMixedRight ? "#38bdf8" : (isBuy ? "#00e599" : "#ff4d6d"))));
           const effTag = hitMarker.isManualExpiry
             ? "EXPIRED"
             : (hitMarker.posEffect ? hitMarker.posEffect.toUpperCase() : (hitMarker.isEntryEffect ? "TO OPEN" : "TO CLOSE"));
-          const contractPart = hitMarker.contractLabel
-            ? (underName + " " + hitMarker.contractLabel)
-            : (hitMarker.symbol || ctrl.sym);
-          if (hitMarker.isManualExpiry) {
-            html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
-              + '&times; EXPIRED ' + esc(fmtShares(hitMarker.totalQty) + " · " + contractPart + " @ $0.00")
-              + '</div>';
+          if (isMultiContractOpt) {
+            if (hitMarker.isManualExpiry) {
+              html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
+                + '&times; EXPIRED ' + esc(fmtShares(hitMarker.totalQty) + " contracts · " + hitMarker.distinctContractCount + " legs @ $0.00")
+                + '</div>';
+            } else {
+              html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
+                + (isBuy ? "&#9654; BOT " : "&#9664; SOLD ")
+                + esc(fmtShares(hitMarker.totalQty) + " contracts · " + hitMarker.distinctContractCount + " legs (" + effTag + ")")
+                + (hitMarker.fillCount > 1 ? (' <span style="color:var(--accent-sky);">(&times;' + esc(hitMarker.fillCount) + ' fills)</span>') : '')
+                + '</div>';
+            }
+            if (isUnderCandle) {
+              const line2 = hitMarker.isManualExpiry
+                ? ("Expired Worthless @ $0.00 · RTH Close " + fmtPrice(hitMarker.plotPrice))
+                : (mTimeWithTz + " · Underlying " + underName + " " + fmtPrice(hitMarker.plotPrice) + (hitMarker.isOpen ? " · Open" : ""));
+              html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(line2) + '</div>';
+            } else {
+              html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(mTimeWithTz) + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+            }
+            const cList = Array.isArray(hitMarker.contracts) ? hitMarker.contracts : [];
+            if (cList.length) {
+              html += '<div style="border-top:1px solid rgba(53,82,122,0.45);margin-top:4px;padding-top:3px;">';
+              const maxC = Math.min(6, cList.length);
+              for (let ci = 0; ci < maxC; ci += 1) {
+                const c = cList[ci];
+                const cLbl = c.contractLabel || ((c.strike !== null && c.right) ? (fmtCompactStrike(c.strike) + c.right) : (c.symbol || ""));
+                html += '<div class="num" style="color:var(--text-secondary);font-size:11px;">'
+                  + esc(fmtShares(c.qty) + " × " + cLbl + " @ " + fmtPrice(c.priceVwap))
+                  + '</div>';
+              }
+              if (cList.length > maxC) {
+                html += '<div style="color:var(--text-muted);font-size:10.5px;">+' + esc(cList.length - maxC) + ' more legs</div>';
+              }
+              html += '</div>';
+            }
           } else {
-            html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
-              + (isBuy ? "&#9654; BOT " : "&#9664; SOLD ")
-              + esc(fmtShares(hitMarker.totalQty) + " · " + contractPart + " @ " + fmtPrice(hitMarker.price) + " (" + effTag + ")")
-              + (hitMarker.fillCount > 1 ? (' <span style="color:var(--accent-sky);">(&times;' + esc(hitMarker.fillCount) + ' fills)</span>') : '')
-              + '</div>';
-          }
-          if (isUnderCandle) {
-            const line2 = hitMarker.isManualExpiry
-              ? ("Expired Worthless @ $0.00 · RTH Close " + fmtPrice(hitMarker.plotPrice))
-              : (mTimeWithTz + " · Underlying " + underName + " " + fmtPrice(hitMarker.plotPrice) + (hitMarker.isOpen ? " · Open" : ""));
-            html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(line2) + '</div>';
-          } else {
-            html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(mTimeWithTz) + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+            const contractPart = hitMarker.contractLabel
+              ? (underName + " " + hitMarker.contractLabel)
+              : (hitMarker.symbol || ctrl.sym);
+            if (hitMarker.isManualExpiry) {
+              html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
+                + '&times; EXPIRED ' + esc(fmtShares(hitMarker.totalQty) + " · " + contractPart + " @ $0.00")
+                + '</div>';
+            } else {
+              html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
+                + (isBuy ? "&#9654; BOT " : "&#9664; SOLD ")
+                + esc(fmtShares(hitMarker.totalQty) + " · " + contractPart + " @ " + fmtPrice(hitMarker.price) + " (" + effTag + ")")
+                + (hitMarker.fillCount > 1 ? (' <span style="color:var(--accent-sky);">(&times;' + esc(hitMarker.fillCount) + ' fills)</span>') : '')
+                + '</div>';
+            }
+            const rangePart = (hasPriceRange && !hitMarker.isManualExpiry)
+              ? (" · Range " + fmtPrice(hitMarker.minPrice) + "–" + fmtPrice(hitMarker.maxPrice))
+              : "";
+            if (isUnderCandle) {
+              const line2 = hitMarker.isManualExpiry
+                ? ("Expired Worthless @ $0.00 · RTH Close " + fmtPrice(hitMarker.plotPrice))
+                : (mTimeWithTz + rangePart + " · Underlying " + underName + " " + fmtPrice(hitMarker.plotPrice) + (hitMarker.isOpen ? " · Open" : ""));
+              html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(line2) + '</div>';
+            } else {
+              html += '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(mTimeWithTz + rangePart) + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+            }
           }
         } else {
           const fCol = isBuy ? "#00e599" : "#ff4d6d";
           const sharePrefix = (hitMarker.isPrimarySymbol === false && hitMarker.symbol) ? (hitMarker.symbol + " ") : "";
-          const mAssetType = hitMarker.assetType || hitMarker.asset_type || (d && d.asset_type) || "";
+          const rangePart = hasPriceRange
+            ? (" · Range " + fmtPrice(hitMarker.minPrice, mAssetType) + "–" + fmtPrice(hitMarker.maxPrice, mAssetType))
+            : "";
           html += '<div class="num" style="font-weight:700;color:' + fCol + ';">'
             + (isBuy ? "&#9654; BUY " : "&#9664; SELL ")
             + esc(sharePrefix + fmtShares(hitMarker.totalQty) + " @ " + fmtPrice(hitMarker.price, mAssetType))
             + (hitMarker.fillCount > 1 ? (' <span style="color:var(--accent-sky);">(&times;' + esc(hitMarker.fillCount) + ' fills)</span>') : '')
             + '</div>'
-            + '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(mTimeWithTz) + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
+            + '<div class="num" style="color:var(--text-muted);font-size:11px;">' + esc(mTimeWithTz + rangePart) + (hitMarker.isOpen ? " · Open position" : "") + '</div>';
         }
 
         if (hitMarker.tradeIds && hitMarker.tradeIds.length) {
           html += '<div style="border-top:1px solid rgba(53,82,122,0.55);margin-top:4px;padding-top:4px;">';
-          hitMarker.tradeIds.forEach(function(tid) {
+          const tids = hitMarker.tradeIds;
+          const MAX_TR_ROWS = 6;
+          const activeIdx = spotTid ? tids.indexOf(spotTid) : -1;
+          let startIdx = 0;
+          let endIdx = tids.length;
+          if (tids.length > MAX_TR_ROWS) {
+            startIdx = activeIdx >= 0 ? Math.min(activeIdx, tids.length - MAX_TR_ROWS) : 0;
+            endIdx = startIdx + MAX_TR_ROWS;
+          }
+          for (let ti = startIdx; ti < endIdx; ti += 1) {
+            const tid = tids[ti];
             const trIdx = tkTrades.findIndex(function(t) { return t.trade_id === tid; });
             const tr = trIdx >= 0 ? tkTrades[trIdx] : (sibSummaries[tid] || null);
             if (tr) {
               const trNumDisp = trIdx >= 0 ? (trIdx + 1) : (tr.trade_num || "?");
-              html += '<div class="num" style="color:var(--text-primary);">'
-                + 'Trade #' + esc(trNumDisp) + ' · ' + esc(tr.side) + ' · ' + esc(fmtHold(tr.hold_seconds))
+              const isAct = Boolean(spotTid && tid === spotTid);
+              const rowStyle = isAct
+                ? 'color:var(--text-primary);background:rgba(56,189,248,0.16);border-radius:3px;padding:0 3px;'
+                : 'color:var(--text-primary);';
+              const actBadge = isAct ? '<span style="color:#38bdf8;font-weight:700;">● </span>' : '';
+              html += '<div class="num" style="' + rowStyle + '">'
+                + actBadge + 'Trade #' + esc(trNumDisp) + ' · ' + esc(tr.side) + ' · ' + esc(fmtHold(tr.hold_seconds))
                 + ' · <span class="' + pnlClass(tr.display_pnl) + '" style="font-weight:700;">' + esc(fmtMoney(tr.display_pnl, true)) + '</span>'
                 + '</div>';
             }
-          });
+          }
+          if (tids.length > MAX_TR_ROWS) {
+            html += '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;">+' + esc(tids.length - MAX_TR_ROWS) + ' more trades in cluster — click to cycle or zoom in</div>';
+          }
           if (hitMarker.isPrimarySymbol === false) {
-            html += '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;">Sibling overlay (' + esc(hitMarker.symbol || underName) + ')</div></div>';
+            const sibLbl = isMultiContractOpt
+              ? (underName + " · " + hitMarker.distinctContractCount + " legs")
+              : (hitMarker.symbol || underName);
+            html += '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;">Sibling overlay (' + esc(sibLbl) + ')</div></div>';
+          } else if (tids.length <= MAX_TR_ROWS) {
+            html += '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;">' + (tids.length > 1 ? 'Click marker to cycle trades' : 'Click marker to spotlight trade') + '</div></div>';
           } else {
-            html += '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;">Click marker to spotlight trade</div></div>';
+            html += '</div>';
           }
         }
         ctrl.tip.innerHTML = html;
@@ -30876,6 +31231,486 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       ctx.fillStyle = "#080e17";
       ctx.fillRect(0, 0, w, h);
+
+      // Shared Intra-Bar X, Glyph-Box/Hit Centroid, and Non-Destructive 2-Stage Condensation Helpers
+      function computeSlotIntraBarX(cxBase, minEt, secEt, slotBMin, tfVal, usableHalfVal) {
+        const secInBucket = (Number(minEt || 0) - Number(slotBMin || 0)) * 60 + Number(secEt || 0);
+        const rawFrac = Math.max(-0.5, Math.min(0.5, (secInBucket / Math.max(1, Number(tfVal || 1) * 60)) - 0.5));
+        return cxBase + rawFrac * 2 * usableHalfVal;
+      }
+
+      function applyGlyphBoxAndHit(m, bSz) {
+        const glyphWLocal = 1.5 + bSz * 1.35;
+        const hasOptBadge = Boolean(
+          m.isOption
+          && (m.right === "C" || m.right === "P" || m.right === "M" || m.putCall === "CALL" || m.putCall === "PUT" || m.putCall === "MIXED")
+        );
+        const optBadgeW = hasOptBadge ? 13 : 0;
+        let hitOffset = 0;
+        let gx0 = m.fx;
+        let gx1 = m.fx;
+        if (m.isOption && m.isManualExpiry) {
+          const er = Math.max(6.2, bSz * 0.76);
+          hitOffset = 0;
+          gx0 = m.fx - er;
+          gx1 = m.fx + er + optBadgeW;
+        } else if (m.side === "BUY") {
+          hitOffset = -bSz * 0.65;
+          gx0 = m.fx - glyphWLocal - optBadgeW;
+          gx1 = m.fx - 1.5;
+        } else {
+          hitOffset = bSz * 0.65;
+          gx0 = m.fx + 1.5;
+          gx1 = m.fx + glyphWLocal + optBadgeW;
+        }
+        m.gx0 = gx0;
+        m.gx1 = gx1;
+        m.hitOffset = hitOffset;
+        m.hitX = m.fx + hitOffset;
+        m.hitY = m.fy;
+      }
+
+      function condenseMarkersList(baseList, opts) {
+        if (!Array.isArray(baseList) || !baseList.length) return [];
+        const barScope = opts.barScope;
+        const isOverview = Boolean(opts.isOverview);
+        const mergeDx = Number(opts.mergeDx || 0);
+        const mergeDy = Number(opts.mergeDy || 0);
+        const bSz = Number(opts.baseSz || 8);
+        const hiBoost = Number(opts.hiBoost || 1.8);
+
+        // Stage 3A: Pre-Coalesce Same-Second Order Sweeps (identical non-empty tradeIds signature OR shared orderId)
+        const secBucketsByKey = new Map();
+        const stage3A = [];
+        for (let bi = 0; bi < baseList.length; bi += 1) {
+          const bm = baseList[bi];
+          const compatKey = markerCompatKey(bm, barScope);
+          const rawFx = opts.getFx(bm);
+          const pPlot = opts.getPlotPrice(bm);
+          const exactFy = opts.yForPrice(pPlot);
+          const minSec = Number.isFinite(bm.minSecOfDay) ? bm.minSecOfDay : (Number(bm.min_et || 0) * 60 + Number(bm.sec_et || 0));
+          const maxSec = Number.isFinite(bm.maxSecOfDay) ? bm.maxSecOfDay : minSec;
+          const tradeSig = (Array.isArray(bm.tradeIds) && bm.tradeIds.length) ? bm.tradeIds.join("\x1f") : "";
+          const ordSet = (bm.orderIds && bm.orderIds.size) ? bm.orderIds : null;
+          const secKey = compatKey + "|" + Number(bm.min_et || 0) + ":" + Number(bm.sec_et || 0);
+          const itemRec = { bm: bm, origIdx: bi, rawFx: rawFx, pPlot: pPlot, exactFy: exactFy, minSec: minSec, maxSec: maxSec };
+
+          let listForSec = secBucketsByKey.get(secKey);
+          if (!listForSec) {
+            listForSec = [];
+            secBucketsByKey.set(secKey, listForSec);
+          }
+          const matchedIndices = [];
+          for (let k = 0; k < listForSec.length; k += 1) {
+            const cand = listForSec[k];
+            let matches = Boolean(tradeSig && cand.tradeSigs.has(tradeSig));
+            if (!matches && ordSet && cand.orderIds.size) {
+              ordSet.forEach(function(oid) {
+                if (cand.orderIds.has(oid)) matches = true;
+              });
+            }
+            if (matches) matchedIndices.push(k);
+          }
+
+          let target = null;
+          if (!matchedIndices.length) {
+            target = {
+              compatKey: compatKey,
+              members: [itemRec],
+              tradeSigs: new Set(),
+              orderIds: new Set(),
+              minSecOfDay: minSec,
+              maxSecOfDay: maxSec,
+              minRawFx: rawFx,
+              maxRawFx: rawFx,
+              minExactFy: exactFy,
+              maxExactFy: exactFy,
+              exactFy: exactFy,
+              repKey: String(bm.key || "")
+            };
+            if (tradeSig) target.tradeSigs.add(tradeSig);
+            if (ordSet) ordSet.forEach(function(oid) { target.orderIds.add(oid); });
+            listForSec.push(target);
+            stage3A.push(target);
+          } else {
+            target = listForSec[matchedIndices[0]];
+            target.members.push(itemRec);
+            if (tradeSig) target.tradeSigs.add(tradeSig);
+            if (ordSet) ordSet.forEach(function(oid) { target.orderIds.add(oid); });
+            if (minSec < target.minSecOfDay) target.minSecOfDay = minSec;
+            if (maxSec > target.maxSecOfDay) target.maxSecOfDay = maxSec;
+            if (rawFx < target.minRawFx) target.minRawFx = rawFx;
+            if (rawFx > target.maxRawFx) target.maxRawFx = rawFx;
+            if (exactFy < target.minExactFy) target.minExactFy = exactFy;
+            if (exactFy > target.maxExactFy) target.maxExactFy = exactFy;
+            // Union any additional matched buckets (transitive orderId/tradeSig merge)
+            for (let mi = matchedIndices.length - 1; mi >= 1; mi -= 1) {
+              const dropIdx = matchedIndices[mi];
+              const src = listForSec[dropIdx];
+              src.members.forEach(function(mr) { target.members.push(mr); });
+              src.tradeSigs.forEach(function(ts) { target.tradeSigs.add(ts); });
+              src.orderIds.forEach(function(oid) { target.orderIds.add(oid); });
+              if (src.minSecOfDay < target.minSecOfDay) target.minSecOfDay = src.minSecOfDay;
+              if (src.maxSecOfDay > target.maxSecOfDay) target.maxSecOfDay = src.maxSecOfDay;
+              if (src.minRawFx < target.minRawFx) target.minRawFx = src.minRawFx;
+              if (src.maxRawFx > target.maxRawFx) target.maxRawFx = src.maxRawFx;
+              if (src.minExactFy < target.minExactFy) target.minExactFy = src.minExactFy;
+              if (src.maxExactFy > target.maxExactFy) target.maxExactFy = src.maxExactFy;
+              listForSec.splice(dropIdx, 1);
+              const sIdx = stage3A.indexOf(src);
+              if (sIdx >= 0) stage3A.splice(sIdx, 1);
+            }
+          }
+        }
+
+        // Recompute Stage 3A weighted exactFy & representative key before deterministic Stage 3B sort
+        stage3A.forEach(function(b) {
+          b.members.sort(function(a, c) { return a.origIdx - c.origIdx; });
+          b.repKey = String(b.members[0].bm.key || "");
+          if (b.members.length === 1) {
+            b.exactFy = b.members[0].exactFy;
+          } else {
+            let wDen = 0;
+            let yNum = 0;
+            b.members.forEach(function(mr) {
+              const w = Math.max(0.0001, Number(mr.bm.totalQty || 0));
+              wDen += w;
+              yNum += w * mr.exactFy;
+            });
+            b.exactFy = wDen > 0 ? (yNum / wDen) : b.members[0].exactFy;
+            b.minExactFy = b.exactFy;
+            b.maxExactFy = b.exactFy;
+          }
+        });
+        stage3A.sort(function(a, b) {
+          return (a.minSecOfDay - b.minSecOfDay)
+            || (a.exactFy - b.exactFy)
+            || a.repKey.localeCompare(b.repKey);
+        });
+
+        // Stage 3B: Overview 1-per-compatKey OR Complete-Linkage Diameter-Bounded Clustering
+        const finalClusters = [];
+        const byCompat = new Map();
+        stage3A.forEach(function(b) {
+          let arr = byCompat.get(b.compatKey);
+          if (!arr) {
+            arr = [];
+            byCompat.set(b.compatKey, arr);
+          }
+          arr.push(b);
+        });
+
+        byCompat.forEach(function(arr) {
+          if (isOverview) {
+            const merged = arr[0];
+            for (let i = 1; i < arr.length; i += 1) {
+              const src = arr[i];
+              src.members.forEach(function(mr) { merged.members.push(mr); });
+              if (src.minSecOfDay < merged.minSecOfDay) merged.minSecOfDay = src.minSecOfDay;
+              if (src.maxSecOfDay > merged.maxSecOfDay) merged.maxSecOfDay = src.maxSecOfDay;
+              if (src.minRawFx < merged.minRawFx) merged.minRawFx = src.minRawFx;
+              if (src.maxRawFx > merged.maxRawFx) merged.maxRawFx = src.maxRawFx;
+              if (src.minExactFy < merged.minExactFy) merged.minExactFy = src.minExactFy;
+              if (src.maxExactFy > merged.maxExactFy) merged.maxExactFy = src.maxExactFy;
+            }
+            finalClusters.push(merged);
+            return;
+          }
+          for (let i = 0; i < arr.length; i += 1) {
+            const a = arr[i];
+            for (let j = i + 1; j < arr.length; ) {
+              const b = arr[j];
+              const spanX = Math.max(a.maxRawFx, b.maxRawFx) - Math.min(a.minRawFx, b.minRawFx);
+              const spanY = Math.max(a.maxExactFy, b.maxExactFy) - Math.min(a.minExactFy, b.minExactFy);
+              if (spanX <= mergeDx && spanY <= mergeDy) {
+                b.members.forEach(function(mr) { a.members.push(mr); });
+                if (b.minSecOfDay < a.minSecOfDay) a.minSecOfDay = b.minSecOfDay;
+                if (b.maxSecOfDay > a.maxSecOfDay) a.maxSecOfDay = b.maxSecOfDay;
+                if (b.minRawFx < a.minRawFx) a.minRawFx = b.minRawFx;
+                if (b.maxRawFx > a.maxRawFx) a.maxRawFx = b.maxRawFx;
+                if (b.minExactFy < a.minExactFy) a.minExactFy = b.minExactFy;
+                if (b.maxExactFy > a.maxExactFy) a.maxExactFy = b.maxExactFy;
+                arr.splice(j, 1);
+              } else {
+                j += 1;
+              }
+            }
+          }
+          arr.forEach(function(cl) { finalClusters.push(cl); });
+        });
+
+        // Emit per-frame render views without mutating base markers
+        const fmtStrk = (typeof fmtCompactStrike === "function") ? fmtCompactStrike : function(v) { return String(v); };
+        return finalClusters.map(function(cl) {
+          cl.members.sort(function(a, b) { return a.origIdx - b.origIdx; });
+          if (cl.members.length === 1) {
+            const mr0 = cl.members[0];
+            const base = mr0.bm;
+            const isSpot = Boolean(spotTid && base.tradeIds && base.tradeIds.indexOf(spotTid) >= 0);
+            const isRowH = Boolean(hoverTid && base.tradeIds && base.tradeIds.indexOf(hoverTid) >= 0);
+            const cStrike = (base.strike !== undefined && base.strike !== null && Number.isFinite(Number(base.strike))) ? Number(base.strike) : null;
+            const singleContracts = base.isOption
+              ? [{
+                  symbol: String(base.symbol || ""),
+                  strike: cStrike,
+                  right: String(base.right || ""),
+                  contractLabel: String(base.contractLabel || ((cStrike !== null && base.right) ? (fmtStrk(cStrike) + base.right) : (base.symbol || ""))),
+                  qty: Number(base.totalQty || 0),
+                  priceVwap: Number(base.price || 0)
+                }]
+              : [];
+            const view = Object.assign({}, base, {
+              plotPrice: mr0.pPlot,
+              distinctContractCount: 1,
+              contracts: singleContracts,
+              isCondensed: Number(base.fillCount || 0) > 1,
+              fx: mr0.rawFx,
+              exactFy: mr0.exactFy,
+              fy: mr0.exactFy,
+              isFanned: false,
+              sz: bSz + ((isSpot || isRowH) ? hiBoost : 0),
+              showCountTag: false
+            });
+            applyGlyphBoxAndHit(view, bSz);
+            return view;
+          }
+
+          const first = cl.members[0].bm;
+          const memberKeys = [];
+          const unionExecIds = new Set();
+          const unionFillKeys = new Set();
+          const tradeIds = [];
+          const tradeIdSeen = new Set();
+          const fills = [];
+          const fillPlotPriceMap = new Map();
+          const contractMap = new Map();
+          const distinctRights = new Set();
+          let totalQty = 0;
+          let unkeyedFillCount = 0;
+          let wSum = 0;
+          let priceWSum = 0;
+          let plotWSum = 0;
+          let fxWSum = 0;
+          let optWSum = 0;
+          let optWDen = 0;
+          let isOpen = false;
+          let minSecOfDay = Infinity;
+          let maxSecOfDay = -Infinity;
+          let minTimeEt = "";
+          let maxTimeEt = "";
+          let minTsUtc = 0;
+          let maxTsUtc = 0;
+          let minPrice = Infinity;
+          let maxPrice = -Infinity;
+
+          cl.members.forEach(function(mr) {
+            const bm = mr.bm;
+            memberKeys.push(String(bm.key || ""));
+            const q = Number(bm.totalQty || 0);
+            const w = Math.max(0.0001, q);
+            totalQty += q;
+            wSum += w;
+            priceWSum += w * Number(bm.price || 0);
+            plotWSum += w * mr.pPlot;
+            fxWSum += w * mr.rawFx;
+            if (bm.isOption && Number.isFinite(bm.optionPrice)) {
+              optWSum += w * Number(bm.optionPrice);
+              optWDen += w;
+            }
+            const bmExecSize = (bm.execIds && typeof bm.execIds.forEach === "function") ? bm.execIds.size : 0;
+            if (bmExecSize > 0) {
+              const optFillScope = bm.isOption ? ("|" + String(bm.symbol || "") + "|" + String(bm.posEffect || "")) : "";
+              bm.execIds.forEach(function(eid) {
+                unionExecIds.add(eid);
+                unionFillKeys.add(bm.isOption ? (eid + optFillScope) : eid);
+              });
+            }
+            unkeyedFillCount += Math.max(0, Number(bm.fillCount || 0) - bmExecSize);
+            (bm.tradeIds || []).forEach(function(tid) {
+              if (tid && !tradeIdSeen.has(tid)) {
+                tradeIdSeen.add(tid);
+                tradeIds.push(tid);
+              }
+            });
+            (bm.fills || []).forEach(function(f) {
+              fills.push(f);
+              fillPlotPriceMap.set(f, mr.pPlot);
+            });
+            if (bm.isOpen) isOpen = true;
+
+            const bMinSec = Number.isFinite(bm.minSecOfDay) ? bm.minSecOfDay : (Number(bm.min_et || 0) * 60 + Number(bm.sec_et || 0));
+            const bMaxSec = Number.isFinite(bm.maxSecOfDay) ? bm.maxSecOfDay : bMinSec;
+            const bMinTime = String(bm.minTimeEt || bm.time_et || "");
+            const bMaxTime = String(bm.maxTimeEt || bm.time_et || "");
+            if (bMinSec < minSecOfDay) {
+              minSecOfDay = bMinSec;
+              minTimeEt = bMinTime;
+            }
+            if (bMaxSec > maxSecOfDay) {
+              maxSecOfDay = bMaxSec;
+              maxTimeEt = bMaxTime;
+            }
+            const bMinTs = Number(bm.minTsUtc || bm.exec_ts_utc || 0);
+            const bMaxTs = Number(bm.maxTsUtc || bm.exec_ts_utc || 0);
+            if (Number.isFinite(bMinTs) && bMinTs > 0 && (!minTsUtc || bMinTs < minTsUtc)) minTsUtc = bMinTs;
+            if (Number.isFinite(bMaxTs) && bMaxTs > 0 && bMaxTs > maxTsUtc) maxTsUtc = bMaxTs;
+
+            const bMinP = Number.isFinite(bm.minPrice) ? bm.minPrice : Number(bm.price || 0);
+            const bMaxP = Number.isFinite(bm.maxPrice) ? bm.maxPrice : Number(bm.price || 0);
+            if (bMinP < minPrice) minPrice = bMinP;
+            if (bMaxP > maxPrice) maxPrice = bMaxP;
+
+            if (bm.isOption) {
+              const cStrike = (bm.strike !== undefined && bm.strike !== null && Number.isFinite(Number(bm.strike))) ? Number(bm.strike) : null;
+              const cRight = String(bm.right || "");
+              const cPutCall = String(bm.putCall || "");
+              if (cRight === "C" || cPutCall === "CALL") distinctRights.add("C");
+              else if (cRight === "P" || cPutCall === "PUT") distinctRights.add("P");
+              const cLbl = String(bm.contractLabel || ((cStrike !== null && cRight) ? (fmtStrk(cStrike) + cRight) : (bm.symbol || "")));
+              const cKey = String(bm.symbol || "") || (String(cStrike) + "|" + cRight + "|" + cLbl);
+              let cRec = contractMap.get(cKey);
+              if (!cRec) {
+                cRec = { symbol: String(bm.symbol || ""), strike: cStrike, right: cRight, contractLabel: cLbl, qty: 0, pSum: 0, wSum: 0 };
+                contractMap.set(cKey, cRec);
+              }
+              cRec.qty += q;
+              cRec.pSum += w * Number(bm.price || 0);
+              cRec.wSum += w;
+            }
+          });
+
+          const fillCount = unionFillKeys.size + unkeyedFillCount;
+          const avgPrice = wSum > 0 ? (priceWSum / wSum) : Number(first.price || 0);
+          const avgPlot = wSum > 0 ? (plotWSum / wSum) : cl.members[0].pPlot;
+          const avgFx = wSum > 0 ? (fxWSum / wSum) : cl.members[0].rawFx;
+          const exactFy = opts.yForPrice(avgPlot);
+          const isSpot = Boolean(spotTid && tradeIds.indexOf(spotTid) >= 0);
+          const isRowH = Boolean(hoverTid && tradeIds.indexOf(hoverTid) >= 0);
+
+          const contracts = first.isOption
+            ? Array.from(contractMap.values()).map(function(c) {
+                return {
+                  symbol: c.symbol,
+                  strike: c.strike,
+                  right: c.right,
+                  contractLabel: c.contractLabel,
+                  qty: c.qty,
+                  priceVwap: c.wSum > 0 ? (c.pSum / c.wSum) : 0
+                };
+              })
+            : [];
+          const distinctContractCount = first.isOption ? Math.max(1, contracts.length) : 1;
+
+          let outSymbol = first.symbol;
+          let outStrike = first.strike;
+          let outRight = first.right;
+          let outPutCall = first.putCall;
+          let outContractLabel = first.contractLabel;
+          let outOptionPrice = first.isOption ? (optWDen > 0 ? (optWSum / optWDen) : avgPrice) : null;
+          if (first.isOption && distinctContractCount > 1) {
+            outOptionPrice = null;
+            outContractLabel = distinctContractCount + " legs";
+            outStrike = null;
+            if (distinctRights.has("C") && distinctRights.has("P")) {
+              outRight = "M";
+              outPutCall = "MIXED";
+            } else if (distinctRights.has("C")) {
+              outRight = "C";
+              outPutCall = "CALL";
+            } else if (distinctRights.has("P")) {
+              outRight = "P";
+              outPutCall = "PUT";
+            } else {
+              outRight = "";
+              outPutCall = "";
+            }
+          }
+
+          const view = {
+            key: "C|" + opts.keyPrefix + "|" + cl.compatKey + "|" + memberKeys.join("~"),
+            side: first.side,
+            price: avgPrice,
+            plotPrice: avgPlot,
+            optionPrice: outOptionPrice,
+            isOption: first.isOption,
+            assetType: first.assetType || "",
+            symbol: outSymbol,
+            underlying: first.underlying,
+            posEffect: first.posEffect,
+            legRole: first.legRole,
+            source: first.source,
+            isManualExpiry: first.isManualExpiry,
+            isEntryEffect: first.isEntryEffect,
+            putCall: outPutCall,
+            right: outRight,
+            strike: outStrike,
+            expiryShort: first.expiryShort,
+            contractLabel: outContractLabel,
+            isPrimarySymbol: first.isPrimarySymbol,
+            min_et: first.min_et,
+            sec_et: first.sec_et,
+            time_et: (minTimeEt && maxTimeEt && minTimeEt !== maxTimeEt) ? (minTimeEt + "–" + maxTimeEt) : (minTimeEt || first.time_et),
+            exec_ts_utc: minTsUtc || first.exec_ts_utc,
+            minSecOfDay: Number.isFinite(minSecOfDay) ? minSecOfDay : first.minSecOfDay,
+            maxSecOfDay: Number.isFinite(maxSecOfDay) ? maxSecOfDay : first.maxSecOfDay,
+            minTsUtc: minTsUtc,
+            maxTsUtc: maxTsUtc,
+            minTimeEt: minTimeEt || first.time_et,
+            maxTimeEt: maxTimeEt || first.time_et,
+            minPrice: Number.isFinite(minPrice) ? minPrice : avgPrice,
+            maxPrice: Number.isFinite(maxPrice) ? maxPrice : avgPrice,
+            totalQty: totalQty,
+            fillCount: fillCount,
+            execIds: unionExecIds,
+            tradeIds: tradeIds,
+            fills: fills,
+            _fillPlotPriceMap: fillPlotPriceMap,
+            contracts: contracts,
+            distinctContractCount: distinctContractCount,
+            isCondensed: true,
+            isOpen: isOpen,
+            fx: avgFx,
+            exactFy: exactFy,
+            fy: exactFy,
+            isFanned: false,
+            sz: bSz + ((isSpot || isRowH) ? hiBoost : 0),
+            showCountTag: false
+          };
+          applyGlyphBoxAndHit(view, bSz);
+          return view;
+        });
+      }
+
+      function assignCountTagVisibility(markersList, minStepXVal) {
+        for (let i = 0; i < markersList.length; i += 1) {
+          const m = markersList[i];
+          if (!m || m.fillCount <= 1) {
+            if (m) m.showCountTag = false;
+            continue;
+          }
+          if (minStepXVal >= 76) {
+            m.showCountTag = true;
+            continue;
+          }
+          if (minStepXVal < 38) {
+            m.showCountTag = false;
+            continue;
+          }
+          const tagLeft = (!m.isOption || !m.isManualExpiry) && m.side === "BUY";
+          const tagX0 = tagLeft ? (m.gx0 - 24) : m.gx1;
+          const tagX1 = tagLeft ? m.gx0 : (m.gx1 + 24);
+          let hasNeighbor = false;
+          for (let j = 0; j < markersList.length; j += 1) {
+            if (i === j) continue;
+            const o = markersList[j];
+            if (Math.abs(o.fy - m.fy) < 14 && o.gx1 >= tagX0 - 2 && o.gx0 <= tagX1 + 2) {
+              hasNeighbor = true;
+              break;
+            }
+          }
+          m.showCountTag = !hasNeighbor;
+        }
+      }
 
       if (isCandle) {
         const slots = comp.slots;
@@ -31130,7 +31965,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         ctx.rect(padL, padT, plotW, priceH);
         ctx.clip();
 
-        const bodyW = Math.max(2, Math.min(44, stepX * 0.64));
+        const bodyW = Math.max(2, Math.min(72, stepX * 0.66));
+        const halfBody = bodyW * 0.5;
         for (let i = firstVis; i <= lastVis; i += 1) {
           const sl = slots[i];
           if (!sl.hasOhlc) continue;
@@ -31408,10 +32244,17 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.restore();
         }
 
-        // PASS 1: Unconditional Marker Layout + Same-Slot Vertical Fan De-Collision
-        const rampT = Math.max(0, Math.min(1, (stepX - 10) / 30));
-        const usableHalf = stepX * (0.16 + 0.25 * rampT);
-        const baseSz = Math.max(6.8, Math.min(12.8, 5.2 + Math.sqrt(stepX) * 1.05));
+        // PASS 1: Zoom-Adaptive Marker Condensation, Full-Glyph Containment & Residual Micro-Fan
+        const slotMaxHalf = stepX * 0.46;
+        const rawBaseSz = Math.max(7.2, Math.min(11.4, 5.1 + Math.sqrt(stepX) * 0.76));
+        const slotFitSz = Math.max(4.9, (stepX * 0.56 - 1.2) / 1.35);
+        const baseSz = Math.min(rawBaseSz, slotFitSz);
+        const glyphW = 1.5 + baseSz * 1.35;
+        const usableHalf = Math.max(0, Math.min(slotMaxHalf - glyphW, halfBody - glyphW));
+        const isOverviewZoom = (stepX < 26);
+        const detailT = Math.max(0, Math.min(1, (stepX - 26) / 54));
+        const mergeDx = 18 - 7 * detailT;
+        const mergeDy = 22 - 9 * detailT;
         const markerByExecId = new Map();
         const laidOutMarkers = [];
 
@@ -31419,93 +32262,85 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const sl = slots[i];
           if (!sl.markers || !sl.markers.length) continue;
           const cxBase = xForIdx(i);
-          const nM = sl.markers.length;
-          const minDx = rampT * Math.min(14, (usableHalf * 2) / Math.max(1.5, nM));
-          const xs = sl.markers.map(function(m) {
-            const secInBucket = (m.min_et - sl.bMin) * 60 + m.sec_et;
-            const rawFrac = Math.max(-0.5, Math.min(0.5, (secInBucket / (comp.tf * 60)) - 0.5));
-            return cxBase + rawFrac * 2 * usableHalf;
+          const hasSlotOptBadge = sl.markers.some(function(bm) {
+            return Boolean(bm && bm.isOption && (bm.right === "C" || bm.right === "P" || bm.right === "M" || bm.putCall === "CALL" || bm.putCall === "PUT" || bm.putCall === "MIXED"));
           });
-          if (minDx > 0.5 && nM > 1) {
-            for (let k = 1; k < nM; k += 1) {
-              if (xs[k] - xs[k - 1] < minDx) xs[k] = xs[k - 1] + minDx;
-            }
-            const rightLim = cxBase + usableHalf;
-            if (xs[nM - 1] > rightLim) {
-              xs[nM - 1] = rightLim;
-              for (let k = nM - 2; k >= 0; k -= 1) {
-                if (xs[k + 1] - xs[k] < minDx) xs[k] = xs[k + 1] - minDx;
-              }
-            }
-            const leftLim = cxBase - usableHalf;
-            if (xs[0] < leftLim) {
-              const spanNeed = (nM - 1) * minDx;
-              if (spanNeed <= usableHalf * 2) {
-                xs[0] = leftLim;
-                for (let k = 1; k < nM; k += 1) {
-                  if (xs[k] - xs[k - 1] < minDx) xs[k] = xs[k - 1] + minDx;
-                }
-              } else {
-                for (let k = 0; k < nM; k += 1) {
-                  xs[k] = leftLim + (k / (nM - 1)) * (usableHalf * 2);
-                }
-              }
-            }
-          }
-          sl.markers.forEach(function(m, mi) {
-            const isSpot = Boolean(spotTid && m.tradeIds.indexOf(spotTid) >= 0);
-            const isRowH = Boolean(hoverTid && m.tradeIds.indexOf(hoverTid) >= 0);
-            const pPlot = Number.isFinite(m.plotPrice) ? m.plotPrice : m.price;
-            m.fx = xs[mi];
-            m.exactFy = yForPrice(pPlot);
-            m.fy = m.exactFy;
-            m.isFanned = false;
-            m.sz = baseSz + ((isSpot || isRowH) ? 1.8 : 0);
+          const slotOptPad = hasSlotOptBadge ? 13 : 0;
+          const slotUsableHalf = Math.max(0, Math.min(slotMaxHalf - glyphW - slotOptPad, halfBody - glyphW - slotOptPad));
+          const slotRenderMs = condenseMarkersList(sl.markers, {
+            barScope: comp.barScope,
+            keyPrefix: String(sl.dateEt || "") + "|" + String(sl.bMin),
+            isOverview: isOverviewZoom,
+            mergeDx: mergeDx,
+            mergeDy: mergeDy,
+            baseSz: baseSz,
+            hiBoost: Math.min(1.8, baseSz * 0.26),
+            getFx: function(bm) {
+              return computeSlotIntraBarX(cxBase, bm.min_et, bm.sec_et, sl.bMin, comp.tf, slotUsableHalf);
+            },
+            getPlotPrice: function(bm) {
+              return Number.isFinite(bm.plotPrice) ? bm.plotPrice : bm.price;
+            },
+            yForPrice: yForPrice
           });
 
-          // Vertical fan de-collision when 2+ markers in same slot collide (|dx| < 7 && |dy| < 9)
-          if (nM > 1) {
-            const visited = new Array(nM).fill(false);
-            for (let a = 0; a < nM; a += 1) {
+          // Residual vertical micro-fan de-collision ONLY when glyph X boxes overlap and vertical gap is tight
+          const nR = slotRenderMs.length;
+          const yCollideThresh = Math.max(7.5, baseSz * 1.05);
+          if (nR > 1) {
+            const visited = new Array(nR).fill(false);
+            for (let a = 0; a < nR; a += 1) {
               if (visited[a]) continue;
               const clusterIdxList = [a];
               visited[a] = true;
               for (let q = 0; q < clusterIdxList.length; q += 1) {
                 const curI = clusterIdxList[q];
-                const mCur = sl.markers[curI];
-                for (let b = 0; b < nM; b += 1) {
+                const mCur = slotRenderMs[curI];
+                for (let b = 0; b < nR; b += 1) {
                   if (visited[b]) continue;
-                  const mB = sl.markers[b];
-                  if (Math.abs(mCur.fx - mB.fx) < 7 && Math.abs(mCur.fy - mB.fy) < 9) {
+                  const mB = slotRenderMs[b];
+                  const xOverlap = Math.min(mCur.gx1, mB.gx1) - Math.max(mCur.gx0, mB.gx0);
+                  if (xOverlap > -1.5 && Math.abs(mCur.fy - mB.fy) < yCollideThresh) {
                     visited[b] = true;
                     clusterIdxList.push(b);
                   }
                 }
               }
               if (clusterIdxList.length >= 2) {
-                const groupMs = clusterIdxList.map(function(ci) { return sl.markers[ci]; });
+                const groupMs = clusterIdxList.map(function(ci) { return slotRenderMs[ci]; });
+                groupMs.sort(function(x, y) {
+                  return (x.exactFy - y.exactFy) || String(x.key || "").localeCompare(String(y.key || ""));
+                });
                 let sumY = 0;
                 groupMs.forEach(function(gm) { sumY += gm.exactFy; });
                 const meanY = sumY / groupMs.length;
                 const kCnt = groupMs.length;
+                const stepY = Math.min(8, 32 / Math.max(1, kCnt - 1));
                 groupMs.forEach(function(gm, gi) {
-                  const rawY = meanY + (gi - (kCnt - 1) * 0.5) * 8;
-                  gm.fy = Math.max(padT + 8, Math.min(padT + priceH - 8, rawY));
+                  const rawY = meanY + (gi - (kCnt - 1) * 0.5) * stepY;
+                  const boundedY = Math.max(gm.exactFy - 16, Math.min(gm.exactFy + 16, rawY));
+                  const inVertPlot = (gm.exactFy >= padT && gm.exactFy <= padT + priceH);
+                  gm.fy = inVertPlot ? Math.max(padT + 8, Math.min(padT + priceH - 8, boundedY)) : boundedY;
                   gm.isFanned = (Math.abs(gm.fy - gm.exactFy) >= 1.5);
+                  gm.hitX = gm.fx + gm.hitOffset;
+                  gm.hitY = gm.fy;
                 });
               }
             }
           }
 
-          sl.markers.forEach(function(m) {
-            m.execIds.forEach(function(eid) { markerByExecId.set(eid, m); });
+          slotRenderMs.forEach(function(m) {
+            if (m.execIds && typeof m.execIds.forEach === "function") {
+              m.execIds.forEach(function(eid) { markerByExecId.set(eid, m); });
+            }
             laidOutMarkers.push(m);
             ctrl.hitMarkers.push(m);
           });
         }
+        assignCountTagVisibility(laidOutMarkers, stepX);
 
-        // PASS 2: Exact Fill-Anchored P&L Bridges (per-bridge asset_type aware)
-        function resolveBridgeEndpoint(execIds, fallbackMinEt, fallbackSecEt, fallbackPrice, isCarriedIn, br) {
+        // PASS 2: Exact Fill-Anchored & Trade-Sliced P&L Bridges (with non-highlighted deduplication)
+        function resolveBridgeEndpoint(execIds, fallbackMinEt, fallbackSecEt, fallbackPrice, isCarriedIn, br, isHi) {
           const isOptBr = Boolean(comp.barScope !== "contract" && br && String(br.asset_type || "").toUpperCase() === "OPTION");
           const uniq = [];
           const seen = new Set();
@@ -31517,9 +32352,39 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
           });
           if (uniq.length === 1) {
-            return { x: uniq[0].fx, y: uniq[0].fy, markers: uniq, isMulti: false, offRange: false };
+            const m0 = uniq[0];
+            let yVal = m0.fy;
+            let isSliced = false;
+            if (isHi && m0.tradeIds && m0.tradeIds.length > 1) {
+              const slc = tradeSliceOfMarker(m0, br.trade_id);
+              const sliceP = isOptBr ? slc.plotVwap : slc.priceVwap;
+              if (Number.isFinite(sliceP)) {
+                const sy = yForPrice(sliceP);
+                yVal = sy;
+                if (Math.abs(sy - m0.fy) > 3) isSliced = true;
+              }
+            }
+            return { x: m0.fx, y: yVal, markers: uniq, isMulti: isSliced, offRange: false, markerKey: String(m0.key || "") };
           }
           if (uniq.length > 1) {
+            if (isHi) {
+              let sumWX = 0;
+              let wPlotSum = 0;
+              let wQtySum = 0;
+              uniq.forEach(function(m) {
+                const slc = (m.tradeIds && m.tradeIds.length > 1) ? tradeSliceOfMarker(m, br.trade_id) : null;
+                const q = Math.max(0.0001, Number(slc ? slc.totalQty : (m.totalQty || 1)));
+                const pp = slc
+                  ? (isOptBr ? slc.plotVwap : slc.priceVwap)
+                  : (Number.isFinite(m.plotPrice) ? m.plotPrice : m.price);
+                sumWX += q * m.fx;
+                wPlotSum += q * pp;
+                wQtySum += q;
+              });
+              const avgX = wQtySum > 0 ? (sumWX / wQtySum) : uniq[0].fx;
+              const yPrice = wQtySum > 0 ? (wPlotSum / wQtySum) : (isOptBr ? comp.targetFirstOpen : fallbackPrice);
+              return { x: avgX, y: yForPrice(yPrice), markers: uniq, isMulti: true, offRange: false, markerKey: "" };
+            }
             let sumX = 0;
             let wPlotSum = 0;
             let wQtySum = 0;
@@ -31531,7 +32396,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               wQtySum += q;
             });
             const yPrice = isOptBr ? (wQtySum > 0 ? (wPlotSum / wQtySum) : comp.targetFirstOpen) : fallbackPrice;
-            return { x: sumX / uniq.length, y: yForPrice(yPrice), markers: uniq, isMulti: true, offRange: false };
+            return { x: sumX / uniq.length, y: yForPrice(yPrice), markers: uniq, isMulti: true, offRange: false, markerKey: "" };
           }
           if (isCarriedIn || fallbackMinEt === null || fallbackMinEt === undefined) {
             const effPrice = isOptBr
@@ -31541,31 +32406,39 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             const offBot = effPrice < minP;
             const clampedY = offTop ? (padT + 10) : (offBot ? (padT + priceH - 10) : yForPrice(effPrice));
             const carryX = Math.max(padL + 6, padL + ((comp.targetDayStartIdx || 0) - vStart) * stepX + 4);
-            return { x: carryX, y: clampedY, markers: [], isMulti: false, offRange: offTop || offBot, offTop: offTop, effPrice: effPrice, isOptBridge: isOptBr };
+            return { x: carryX, y: clampedY, markers: [], isMulti: false, offRange: offTop || offBot, offTop: offTop, effPrice: effPrice, isOptBridge: isOptBr, markerKey: "" };
           }
           const bMin = Math.floor(fallbackMinEt / comp.tf) * comp.tf;
           const slIdx = comp.slotIndexByMin.get(bMin);
           if (slIdx === undefined) return null;
-          const secInB = (fallbackMinEt - bMin) * 60 + (fallbackSecEt || 0);
-          const frac = Math.max(-0.5, Math.min(0.5, (secInB / (comp.tf * 60)) - 0.5));
           const effFallbackPrice = isOptBr
             ? (typeof comp.resolveUnderlyingAnchorPrice === "function" ? comp.resolveUnderlyingAnchorPrice(fallbackMinEt, fallbackSecEt || 0, false) : comp.targetFirstOpen)
             : fallbackPrice;
-          return { x: xForIdx(slIdx) + frac * 2 * usableHalf, y: yForPrice(effFallbackPrice), markers: [], isMulti: false, offRange: false };
+          const fbUsableHalf = isOptBr
+            ? Math.max(0, Math.min(slotMaxHalf - glyphW - 13, halfBody - glyphW - 13))
+            : usableHalf;
+          return {
+            x: computeSlotIntraBarX(xForIdx(slIdx), fallbackMinEt, fallbackSecEt || 0, bMin, comp.tf, fbUsableHalf),
+            y: yForPrice(effFallbackPrice),
+            markers: [],
+            isMulti: false,
+            offRange: false,
+            markerKey: ""
+          };
         }
 
-        (comp.bridges || []).forEach(function(br) {
-          if (br.still_open_or_future_exit || br.exit_price === null || br.exit_min_et === null) return;
-          const ep1 = resolveBridgeEndpoint(br.entry_exec_ids, br.entry_min_et, br.entry_sec_et, br.entry_price, br.carried_in, br);
-          const ep2 = resolveBridgeEndpoint(br.exit_exec_ids, br.exit_min_et, br.exit_sec_et, br.exit_price, false, br);
-          if (!ep1 || !ep2) return;
-          const isSpot = Boolean(spotTid && br.trade_id === spotTid);
-          const isRowH = Boolean(hoverTid && br.trade_id === hoverTid);
-          const isHi = isSpot || isRowH;
+        function drawBridgeRecord(rec) {
+          const br = rec.br;
+          const ep1 = rec.ep1;
+          const ep2 = rec.ep2;
+          const isSpot = rec.isSpot;
+          const isRowH = rec.isRowH;
+          const isHi = rec.isHi;
           const isSibBr = (br.is_primary_symbol === false);
           const baseAlpha = isSibBr ? 0.42 : 0.62;
           const alpha = spotTid ? (isHi ? 0.96 : 0.16) : (isRowH ? 0.96 : baseAlpha);
-          const col = br.day_pnl > 0 ? "#00e599" : (br.day_pnl < 0 ? "#ff4d6d" : "#94a3b8");
+          const pnlVal = Number(rec.dayPnl || 0);
+          const col = pnlVal > 0 ? "#00e599" : (pnlVal < 0 ? "#ff4d6d" : "#94a3b8");
 
           ctx.save();
           ctx.globalAlpha = alpha;
@@ -31634,7 +32507,37 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             });
           }
           ctx.restore();
+        }
+
+        const dedupNonHiMap = new Map();
+        const nonHiList = [];
+        const hiList = [];
+        (comp.bridges || []).forEach(function(br) {
+          if (br.still_open_or_future_exit || br.exit_price === null || br.exit_min_et === null) return;
+          const isSpot = Boolean(spotTid && br.trade_id === spotTid);
+          const isRowH = Boolean(hoverTid && br.trade_id === hoverTid);
+          const isHi = isSpot || isRowH;
+          const ep1 = resolveBridgeEndpoint(br.entry_exec_ids, br.entry_min_et, br.entry_sec_et, br.entry_price, br.carried_in, br, isHi);
+          const ep2 = resolveBridgeEndpoint(br.exit_exec_ids, br.exit_min_et, br.exit_sec_et, br.exit_price, false, br, isHi);
+          if (!ep1 || !ep2) return;
+          const rec = { br: br, ep1: ep1, ep2: ep2, isSpot: isSpot, isRowH: isRowH, isHi: isHi, dayPnl: Number(br.day_pnl || 0) };
+          if (isHi) {
+            hiList.push(rec);
+          } else if (ep1.markerKey && ep2.markerKey) {
+            const dKey = ep1.markerKey + "->" + ep2.markerKey + "|" + (br.is_primary_symbol === false ? "0" : "1");
+            const existing = dedupNonHiMap.get(dKey);
+            if (existing) {
+              existing.dayPnl += Number(br.day_pnl || 0);
+            } else {
+              dedupNonHiMap.set(dKey, rec);
+              nonHiList.push(rec);
+            }
+          } else {
+            nonHiList.push(rec);
+          }
         });
+        nonHiList.forEach(drawBridgeRecord);
+        hiList.forEach(drawBridgeRecord);
 
         // PASS 3: High-Contrast Double-Halo Markers
         const orderedDraw = laidOutMarkers.filter(function(m) {
@@ -31701,9 +32604,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             ? (maxP - ((ctrl.hoverY - padT) / Math.max(1, priceH)) * (maxP - minP))
             : null;
           const xLbl = hitMarker
-            ? ((isLocalTz && Number.isFinite(Number(hitMarker.exec_ts_utc)) && Number(hitMarker.exec_ts_utc) > 0)
-                ? fmtLocalHmsFromTs(hitMarker.exec_ts_utc)
-                : hitMarker.time_et)
+            ? fmtMarkerTimeWindow(hitMarker, isLocalTz, false)
             : (hudSlot
                 ? (isLocalTz
                     ? ((hudSlot.dayOffset !== 0 || isMultiDayVis) ? (hudSlot.mmddLocal + " " + hudSlot.tLocal) : hudSlot.tLocal)
@@ -31951,16 +32852,20 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.restore();
         }
 
-        const markerByExecId = new Map();
-        const laidOut = [];
-        (comp.markers || []).forEach(function(m) {
-          const isSpot = Boolean(spotTid && m.tradeIds.indexOf(spotTid) >= 0);
-          const isRowH = Boolean(hoverTid && m.tradeIds.indexOf(hoverTid) >= 0);
-          m.fx = xForSec(m.min_et * 60 + m.sec_et);
-          m.fy = yForPrice(m.price);
-          m.sz = 9.5 + ((isSpot || isRowH) ? 2.0 : 0);
-          m.execIds.forEach(function(eid) { markerByExecId.set(eid, m); });
-          laidOut.push(m);
+        const laidOut = condenseMarkersList(comp.markers || [], {
+          barScope: "contract",
+          keyPrefix: "EM",
+          isOverview: false,
+          mergeDx: 4,
+          mergeDy: 10,
+          baseSz: 9.5,
+          hiBoost: 2.0,
+          getFx: function(bm) { return xForSec(bm.min_et * 60 + bm.sec_et); },
+          getPlotPrice: function(bm) { return bm.price; },
+          yForPrice: yForPrice
+        });
+        assignCountTagVisibility(laidOut, 48);
+        laidOut.forEach(function(m) {
           ctrl.hitMarkers.push(m);
         });
 
@@ -32089,9 +32994,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           ctx.stroke();
           ctx.restore();
           const eCrossLbl = hitMarker
-            ? ((isLocalTz && Number.isFinite(Number(hitMarker.exec_ts_utc)) && Number(hitMarker.exec_ts_utc) > 0)
-                ? fmtLocalHmsFromTs(hitMarker.exec_ts_utc)
-                : hitMarker.time_et)
+            ? fmtMarkerTimeWindow(hitMarker, isLocalTz, false)
             : (function() {
                 const hUtc = isLocalTz ? mapExecSecToUtc(dCur, hSec) : null;
                 return hUtc !== null ? fmtLocalHmsFromTs(hUtc) : fmtSecEtFull(hSec);
@@ -32105,10 +33008,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const execHudRangeLbl = (vStartUtc !== null && vEndUtc !== null)
           ? (fmtLocalHmsFromTs(vStartUtc) + " – " + fmtLocalHmsFromTs(vEndUtc) + " " + getLocalTzLabelForEpoch(vStartUtc))
           : (fmtSecEtFull(vStart) + " – " + fmtSecEtFull(vEnd) + " ET");
+        const execHudFillCnt = laidOut.reduce(function(acc, m) { return acc + Math.max(1, Number(m.fillCount || 1)); }, 0);
         drawHudStrip(ctx, g, [
           { text: ctrl.sym + " · Execution Timeline", color: "#7dd3fc", gap: 12 },
           { text: execHudRangeLbl, color: "#94a3b8", gap: 12 },
-          { text: laidOut.length + (laidOut.length === 1 ? " fill" : " fills") + " · " + tkTrades.length + (tkTrades.length === 1 ? " trade" : " trades"), color: "#cbd5e1", gap: 10 }
+          { text: execHudFillCnt + (execHudFillCnt === 1 ? " fill" : " fills") + " · " + tkTrades.length + (tkTrades.length === 1 ? " trade" : " trades"), color: "#cbd5e1", gap: 10 }
         ]);
 
         if (ctrl.yView !== null) {

@@ -6513,7 +6513,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.10.1")
+        self.assertEqual(APP_VERSION, "2.11.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -17607,6 +17607,8 @@ class TestIntradayExecutionCharts(unittest.TestCase):
                 "function fmtCompactStrike(",
                 "function pickNiceSecStep(",
                 "function buildAggregatedMarkersForFills(",
+                "function markerCompatKey(",
+                "function tradeSliceOfMarker(",
                 "function computeIndicatorsOnComputed(",
                 "function createIntradayTickerChart(",
             )
@@ -18279,6 +18281,552 @@ class TestIntradayExecutionCharts(unittest.TestCase):
         self.assertFalse(res_bv["ok"])
         self.assertEqual(res_bv["reason"], "webull_unrecognized_payload")
         self.assertIsNone(bsync._get_webull_wire_memo("BADFMT"))
+
+    def test_zoom_adaptive_marker_condensation_containment_and_multileg_js_harness(self) -> None:
+        """Node.js canvas harness covering zoom-adaptive marker condensation (Stage 3A sweeps + Stage 3B
+        complete-linkage diameter cap), full-glyph intra-bar containment + strict time monotonicity,
+        split-exec dedup, v2.10.1 4-leg Iron Condor underlying condensation & callouts, single/multi-marker
+        tradeSliceOfMarker bridges, non-empty marker-key bridge deduplication, sequential click cycling,
+        popover cache invalidation, burst-aware framing presets, and exec_map condensation."""
+        from journal_server import DASHBOARD_HTML_TEMPLATE
+
+        m_sc = re.search(r"<script>([\s\S]*?)</script>", DASHBOARD_HTML_TEMPLATE)
+        self.assertIsNotNone(m_sc)
+        assert m_sc is not None
+        js_code = m_sc.group(1)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        def _extract_fn(src: str, sig: str) -> str:
+            idx = src.index(sig)
+            brace = src.index("{", idx)
+            depth = 0
+            in_str = None
+            esc_ch = False
+            in_sl = False
+            in_ml = False
+            i = brace
+            while i < len(src):
+                ch = src[i]
+                nxt = src[i + 1] if i + 1 < len(src) else ""
+                if in_sl:
+                    if ch == "\n":
+                        in_sl = False
+                elif in_ml:
+                    if ch == "*" and nxt == "/":
+                        in_ml = False
+                        i += 1
+                elif in_str:
+                    if esc_ch:
+                        esc_ch = False
+                    elif ch == "\\":
+                        esc_ch = True
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch == "/" and nxt == "/":
+                        in_sl = True
+                        i += 1
+                    elif ch == "/" and nxt == "*":
+                        in_ml = True
+                        i += 1
+                    elif ch in ("'", '"', "`"):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return src[idx : i + 1]
+                i += 1
+            raise AssertionError(f"Could not extract {sig}")
+
+        consts_start = js_code.index("const CHART_IND_TYPES =")
+        consts_end = js_code.index("function cloneDefaultDayChartPrefs()")
+        consts_js = js_code[consts_start:consts_end]
+        fns_js = "\n\n".join(
+            _extract_fn(js_code, sig)
+            for sig in (
+                "function cloneDefaultDayChartPrefs(",
+                "function getEffectiveChartHeightPx(",
+                "function formatIsoMmDd(",
+                "function fmtCompactStrike(",
+                "function pickNiceSecStep(",
+                "function buildAggregatedMarkersForFills(",
+                "function markerCompatKey(",
+                "function tradeSliceOfMarker(",
+                "function computeIndicatorsOnComputed(",
+                "function createIntradayTickerChart(",
+            )
+        )
+        harness = (
+            "const assert = require('assert');\n"
+            + consts_js + "\n"
+            "class FakeClassList {\n"
+            "  constructor() { this.s = new Set(); }\n"
+            "  add(c) { this.s.add(c); }\n"
+            "  remove(c) { this.s.delete(c); }\n"
+            "  contains(c) { return this.s.has(c); }\n"
+            "  toggle(c, f) { const on = (f === undefined) ? !this.s.has(c) : Boolean(f); if (on) this.s.add(c); else this.s.delete(c); return on; }\n"
+            "}\n"
+            "function makeMockCtx() {\n"
+            "  const log = { texts: [], fills: [], strokes: [], segments: [], dash: [] };\n"
+            "  let curDash = [];\n"
+            "  let curPath = [];\n"
+            "  const ctx = {\n"
+            "    _log: log, fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1, font: '', textAlign: 'left', textBaseline: 'top', lineJoin: 'miter',\n"
+            "    setTransform() {}, clearRect() { log.texts.length = 0; log.fills.length = 0; log.strokes.length = 0; log.segments.length = 0; }, save() {}, restore() {},\n"
+            "    beginPath() { curPath = []; }, closePath() {}, clip() {}, rect() {}, arc() {},\n"
+            "    setLineDash(d) { curDash = Array.isArray(d) ? d.slice() : []; },\n"
+            "    moveTo(x, y) { curPath.push(['M', x, y]); },\n"
+            "    lineTo(x, y) { curPath.push(['L', x, y]); },\n"
+            "    fillRect() {}, strokeRect() {},\n"
+            "    fill() { log.fills.push({ style: this.fillStyle, alpha: this.globalAlpha, path: curPath.slice() }); },\n"
+            "    stroke() {\n"
+            "      log.strokes.push({ style: this.strokeStyle, alpha: this.globalAlpha, lw: this.lineWidth, dash: curDash.slice(), path: curPath.slice() });\n"
+            "      if (curPath.length === 2 && curPath[0][0] === 'M' && curPath[1][0] === 'L') {\n"
+            "        log.segments.push({ x1: curPath[0][1], y1: curPath[0][2], x2: curPath[1][1], y2: curPath[1][2], style: this.strokeStyle, lw: this.lineWidth, dash: curDash.slice(), alpha: this.globalAlpha });\n"
+            "      }\n"
+            "    },\n"
+            "    fillText(t, x, y) { log.texts.push({ text: String(t), x, y, style: this.fillStyle, alpha: this.globalAlpha }); },\n"
+            "    strokeText() {},\n"
+            "    measureText(t) { return { width: String(t).length * 6.5 }; },\n"
+            "  };\n"
+            "  return ctx;\n"
+            "}\n"
+            "class FakeDomNode {\n"
+            "  constructor(role) {\n"
+            "    this.role = role || ''; this.style = {}; this.className = ''; this.textContent = ''; this.innerHTML = '';\n"
+            "    this.classList = new FakeClassList(); this._listeners = new Map(); this.captured = new Set();\n"
+            "    this.clientWidth = 900; this.clientHeight = 440; this.width = 0; this.height = 0; this._children = [];\n"
+            "    this._ctx = role === 'canvas' ? makeMockCtx() : null;\n"
+            "  }\n"
+            "  getContext() { return this._ctx; }\n"
+            "  addEventListener(t, fn) { if (!this._listeners.has(t)) this._listeners.set(t, []); this._listeners.get(t).push(fn); }\n"
+            "  removeEventListener(t, fn) { const a = this._listeners.get(t); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } }\n"
+            "  dispatch(t, ev) { const a = (this._listeners.get(t) || []).slice(); a.forEach(fn => fn(ev)); }\n"
+            "  setPointerCapture(id) { this.captured.add(id); }\n"
+            "  hasPointerCapture(id) { return this.captured.has(id); }\n"
+            "  releasePointerCapture(id) { this.captured.delete(id); }\n"
+            "  getBoundingClientRect() { return { left: 0, top: 0, width: 900, height: 440 }; }\n"
+            "  contains(target) { return target === this || this._children.includes(target); }\n"
+            "  querySelector(sel) { return this._roles && this._roles[sel] ? this._roles[sel] : null; }\n"
+            "  querySelectorAll() { return []; }\n"
+            "}\n"
+            "const winNode = new FakeDomNode('window');\n"
+            "const docNode = new FakeDomNode('document');\n"
+            "const window = {\n"
+            "  innerWidth: 1280, innerHeight: 900, devicePixelRatio: 1,\n"
+            "  matchMedia: () => ({ matches: false }),\n"
+            "  addEventListener: (t, fn) => winNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => winNode.removeEventListener(t, fn),\n"
+            "  requestAnimationFrame: (fn) => { fn(); return 0; }, cancelAnimationFrame: () => {},\n"
+            "};\n"
+            "const document = {\n"
+            "  addEventListener: (t, fn) => docNode.addEventListener(t, fn),\n"
+            "  removeEventListener: (t, fn) => docNode.removeEventListener(t, fn),\n"
+            "  getElementById: () => null,\n"
+            "};\n"
+            "let lastAnyScrollMs = 0; let autoLoadToggleInFlight = false;\n"
+            "const dayChartRegistry = new Map(); const spotMaps = new Map();\n"
+            "function getBoundedSpotlightMap(d, create) { if (!spotMaps.has(d) && create) spotMaps.set(d, new Map()); return spotMaps.get(d) || new Map(); }\n"
+            "function syncSubTableSpotlightClasses() {}\n"
+            "function scrollSubTableRowIntoViewLocal() {}\n"
+            "function saveDayChartPrefs() {}\n"
+            "function appendPriceFilterToParams() {}\n"
+            "function assignPriceFilterToBody(b) { return b; }\n"
+            "function readBlobAsBase64() { return Promise.resolve(''); }\n"
+            "function hexToRgba(h, a) { return 'rgba(56,189,248,' + a + ')'; }\n"
+            "function fmtShares(v) { return String(v || 0); }\n"
+            "function fmtMoney(v, sign) { const n = Number(v || 0); return (sign && n > 0 ? '+' : '') + '$' + n.toFixed(2); }\n"
+            "function fmtPrice(v) { const n = Number(v || 0); return '$' + (Math.abs(n) < 1 && Math.abs(n) > 0 ? n.toFixed(4) : n.toFixed(2)); }\n"
+            "function fmtAxisPrice(v) { return '$' + Number(v || 0).toFixed(2); }\n"
+            "function fmtHold(s) { return String(s || 0) + 's'; }\n"
+            "function fmtCompactVol(v) { return String(v || 0); }\n"
+            "function fmtSecEtFull(s) { const hh = Math.floor(s / 3600); const mm = Math.floor((s % 3600) / 60); const ss = Math.floor(s % 60); return String(hh).padStart(2,'0')+':'+String(mm).padStart(2,'0')+':'+String(ss).padStart(2,'0'); }\n"
+            "function fmtLocalHmsFromTs(ts) { const d = new Date((Number(ts) - 3600) * 1000); return String(d.getUTCHours()).padStart(2,'0')+':'+String(d.getUTCMinutes()).padStart(2,'0')+':'+String(d.getUTCSeconds()).padStart(2,'0'); }\n"
+            "function getLocalTzLabelForEpoch() { return 'CST'; }\n"
+            "function mapExecSecToUtc(d, s) { return 1766400000 + Math.round(s); }\n"
+            "function formatMinEtLabel(m) { return String(Math.floor(m / 60)).padStart(2,'0')+':'+String(m % 60).padStart(2,'0'); }\n"
+            "function pnlClass(v) { return Number(v || 0) >= 0 ? 'pos' : 'neg'; }\n"
+            "function computeNiceTicks(lo, hi, n) { const step = (hi - lo) / Math.max(1, n); const ticks = []; for (let k = 0; k <= n; k++) ticks.push(lo + k * step); return { ticks, step }; }\n"
+            "function traceRoundRect() {}\n"
+            "function positionAnchoredMarkerTooltip(w, tip) { tip.style.display = 'block'; }\n"
+            "function esc(s) { return String(s == null ? '' : s); }\n"
+            "const state = {\n"
+            "  accountFilter: 'ALL', pnlMode: 'net', navActionSeq: 1, openIndConfigChartKey: null,\n"
+            "  dayChartPrefs: null, dayChartViewports: new Map(),\n"
+            "  currentDayTradesBySymbol: new Map(),\n"
+            "  autoFetchChartBars: false,\n"
+            "};\n"
+            "const apiPayloads = new Map();\n"
+            "async function apiCall(url) {\n"
+            "  const m = url.match(/symbol=([^&]+)/);\n"
+            "  const sym = m ? decodeURIComponent(m[1]).replace(/\\+/g, ' ') : '';\n"
+            "  return apiPayloads.get(sym);\n"
+            "}\n"
+            + fns_js + "\n"
+            "function makeHost() {\n"
+            "  const host = new FakeDomNode('host');\n"
+            "  const toolbar = new FakeDomNode('toolbar'); const indTray = new FakeDomNode('indTray');\n"
+            "  const subMsg = new FakeDomNode('subMsg'); const subHint = new FakeDomNode('subHint');\n"
+            "  const wrap = new FakeDomNode('wrap'); const cvs = new FakeDomNode('canvas');\n"
+            "  const overlay = new FakeDomNode('overlay'); const tip = new FakeDomNode('tip');\n"
+            "  const grip = new FakeDomNode('grip'); const csvInput = new FakeDomNode('csvInput');\n"
+            "  wrap._children.push(cvs, overlay, tip);\n"
+            "  host._roles = {\n"
+            "    '[data-role=\"toolbar\"]': toolbar, '[data-role=\"indTray\"]': indTray,\n"
+            "    '[data-role=\"subMsg\"]': subMsg, '[data-role=\"subHint\"]': subHint,\n"
+            "    '[data-role=\"wrap\"]': wrap, '[data-role=\"canvas\"]': cvs,\n"
+            "    '[data-role=\"overlay\"]': overlay, '[data-role=\"tip\"]': tip,\n"
+            "    '[data-role=\"grip\"]': grip, '[data-role=\"csvInput\"]': csvInput\n"
+            "  };\n"
+            "  return { host, toolbar, cvs, tip };\n"
+            "}\n"
+            "const pe = (id, x, y, pt='mouse') => ({ pointerId: id, clientX: x, clientY: y, pointerType: pt, button: 0, preventDefault() {}, stopPropagation() {} });\n"
+            "(async () => {\n"
+            "  state.dayChartPrefs = cloneDefaultDayChartPrefs();\n"
+            "\n"
+            "  // === SCENARIO 1: 30-fill hyper-scalp bar condensation in overview + split-exec dedup + zero inter-bar overlap + burst-aware preset ===\n"
+            "  const scalpBars = [];\n"
+            "  for (let m = 570; m < 630; m++) {\n"
+            "    scalpBars.push({ min_et: m, o: 0.875, h: 0.885, l: 0.872, c: 0.882, v: 50000 });\n"
+            "  }\n"
+            "  const scalpFills = [];\n"
+            "  const scalpTrades = [];\n"
+            "  const scalpBridges = [];\n"
+            "  // 8 trades in bar 575 (15 BUY fills incl. split exec + dup row, 15 SELL fills) + consecutive bar 576 BUY/SELL\n"
+            "  const baseUtc = 1766414100; // 09:35:00 ET -> UTC\n"
+            "  for (let t = 0; t < 8; t++) {\n"
+            "    const tid = 'ts_' + t;\n"
+            "    scalpTrades.push({ trade_id: tid, side: 'LONG', hold_seconds: 10 + t, display_pnl: (t % 2 === 0 ? 15 : -5), day_closed_shares: 200 });\n"
+            "    const bSec = 2 + t * 5;\n"
+            "    const sSec = 4 + t * 5;\n"
+            "    const bp = 0.876 + t * 0.0005;\n"
+            "    const sp = 0.879 + t * 0.0004;\n"
+            "    scalpFills.push({ exec_id: 'eb_' + t + '_a', trade_id: tid, symbol: 'SCALP', asset_type: 'EQUITY', side: 'BUY', matched_qty: 100, price: bp, exec_ts_utc: baseUtc + bSec, time_et: fmtSecEtFull(575*60+bSec), min_et: 575, sec_et: bSec, order_id: 'ob_' + t });\n"
+            "    if (t < 7) {\n"
+            "      scalpFills.push({ exec_id: 'eb_' + t + '_b', trade_id: tid, symbol: 'SCALP', asset_type: 'EQUITY', side: 'BUY', matched_qty: 100, price: bp + 0.0002, exec_ts_utc: baseUtc + bSec, time_et: fmtSecEtFull(575*60+bSec), min_et: 575, sec_et: bSec, order_id: 'ob_' + t });\n"
+            "    }\n"
+            "    scalpFills.push({ exec_id: 'es_' + t + '_a', trade_id: tid, symbol: 'SCALP', asset_type: 'EQUITY', side: 'SELL', matched_qty: 100, price: sp, exec_ts_utc: baseUtc + sSec, time_et: fmtSecEtFull(575*60+sSec), min_et: 575, sec_et: sSec, order_id: 'os_' + t });\n"
+            "    if (t < 7) {\n"
+            "      scalpFills.push({ exec_id: 'es_' + t + '_b', trade_id: tid, symbol: 'SCALP', asset_type: 'EQUITY', side: 'SELL', matched_qty: 100, price: sp + 0.0002, exec_ts_utc: baseUtc + sSec, time_et: fmtSecEtFull(575*60+sSec), min_et: 575, sec_et: sSec, order_id: 'os_' + t });\n"
+            "    }\n"
+            "    scalpBridges.push({\n"
+            "      trade_id: tid, symbol: 'SCALP', asset_type: 'EQUITY', carried_in: false, still_open_or_future_exit: false,\n"
+            "      entry_price: bp, exit_price: sp, entry_min_et: 575, entry_sec_et: bSec, exit_min_et: 575, exit_sec_et: sSec,\n"
+            "      entry_exec_ids: t < 7 ? ['eb_' + t + '_a', 'eb_' + t + '_b'] : ['eb_' + t + '_a'],\n"
+            "      exit_exec_ids: t < 7 ? ['es_' + t + '_a', 'es_' + t + '_b'] : ['es_' + t + '_a'],\n"
+            "      day_pnl: (t % 2 === 0 ? 15 : -5), is_primary_symbol: true\n"
+            "    });\n"
+            "  }\n"
+            "  // Add split-exec (same exec_id 'eb_split' across ts_0 & ts_7) + exact duplicate (exec_id, trade_id) row that MUST NOT double-count!\n"
+            "  scalpFills.push({ exec_id: 'eb_split', trade_id: 'ts_0', symbol: 'SCALP', asset_type: 'EQUITY', side: 'BUY', matched_qty: 60, price: 0.8760, exec_ts_utc: baseUtc + 2, time_et: '09:35:02', min_et: 575, sec_et: 2 });\n"
+            "  scalpFills.push({ exec_id: 'eb_split', trade_id: 'ts_7', symbol: 'SCALP', asset_type: 'EQUITY', side: 'BUY', matched_qty: 40, price: 0.8760, exec_ts_utc: baseUtc + 2, time_et: '09:35:02', min_et: 575, sec_et: 2 });\n"
+            "  scalpFills.push({ exec_id: 'eb_split', trade_id: 'ts_0', symbol: 'SCALP', asset_type: 'EQUITY', side: 'BUY', matched_qty: 60, price: 0.8760, exec_ts_utc: baseUtc + 2, time_et: '09:35:02', min_et: 575, sec_et: 2 }); // dup ignored\n"
+            "  // Consecutive bar 576 fills to test zero inter-bar [gx0, gx1] overlap across adjacent bars\n"
+            "  scalpFills.push({ exec_id: 'eb_576', trade_id: 'ts_8', symbol: 'SCALP', asset_type: 'EQUITY', side: 'BUY', matched_qty: 100, price: 0.8780, exec_ts_utc: baseUtc + 65, time_et: '09:36:05', min_et: 576, sec_et: 5 });\n"
+            "  scalpFills.push({ exec_id: 'es_576', trade_id: 'ts_8', symbol: 'SCALP', asset_type: 'EQUITY', side: 'SELL', matched_qty: 100, price: 0.8800, exec_ts_utc: baseUtc + 80, time_et: '09:36:20', min_et: 576, sec_et: 20 });\n"
+            "  scalpTrades.push({ trade_id: 'ts_8', side: 'LONG', hold_seconds: 15, display_pnl: 20, day_closed_shares: 100 });\n"
+            "  // Also add a carried_in bridge (markerKey === '') to prove it is NOT deduped away\n"
+            "  scalpBridges.push({ trade_id: 'ts_carry', symbol: 'SCALP', asset_type: 'EQUITY', carried_in: true, still_open_or_future_exit: false, entry_price: 0.874, exit_price: 0.880, entry_min_et: null, exit_min_et: 576, exit_sec_et: 20, entry_exec_ids: [], exit_exec_ids: ['es_576'], day_pnl: 60, is_primary_symbol: true });\n"
+            "  state.currentDayTradesBySymbol.set('SCALP', scalpTrades);\n"
+            "  apiPayloads.set('SCALP', {\n"
+            "    ok: true, symbol: 'SCALP', bar_symbol: 'SCALP', bar_scope: 'underlying', date: '2026-12-22', bar_interval_min: 1, has_volume: true,\n"
+            "    bars: scalpBars, prior_sessions: [], day_meta: { source: 'webull_api', bar_interval_min: 1, is_complete: true, has_volume: true },\n"
+            "    fills: scalpFills, trade_bridges: scalpBridges, can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hS = makeHost();\n"
+            "  const cS = createIntradayTickerChart(hS.host, 0, 'SCALP', '2026-12-22', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  // Snapshot sl.markers before pan/zoom to verify strict immutability\n"
+            "  const sl575 = cS.computed.slots.find(s => s.minOfDay === 575);\n"
+            "  const origBaseCount = sl575.markers.length;\n"
+            "  const origFirstKey = sl575.markers[0].key;\n"
+            "  const origFirstFx = sl575.markers[0].fx;\n"
+            "  // Force overview zoom: 45 bars across 830px -> stepX ~ 18.4 < 26\n"
+            "  cS.viewStart = 0; cS.viewEnd = 45; cS.redraw();\n"
+            "  const bar575Ms = cS.hitMarkers.filter(m => m.min_et === 575);\n"
+            "  assert.strictEqual(bar575Ms.length, 2, 'Overview must condense 30-fill bar into 1 BUY + 1 SELL, got ' + bar575Ms.length);\n"
+            "  const ovBuy = bar575Ms.find(m => m.side === 'BUY');\n"
+            "  const ovSell = bar575Ms.find(m => m.side === 'SELL');\n"
+            "  assert.ok(ovBuy && ovSell && ovBuy.isCondensed && ovSell.isCondensed);\n"
+            "  // Exact Σ totalQty: 7*200 + 1*100 + (60+40 split) = 1600 BUY, 1500 SELL; fillCount: 15 + 1 split = 16 BUY, 15 SELL\n"
+            "  assert.strictEqual(ovBuy.totalQty, 1600, 'Expected exact split-deduped BUY totalQty=1600, got ' + ovBuy.totalQty);\n"
+            "  assert.strictEqual(ovBuy.fillCount, 16, 'Expected exact split-deduped BUY fillCount=16, got ' + ovBuy.fillCount);\n"
+            "  assert.strictEqual(ovSell.totalQty, 1500);\n"
+            "  assert.strictEqual(ovSell.fillCount, 15);\n"
+            "  // Overview bounded glyph width (relaxed 0.56*stepX budget for visibility) + zero inter-bar [gx0, gx1] overlap at medium/trades zoom!\n"
+            "  const bar576Buy = cS.hitMarkers.find(m => m.min_et === 576 && m.side === 'BUY');\n"
+            "  assert.ok(bar576Buy, 'Expected bar 576 BUY marker');\n"
+            "  const stepXOv = cS.geom.plotW / 45;\n"
+            "  const cx575Ov = cS.geom.padL + (5 + 0.5) * stepXOv;\n"
+            "  assert.ok(ovBuy.sz >= 4.9 && ovBuy.sz <= 7.5, 'Overview marker sz should sit in [4.9..7.5], got ' + ovBuy.sz);\n"
+            "  assert.ok(ovSell.gx1 <= cx575Ov + stepXOv * 0.62, 'Overview glyph escaped relaxed slot envelope: ' + (ovSell.gx1 - cx575Ov));\n"
+            "  // Medium zoom (26 bars -> stepX ~ 31.9px): strictly zero inter-bar overlap across consecutive bars 575 and 576!\n"
+            "  cS.viewStart = 0; cS.viewEnd = 26; cS.redraw();\n"
+            "  const med575SellMax = Math.max(...cS.hitMarkers.filter(m => m.min_et === 575).map(m => m.gx1));\n"
+            "  const med576BuyMin = Math.min(...cS.hitMarkers.filter(m => m.min_et === 576).map(m => m.gx0));\n"
+            "  assert.ok(med575SellMax <= med576BuyMin + 0.01, 'Adjacent bars at medium zoom must never overlap: bar575 max gx1=' + med575SellMax + ' vs bar576 min gx0=' + med576BuyMin);\n"
+            "  // Restore overview zoom (45 bars) for bridge dedup & click-cycle assertions\n"
+            "  cS.viewStart = 0; cS.viewEnd = 45; cS.redraw();\n"
+            "  const ovBuy2 = cS.hitMarkers.find(m => m.min_et === 575 && m.side === 'BUY');\n"
+            "  const ovSell2 = cS.hitMarkers.find(m => m.min_et === 575 && m.side === 'SELL');\n"
+            "  // Non-highlighted bridge dedup: 8 bridges sharing ovBuy->ovSell collapse to 1 dashed [4,4] bridge (+ 1 carried_in bridge NOT deduped = 2 total [4,4] segments)!\n"
+            "  const dashedBridges = hS.cvs._ctx._log.segments.filter(s => s.dash.length === 2 && s.dash[0] === 4 && s.dash[1] === 4);\n"
+            "  assert.strictEqual(dashedBridges.length, 2, 'Expected 1 deduped BUY->SELL bridge + 1 carried_in bridge, got ' + dashedBridges.length);\n"
+            "  // Summed day_pnl of 8 trades = 4*15 + 4*(-5) = +40 -> emerald #00e599\n"
+            "  assert.ok(dashedBridges.some(s => s.style === '#00e599' && Math.abs(s.x1 - ovBuy2.fx) < 1 && Math.abs(s.x2 - ovSell2.fx) < 1));\n"
+            "  // Verify strict sl.markers immutability!\n"
+            "  assert.strictEqual(sl575.markers.length, origBaseCount);\n"
+            "  assert.strictEqual(sl575.markers[0].key, origFirstKey);\n"
+            "  assert.strictEqual(sl575.markers[0].fx, origFirstFx);\n"
+            "  // Sequential click-to-cycle t0 -> t1 -> ... -> t7 -> clear + popover 6-row cap, active badge, time window & price range!\n"
+            "  cS.hoverX = ovBuy.hitX; cS.hoverY = ovBuy.hitY; cS.redraw();\n"
+            "  assert.ok(hS.tip.innerHTML.includes('09:35:02–09:35:37 ET'), 'Expected condensed time window in popover: ' + hS.tip.innerHTML);\n"
+            "  assert.ok(hS.tip.innerHTML.includes('Range $0.8760–$0.8795'), 'Expected price range in popover: ' + hS.tip.innerHTML);\n"
+            "  assert.ok(hS.tip.innerHTML.includes('+2 more trades in cluster — click to cycle or zoom in'), 'Expected 6-row cap overflow footer: ' + hS.tip.innerHTML);\n"
+            "  assert.ok(hS.cvs._ctx._log.texts.some(t => t.text === '09:35:02–09:35:37'), 'Expected crosshair X-pill matching time window');\n"
+            "  // Click-cycle through all 8 trades in deterministic chronological encounter order -> 9th click clears!\n"
+            "  const expCycleOrder = ['ts_0', 'ts_7', 'ts_1', 'ts_2', 'ts_3', 'ts_4', 'ts_5', 'ts_6'];\n"
+            "  assert.deepStrictEqual(ovBuy.tradeIds, expCycleOrder, 'Expected deterministic chronological tradeIds order');\n"
+            "  for (let ci = 0; ci < expCycleOrder.length; ci++) {\n"
+            "    hS.cvs.dispatch('pointerdown', pe(10 + ci, ovBuy.hitX, ovBuy.hitY));\n"
+            "    winNode.dispatch('pointerup', pe(10 + ci, ovBuy.hitX, ovBuy.hitY));\n"
+            "    const sp = spotMaps.get('2026-12-22').get('SCALP');\n"
+            "    const expTid = expCycleOrder[ci];\n"
+            "    const expNum = Number(expTid.split('_')[1]) + 1;\n"
+            "    assert.strictEqual(sp && sp.tradeId, expTid, 'Click #' + ci + ' should spotlight ' + expTid);\n"
+            "    cS.redraw();\n"
+            "    // Popover cache MUST invalidate on cycle and badge active Trade #expNum!\n"
+            "    assert.ok(hS.tip.innerHTML.includes('● </span>Trade #' + expNum), 'Popover must highlight active Trade #' + expNum);\n"
+            "  }\n"
+            "  hS.cvs.dispatch('pointerdown', pe(99, ovBuy.hitX, ovBuy.hitY));\n"
+            "  winNode.dispatch('pointerup', pe(99, ovBuy.hitX, ovBuy.hitY));\n"
+            "  assert.strictEqual(spotMaps.get('2026-12-22').get('SCALP'), undefined, '9th click must clear spotlight');\n"
+            "  // Toggle local timezone -> popover cache invalidates immediately!\n"
+            "  state.dayChartPrefs.tzMode = 'local';\n"
+            "  cS.redraw();\n"
+            "  assert.ok(hS.tip.innerHTML.includes('CST'), 'Popover cache must invalidate on tz toggle');\n"
+            "  state.dayChartPrefs.tzMode = 'et';\n"
+            "\n"
+            "  // === SCENARIO 2: Same-second L2 air-pocket sweep stays 1 marker, distinct scalps don't daisy-chain, full-glyph intra-bar containment & time monotonicity ===\n"
+            "  const l2Bars = [];\n"
+            "  for (let m = 570; m < 590; m++) l2Bars.push({ min_et: m, o: 10.0, h: 10.60, l: 9.95, c: 10.50, v: 20000 });\n"
+            "  const l2Fills = [\n"
+            "    // Same-second L2 air-pocket BUY sweep at 09:35:05 spanning $10.00 -> $10.50 (> 100px vertically!) on same trade/order\n"
+            "    { exec_id: 'sw1', trade_id: 't_sw', symbol: 'L2SW', asset_type: 'EQUITY', side: 'BUY', matched_qty: 100, price: 10.00, exec_ts_utc: baseUtc + 5, time_et: '09:35:05', min_et: 575, sec_et: 5, order_id: 'ord_sw' },\n"
+            "    { exec_id: 'sw2', trade_id: 't_sw', symbol: 'L2SW', asset_type: 'EQUITY', side: 'BUY', matched_qty: 100, price: 10.25, exec_ts_utc: baseUtc + 5, time_et: '09:35:05', min_et: 575, sec_et: 5, order_id: 'ord_sw' },\n"
+            "    { exec_id: 'sw3', trade_id: 't_sw', symbol: 'L2SW', asset_type: 'EQUITY', side: 'BUY', matched_qty: 100, price: 10.50, exec_ts_utc: baseUtc + 5, time_et: '09:35:05', min_et: 575, sec_et: 5, order_id: 'ord_sw' },\n"
+            "    // Follow-up BUY 1s later right at the coalesced sweep VWAP centroid ($10.25) -> MUST condense in Stage 3B (Pass-1 Medium #4)!\n"
+            "    { exec_id: 'sw4', trade_id: 't_sw2', symbol: 'L2SW', asset_type: 'EQUITY', side: 'BUY', matched_qty: 100, price: 10.25, exec_ts_utc: baseUtc + 6, time_et: '09:35:06', min_et: 575, sec_et: 6 },\n"
+            "    // SELL at :08s to verify strict time monotonicity: x(:05s BUY) < x(:08s SELL)\n"
+            "    { exec_id: 'sw_x', trade_id: 't_sw', symbol: 'L2SW', asset_type: 'EQUITY', side: 'SELL', matched_qty: 300, price: 10.45, exec_ts_utc: baseUtc + 8, time_et: '09:35:08', min_et: 575, sec_et: 8 },\n"
+            "    // Chain of distinct BUY scalps spaced every 10s (:15, :25, :35, :45, :55) at same price $10.10 to verify complete-linkage diameter cap (no daisy-chaining!)\n"
+            "    { exec_id: 'ch1', trade_id: 'tc1', symbol: 'L2SW', asset_type: 'EQUITY', side: 'BUY', matched_qty: 50, price: 10.10, exec_ts_utc: baseUtc + 15, time_et: '09:35:15', min_et: 575, sec_et: 15 },\n"
+            "    { exec_id: 'ch2', trade_id: 'tc2', symbol: 'L2SW', asset_type: 'EQUITY', side: 'BUY', matched_qty: 50, price: 10.10, exec_ts_utc: baseUtc + 25, time_et: '09:35:25', min_et: 575, sec_et: 25 },\n"
+            "    { exec_id: 'ch3', trade_id: 'tc3', symbol: 'L2SW', asset_type: 'EQUITY', side: 'BUY', matched_qty: 50, price: 10.10, exec_ts_utc: baseUtc + 35, time_et: '09:35:35', min_et: 575, sec_et: 35 },\n"
+            "    { exec_id: 'ch4', trade_id: 'tc4', symbol: 'L2SW', asset_type: 'EQUITY', side: 'BUY', matched_qty: 50, price: 10.10, exec_ts_utc: baseUtc + 45, time_et: '09:35:45', min_et: 575, sec_et: 45 },\n"
+            "    { exec_id: 'ch5', trade_id: 'tc5', symbol: 'L2SW', asset_type: 'EQUITY', side: 'BUY', matched_qty: 50, price: 10.10, exec_ts_utc: baseUtc + 55, time_et: '09:35:55', min_et: 575, sec_et: 55 },\n"
+            "  ];\n"
+            "  apiPayloads.set('L2SW', {\n"
+            "    ok: true, symbol: 'L2SW', bar_symbol: 'L2SW', bar_scope: 'underlying', date: '2026-12-22', bar_interval_min: 1, has_volume: true,\n"
+            "    bars: l2Bars, prior_sessions: [], day_meta: { source: 'webull_api', bar_interval_min: 1, is_complete: true, has_volume: true },\n"
+            "    fills: l2Fills, trade_bridges: [], can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hL2 = makeHost();\n"
+            "  const cL2 = createIntradayTickerChart(hL2.host, 1, 'L2SW', '2026-12-22', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  // Deep zoom: 7 bars across 830px -> stepX = 118.6, bodyW = 72, halfBody = 36, usableHalf = 20.19\n"
+            "  cL2.viewStart = 2; cL2.viewEnd = 9; cL2.redraw();\n"
+            "  const stepXL2 = cL2.geom.plotW / 7;\n"
+            "  const bodyWL2 = Math.max(2, Math.min(72, stepXL2 * 0.66));\n"
+            "  const halfBodyL2 = bodyWL2 * 0.5;\n"
+            "  const cx575 = cL2.geom.padL + (5 - 2 + 0.5) * stepXL2;\n"
+            "  // 1) Air-pocket sweep coalesced in Stage 3A + follow-up fill at centroid Y condensed in Stage 3B -> totalQty = 400, fillCount = 4, VWAP = 10.25!\n"
+            "  const mSweep = cL2.hitMarkers.find(m => m.tradeIds.includes('t_sw') && m.side === 'BUY');\n"
+            "  const mSweepSell = cL2.hitMarkers.find(m => m.tradeIds.includes('t_sw') && m.side === 'SELL');\n"
+            "  assert.ok(mSweep && mSweepSell, 'Expected coalesced sweep BUY and :08s SELL');\n"
+            "  assert.strictEqual(mSweep.totalQty, 400);\n"
+            "  assert.strictEqual(mSweep.fillCount, 4);\n"
+            "  assert.ok(mSweep.tradeIds.includes('t_sw2'), 'Follow-up fill at coalesced sweep centroid Y must merge in Stage 3B');\n"
+            "  assert.ok(Math.abs(mSweep.price - 10.25) < 1e-6);\n"
+            "  // 2) Strict time monotonicity: x(:05s BUY) < x(:08s SELL)!\n"
+            "  assert.ok(mSweep.fx < mSweepSell.fx, 'Expected monotonic time X: BUY(:05s)=' + mSweep.fx + ' < SELL(:08s)=' + mSweepSell.fx);\n"
+            "  // 3) Full-glyph intra-bar containment: EVERY marker's [gx0, gx1] strictly inside [cx575 - halfBody, cx575 + halfBody]!\n"
+            "  cL2.hitMarkers.forEach(m => {\n"
+            "    assert.ok(m.gx0 >= cx575 - halfBodyL2 - 0.05 && m.gx1 <= cx575 + halfBodyL2 + 0.05,\n"
+            "      'Glyph [' + m.gx0 + ', ' + m.gx1 + '] escaped candle body [' + (cx575 - halfBodyL2) + ', ' + (cx575 + halfBodyL2) + ']');\n"
+            "  });\n"
+            "  // 4) No daisy-chaining: 5 scalps spanning 40s (26.9px > mergeDx=11px) MUST split into >= 2 clusters, NEVER 1 giant chain!\n"
+            "  const chainClusters = cL2.hitMarkers.filter(m => m.tradeIds.some(t => t.startsWith('tc')));\n"
+            "  assert.ok(chainClusters.length >= 2, 'Complete-linkage diameter cap must prevent daisy-chaining, got ' + chainClusters.length);\n"
+            "  // Verify burst-aware preset: 25 same-second lots on 1 bar does NOT over-zoom beyond neededPitch=88!\n"
+            "  const burstFills = [];\n"
+            "  for (let bi = 0; bi < 25; bi++) {\n"
+            "    burstFills.push({ exec_id: 'bf_' + bi, trade_id: 'tb', symbol: 'BURST', asset_type: 'EQUITY', side: 'BUY', matched_qty: 10, price: 10.0 + bi * 0.001, exec_ts_utc: baseUtc + 10, time_et: '09:35:10', min_et: 575, sec_et: 10 });\n"
+            "  }\n"
+            "  const burstBars = [];\n"
+            "  for (let m = 570; m < 630; m++) burstBars.push({ min_et: m, o: 10.0, h: 10.1, l: 9.95, c: 10.05, v: 5000 });\n"
+            "  apiPayloads.set('BURST', {\n"
+            "    ok: true, symbol: 'BURST', bar_symbol: 'BURST', bar_scope: 'underlying', date: '2026-12-22', bar_interval_min: 1, has_volume: true,\n"
+            "    bars: burstBars, prior_sessions: [], day_meta: { source: 'webull_api', bar_interval_min: 1, is_complete: true, has_volume: true },\n"
+            "    fills: burstFills, trade_bridges: [], can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hB = makeHost();\n"
+            "  const cB = createIntradayTickerChart(hB.host, 2, 'BURST', '2026-12-22', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  assert.ok((cB.viewEnd - cB.viewStart) >= 20, '25 same-second lots must count as 1 distinct event and keep wide context window, got ' + (cB.viewEnd - cB.viewStart));\n"
+            "\n"
+            "  // === SCENARIO 3: v2.10.1 4-leg Iron Condor on underlying 1m chart -> 1 BUY TO OPEN ('M') + 1 SELL TO OPEN ('M') ===\n"
+            "  const icBars = [];\n"
+            "  for (let m = 570; m < 600; m++) icBars.push({ min_et: m, o: 598.0, h: 599.5, l: 597.5, c: 599.0, v: 12000 });\n"
+            "  const icFills = [\n"
+            "    { exec_id: 'ic_b1', trade_id: 't_ic', symbol: 'SPY 261222C605', underlying: 'SPY', asset_type: 'OPTION', source: 'tos_csv', leg_role: 'ENTRY', side: 'BUY', pos_effect: 'TO OPEN', matched_qty: 2, price: 0.45, exec_ts_utc: baseUtc + 10, time_et: '09:35:10', min_et: 575, sec_et: 10, put_call: 'CALL', right: 'C', strike: 605, contract_label: '12/22 605C', is_primary_symbol: true },\n"
+            "    { exec_id: 'ic_b2', trade_id: 't_ic', symbol: 'SPY 261222P590', underlying: 'SPY', asset_type: 'OPTION', source: 'tos_csv', leg_role: 'ENTRY', side: 'BUY', pos_effect: 'TO OPEN', matched_qty: 2, price: 0.40, exec_ts_utc: baseUtc + 10, time_et: '09:35:10', min_et: 575, sec_et: 10, put_call: 'PUT', right: 'P', strike: 590, contract_label: '12/22 590P', is_primary_symbol: true },\n"
+            "    { exec_id: 'ic_s1', trade_id: 't_ic', symbol: 'SPY 261222C600', underlying: 'SPY', asset_type: 'OPTION', source: 'tos_csv', leg_role: 'ENTRY', side: 'SELL', pos_effect: 'TO OPEN', matched_qty: 2, price: 1.15, exec_ts_utc: baseUtc + 10, time_et: '09:35:10', min_et: 575, sec_et: 10, put_call: 'CALL', right: 'C', strike: 600, contract_label: '12/22 600C', is_primary_symbol: true },\n"
+            "    { exec_id: 'ic_s2', trade_id: 't_ic', symbol: 'SPY 261222P595', underlying: 'SPY', asset_type: 'OPTION', source: 'tos_csv', leg_role: 'ENTRY', side: 'SELL', pos_effect: 'TO OPEN', matched_qty: 2, price: 1.10, exec_ts_utc: baseUtc + 10, time_et: '09:35:10', min_et: 575, sec_et: 10, put_call: 'PUT', right: 'P', strike: 595, contract_label: '12/22 595P', is_primary_symbol: true },\n"
+            "  ];\n"
+            "  state.currentDayTradesBySymbol.set('SPY IC', [{ trade_id: 't_ic', side: 'CREDIT', hold_seconds: 1200, display_pnl: 240, day_closed_shares: 2 }]);\n"
+            "  apiPayloads.set('SPY IC', {\n"
+            "    ok: true, symbol: 'SPY IC', bar_symbol: 'SPY', bar_scope: 'underlying', is_option_underlying_chart: true, date: '2026-12-22', bar_interval_min: 1, has_volume: true,\n"
+            "    instrument_spec: { resolvable: true, is_option: true, is_index: false, display_underlying: 'SPY', cache_symbol: 'SPY', strikes: [590, 595, 600, 605] },\n"
+            "    bars: icBars, prior_sessions: [], day_meta: { source: 'webull_api', bar_interval_min: 1, is_complete: true, has_volume: true },\n"
+            "    fills: icFills, trade_bridges: [], can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hIc = makeHost();\n"
+            "  const cIc = createIntradayTickerChart(hIc.host, 3, 'SPY IC', '2026-12-22', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  cIc.viewStart = 0; cIc.viewEnd = 20; cIc.redraw();\n"
+            "  assert.strictEqual(cIc.hitMarkers.length, 2, '4-leg IC must condense into 1 BUY TO OPEN + 1 SELL TO OPEN, got ' + cIc.hitMarkers.length);\n"
+            "  const icBuy = cIc.hitMarkers.find(m => m.side === 'BUY');\n"
+            "  const icSell = cIc.hitMarkers.find(m => m.side === 'SELL');\n"
+            "  assert.ok(icBuy && icSell);\n"
+            "  assert.strictEqual(icBuy.right, 'M');\n"
+            "  assert.strictEqual(icBuy.putCall, 'MIXED');\n"
+            "  assert.strictEqual(icBuy.optionPrice, null);\n"
+            "  assert.strictEqual(icBuy.distinctContractCount, 2);\n"
+            "  assert.strictEqual(icSell.right, 'M');\n"
+            "  assert.strictEqual(icSell.optionPrice, null);\n"
+            "  assert.ok(hIc.cvs._ctx._log.texts.some(t => t.text === 'M' && t.style === '#38bdf8'), 'Expected sky-blue M micro-badge on canvas');\n"
+            "  // Hover IC BUY marker -> multi-leg popover with per-contract breakdown rows!\n"
+            "  cIc.hoverX = icBuy.hitX; cIc.hoverY = icBuy.hitY; cIc.redraw();\n"
+            "  assert.ok(hIc.tip.innerHTML.includes('BOT 4 contracts · 2 legs (TO OPEN)'), 'Expected multi-leg header: ' + hIc.tip.innerHTML);\n"
+            "  assert.ok(hIc.tip.innerHTML.includes('2 × 12/22 605C @ $0.4500') && hIc.tip.innerHTML.includes('2 × 12/22 590P @ $0.4000'), 'Expected per-contract breakdown: ' + hIc.tip.innerHTML);\n"
+            "  // Spotlight IC trade -> callout pills format compactly as 'B 2 605C + 2 590P' & 'S 2 600C + 2 595P'!\n"
+            "  getBoundedSpotlightMap('2026-12-22', true).set('SPY IC', { tradeId: 't_ic' });\n"
+            "  cIc.redraw();\n"
+            "  assert.ok(hIc.cvs._ctx._log.texts.some(t => t.text === 'B 2 605C + 2 590P'), 'Expected 2-leg BUY callout pill');\n"
+            "  assert.ok(hIc.cvs._ctx._log.texts.some(t => t.text === 'S 2 600C + 2 595P'), 'Expected 2-leg SELL callout pill');\n"
+            "  // Verify contract-bars scope keeps distinct option contracts strictly separate!\n"
+            "  assert.notStrictEqual(markerCompatKey(icFills[0] && { isOption: true, symbol: 'SPY 261222C605', side: 'BUY', isEntryEffect: true, isManualExpiry: false, isPrimarySymbol: true }, 'contract'),\n"
+            "                        markerCompatKey({ isOption: true, symbol: 'SPY 261222P590', side: 'BUY', isEntryEffect: true, isManualExpiry: false, isPrimarySymbol: true }, 'contract'));\n"
+            "  // Pass-1 Audit Medium #1/#2/#3 regressions:\n"
+            "  // (a) Option + manual_expiry +13px micro-badge stays 100% inside candle body at deep zoom!\n"
+            "  cIc.viewStart = 2; cIc.viewEnd = 9; cIc.redraw();\n"
+            "  const stepXIc = cIc.geom.plotW / 7;\n"
+            "  const halfBodyIc = Math.max(2, Math.min(72, stepXIc * 0.66)) * 0.5;\n"
+            "  const cxIc575 = cIc.geom.padL + (5 - 2 + 0.5) * stepXIc;\n"
+            "  cIc.hitMarkers.forEach(m => {\n"
+            "    assert.ok(m.gx0 >= cxIc575 - halfBodyIc - 0.05 && m.gx1 <= cxIc575 + halfBodyIc + 0.05,\n"
+            "      'Option glyph+badge [' + m.gx0 + ', ' + m.gx1 + '] escaped candle body [' + (cxIc575 - halfBodyIc) + ', ' + (cxIc575 + halfBodyIc) + ']');\n"
+            "  });\n"
+            "  // (b) Shared combo exec_id across 2 option legs preserves fillCount parity between condensed view and tradeSliceOfMarker!\n"
+            "  const sharedComboFills = [\n"
+            "    { exec_id: 'combo_e1', trade_id: 't_cmb', symbol: 'SPY 261222C605', underlying: 'SPY', asset_type: 'OPTION', source: 'tos_csv', leg_role: 'ENTRY', side: 'BUY', pos_effect: 'TO OPEN', matched_qty: 1, price: 0.50, exec_ts_utc: baseUtc + 10, time_et: '09:35:10', min_et: 575, sec_et: 10, put_call: 'CALL', right: 'C', strike: 605, contract_label: '12/22 605C', is_primary_symbol: true },\n"
+            "    { exec_id: 'combo_e1', trade_id: 't_cmb', symbol: 'SPY 261222P590', underlying: 'SPY', asset_type: 'OPTION', source: 'tos_csv', leg_role: 'ENTRY', side: 'BUY', pos_effect: 'TO OPEN', matched_qty: 1, price: 0.45, exec_ts_utc: baseUtc + 10, time_et: '09:35:10', min_et: 575, sec_et: 10, put_call: 'PUT', right: 'P', strike: 590, contract_label: '12/22 590P', is_primary_symbol: true }\n"
+            "  ];\n"
+            "  apiPayloads.set('SPY CMB', {\n"
+            "    ok: true, symbol: 'SPY CMB', bar_symbol: 'SPY', bar_scope: 'underlying', is_option_underlying_chart: true, date: '2026-12-22', bar_interval_min: 1, has_volume: true,\n"
+            "    instrument_spec: { resolvable: true, is_option: true, is_index: false, display_underlying: 'SPY', cache_symbol: 'SPY' },\n"
+            "    bars: icBars, prior_sessions: [], day_meta: { source: 'webull_api', bar_interval_min: 1, is_complete: true, has_volume: true },\n"
+            "    fills: sharedComboFills, trade_bridges: [], can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hCmb = makeHost();\n"
+            "  const cCmb = createIntradayTickerChart(hCmb.host, 6, 'SPY CMB', '2026-12-22', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  assert.strictEqual(cCmb.hitMarkers.length, 1);\n"
+            "  assert.strictEqual(cCmb.hitMarkers[0].fillCount, 2, 'Shared combo exec_id across 2 legs must preserve fillCount=2');\n"
+            "  assert.strictEqual(tradeSliceOfMarker(cCmb.hitMarkers[0], 't_cmb').fillCount, 2);\n"
+            "  cCmb.destroy();\n"
+            "  // (c) tradeSliceOfMarker with plot_price: null must fall back to m.plotPrice (NEVER coerce null -> 0)!\n"
+            "  const nullPlotSlice = tradeSliceOfMarker({\n"
+            "    isOption: true, price: 2.0, plotPrice: 598.50, optionPrice: 2.0, totalQty: 2, fillCount: 2, tradeIds: ['ta', 'tb'], distinctContractCount: 1,\n"
+            "    fills: [{ exec_id: 'np1', trade_id: 'ta', asset_type: 'OPTION', symbol: 'SPY 261222C600', pos_effect: 'TO OPEN', matched_qty: 1, price: 2.0, plot_price: null }]\n"
+            "  }, 'ta');\n"
+            "  assert.strictEqual(nullPlotSlice.plotVwap, 598.50, 'plot_price: null must fall back to m.plotPrice, got ' + nullPlotSlice.plotVwap);\n"
+            "\n"
+            "  // === SCENARIO 4: Single-marker & multi-marker tradeSliceOfMarker bridge accuracy + exec_map condensation ===\n"
+            "  const brBars = [];\n"
+            "  for (let m = 570; m < 620; m++) brBars.push({ min_et: m, o: 100.0, h: 105.0, l: 99.0, c: 104.0, v: 8000 });\n"
+            "  const brFills = [\n"
+            "    // Bar 575: t_a buys 100 @ 100.00 AND huge sibling t_b buys 900 @ 104.00 (condense together in overview -> marker avg = 103.60!)\n"
+            "    { exec_id: 'ba1', trade_id: 't_a', symbol: 'BRG', asset_type: 'EQUITY', side: 'BUY', matched_qty: 100, price: 100.00, exec_ts_utc: baseUtc + 5, time_et: '09:35:05', min_et: 575, sec_et: 5 },\n"
+            "    { exec_id: 'bb1', trade_id: 't_b', symbol: 'BRG', asset_type: 'EQUITY', side: 'BUY', matched_qty: 900, price: 104.00, exec_ts_utc: baseUtc + 40, time_et: '09:35:40', min_et: 575, sec_et: 40 },\n"
+            "    // Bar 578: t_a adds 100 @ 102.00 (multi-marker entry scale-in with bar 575!)\n"
+            "    { exec_id: 'ba2', trade_id: 't_a', symbol: 'BRG', asset_type: 'EQUITY', side: 'BUY', matched_qty: 100, price: 102.00, exec_ts_utc: baseUtc + 190, time_et: '09:38:10', min_et: 578, sec_et: 10 },\n"
+            "    // Bar 580: t_a sells 200 @ 103.00 AND huge sibling t_b sells 900 @ 100.00 (single-marker exit condensation!)\n"
+            "    { exec_id: 'sa1', trade_id: 't_a', symbol: 'BRG', asset_type: 'EQUITY', side: 'SELL', matched_qty: 200, price: 103.00, exec_ts_utc: baseUtc + 305, time_et: '09:40:05', min_et: 580, sec_et: 5 },\n"
+            "    { exec_id: 'sb1', trade_id: 't_b', symbol: 'BRG', asset_type: 'EQUITY', side: 'SELL', matched_qty: 900, price: 100.00, exec_ts_utc: baseUtc + 345, time_et: '09:40:45', min_et: 580, sec_et: 45 },\n"
+            "  ];\n"
+            "  const brList = [\n"
+            "    { trade_id: 't_a', symbol: 'BRG', asset_type: 'EQUITY', carried_in: false, still_open_or_future_exit: false, entry_price: 101.00, exit_price: 103.00, entry_min_et: 575, entry_sec_et: 5, exit_min_et: 580, exit_sec_et: 5, entry_exec_ids: ['ba1', 'ba2'], exit_exec_ids: ['sa1'], day_pnl: 400, is_primary_symbol: true },\n"
+            "    { trade_id: 't_b', symbol: 'BRG', asset_type: 'EQUITY', carried_in: false, still_open_or_future_exit: false, entry_price: 104.00, exit_price: 100.00, entry_min_et: 575, entry_sec_et: 40, exit_min_et: 580, exit_sec_et: 45, entry_exec_ids: ['bb1'], exit_exec_ids: ['sb1'], day_pnl: -3600, is_primary_symbol: true }\n"
+            "  ];\n"
+            "  state.currentDayTradesBySymbol.set('BRG', [{ trade_id: 't_a', side: 'LONG', hold_seconds: 300, display_pnl: 400 }, { trade_id: 't_b', side: 'LONG', hold_seconds: 305, display_pnl: -3600 }]);\n"
+            "  apiPayloads.set('BRG', {\n"
+            "    ok: true, symbol: 'BRG', bar_symbol: 'BRG', bar_scope: 'underlying', date: '2026-12-22', bar_interval_min: 1, has_volume: true,\n"
+            "    bars: brBars, prior_sessions: [], day_meta: { source: 'webull_api', bar_interval_min: 1, is_complete: true, has_volume: true },\n"
+            "    fills: brFills, trade_bridges: brList, can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hBr = makeHost();\n"
+            "  const cBr = createIntradayTickerChart(hBr.host, 4, 'BRG', '2026-12-22', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  // Overview (50 bars -> stepX ~ 16.6 < 26) + spotlight t_a\n"
+            "  getBoundedSpotlightMap('2026-12-22', true).set('BRG', { tradeId: 't_a' });\n"
+            "  cBr.viewStart = 0; cBr.viewEnd = 50; cBr.redraw();\n"
+            "  const mBuy575 = cBr.hitMarkers.find(m => m.min_et === 575 && m.side === 'BUY');\n"
+            "  const mBuy578 = cBr.hitMarkers.find(m => m.min_et === 578 && m.side === 'BUY');\n"
+            "  const mSell580 = cBr.hitMarkers.find(m => m.min_et === 580 && m.side === 'SELL');\n"
+            "  assert.ok(mBuy575.isCondensed && mSell580.isCondensed);\n"
+            "  // Highlighted bridge for t_a uses dash [6,3], lw=2.4: entry X MUST be exact 50/50 midpoint of mBuy575 & mBuy578 (100sh each, NOT 900sh sibling skewed!), entry Y @ 101.00, exit Y @ 103.00!\n"
+            "  const hiSeg = hBr.cvs._ctx._log.segments.find(s => s.dash.length === 2 && s.dash[0] === 6 && s.dash[1] === 3 && s.lw === 2.4);\n"
+            "  assert.ok(hiSeg, 'Expected highlighted bridge segment for t_a');\n"
+            "  const expEntryX = (mBuy575.fx + mBuy578.fx) * 0.5;\n"
+            "  assert.ok(Math.abs(hiSeg.x1 - expEntryX) < 0.5, 'Multi-marker entry X skewed by sibling trade: got ' + hiSeg.x1 + ' expected ' + expEntryX);\n"
+            "  // Exit is single-marker sliced (mSell580 avg is $100.55 vs t_a exit $103.00) -> hiSeg.y2 MUST be strictly above mSell580.fy and draw [2,2] leader!\n"
+            "  assert.ok(hiSeg.y2 < mSell580.fy - 3, 'Single-marker exit Y must slice to $103.00 above condensed $100.55 marker');\n"
+            "  assert.ok(hBr.cvs._ctx._log.segments.some(s => s.dash.length === 2 && s.dash[0] === 2 && s.dash[1] === 2 && Math.abs(s.x1 - mSell580.fx) < 1 && Math.abs(s.y2 - hiSeg.y2) < 1), 'Expected dotted leader from condensed exit marker to sliced trade endpoint');\n"
+            "  // Callout pill for t_a on condensed mBuy575 MUST show sliced 'B 100 @ $100.00', NOT 'B 1000 @ $103.60'!\n"
+            "  assert.ok(hBr.cvs._ctx._log.texts.some(t => t.text === 'B 100 @ $100.00'), 'Expected trade-sliced callout pill B 100 @ $100.00');\n"
+            "\n"
+            "  // === SCENARIO 5: exec_map Timeline mode condensation + hitX/hitY centroids ===\n"
+            "  const emFills = [\n"
+            "    { exec_id: 'em1', trade_id: 't_em', symbol: 'EMAP', asset_type: 'EQUITY', side: 'BUY', matched_qty: 50, price: 20.00, exec_ts_utc: baseUtc + 5, time_et: '09:35:05', min_et: 575, sec_et: 5, order_id: 'oe1' },\n"
+            "    { exec_id: 'em2', trade_id: 't_em', symbol: 'EMAP', asset_type: 'EQUITY', side: 'BUY', matched_qty: 50, price: 20.15, exec_ts_utc: baseUtc + 5, time_et: '09:35:05', min_et: 575, sec_et: 5, order_id: 'oe1' },\n"
+            "    { exec_id: 'em3', trade_id: 't_em', symbol: 'EMAP', asset_type: 'EQUITY', side: 'SELL', matched_qty: 100, price: 20.50, exec_ts_utc: baseUtc + 65, time_et: '09:36:05', min_et: 576, sec_et: 5 },\n"
+            "  ];\n"
+            "  apiPayloads.set('EMAP', {\n"
+            "    ok: true, symbol: 'EMAP', bar_symbol: 'EMAP', bar_scope: 'underlying', date: '2026-12-22', bar_interval_min: 1, has_volume: false,\n"
+            "    bars: [], prior_sessions: [], day_meta: null, fills: emFills, trade_bridges: [], can_fetch_api: false, auto_fetch_chart_bars: false, should_auto_fetch: false\n"
+            "  });\n"
+            "  const hEm = makeHost();\n"
+            "  const cEm = createIntradayTickerChart(hEm.host, 5, 'EMAP', '2026-12-22', 1);\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  assert.strictEqual(cEm.computed.mode, 'exec_map');\n"
+            "  assert.strictEqual(cEm.hitMarkers.length, 2, 'exec_map same-second sweep must condense to 1 BUY + 1 SELL, got ' + cEm.hitMarkers.length);\n"
+            "  const emBuy = cEm.hitMarkers.find(m => m.side === 'BUY');\n"
+            "  assert.strictEqual(emBuy.totalQty, 100);\n"
+            "  assert.ok(Number.isFinite(emBuy.hitX) && emBuy.hitX < emBuy.fx, 'exec_map BUY hitX centroid must shift left into arrow body');\n"
+            "  cS.destroy(); cL2.destroy(); cB.destroy(); cIc.destroy(); cBr.destroy(); cEm.destroy();\n"
+            "  console.log('ZOOM_CONDENSATION_CONTAINMENT_HARNESS_OK');\n"
+            "})().catch(err => { console.error(err); process.exit(1); });\n"
+        )
+        run_zc = _run_node_harness(node_bin, self.tmp_path, "zoom_condensation_harness.js", harness)
+        self.assertEqual(run_zc.returncode, 0, msg=f"Zoom condensation JS harness failed:\nSTDOUT: {run_zc.stdout}\nSTDERR: {run_zc.stderr}")
+        self.assertIn("ZOOM_CONDENSATION_CONTAINMENT_HARNESS_OK", run_zc.stdout)
 
 
 class TestDiagnosticsSupportBundleAndOpenLogsFolder(SandboxedJournalTestCase):
@@ -33317,6 +33865,8 @@ class TestMobileResponsiveTouchChartsPwaAndBoldNotesPhase2(SandboxedJournalTestC
                 "function cloneDefaultDayChartPrefs(",
                 "function getEffectiveChartHeightPx(",
                 "function formatIsoMmDd(",
+                "function markerCompatKey(",
+                "function tradeSliceOfMarker(",
                 "function computeIndicatorsOnComputed(",
                 "function createIntradayTickerChart(",
             )
@@ -35370,6 +35920,8 @@ class TestMarketVsLocalTimezoneDisplayToggle(SandboxedJournalTestCase):
                 "function fmtCompactStrike(",
                 "function pickNiceSecStep(",
                 "function buildAggregatedMarkersForFills(",
+                "function markerCompatKey(",
+                "function tradeSliceOfMarker(",
                 "function computeIndicatorsOnComputed(",
                 "function createIntradayTickerChart(",
             )
@@ -37241,6 +37793,8 @@ class TestPlannedRiskRMultiplesAndDisplayToggle(SandboxedJournalTestCase):
                 "function computeNiceTicks(",
                 "function pickNiceSecStep(",
                 "function buildAggregatedMarkersForFills(",
+                "function markerCompatKey(",
+                "function tradeSliceOfMarker(",
                 "function computeIndicatorsOnComputed(",
                 "function createIntradayTickerChart(",
             )

@@ -9,6 +9,27 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.11.0] - 2026-12-29
+
+### Friendly Summary
+- **Zoom-Adaptive Intraday Execution Marker Condensation:** Rapid hyper-scalp bursts, same-second ECN order sweeps, and multi-leg options spreads (`Iron Condors`, `Verticals`, etc.) now cleanly condense into readable summary markers when zoomed out and smoothly separate into individual executions as you zoom in — with subtle ringed cluster dots and uncluttered `"×N"` fill badges that automatically hide in tight spaces.
+- **Full-Glyph Intra-Bar Containment & Zero Inter-Bar Overlap:** Wider zoomed candle bodies (up to `72px`), proportional arrow scaling, and symmetric time-monotonic placement keep execution arrows and option `C`/`P`/`M` badges strictly inside their candle bar without bleeding into neighboring bars or inverting chronological buy/sell order.
+- **Multi-Leg Spread Popovers, Callout Pills & Trade-Sliced Bridges:** Clicking a condensed multi-trade marker cycles cleanly through every trade in chronological order (with a 6-row windowed popover highlighting the active trade, time window, and price range), while spotlighted P&L bridges and callout pills slice directly to the selected trade's exact fills and display compact multi-leg spread summaries (e.g., `B 2 605C + 2 590P`).
+
+### Detailed Summary
+- **Base Marker Bounds, Scope-Aware `markerCompatKey` & Per-Trade `tradeSliceOfMarker` (`journal_server.py`):**
+  - Extended `buildAggregatedMarkersForFills()` with numeric time/price bounds (`minSecOfDay`/`maxSecOfDay`, `minTsUtc`/`maxTsUtc`, `minTimeEt`/`maxTimeEt`, `minPrice`/`maxPrice`), `orderIds` tracking, and string-normalized `(exec_id, trade_id)` duplicate guards while preserving strict immutability of `sl.markers` and `comp.markers` across pan/zoom frames.
+  - Added pure helpers `markerCompatKey(m, barScope)` (separating equity symbols, contract-bar option symbols, and underlying-bar option spreads while preserving primary vs. sibling isolation) and `tradeSliceOfMarker(m, tid)` (deduplicating split executions identically to `buildAggregatedMarkersForFills`, looking up per-fill underlying anchors via `_fillPlotPriceMap`, guarding `plot_price: null`, and returning encounter-ordered option `contracts` breakdowns).
+  - Added burst-aware `countDistinctSlotEvents(sl, barScope)` and `neededPitch <= 88` caps in `computeTradesClusterBounds()` and `computeTradeZoomBounds()`.
+- **Full-Glyph Containment, 2-Stage Condensation & Residual Micro-Fan (`journal_server.py`):**
+  - Raised candle/volume `bodyW` cap to `Math.min(72, stepX * 0.66)`, added proportional `baseSz` (`[3.8..10.6]`), symmetric time-monotonic `computeSlotIntraBarX()` with per-slot option `+13px` badge padding, and `applyGlyphBoxAndHit()` computing hover-invariant `[gx0, gx1]` boxes (including manual-expiry option badges) and stable `(hitX, hitY)` hit centroids for `findHitMarkerAt()` and viewport-clamped touch sibling pins.
+  - Added non-destructive 2-stage `condenseMarkersList()`: Stage 3A pre-coalesces same-second sweeps sharing a `tradeIds` signature or `orderId` (resetting coalesced centroid Y bounds so subsequent fills condense cleanly), and Stage 3B groups 1-per-`compatKey` in overview (`stepX < 26`) or applies complete-linkage diameter-bounded clustering (`mergeDx 18->11px`, `mergeDy 22->13px`) in medium/deep zoom and `exec_map` timeline mode (`barScope: "contract"`, `mergeDx = 4, mergeDy = 10`) with option-scoped `fillCount` parity and mixed Call+Put (`right: "M"` / `#38bdf8`) multi-leg roll-ups.
+  - Replaced horizontal spreading with glyph-extent residual vertical micro-fan de-collision (`|fy - exactFy| <= 16`, in-plot clamped) and neighbor-aware `assignCountTagVisibility()`.
+- **Trade-Sliced Bridges, Scaled Glyphs, Cycle-Aware Popovers & Canvas Tests (`journal_server.py`, `test_journal.py`):**
+  - Updated `PASS 2` `resolveBridgeEndpoint()` to slice both single-marker (`|y - m0.fy| > 3` dotted leader + diamond) and multi-marker highlighted bridges via `tradeSliceOfMarker()`, and deduplicate non-highlighted bridges only when both `markerKey`s are non-empty (colored by summed `day_pnl`).
+  - Updated `drawExecutionMarker()` (scaled strokes `< 7.5`, condensed dot/ring cue, `'M'` badge, `!isHi && showCountTag` gating), `drawSpotlightCalloutLabels()` (2-leg and `>2`-leg spread pill formatting), `fmtMarkerTimeWindow()` (popover & crosshair X-pill time-window parity in ET/Local), and `updateMarkerPopover()` (key/qty/spot/tz/scope cache signature invalidation, price ranges, multi-contract breakdowns, and 6-row `spotTid`-windowed trade list).
+  - Updated existing Node.js chart harnesses and added `test_zoom_adaptive_marker_condensation_containment_and_multileg_js_harness` in `TestIntradayExecutionCharts`.
+
 ## [2.10.1] - 2026-12-29
 
 ### Friendly Summary
