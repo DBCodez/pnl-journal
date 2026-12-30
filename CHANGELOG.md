@@ -9,6 +9,22 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.12.0] - 2026-12-30
+
+### Friendly Summary
+- **Tradervue-Style "Win vs. Loss Days" Comparison Report (View 3):** Added a dedicated **`Win vs. Loss Days`** sub-tab right beside **`Overview & Breakdowns`** in Detailed Performance Statistics, comparing your Winning Days and Losing Days side-by-side across 30 performance metrics (daily totals, win/loss rates, payoff ratios, hold times, streaks, SQN/Kelly/K-Ratio, commissions/fees, and MAE/MFE) with 5 subtle neutral behavioral delta chips highlighting how your losing days differ from your winning days.
+- **Full `[ Net | Gross ]` × `[ $ | R ]` & Scope Parity:** Switch instantaneously between **`$`** and **`R`** (with partial `1R` coverage badges, `*` partial indicators, and 1-click **`Batch Set 1R`** right in the header) and toggle between **`All Closed Trades`** and **`Intraday Only`** (same-day round-trips, with clear multi-day exclusion counts and lot-basis divergence footnotes when multi-day partial exits differ from Calendar day totals).
+- **1-Click `(show)` Session & Trade Deep-Links:** Click **`(show)`** next to your Best/Worst Single Day, Largest Gain, or Largest Loss (in `$` or `R`) to jump straight into Session Review — automatically opening and spotlighting that exact trade's intraday chart and ticker drawer (including multi-leg option spreads), while Browser Back returns right to your `Win vs. Loss Days` view.
+
+### Detailed Summary
+- **In-Memory Win vs. Loss Days Cohort Engine (`journal_db.py`):**
+  - Captured lightweight enriched `wld_trade_records` during `JournalDB.get_detailed_stats()`'s single existing read-only WAL transaction (zero extra SQLite queries, zero schema changes, 100% untouched Overview payloads), preserving exact normalized spread units (`sh_d`) for `avg_per_share_pnl`, contract-accurate round-trip volume (`rt_vol_d`) for `total_volume` / `avg_daily_volume`, scratch-tolerance trade classification, and chronological ordering.
+  - Added pure cohort calculators `JournalDB._compute_wld_cohort_with_raw()`, `JournalDB._compute_wld_cohort_stats()`, and `JournalDB._build_win_loss_days_report()` returning `win_loss_days: { all_closed, intraday_only }` on `GET /api/stats` with exact Overview formula parity (`SQN`, `Kelly %`, `K-Ratio`, Student-t `prob_random_chance_pct`, `Profit Factor` / `profit_factor_infinite`, `Payoff Ratio`, `Median Win / Loss`, hold times, MAE/MFE, fees, and `r_metrics`), strict outcome-gated `largest_gain_r_trade` / `largest_loss_r_trade`, deterministic tie-breaking, 1-cent IEEE-754 guarded `basis_mismatch` & `has_lot_day_divergence` tracking, and 7 unrounded `comparison_cues` with zero/null/sign guards.
+- **View 3 Sub-Tabs, 30-Row Comparison Table & Chart Spotlight Deep-Links (`journal_server.py`, `test_journal.py`):**
+  - Added `#statsSubTabBar` (`Overview & Breakdowns` | `Win vs. Loss Days`), shared top-level `#statsBatchRiskPanel`, `#statsOverviewPane`, `#statsWinLossDaysPane` (header cohort pills, static `#wldOpenBatchRiskBtn`, `All Closed Trades` | `Intraday Only` toggle, `#wldScopeNotice`, 30-row 3-column `.wld-table` with 5 neutral `.wld-delta-chip` indicators, and `#wldBasisFootnote`).
+  - Added `statsSubTab` & `wldScope` to `state` and `captureNavFilterSnapshot()` / `restoreNavFilterSnapshot()`, instant `$ <-> R` table updates inside `setPnlUnitModeFromTopbar()`, synchronous `syncStatsSubTabUi()` + `renderWinLossDaysReport()` before `await loadAiReviewsForScope("range")` in `loadDetailedStats()`, `ctrl.focusSpotlightTrade(tid)` on `createIntradayTickerChart` (clearing stale `savedVp` / `state.dayChartViewports` for both live and async-loading cluster centering), and delegated `(show)` deep-links with dynamic multi-leg spread lookup and non-zero `onlyIt.idx` single-ticker auto-expansion.
+  - Added `TestWinLossDaysComparisonReport` (`test_journal.py`) verifying reconciliation & sign parity, Net/Gross/Scratch/multi-leg spread single-cohort parity, Net/Gross cohort flip, `Intraday Only` & multi-day partial exit divergence, partial `1R` & edge guards, HTTP `/api/stats`, static DOM/JS integrity, and full Node.js behavioral harness coverage.
+
 ## [2.11.0] - 2026-12-29
 
 ### Friendly Summary

@@ -400,7 +400,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -20560,6 +20560,211 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-radius: 999px;
     padding: 3px 10px;
   }
+  .stats-subtabs-bar {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    background: #0c1420;
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 4px;
+    margin-bottom: 12px;
+  }
+  .stats-subtab {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 14px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+  }
+  .stats-subtab:hover {
+    color: var(--text-primary);
+    background: rgba(31, 46, 66, 0.45);
+  }
+  .stats-subtab.active {
+    background: var(--bg-elevated);
+    color: var(--accent-pill-fg);
+    border-color: #2f4a6d;
+  }
+  .wld-card {
+    padding: 16px 18px;
+  }
+  .wld-hdr-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .wld-summary-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .wld-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: var(--bg-base);
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    padding: 4px 10px;
+  }
+  .wld-pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .wld-pill-dot.pos { background: var(--pos); }
+  .wld-pill-dot.neg { background: var(--neg); }
+  .wld-pill-dot.flat { background: var(--text-muted); }
+  .wld-pill.r-cov {
+    color: var(--accent-pill-fg);
+    background: rgba(56, 189, 248, 0.08);
+    border-color: rgba(56, 189, 248, 0.25);
+  }
+  .wld-scope-notice {
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 7px 11px;
+    margin-bottom: 12px;
+    line-height: 1.4;
+  }
+  .wld-r-hint {
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 7px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    line-height: 1.45;
+  }
+  .wld-table-wrap {
+    overflow-x: auto;
+  }
+  .wld-table {
+    width: 100%;
+    min-width: 580px;
+    border-collapse: collapse;
+    table-layout: fixed;
+  }
+  .wld-table thead th {
+    padding: 10px 12px;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.55px;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border-strong);
+    text-align: left;
+  }
+  .wld-table thead th.wld-col-val {
+    text-align: right;
+    width: 28%;
+  }
+  .wld-table thead th.wld-col-metric {
+    width: 44%;
+  }
+  .wld-table tr.wld-sec-row td {
+    padding: 7px 12px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.65px;
+    text-transform: uppercase;
+    color: var(--accent-sky);
+    background: rgba(11, 18, 30, 0.88);
+    border-top: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .wld-table tbody tr.wld-row td {
+    padding: 9px 12px;
+    border-bottom: 1px solid rgba(31, 46, 66, 0.55);
+    vertical-align: top;
+  }
+  .wld-table tbody tr.wld-row:hover td {
+    background: rgba(25, 38, 56, 0.42);
+  }
+  .wld-metric-cell {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+  .wld-val-cell {
+    text-align: right;
+  }
+  .wld-val-main {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.35;
+  }
+  .wld-val-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 2px;
+    line-height: 1.35;
+  }
+  .wld-delta-chip {
+    display: inline-block;
+    margin-top: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: rgba(148, 163, 184, 0.10);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    border-radius: 5px;
+    padding: 1px 6px;
+    line-height: 1.4;
+  }
+  .wld-show-link {
+    background: none;
+    border: none;
+    padding: 0 2px;
+    margin-left: 5px;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent-sky);
+    cursor: pointer;
+  }
+  .wld-show-link:hover {
+    text-decoration: underline;
+    color: #bae6fd;
+  }
+  .wld-show-link:focus-visible {
+    outline: 2px solid var(--accent-sky);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+  .wld-basis-footnote {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+  .wld-empty {
+    padding: 32px 16px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 13px;
+  }
   .hero-equity-card {
     margin-bottom: 16px;
   }
@@ -22430,6 +22635,26 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    <div class="stats-subtabs-bar" id="statsSubTabBar" role="tablist" aria-label="Detailed Statistics Views">
+      <button type="button" class="stats-subtab active" id="statsSubTabOverviewBtn" role="tab" aria-selected="true" aria-controls="statsOverviewPane">Overview &amp; Breakdowns</button>
+      <button type="button" class="stats-subtab" id="statsSubTabWldBtn" role="tab" aria-selected="false" aria-controls="statsWinLossDaysPane">Win vs. Loss Days</button>
+    </div>
+
+    <div class="batch-risk-panel" id="statsBatchRiskPanel">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <span style="font-size:12px;font-weight:700;color:var(--accent-sky);">Batch Set 1R (Active Filter Scope)</span>
+        <button type="button" class="clear-btn" id="statsBatchRiskCloseBtn" title="Close Batch 1R">&times;</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="ctrl-label" style="font-size:11px;">Default 1R ($)</span>
+        <input type="number" step="0.01" min="0.01" id="statsBatchRiskDollarsIn" class="note-field num" style="margin:0;width:110px;padding:4px 8px;font-size:12px;" placeholder="e.g. 100">
+        <button type="button" class="btn" id="statsBatchApplyDefaultBtn" style="padding:4px 10px;font-size:11.5px;">Apply to Untagged</button>
+        <button type="button" class="btn btn-subtle" id="statsBatchSeedSlBtn" style="padding:4px 10px;font-size:11.5px;" title="Seed initial 1R from loss-side broker S/L on untagged trades">Seed Loss-Side Broker S/L</button>
+        <button type="button" class="btn btn-subtle" id="statsBatchClearDefaultsBtn" style="padding:4px 10px;font-size:11.5px;" title="Remove batch-default 1R entries (keeps manual 1R untouched)">Clear Batch Defaults</button>
+      </div>
+    </div>
+
+    <div id="statsOverviewPane">
     <!-- HERO CUMULATIVE P&L CARD (Reactive to all global filters & timeframes) -->
     <div class="card hero-equity-card" id="heroEquityCard">
       <div class="hero-equity-hdr">
@@ -22447,19 +22672,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="r-metrics-strip" id="statsRMetricsStrip" style="display:none;"></div>
-    <div class="batch-risk-panel" id="statsBatchRiskPanel">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-        <span style="font-size:12px;font-weight:700;color:var(--accent-sky);">Batch Set 1R (Active Filter Scope)</span>
-        <button type="button" class="clear-btn" id="statsBatchRiskCloseBtn" title="Close Batch 1R">&times;</button>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span class="ctrl-label" style="font-size:11px;">Default 1R ($)</span>
-        <input type="number" step="0.01" min="0.01" id="statsBatchRiskDollarsIn" class="note-field num" style="margin:0;width:110px;padding:4px 8px;font-size:12px;" placeholder="e.g. 100">
-        <button type="button" class="btn" id="statsBatchApplyDefaultBtn" style="padding:4px 10px;font-size:11.5px;">Apply to Untagged</button>
-        <button type="button" class="btn btn-subtle" id="statsBatchSeedSlBtn" style="padding:4px 10px;font-size:11.5px;" title="Seed initial 1R from loss-side broker S/L on untagged trades">Seed Loss-Side Broker S/L</button>
-        <button type="button" class="btn btn-subtle" id="statsBatchClearDefaultsBtn" style="padding:4px 10px;font-size:11.5px;" title="Remove batch-default 1R entries (keeps manual 1R untouched)">Clear Batch Defaults</button>
-      </div>
-    </div>
 
     <div class="metrics-grid" id="statsMetricsGrid"></div>
 
@@ -22590,6 +22802,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           </thead>
           <tbody id="breakdownTableBody"></tbody>
         </table>
+      </div>
+    </div>
+    </div>
+
+    <div id="statsWinLossDaysPane" style="display:none;">
+      <div class="card wld-card">
+        <div class="wld-hdr-bar">
+          <div class="wld-summary-pills">
+            <div id="wldCohortSummaryPills" style="display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;"></div>
+            <button type="button" class="btn btn-subtle" id="wldOpenBatchRiskBtn" style="display:none;padding:3px 10px;font-size:11.5px;">Batch Set 1R</button>
+          </div>
+          <div class="toggle-pill" title="Switch between all closed trades and same-day intraday round-trips only">
+            <button type="button" id="wldScopeAllBtn" class="active">All Closed Trades</button>
+            <button type="button" id="wldScopeIntradayBtn">Intraday Only</button>
+          </div>
+        </div>
+        <div class="wld-scope-notice" id="wldScopeNotice" style="display:none;"></div>
+        <div id="wldTableHost"></div>
+        <div class="wld-basis-footnote" id="wldBasisFootnote" style="display:none;"></div>
       </div>
     </div>
   </section>
@@ -24176,6 +24407,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     dateTo: "",
     activePreset: null,
     scratchThreshold: 0.0,
+    statsSubTab: "overview",      // 'overview' | 'win_loss_days'
+    wldScope: "all_closed",       // 'all_closed' | 'intraday_only'
     reportTab: "days_times",      // 'days_times' | 'price_volume' | 'win_loss' | 'instrument'
     todTimeframe: "1h",           // '1h' | '30m' | '15m' | 'custom'
     equityMode: "date",           // 'date' | 'trade'
@@ -26530,7 +26763,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       dateFrom: state.dateFrom,
       dateTo: state.dateTo,
       activePreset: state.activePreset,
-      scratchThreshold: state.scratchThreshold
+      scratchThreshold: state.scratchThreshold,
+      statsSubTab: state.statsSubTab,
+      wldScope: state.wldScope
     };
   }
 
@@ -26550,6 +26785,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.dateTo = snap.dateTo;
     state.activePreset = snap.activePreset;
     state.scratchThreshold = snap.scratchThreshold;
+    if (snap.statsSubTab) state.statsSubTab = snap.statsSubTab;
+    if (snap.wldScope) state.wldScope = snap.wldScope;
 
     const fAcct = document.getElementById("fAccount");
     if (fAcct) fAcct.value = snap.accountFilter;
@@ -26568,6 +26805,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("modeGrossBtn").classList.toggle("active", snap.pnlMode === "gross");
     applyWeekModeButtons();
     syncFilterBarHighlights();
+    if (typeof syncStatsSubTabUi === "function") syncStatsSubTabUi();
     switchView(snap.activeView);
   }
 
@@ -33317,6 +33555,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     };
 
+    ctrl.focusSpotlightTrade = function(tid) {
+      if (ctrl.destroyed) return;
+      if (tid) {
+        savedVp = null;
+        if (state.dayChartViewports) state.dayChartViewports.delete(vpKey);
+      }
+      setSpotlightState(tid || null, false);
+      if (tid && ctrl.computed && ctrl.computed.clusters && ctrl.computed.clusters.length) {
+        const spClIdx = ctrl.computed.clusters.findIndex(function(cl) {
+          return cl.tradeIds && cl.tradeIds.indexOf(tid) >= 0;
+        });
+        if (spClIdx >= 0) {
+          applyViewport("cluster", { preset: "trades", clusterIdx: spClIdx });
+          renderToolbarAndSubtitle();
+          scheduleDraw();
+        }
+      }
+    };
+
     ctrl.redraw = function() {
       renderToolbarAndSubtitle();
       scheduleDraw();
@@ -36809,11 +37066,671 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     renderStatsRMetricsStrip(rm);
     renderHeroEquityCurve();
     renderActiveReportTab();
+    syncStatsSubTabUi();
+    renderWinLossDaysReport();
     if (state.aiReview.enabled) {
       await loadAiReviewsForScope("range");
       if (seq !== state.navActionSeq) return false;
     }
     return true;
+  }
+
+  /* ---------------- WIN VS. LOSS DAYS COMPARISON REPORT (VIEW 3) ---------------- */
+  function fmtWldMoney(val, showPlus) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "\u2014";
+    return fmtMoney(val, showPlus);
+  }
+
+  function fmtWldPerUnitMoney(val, showPlus) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "\u2014";
+    const n = Number(val);
+    const absStr = Math.abs(n).toFixed(4);
+    if (n < 0) return "-$" + absStr;
+    if (n > 0 && showPlus) return "+$" + absStr;
+    return "$" + absStr;
+  }
+
+  function fmtWldR(val, showPlus) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "\u2014";
+    return fmtR(val, showPlus);
+  }
+
+  function fmtWldPct(val, dp) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "\u2014";
+    const d = (dp === undefined || dp === null) ? 2 : dp;
+    return Number(val).toFixed(d) + "%";
+  }
+
+  function fmtWldCountPct(count, pct) {
+    if (count === null || count === undefined || !Number.isFinite(Number(count))) return "\u2014";
+    if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) return fmtInt(count);
+    return fmtInt(count) + " (" + Number(pct).toFixed(1) + "%)";
+  }
+
+  function fmtWldRatio(val, suffix) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "\u2014";
+    return Number(val).toFixed(2) + (suffix || "");
+  }
+
+  function fmtWldHold(sec) {
+    if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return "\u2014";
+    return fmtHold(sec);
+  }
+
+  function wldPnlCls(val) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "flat";
+    return pnlClass(val);
+  }
+
+  function syncStatsSubTabUi() {
+    const isWld = state.statsSubTab === "win_loss_days";
+    const ovBtn = document.getElementById("statsSubTabOverviewBtn");
+    const wldBtn = document.getElementById("statsSubTabWldBtn");
+    const ovPane = document.getElementById("statsOverviewPane");
+    const wldPane = document.getElementById("statsWinLossDaysPane");
+    if (ovBtn) {
+      ovBtn.classList.toggle("active", !isWld);
+      ovBtn.setAttribute("aria-selected", !isWld ? "true" : "false");
+    }
+    if (wldBtn) {
+      wldBtn.classList.toggle("active", isWld);
+      wldBtn.setAttribute("aria-selected", isWld ? "true" : "false");
+    }
+    if (ovPane) ovPane.style.display = isWld ? "none" : "";
+    if (wldPane) wldPane.style.display = isWld ? "" : "none";
+
+    const isIntraday = state.wldScope === "intraday_only";
+    const allBtn = document.getElementById("wldScopeAllBtn");
+    const intraBtn = document.getElementById("wldScopeIntradayBtn");
+    if (allBtn) allBtn.classList.toggle("active", !isIntraday);
+    if (intraBtn) intraBtn.classList.toggle("active", isIntraday);
+  }
+
+  function renderWinLossDaysReport() {
+    const pillsEl = document.getElementById("wldCohortSummaryPills");
+    const batchBtn = document.getElementById("wldOpenBatchRiskBtn");
+    const noticeEl = document.getElementById("wldScopeNotice");
+    const hostEl = document.getElementById("wldTableHost");
+    const footEl = document.getElementById("wldBasisFootnote");
+    if (!hostEl) return;
+
+    const data = state.statsCache;
+    const wld = data && data.win_loss_days ? data.win_loss_days : null;
+    const scopeKey = state.wldScope === "intraday_only" ? "intraday_only" : "all_closed";
+    const scope = wld && wld[scopeKey] ? wld[scopeKey] : null;
+    const isR = state.pnlUnitMode === "r";
+    const isGross = Boolean(data && data.pnl_mode === "gross");
+
+    if (!scope) {
+      if (pillsEl) pillsEl.innerHTML = "";
+      if (batchBtn) batchBtn.style.display = "none";
+      if (noticeEl) noticeEl.style.display = "none";
+      if (footEl) footEl.style.display = "none";
+      hostEl.innerHTML = '<div class="wld-empty">No statistics loaded yet.</div>';
+      return;
+    }
+
+    const w = scope.win_days || {};
+    const l = scope.loss_days || {};
+    const flat = scope.flat_days || {};
+    const wR = w.r_metrics || {};
+    const lR = l.r_metrics || {};
+    const rSum = scope.r_summary || {};
+    const cues = scope.comparison_cues || {};
+    const unitLabels = formatStatsPerUnitLabels(scope.unit_counts || {});
+    const totalTrades = Number(scope.total_trades || 0);
+    const wDays = Number(w.day_count || 0);
+    const lDays = Number(l.day_count || 0);
+    const fDays = Number(flat.day_count || 0);
+    const rCovTot = Number(rSum.r_covered_trades || 0);
+    const rTot = Number(rSum.r_total_trades || 0);
+    const rCovPct = Number(rSum.r_coverage_pct || 0);
+
+    // Header summary pills
+    if (pillsEl) {
+      const wPctStr = (scope.winning_days_pct !== null && scope.winning_days_pct !== undefined)
+        ? (" (" + Number(scope.winning_days_pct).toFixed(1) + "%)") : "";
+      const lPctStr = (scope.losing_days_pct !== null && scope.losing_days_pct !== undefined)
+        ? (" (" + Number(scope.losing_days_pct).toFixed(1) + "%)") : "";
+      let pillsHtml =
+        '<span class="wld-pill num"><span class="wld-pill-dot pos"></span>'
+        + esc(fmtInt(wDays) + (wDays === 1 ? " Winning Day" : " Winning Days") + wPctStr) + '</span>'
+        + '<span class="wld-pill num"><span class="wld-pill-dot neg"></span>'
+        + esc(fmtInt(lDays) + (lDays === 1 ? " Losing Day" : " Losing Days") + lPctStr) + '</span>';
+      if (fDays > 0) {
+        pillsHtml += '<span class="wld-pill num"><span class="wld-pill-dot flat"></span>'
+          + esc(fmtInt(fDays) + (fDays === 1 ? " Flat Day" : " Flat Days") + " \u00b7 " + fmtWldMoney(flat.total_pnl || 0, false))
+          + '</span>';
+      }
+      if (isR) {
+        pillsHtml += '<span class="wld-pill r-cov num">'
+          + esc("1R Coverage: " + fmtInt(rCovTot) + "/" + fmtInt(rTot) + " (" + rCovPct.toFixed(1) + "%)")
+          + '</span>';
+      }
+      pillsEl.innerHTML = pillsHtml;
+    }
+
+    if (batchBtn) {
+      batchBtn.style.display = (isR && totalTrades > 0) ? "inline-flex" : "none";
+    }
+
+    // Scope notice (Intraday Only)
+    if (noticeEl) {
+      if (scopeKey === "intraday_only") {
+        const exMultCnt = Number(scope.excluded_multiday_trades || 0);
+        let nTxt = "Showing intraday round-trips only (same-day entry & exit)";
+        if (exMultCnt > 0) {
+          nTxt += " \u00b7 Excluded " + fmtInt(exMultCnt) + " multi-day "
+            + (exMultCnt === 1 ? "trade" : "trades")
+            + " (" + fmtWldMoney(scope.excluded_multiday_pnl, true) + ")";
+        }
+        noticeEl.textContent = nTxt;
+        noticeEl.style.display = "block";
+      } else {
+        noticeEl.style.display = "none";
+        noticeEl.textContent = "";
+      }
+    }
+
+    // Basis divergence footnote (All Closed Trades only)
+    if (footEl) {
+      const b = (scopeKey === "all_closed" && scope.basis) ? scope.basis : null;
+      if (b && b.has_lot_day_divergence) {
+        const closedStr = fmtInt(b.closed_win_days) + "W / " + fmtInt(b.closed_loss_days) + "L"
+          + (Number(b.closed_flat_days || 0) > 0 ? (" / " + fmtInt(b.closed_flat_days) + "F") : "");
+        const lotStr = fmtInt(b.lot_win_days) + "W / " + fmtInt(b.lot_loss_days) + "L";
+        footEl.textContent =
+          "Note: Win vs. Loss Days groups trades by closed-trade exit date (" + closedStr + " across "
+          + fmtInt(b.closed_trade_days) + (Number(b.closed_trade_days) === 1 ? " closed-trade day" : " closed-trade days")
+          + ", reconciling with Hero Closed-Trade Days & Total Gain / Loss). "
+          + "Calendar and Overview day counts use lot-realized dates (" + lotStr + " across "
+          + fmtInt(b.lot_trading_days) + (Number(b.lot_trading_days) === 1 ? " day" : " days")
+          + (Number(b.mismatched_dates_count || 0) > 0
+              ? ("; " + fmtInt(b.mismatched_dates_count) + (b.mismatched_dates_count === 1 ? " date differs" : " dates differ"))
+              : "")
+          + " due to multi-day partial exits or open-position realizations).";
+        footEl.style.display = "block";
+      } else {
+        footEl.style.display = "none";
+        footEl.textContent = "";
+      }
+    }
+
+    // Empty state
+    if (totalTrades === 0) {
+      const emptyMsg = scopeKey === "intraday_only"
+        ? "No intraday round-trip trades match the current filters."
+        : "No closed trades match the current filters.";
+      hostEl.innerHTML = '<div class="wld-empty">' + esc(emptyMsg) + '</div>';
+      return;
+    }
+
+    function showBtnHtml(dateStr, tidStr) {
+      if (!dateStr || !isValidIsoDate(dateStr)) return "";
+      const tidAttr = tidStr ? (' data-show-tid="' + esc(tidStr) + '"') : "";
+      const aria = tidStr
+        ? ("Inspect trade on " + dateStr + " in Session Review")
+        : ("Inspect " + dateStr + " in Session Review");
+      return '<button type="button" class="wld-show-link" data-show-date="' + esc(dateStr) + '"' + tidAttr + ' aria-label="' + esc(aria) + '">(show)</button>';
+    }
+
+    function renderCell(cell) {
+      const mainHtml = cell.html !== undefined ? cell.html : esc(cell.v !== undefined ? cell.v : "\u2014");
+      const cls = cell.cls ? (" " + esc(cell.cls)) : "";
+      let out = '<td class="wld-val-cell"><div class="wld-val-main num' + cls + '">' + mainHtml + '</div>';
+      if (cell.sub) {
+        out += '<div class="wld-val-sub num">' + esc(cell.sub) + '</div>';
+      }
+      if (cell.sub2) {
+        out += '<div class="wld-val-sub num">' + esc(cell.sub2) + '</div>';
+      }
+      if (cell.chip) {
+        out += '<span class="wld-delta-chip num">' + esc(cell.chip) + '</span>';
+      }
+      out += '</td>';
+      return out;
+    }
+
+    function buildTotalCell(c, r) {
+      const dc = Number(c.day_count || 0);
+      if (dc === 0) return { v: "\u2014", cls: "flat", sub: "0 days" };
+      if (isR) {
+        const cov = Number(r.r_covered_trades || 0);
+        const tot = Number(r.r_total_trades || 0);
+        const part = cov > 0 && cov < tot;
+        return {
+          v: cov > 0 ? (fmtWldR(r.total_r, true) + (part ? "*" : "")) : "\u2014",
+          cls: cov > 0 ? wldPnlCls(r.total_r) : "flat",
+          sub: fmtInt(cov) + "/" + fmtInt(tot) + " R-tagged" + (part ? " (partial)" : "")
+        };
+      }
+      return {
+        v: fmtWldMoney(c.total_pnl, true),
+        cls: wldPnlCls(c.total_pnl),
+        sub: !isGross ? ("Gross " + fmtWldMoney(c.gross_pnl, true)) : ""
+      };
+    }
+
+    function buildAvgDailyCell(c, r, chipText) {
+      const dc = Number(c.day_count || 0);
+      if (isR) {
+        const rdc = Number(r.r_days_covered || 0);
+        const rdp = Number(r.r_days_partial || 0);
+        return {
+          v: rdc > 0 ? fmtWldR(r.avg_daily_r, true) : "\u2014",
+          cls: rdc > 0 ? wldPnlCls(r.avg_daily_r) : "flat",
+          sub: rdc > 0 ? (fmtInt(rdc) + (rdc === 1 ? " R-covered day" : " R-covered days") + (rdp > 0 ? " *" : "")) : "",
+          chip: chipText || ""
+        };
+      }
+      return {
+        v: fmtWldMoney(c.avg_daily_pnl, true),
+        cls: wldPnlCls(c.avg_daily_pnl),
+        sub: dc > 0 ? (fmtInt(dc) + (dc === 1 ? " day" : " days")) : "",
+        chip: chipText || ""
+      };
+    }
+
+    function buildExtremeDayCell(c, r) {
+      if (isR) {
+        const exR = r.extreme_day_r;
+        if (!exR) return { v: "\u2014", cls: "flat" };
+        const mainStr = esc(fmtWldR(exR.r, true) + (exR.partial_r ? "*" : "")) + showBtnHtml(exR.date, "");
+        const sub1 = exR.date + " \u00b7 " + fmtWldMoney(exR.pnl, true)
+          + (exR.partial_r ? (" \u00b7 " + fmtInt(exR.r_trades) + "/" + fmtInt(exR.total_trades) + " R") : "");
+        const sub2 = exR.basis_mismatch
+          ? ("Session shows " + (exR.lot_day_pnl !== null && exR.lot_day_pnl !== undefined ? fmtWldMoney(exR.lot_day_pnl, true) : "$0.00") + " lot-realized")
+          : "";
+        return { html: mainStr, cls: wldPnlCls(exR.r), sub: sub1, sub2: sub2 };
+      }
+      const ex = c.extreme_day;
+      if (!ex) return { v: "\u2014", cls: "flat" };
+      const mainStr = esc(fmtWldMoney(ex.pnl, true)) + showBtnHtml(ex.date, "");
+      const sub1 = ex.date + " \u00b7 " + fmtInt(ex.trades) + (ex.trades === 1 ? " trade" : " trades");
+      const sub2 = ex.basis_mismatch
+        ? ("Session shows " + (ex.lot_day_pnl !== null && ex.lot_day_pnl !== undefined ? fmtWldMoney(ex.lot_day_pnl, true) : "$0.00") + " lot-realized")
+        : "";
+      return { html: mainStr, cls: wldPnlCls(ex.pnl), sub: sub1, sub2: sub2 };
+    }
+
+    function buildExtremeTradeCell(c, r, isGain) {
+      const clsTone = isGain ? "pos" : "neg";
+      if (isR) {
+        const trR = isGain ? r.largest_gain_r_trade : r.largest_loss_r_trade;
+        if (!trR) return { v: "\u2014", cls: "flat" };
+        return {
+          html: esc(fmtWldR(trR.r, isGain)) + showBtnHtml(trR.date, trR.trade_id),
+          cls: clsTone,
+          sub: trR.symbol + " \u00b7 " + trR.date + " \u00b7 " + fmtWldMoney(trR.pnl, isGain)
+        };
+      }
+      const tr = isGain ? c.largest_gain_trade : c.largest_loss_trade;
+      if (!tr) return { v: "\u2014", cls: "flat" };
+      return {
+        html: esc(fmtWldMoney(tr.pnl, isGain)) + showBtnHtml(tr.date, tr.trade_id),
+        cls: clsTone,
+        sub: tr.symbol + " \u00b7 " + tr.date
+      };
+    }
+
+    function buildFeesCell(c) {
+      const nTr = Number(c.total_trades || 0);
+      if (nTr === 0) return { v: "\u2014", cls: "flat" };
+      const unavail = Number(c.unavailable_fee_trades || 0);
+      const prov = Number(c.provisional_fee_trades || 0);
+      if (unavail === nTr) {
+        return { v: "N/A", cls: "flat", sub: fmtInt(unavail) + " Webull N/A" };
+      }
+      let sub = "Comm " + fmtWldMoney(c.total_commissions, false) + " + Reg " + fmtWldMoney(c.total_fees, false);
+      if (unavail > 0) sub += " \u00b7 " + fmtInt(unavail) + " Webull N/A";
+      if (prov > 0) sub += " \u00b7 " + fmtInt(prov) + " prov.*";
+      return { v: fmtWldMoney(c.total_commissions_and_fees, false), cls: "", sub: sub };
+    }
+
+    function buildMedianWlCell(c, r) {
+      if (isR) {
+        if ((r.median_win_r === null || r.median_win_r === undefined) && (r.median_loss_r === null || r.median_loss_r === undefined)) {
+          return { v: "\u2014", cls: "flat" };
+        }
+        return { v: fmtWldR(r.median_win_r, true) + " / " + fmtWldR(r.median_loss_r, false), cls: "" };
+      }
+      if ((c.median_winning_trade === null || c.median_winning_trade === undefined) && (c.median_losing_trade === null || c.median_losing_trade === undefined)) {
+        return { v: "\u2014", cls: "flat" };
+      }
+      const sub = (c.median_payoff_ratio !== null && c.median_payoff_ratio !== undefined)
+        ? ("Med R:R " + Number(c.median_payoff_ratio).toFixed(2) + "x")
+        : "";
+      return {
+        v: fmtWldMoney(c.median_winning_trade, true) + " / " + fmtWldMoney(c.median_losing_trade, false),
+        cls: "",
+        sub: sub
+      };
+    }
+
+    function buildMaeMfeCell(c) {
+      if ((c.avg_mae === null || c.avg_mae === undefined) && (c.avg_mfe === null || c.avg_mfe === undefined)) {
+        return { v: "\u2014", cls: "flat" };
+      }
+      return { v: fmtWldMoney(c.avg_mae, false) + " / " + fmtWldMoney(c.avg_mfe, true), cls: "" };
+    }
+
+    // 5 neutral muted delta chips (Losing Days column only)
+    const chipAvgDaily = isR
+      ? ((cues.avg_daily_r_loss_to_win_ratio !== null && cues.avg_daily_r_loss_to_win_ratio !== undefined)
+          ? (Number(cues.avg_daily_r_loss_to_win_ratio).toFixed(2) + "x avg win day") : "")
+      : ((cues.avg_daily_pnl_loss_to_win_ratio !== null && cues.avg_daily_pnl_loss_to_win_ratio !== undefined)
+          ? (Number(cues.avg_daily_pnl_loss_to_win_ratio).toFixed(2) + "x avg win day") : "");
+    const chipAvgVol = (cues.avg_daily_volume_diff_pct !== null && cues.avg_daily_volume_diff_pct !== undefined)
+      ? ((Number(cues.avg_daily_volume_diff_pct) > 0 ? "+" : "") + Number(cues.avg_daily_volume_diff_pct).toFixed(1) + "% vs win days")
+      : "";
+    const chipAvgTpd = (cues.avg_trades_per_day_diff_pct !== null && cues.avg_trades_per_day_diff_pct !== undefined)
+      ? ((Number(cues.avg_trades_per_day_diff_pct) > 0 ? "+" : "") + Number(cues.avg_trades_per_day_diff_pct).toFixed(1) + "% vs win days")
+      : "";
+    const chipAvgLoss = isR
+      ? ((cues.avg_losing_trade_r_ratio !== null && cues.avg_losing_trade_r_ratio !== undefined)
+          ? (Number(cues.avg_losing_trade_r_ratio).toFixed(2) + "x win-day avg loss") : "")
+      : ((cues.avg_losing_trade_ratio !== null && cues.avg_losing_trade_ratio !== undefined)
+          ? (Number(cues.avg_losing_trade_ratio).toFixed(2) + "x win-day avg loss") : "");
+    const chipHoldLoss = (cues.avg_hold_loss_ratio !== null && cues.avg_hold_loss_ratio !== undefined)
+      ? (Number(cues.avg_hold_loss_ratio).toFixed(2) + "x win-day loser hold")
+      : "";
+
+    const sections = [
+      {
+        title: "Daily Summary",
+        rows: [
+          {
+            label: isR ? "Total R" : "Total Gain / Loss",
+            wCell: buildTotalCell(w, wR),
+            lCell: buildTotalCell(l, lR)
+          },
+          {
+            label: isR ? "Average Daily R" : "Average Daily Gain / Loss",
+            wCell: buildAvgDailyCell(w, wR, ""),
+            lCell: buildAvgDailyCell(l, lR, chipAvgDaily)
+          },
+          {
+            label: "Best / Worst Single Day",
+            wCell: buildExtremeDayCell(w, wR),
+            lCell: buildExtremeDayCell(l, lR)
+          },
+          {
+            label: "Average Daily Volume",
+            wCell: {
+              v: (w.avg_daily_volume !== null && w.avg_daily_volume !== undefined) ? fmtShares(w.avg_daily_volume) : "\u2014",
+              cls: (w.avg_daily_volume !== null && w.avg_daily_volume !== undefined) ? "" : "flat",
+              sub: (w.avg_daily_volume !== null && w.avg_daily_volume !== undefined) ? unitLabels.dailyVolSub : ""
+            },
+            lCell: {
+              v: (l.avg_daily_volume !== null && l.avg_daily_volume !== undefined) ? fmtShares(l.avg_daily_volume) : "\u2014",
+              cls: (l.avg_daily_volume !== null && l.avg_daily_volume !== undefined) ? "" : "flat",
+              sub: (l.avg_daily_volume !== null && l.avg_daily_volume !== undefined) ? unitLabels.dailyVolSub : "",
+              chip: chipAvgVol
+            }
+          },
+          {
+            label: "Average Trades / Day",
+            wCell: {
+              v: (w.avg_trades_per_day !== null && w.avg_trades_per_day !== undefined) ? Number(w.avg_trades_per_day).toFixed(2) : "\u2014",
+              cls: (w.avg_trades_per_day !== null && w.avg_trades_per_day !== undefined) ? "" : "flat"
+            },
+            lCell: {
+              v: (l.avg_trades_per_day !== null && l.avg_trades_per_day !== undefined) ? Number(l.avg_trades_per_day).toFixed(2) : "\u2014",
+              cls: (l.avg_trades_per_day !== null && l.avg_trades_per_day !== undefined) ? "" : "flat",
+              chip: chipAvgTpd
+            }
+          }
+        ]
+      },
+      {
+        title: "Trade Outcomes & Payoff",
+        rows: [
+          {
+            label: "Total Number of Trades",
+            wCell: { v: fmtInt(w.total_trades || 0), cls: (w.total_trades || 0) > 0 ? "" : "flat" },
+            lCell: { v: fmtInt(l.total_trades || 0), cls: (l.total_trades || 0) > 0 ? "" : "flat" }
+          },
+          {
+            label: "Winning Trades",
+            wCell: {
+              v: (w.total_trades || 0) > 0 ? fmtWldCountPct(w.winning_trades, w.winning_pct) : "\u2014",
+              cls: (w.winning_trades || 0) > 0 ? "pos" : "flat",
+              sub: ((w.scratch_trades || 0) > 0 && w.winning_pct_ex_scratch !== null && w.winning_pct_ex_scratch !== undefined)
+                ? (Number(w.winning_pct_ex_scratch).toFixed(1) + "% ex-scratch") : ""
+            },
+            lCell: {
+              v: (l.total_trades || 0) > 0 ? fmtWldCountPct(l.winning_trades, l.winning_pct) : "\u2014",
+              cls: (l.winning_trades || 0) > 0 ? "pos" : "flat",
+              sub: ((l.scratch_trades || 0) > 0 && l.winning_pct_ex_scratch !== null && l.winning_pct_ex_scratch !== undefined)
+                ? (Number(l.winning_pct_ex_scratch).toFixed(1) + "% ex-scratch") : ""
+            }
+          },
+          {
+            label: "Losing Trades",
+            wCell: {
+              v: (w.total_trades || 0) > 0 ? fmtWldCountPct(w.losing_trades, w.losing_pct) : "\u2014",
+              cls: (w.losing_trades || 0) > 0 ? "neg" : "flat",
+              sub: ((w.scratch_trades || 0) > 0 && w.losing_pct_ex_scratch !== null && w.losing_pct_ex_scratch !== undefined)
+                ? (Number(w.losing_pct_ex_scratch).toFixed(1) + "% ex-scratch") : ""
+            },
+            lCell: {
+              v: (l.total_trades || 0) > 0 ? fmtWldCountPct(l.losing_trades, l.losing_pct) : "\u2014",
+              cls: (l.losing_trades || 0) > 0 ? "neg" : "flat",
+              sub: ((l.scratch_trades || 0) > 0 && l.losing_pct_ex_scratch !== null && l.losing_pct_ex_scratch !== undefined)
+                ? (Number(l.losing_pct_ex_scratch).toFixed(1) + "% ex-scratch") : ""
+            }
+          },
+          {
+            label: "Scratch Trades",
+            wCell: { v: (w.total_trades || 0) > 0 ? fmtWldCountPct(w.scratch_trades, w.scratch_pct) : "\u2014", cls: "flat" },
+            lCell: { v: (l.total_trades || 0) > 0 ? fmtWldCountPct(l.scratch_trades, l.scratch_pct) : "\u2014", cls: "flat" }
+          },
+          {
+            label: isR ? "Average Trade (R)" : "Average Trade Gain / Loss",
+            wCell: isR
+              ? { v: fmtWldR(wR.avg_r, true), cls: wldPnlCls(wR.avg_r) }
+              : { v: fmtWldMoney(w.avg_trade_pnl, true), cls: wldPnlCls(w.avg_trade_pnl) },
+            lCell: isR
+              ? { v: fmtWldR(lR.avg_r, true), cls: wldPnlCls(lR.avg_r) }
+              : { v: fmtWldMoney(l.avg_trade_pnl, true), cls: wldPnlCls(l.avg_trade_pnl) }
+          },
+          {
+            label: unitLabels.perUnitTitle,
+            wCell: {
+              v: fmtWldPerUnitMoney(w.avg_per_share_pnl, true),
+              cls: wldPnlCls(w.avg_per_share_pnl),
+              sub: (w.avg_per_share_pnl !== null && w.avg_per_share_pnl !== undefined) ? unitLabels.perUnitSub : ""
+            },
+            lCell: {
+              v: fmtWldPerUnitMoney(l.avg_per_share_pnl, true),
+              cls: wldPnlCls(l.avg_per_share_pnl),
+              sub: (l.avg_per_share_pnl !== null && l.avg_per_share_pnl !== undefined) ? unitLabels.perUnitSub : ""
+            }
+          },
+          {
+            label: isR ? "Avg Winning Trade (R)" : "Average Winning Trade",
+            wCell: isR
+              ? { v: fmtWldR(wR.avg_win_r, true), cls: (wR.avg_win_r !== null && wR.avg_win_r !== undefined) ? "pos" : "flat" }
+              : { v: fmtWldMoney(w.avg_winning_trade, true), cls: (w.avg_winning_trade !== null && w.avg_winning_trade !== undefined) ? "pos" : "flat" },
+            lCell: isR
+              ? { v: fmtWldR(lR.avg_win_r, true), cls: (lR.avg_win_r !== null && lR.avg_win_r !== undefined) ? "pos" : "flat" }
+              : { v: fmtWldMoney(l.avg_winning_trade, true), cls: (l.avg_winning_trade !== null && l.avg_winning_trade !== undefined) ? "pos" : "flat" }
+          },
+          {
+            label: isR ? "Avg Losing Trade (R)" : "Average Losing Trade",
+            wCell: isR
+              ? { v: fmtWldR(wR.avg_loss_r, false), cls: (wR.avg_loss_r !== null && wR.avg_loss_r !== undefined) ? "neg" : "flat" }
+              : { v: fmtWldMoney(w.avg_losing_trade, false), cls: (w.avg_losing_trade !== null && w.avg_losing_trade !== undefined) ? "neg" : "flat" },
+            lCell: isR
+              ? { v: fmtWldR(lR.avg_loss_r, false), cls: (lR.avg_loss_r !== null && lR.avg_loss_r !== undefined) ? "neg" : "flat", chip: chipAvgLoss }
+              : { v: fmtWldMoney(l.avg_losing_trade, false), cls: (l.avg_losing_trade !== null && l.avg_losing_trade !== undefined) ? "neg" : "flat", chip: chipAvgLoss }
+          },
+          {
+            label: isR ? "Median Win / Loss (R)" : "Median Win / Loss",
+            wCell: buildMedianWlCell(w, wR),
+            lCell: buildMedianWlCell(l, lR)
+          },
+          {
+            label: isR ? "R Payoff Ratio (R:R)" : "Payoff Ratio (R:R)",
+            wCell: isR
+              ? { v: fmtWldRatio(wR.r_payoff_ratio, "x"), cls: (wR.r_payoff_ratio !== null && wR.r_payoff_ratio !== undefined) ? "" : "flat" }
+              : { v: fmtWldRatio(w.payoff_ratio, "x"), cls: (w.payoff_ratio !== null && w.payoff_ratio !== undefined) ? "" : "flat" },
+            lCell: isR
+              ? { v: fmtWldRatio(lR.r_payoff_ratio, "x"), cls: (lR.r_payoff_ratio !== null && lR.r_payoff_ratio !== undefined) ? "" : "flat" }
+              : { v: fmtWldRatio(l.payoff_ratio, "x"), cls: (l.payoff_ratio !== null && l.payoff_ratio !== undefined) ? "" : "flat" }
+          },
+          {
+            label: isR ? "R Profit Factor" : "Profit Factor",
+            wCell: isR
+              ? { v: wR.r_profit_factor_infinite ? "\u221e" : fmtWldRatio(wR.r_profit_factor, ""), cls: (wR.r_profit_factor_infinite || wR.r_profit_factor !== null && wR.r_profit_factor !== undefined) ? "" : "flat" }
+              : { v: w.profit_factor_infinite ? "\u221e" : fmtWldRatio(w.profit_factor, ""), cls: (w.profit_factor_infinite || w.profit_factor !== null && w.profit_factor !== undefined) ? "" : "flat" },
+            lCell: isR
+              ? { v: lR.r_profit_factor_infinite ? "\u221e" : fmtWldRatio(lR.r_profit_factor, ""), cls: (lR.r_profit_factor_infinite || lR.r_profit_factor !== null && lR.r_profit_factor !== undefined) ? "" : "flat" }
+              : { v: l.profit_factor_infinite ? "\u221e" : fmtWldRatio(l.profit_factor, ""), cls: (l.profit_factor_infinite || l.profit_factor !== null && l.profit_factor !== undefined) ? "" : "flat" }
+          },
+          {
+            label: isR ? "Best Trade (R)" : "Largest Gain",
+            wCell: buildExtremeTradeCell(w, wR, true),
+            lCell: buildExtremeTradeCell(l, lR, true)
+          },
+          {
+            label: isR ? "Worst Trade (R)" : "Largest Loss",
+            wCell: buildExtremeTradeCell(w, wR, false),
+            lCell: buildExtremeTradeCell(l, lR, false)
+          }
+        ]
+      },
+      {
+        title: "Hold Times & Streaks",
+        rows: [
+          {
+            label: "Avg Winning Hold Time",
+            wCell: {
+              v: fmtWldHold(w.avg_hold_win_seconds),
+              cls: (w.avg_hold_win_seconds !== null && w.avg_hold_win_seconds !== undefined) ? "" : "flat",
+              sub: (w.median_hold_win_seconds !== null && w.median_hold_win_seconds !== undefined) ? ("Med " + fmtWldHold(w.median_hold_win_seconds)) : ""
+            },
+            lCell: {
+              v: fmtWldHold(l.avg_hold_win_seconds),
+              cls: (l.avg_hold_win_seconds !== null && l.avg_hold_win_seconds !== undefined) ? "" : "flat",
+              sub: (l.median_hold_win_seconds !== null && l.median_hold_win_seconds !== undefined) ? ("Med " + fmtWldHold(l.median_hold_win_seconds)) : ""
+            }
+          },
+          {
+            label: "Avg Losing Hold Time",
+            wCell: {
+              v: fmtWldHold(w.avg_hold_loss_seconds),
+              cls: (w.avg_hold_loss_seconds !== null && w.avg_hold_loss_seconds !== undefined) ? "" : "flat",
+              sub: (w.median_hold_loss_seconds !== null && w.median_hold_loss_seconds !== undefined) ? ("Med " + fmtWldHold(w.median_hold_loss_seconds)) : ""
+            },
+            lCell: {
+              v: fmtWldHold(l.avg_hold_loss_seconds),
+              cls: (l.avg_hold_loss_seconds !== null && l.avg_hold_loss_seconds !== undefined) ? "" : "flat",
+              sub: (l.median_hold_loss_seconds !== null && l.median_hold_loss_seconds !== undefined) ? ("Med " + fmtWldHold(l.median_hold_loss_seconds)) : "",
+              chip: chipHoldLoss
+            }
+          },
+          {
+            label: "Avg Scratch Hold Time",
+            wCell: {
+              v: fmtWldHold(w.avg_hold_scratch_seconds),
+              cls: (w.avg_hold_scratch_seconds !== null && w.avg_hold_scratch_seconds !== undefined) ? "" : "flat"
+            },
+            lCell: {
+              v: fmtWldHold(l.avg_hold_scratch_seconds),
+              cls: (l.avg_hold_scratch_seconds !== null && l.avg_hold_scratch_seconds !== undefined) ? "" : "flat"
+            }
+          },
+          {
+            label: "Max Consecutive Wins",
+            wCell: { v: (w.total_trades || 0) > 0 ? (fmtInt(w.max_consecutive_wins || 0) + "W") : "\u2014", cls: (w.total_trades || 0) > 0 ? "" : "flat" },
+            lCell: { v: (l.total_trades || 0) > 0 ? (fmtInt(l.max_consecutive_wins || 0) + "W") : "\u2014", cls: (l.total_trades || 0) > 0 ? "" : "flat" }
+          },
+          {
+            label: "Max Consecutive Losses",
+            wCell: { v: (w.total_trades || 0) > 0 ? (fmtInt(w.max_consecutive_losses || 0) + "L") : "\u2014", cls: (w.total_trades || 0) > 0 ? "" : "flat" },
+            lCell: { v: (l.total_trades || 0) > 0 ? (fmtInt(l.max_consecutive_losses || 0) + "L") : "\u2014", cls: (l.total_trades || 0) > 0 ? "" : "flat" }
+          }
+        ]
+      },
+      {
+        title: "Statistical Edge, Excursion & Costs",
+        rows: [
+          {
+            label: isR ? "Trade R Std Dev" : "Trade P&L Std Dev",
+            wCell: isR
+              ? { v: (wR.r_std_dev !== null && wR.r_std_dev !== undefined) ? (Number(wR.r_std_dev).toFixed(2) + "R") : "\u2014", cls: (wR.r_std_dev !== null && wR.r_std_dev !== undefined) ? "" : "flat" }
+              : { v: fmtWldMoney(w.trade_pnl_std_dev, false), cls: (w.trade_pnl_std_dev !== null && w.trade_pnl_std_dev !== undefined) ? "" : "flat" },
+            lCell: isR
+              ? { v: (lR.r_std_dev !== null && lR.r_std_dev !== undefined) ? (Number(lR.r_std_dev).toFixed(2) + "R") : "\u2014", cls: (lR.r_std_dev !== null && lR.r_std_dev !== undefined) ? "" : "flat" }
+              : { v: fmtWldMoney(l.trade_pnl_std_dev, false), cls: (l.trade_pnl_std_dev !== null && l.trade_pnl_std_dev !== undefined) ? "" : "flat" }
+          },
+          {
+            label: isR ? "R System Quality Number (SQN)" : "System Quality Number (SQN)",
+            wCell: isR
+              ? { v: fmtWldRatio(wR.r_sqn, ""), cls: wldPnlCls(wR.r_sqn) }
+              : { v: fmtWldRatio(w.sqn, ""), cls: wldPnlCls(w.sqn) },
+            lCell: isR
+              ? { v: fmtWldRatio(lR.r_sqn, ""), cls: wldPnlCls(lR.r_sqn) }
+              : { v: fmtWldRatio(l.sqn, ""), cls: wldPnlCls(l.sqn) }
+          },
+          {
+            label: "Prob. of Random Chance",
+            wCell: { v: fmtWldPct(w.prob_random_chance_pct, 2), cls: (w.prob_random_chance_pct !== null && w.prob_random_chance_pct !== undefined) ? "" : "flat" },
+            lCell: { v: fmtWldPct(l.prob_random_chance_pct, 2), cls: (l.prob_random_chance_pct !== null && l.prob_random_chance_pct !== undefined) ? "" : "flat" }
+          },
+          {
+            label: "Kelly %",
+            wCell: { v: fmtWldPct(w.kelly_pct, 2), cls: wldPnlCls(w.kelly_pct) },
+            lCell: { v: fmtWldPct(l.kelly_pct, 2), cls: wldPnlCls(l.kelly_pct) }
+          },
+          {
+            label: "K-Ratio",
+            wCell: {
+              v: (w.k_ratio !== null && w.k_ratio !== undefined && Number.isFinite(Number(w.k_ratio))) ? Number(w.k_ratio).toFixed(3) : "\u2014",
+              cls: wldPnlCls(w.k_ratio)
+            },
+            lCell: {
+              v: (l.k_ratio !== null && l.k_ratio !== undefined && Number.isFinite(Number(l.k_ratio))) ? Number(l.k_ratio).toFixed(3) : "\u2014",
+              cls: wldPnlCls(l.k_ratio)
+            }
+          },
+          {
+            label: "Total Commissions & Fees",
+            wCell: buildFeesCell(w),
+            lCell: buildFeesCell(l)
+          },
+          {
+            label: "Avg Position MAE / MFE",
+            wCell: buildMaeMfeCell(w),
+            lCell: buildMaeMfeCell(l)
+          }
+        ]
+      }
+    ];
+
+    let html = "";
+    if (isR && rCovTot === 0) {
+      html += '<div class="wld-r-hint">No trades in this filter scope have a 1R risk value yet. Use <strong>Batch Set 1R</strong> above (or set Planned Risk per trade in Session Review) to populate R-Multiple comparisons.</div>';
+    }
+    html += '<div class="wld-table-wrap"><table class="wld-table"><thead><tr>'
+      + '<th class="wld-col-metric">Metric</th>'
+      + '<th class="wld-col-val"><span class="wld-pill-dot pos" style="display:inline-block;margin-right:6px;vertical-align:middle;"></span>Winning Days (' + esc(fmtInt(wDays)) + ')</th>'
+      + '<th class="wld-col-val"><span class="wld-pill-dot neg" style="display:inline-block;margin-right:6px;vertical-align:middle;"></span>Losing Days (' + esc(fmtInt(lDays)) + ')</th>'
+      + '</tr></thead><tbody>';
+
+    sections.forEach(function(sec) {
+      html += '<tr class="wld-sec-row"><td colspan="3">' + esc(sec.title) + '</td></tr>';
+      sec.rows.forEach(function(row) {
+        html += '<tr class="wld-row"><td class="wld-metric-cell">' + esc(row.label) + '</td>'
+          + renderCell(row.wCell)
+          + renderCell(row.lCell)
+          + '</tr>';
+      });
+    });
+
+    html += '</tbody></table></div>';
+    hostEl.innerHTML = html;
   }
 
   /* ---------------- BACKGROUND JOB POLLING & BOOTSTRAP ---------------- */
@@ -38097,6 +39014,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     runUiAction(async function(seq) {
       state.pnlUnitMode = u;
       syncPnlUnitToggleUi();
+      if (state.activeView === "stats" && state.statsCache) {
+        syncStatsSubTabUi();
+        renderWinLossDaysReport();
+      }
       apiCall("/api/settings/preferences", "POST", { pnl_unit_mode: u }).catch(function() {});
       await refreshCurrentView(seq);
     });
@@ -38780,6 +39701,115 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.equityModeUserSet = true;
     renderHeroEquityCurve();
     if (state.reportTab === "win_loss") renderActiveReportTab();
+  });
+
+  // View 3 Sub-Tabs (Overview & Breakdowns vs. Win vs. Loss Days) & Scope Switcher
+  document.getElementById("statsSubTabOverviewBtn").addEventListener("click", function() {
+    state.statsSubTab = "overview";
+    syncStatsSubTabUi();
+    if (state.statsCache) {
+      renderHeroEquityCurve();
+      renderActiveReportTab();
+    }
+  });
+  document.getElementById("statsSubTabWldBtn").addEventListener("click", function() {
+    state.statsSubTab = "win_loss_days";
+    syncStatsSubTabUi();
+    renderWinLossDaysReport();
+  });
+  document.getElementById("wldScopeAllBtn").addEventListener("click", function() {
+    state.wldScope = "all_closed";
+    syncStatsSubTabUi();
+    renderWinLossDaysReport();
+  });
+  document.getElementById("wldScopeIntradayBtn").addEventListener("click", function() {
+    state.wldScope = "intraday_only";
+    syncStatsSubTabUi();
+    renderWinLossDaysReport();
+  });
+  document.getElementById("wldOpenBatchRiskBtn").addEventListener("click", function() {
+    const panel = document.getElementById("statsBatchRiskPanel");
+    const sIn = document.getElementById("statsBatchRiskDollarsIn");
+    if (sIn && !sIn.value && state.defaultRiskDollars) sIn.value = String(state.defaultRiskDollars);
+    if (panel) panel.classList.toggle("open");
+  });
+  document.getElementById("statsWinLossDaysPane").addEventListener("click", function(ev) {
+    const btn = ev.target && ev.target.closest ? ev.target.closest(".wld-show-link") : null;
+    if (!btn) return;
+    const dTarget = String(btn.getAttribute("data-show-date") || "").trim();
+    if (!isValidIsoDate(dTarget)) return;
+    const tidTarget = String(btn.getAttribute("data-show-tid") || "").trim();
+    runUiAction(async function(seq) {
+      const depY = sanitizeScrollY(window.scrollY);
+      const loaded = await openDayView(dTarget, seq);
+      if (!loaded || seq !== state.navActionSeq) return false;
+      commitNavHistory("push", {
+        view: "day",
+        date: state.selectedDate,
+        departingScrollY: depY
+      });
+      applyPostNavScroll(0);
+      if (tidTarget) {
+        let foundSym = null;
+        if (state.currentDayTradesBySymbol && typeof state.currentDayTradesBySymbol.forEach === "function") {
+          state.currentDayTradesBySymbol.forEach(function(trList, symKey) {
+            if (foundSym !== null) return;
+            if (Array.isArray(trList) && trList.some(function(t) { return String(t.trade_id) === tidTarget; })) {
+              foundSym = symKey;
+            }
+          });
+        }
+        const expMatch = foundSym !== null
+          ? (state.currentDayExpandableSymbols || []).find(function(it) { return it.symbol === foundSym; })
+          : null;
+        if (expMatch) {
+          const hadChart = dayChartRegistry.has(expMatch.symbol);
+          if (!hadChart) {
+            getBoundedSpotlightMap(state.selectedDate, true).set(expMatch.symbol, {
+              tradeId: tidTarget,
+              zoomToTrade: false
+            });
+          }
+          setTickerChartOpen(expMatch.idx, expMatch.symbol, true, expMatch.count);
+          const chartCtrl = dayChartRegistry.get(expMatch.symbol);
+          if (chartCtrl && typeof chartCtrl.focusSpotlightTrade === "function") {
+            chartCtrl.focusSpotlightTrade(tidTarget);
+          }
+          syncSubTableSpotlightClasses(expMatch.idx, expMatch.symbol);
+          const targetIdx = expMatch.idx;
+          const targetTid = tidTarget;
+          const raf = (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function")
+            ? window.requestAnimationFrame.bind(window)
+            : function(cb) { setTimeout(cb, 0); };
+          raf(function() {
+            raf(function() {
+              if (seq !== state.navActionSeq || state.activeView !== "day") return;
+              const panelEl = document.getElementById("day-tk-chart-panel-" + targetIdx);
+              const drawerEl = document.getElementById("day-tk-trades-" + targetIdx);
+              const spotRow = drawerEl
+                ? findElByAttr(drawerEl, "tr.tk-sub-trade-row", "data-tid", targetTid)
+                : null;
+              const scrollEl = panelEl || spotRow;
+              if (scrollEl && typeof scrollEl.scrollIntoView === "function") {
+                const prefersReduced = Boolean(
+                  window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+                );
+                scrollEl.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "center" });
+              }
+            });
+          });
+        }
+      } else if (
+        state.currentDayDetailData &&
+        Array.isArray(state.currentDayDetailData.tickers) &&
+        state.currentDayDetailData.tickers.length === 1 &&
+        (state.currentDayExpandableSymbols || []).length === 1
+      ) {
+        const onlyIt = state.currentDayExpandableSymbols[0];
+        setTickerTradesOpen(onlyIt.idx, onlyIt.symbol, true, onlyIt.count);
+      }
+      return true;
+    });
   });
 
   document.getElementById("statusCloseBtn").addEventListener("click", hideStatus);

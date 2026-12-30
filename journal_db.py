@@ -22880,6 +22880,762 @@ class JournalDB:
 
         return {"per_record": per_record, "per_day": per_day}
 
+    @classmethod
+    def _compute_wld_cohort_with_raw(
+        cls,
+        cohort_kind: str,
+        day_entries: List[Tuple[str, Decimal, int, Decimal, int]],
+        trade_recs: List[Dict[str, Any]],
+        lot_day_pnl_by_date: Dict[str, float],
+        pnl_col: str,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        is_win_cohort = (cohort_kind == "win")
+        day_count = len(day_entries)
+        n_trades = len(trade_recs)
+
+        total_gross_d = DEC_ZERO
+        total_net_d = DEC_ZERO
+        total_active_d = DEC_ZERO
+        total_comm_d = DEC_ZERO
+        total_fees_d = DEC_ZERO
+        total_shares_d = DEC_ZERO
+        total_rt_vol_d = DEC_ZERO
+        total_win_pnl_d = DEC_ZERO
+        total_loss_pnl_d = DEC_ZERO
+
+        pnls: List[float] = []
+        pnl_decimals: List[Decimal] = []
+        win_decimals: List[Decimal] = []
+        loss_decimals: List[Decimal] = []
+        hold_wins: List[int] = []
+        hold_losses: List[int] = []
+        hold_scratches: List[int] = []
+        maes: List[float] = []
+        mfes: List[float] = []
+
+        provisional_fee_trades = 0
+        unavailable_fee_trades = 0
+        equity_trades_count = 0
+        option_trades_count = 0
+        other_trades_count = 0
+
+        n_wins = 0
+        n_losses = 0
+        n_scratches = 0
+        max_consec_wins = 0
+        max_consec_losses = 0
+        cur_wins = 0
+        cur_losses = 0
+
+        best_win_rec: Optional[Dict[str, Any]] = None
+        best_win_key: Optional[Tuple[Decimal, str, str]] = None
+        worst_loss_rec: Optional[Dict[str, Any]] = None
+        worst_loss_key: Optional[Tuple[Decimal, str, str]] = None
+
+        r_covered_trades = 0
+        r_wins = 0
+        r_losses = 0
+        r_scratches = 0
+        total_r_d = DEC_ZERO
+        r_win_sum_d = DEC_ZERO
+        r_loss_signed_sum_d = DEC_ZERO
+        r_loss_abs_sum_d = DEC_ZERO
+        r_vals: List[float] = []
+        r_decimals: List[Decimal] = []
+        r_win_decimals: List[Decimal] = []
+        r_loss_decimals: List[Decimal] = []
+        best_r_win_rec: Optional[Dict[str, Any]] = None
+        best_r_win_key: Optional[Tuple[Decimal, str, str]] = None
+        worst_r_loss_rec: Optional[Dict[str, Any]] = None
+        worst_r_loss_key: Optional[Tuple[Decimal, str, str]] = None
+
+        for rec in trade_recs:
+            g_d: Decimal = rec["g_d"]
+            n_d: Decimal = rec["n_d"]
+            p_dec: Decimal = rec["p_dec"]
+            c_d: Decimal = rec["c_d"]
+            f_d: Decimal = rec["f_d"]
+            sh_d: Decimal = rec["sh_d"]
+            rt_vol_d: Decimal = rec["rt_vol_d"]
+            outcome: str = rec["outcome"]
+            h_sec: int = rec["hold_seconds"]
+            f_stat: str = rec["fees_status"]
+            a_lbl: str = rec["asset_lbl"]
+
+            total_gross_d += g_d
+            total_net_d += n_d
+            total_active_d += p_dec
+            total_comm_d += c_d
+            total_fees_d += f_d
+            total_shares_d += sh_d
+            total_rt_vol_d += rt_vol_d
+
+            if f_stat == "provisional":
+                provisional_fee_trades += 1
+            elif f_stat == "unavailable":
+                unavailable_fee_trades += 1
+
+            if a_lbl == "Equity":
+                equity_trades_count += 1
+            elif a_lbl == "Option":
+                option_trades_count += 1
+            else:
+                other_trades_count += 1
+
+            p_val = float(p_dec)
+            pnls.append(p_val)
+            pnl_decimals.append(p_dec)
+
+            if outcome == "W":
+                n_wins += 1
+                total_win_pnl_d += p_dec
+                win_decimals.append(p_dec)
+                hold_wins.append(h_sec)
+                cur_wins += 1
+                cur_losses = 0
+                if cur_wins > max_consec_wins:
+                    max_consec_wins = cur_wins
+                w_key = (-p_dec, rec["exit_time_utc"], rec["trade_id"])
+                if best_win_key is None or w_key < best_win_key:
+                    best_win_key = w_key
+                    best_win_rec = rec
+            elif outcome == "L":
+                n_losses += 1
+                total_loss_pnl_d += p_dec
+                loss_decimals.append(p_dec)
+                hold_losses.append(h_sec)
+                cur_losses += 1
+                cur_wins = 0
+                if cur_losses > max_consec_losses:
+                    max_consec_losses = cur_losses
+                l_key = (p_dec, rec["exit_time_utc"], rec["trade_id"])
+                if worst_loss_key is None or l_key < worst_loss_key:
+                    worst_loss_key = l_key
+                    worst_loss_rec = rec
+            else:
+                n_scratches += 1
+                hold_scratches.append(h_sec)
+                cur_wins = 0
+                cur_losses = 0
+
+            if rec["mae"] is not None:
+                maes.append(rec["mae"])
+            if rec["mfe"] is not None:
+                mfes.append(rec["mfe"])
+
+            r_dec: Optional[Decimal] = rec["r_dec"]
+            if r_dec is not None:
+                r_covered_trades += 1
+                total_r_d += r_dec
+                r_vals.append(float(r_dec))
+                r_decimals.append(r_dec)
+                if outcome == "W":
+                    r_wins += 1
+                    r_win_sum_d += r_dec
+                    r_win_decimals.append(r_dec)
+                    rw_key = (-r_dec, rec["exit_time_utc"], rec["trade_id"])
+                    if best_r_win_key is None or rw_key < best_r_win_key:
+                        best_r_win_key = rw_key
+                        best_r_win_rec = rec
+                elif outcome == "L":
+                    r_losses += 1
+                    r_loss_signed_sum_d += r_dec
+                    r_loss_abs_sum_d += abs(r_dec)
+                    r_loss_decimals.append(r_dec)
+                    rl_key = (r_dec, rec["exit_time_utc"], rec["trade_id"])
+                    if worst_r_loss_key is None or rl_key < worst_r_loss_key:
+                        worst_r_loss_key = rl_key
+                        worst_r_loss_rec = rec
+                else:
+                    r_scratches += 1
+
+        extreme_day: Optional[Dict[str, Any]] = None
+        if day_count > 0:
+            ex_d_entry = (
+                min(day_entries, key=lambda e: (-e[1], e[0]))
+                if is_win_cohort
+                else min(day_entries, key=lambda e: (e[1], e[0]))
+            )
+            ex_d, ex_pnl_d, ex_cnt, _ex_r_d, _ex_rcov = ex_d_entry
+            closed_p = round(float(ex_pnl_d), 2) or 0.0
+            lot_p = (
+                (round(lot_day_pnl_by_date[ex_d], 2) or 0.0)
+                if ex_d in lot_day_pnl_by_date
+                else None
+            )
+            extreme_day = {
+                "date": ex_d,
+                "pnl": closed_p,
+                "trades": ex_cnt,
+                "lot_day_pnl": lot_p,
+                "basis_mismatch": bool(lot_p is None or round(abs(closed_p - lot_p), 2) >= 0.01),
+            }
+
+        wl_total = n_wins + n_losses
+        winning_pct = round(100.0 * n_wins / n_trades, 2) if n_trades > 0 else None
+        losing_pct = round(100.0 * n_losses / n_trades, 2) if n_trades > 0 else None
+        scratch_pct = round(100.0 * n_scratches / n_trades, 2) if n_trades > 0 else None
+        winning_pct_ex_scratch = round(100.0 * n_wins / wl_total, 2) if wl_total > 0 else None
+        losing_pct_ex_scratch = round(100.0 * n_losses / wl_total, 2) if wl_total > 0 else None
+
+        avg_trade_pnl = (round(float(total_active_d) / n_trades, 2) or 0.0) if n_trades > 0 else None
+        avg_per_share_pnl = (
+            (round(float(total_active_d / total_shares_d), 4) or 0.0)
+            if total_shares_d > DEC_ZERO
+            else None
+        )
+        avg_winning_trade = round(float(total_win_pnl_d) / n_wins, 2) if n_wins > 0 else None
+        avg_losing_trade = round(float(total_loss_pnl_d) / n_losses, 2) if n_losses > 0 else None
+
+        med_win_d: Optional[Decimal] = (
+            Decimal(str(statistics.median(win_decimals))) if win_decimals else None
+        )
+        med_loss_d: Optional[Decimal] = (
+            Decimal(str(statistics.median(loss_decimals))) if loss_decimals else None
+        )
+        med_trade_d: Optional[Decimal] = (
+            Decimal(str(statistics.median(pnl_decimals))) if pnl_decimals else None
+        )
+        median_winning_trade = round(float(med_win_d), 2) if med_win_d is not None else None
+        median_losing_trade = round(float(med_loss_d), 2) if med_loss_d is not None else None
+        median_trade_pnl = (round(float(med_trade_d), 2) or 0.0) if med_trade_d is not None else None
+        median_payoff_ratio = (
+            round(float(med_win_d / abs(med_loss_d)), 2)
+            if (med_win_d is not None and med_loss_d is not None and abs(med_loss_d) > DEC_ZERO)
+            else None
+        )
+
+        sum_wins = float(total_win_pnl_d)
+        sum_abs_losses = float(abs(total_loss_pnl_d))
+        profit_factor: Optional[float] = None
+        profit_factor_infinite = False
+        if sum_abs_losses > 0.0:
+            profit_factor = round(sum_wins / sum_abs_losses, 2)
+        elif sum_wins > 0.0:
+            profit_factor_infinite = True
+
+        payoff_ratio: Optional[float] = None
+        kelly_pct: Optional[float] = None
+        if n_wins > 0 and n_losses > 0:
+            w_prob = n_wins / wl_total
+            mean_win_raw = sum_wins / n_wins
+            mean_loss_abs_raw = sum_abs_losses / n_losses
+            if mean_loss_abs_raw > 0:
+                r_ratio = mean_win_raw / mean_loss_abs_raw
+                if r_ratio > 0:
+                    payoff_ratio = round(r_ratio, 2)
+                    kelly_pct = round(100.0 * (w_prob - (1.0 - w_prob) / r_ratio), 2) or 0.0
+
+        largest_gain: Optional[float] = None
+        largest_gain_trade: Optional[Dict[str, Any]] = None
+        if best_win_rec is not None:
+            lg_p = round(float(best_win_rec["p_dec"]), 2)
+            largest_gain = lg_p
+            largest_gain_trade = {
+                "trade_id": best_win_rec["trade_id"],
+                "date": best_win_rec["exit_d_str"],
+                "symbol": best_win_rec["symbol"],
+                "pnl": lg_p,
+                "is_multiday": bool(best_win_rec["entry_d_str"] != best_win_rec["exit_d_str"]),
+            }
+
+        largest_loss: Optional[float] = None
+        largest_loss_trade: Optional[Dict[str, Any]] = None
+        if worst_loss_rec is not None:
+            ll_p = round(float(worst_loss_rec["p_dec"]), 2)
+            largest_loss = ll_p
+            largest_loss_trade = {
+                "trade_id": worst_loss_rec["trade_id"],
+                "date": worst_loss_rec["exit_d_str"],
+                "symbol": worst_loss_rec["symbol"],
+                "pnl": ll_p,
+                "is_multiday": bool(worst_loss_rec["entry_d_str"] != worst_loss_rec["exit_d_str"]),
+            }
+
+        std_dev: Optional[float] = None
+        sqn: Optional[float] = None
+        prob_random_pct: Optional[float] = None
+        if n_trades >= 2:
+            mean_p = sum(pnls) / n_trades
+            var_s = sum((x - mean_p) ** 2 for x in pnls) / (n_trades - 1)
+            s_val = math.sqrt(max(0.0, var_s))
+            std_dev = round(s_val, 2)
+            if s_val > 1e-12:
+                t_val = math.sqrt(n_trades) * (mean_p / s_val)
+                sqn = round(t_val, 2)
+                p_one_tail = student_t_one_tailed_pvalue(t_val, n_trades - 1)
+                prob_random_pct = round(100.0 * p_one_tail, 2)
+
+        k_ratio: Optional[float] = None
+        if n_trades >= 3:
+            cum_y: List[float] = []
+            c_acc = 0.0
+            for p_v in pnls:
+                c_acc += p_v
+                cum_y.append(c_acc)
+            x_mean = (n_trades + 1) / 2.0
+            y_mean = sum(cum_y) / n_trades
+            sxx = sum((i + 1 - x_mean) ** 2 for i in range(n_trades))
+            sxy = sum((i + 1 - x_mean) * (cum_y[i] - y_mean) for i in range(n_trades))
+            if sxx > 0:
+                slope = sxy / sxx
+                intercept = y_mean - slope * x_mean
+                sse = sum((cum_y[i] - (intercept + slope * (i + 1))) ** 2 for i in range(n_trades))
+                mse = sse / (n_trades - 2)
+                se_slope = math.sqrt(max(0.0, mse / sxx))
+                if se_slope > 1e-12:
+                    k_ratio = round(slope / (se_slope * math.sqrt(n_trades)), 3)
+
+        # Cohort R-Metrics (strictly over R-covered trades in this cohort)
+        r_day_entries = [e for e in day_entries if e[4] > 0]
+        r_days_covered = len(r_day_entries)
+        r_days_partial = sum(1 for e in r_day_entries if e[4] < e[2])
+        r_wl_total = r_wins + r_losses
+        r_win_rate: Optional[float] = (
+            round(100.0 * r_wins / r_wl_total, 2)
+            if r_wl_total > 0
+            else (0.0 if r_covered_trades > 0 else None)
+        )
+        avg_win_r = round(float(r_win_sum_d) / r_wins, 2) if r_wins > 0 else None
+        avg_loss_r = round(float(r_loss_signed_sum_d) / r_losses, 2) if r_losses > 0 else None
+        med_win_r = round(float(statistics.median(r_win_decimals)), 2) if r_win_decimals else None
+        med_loss_r = round(float(statistics.median(r_loss_decimals)), 2) if r_loss_decimals else None
+        r_payoff_ratio = (
+            round(float((r_win_sum_d / r_wins) / (r_loss_abs_sum_d / r_losses)), 2)
+            if (r_wins > 0 and r_losses > 0 and r_loss_abs_sum_d > DEC_ZERO)
+            else None
+        )
+        r_profit_factor: Optional[float] = None
+        r_profit_factor_inf = False
+        if r_loss_abs_sum_d > DEC_ZERO:
+            r_profit_factor = round(float(r_win_sum_d / r_loss_abs_sum_d), 2)
+        elif r_win_sum_d > DEC_ZERO:
+            r_profit_factor_inf = True
+
+        r_std_dev: Optional[float] = None
+        r_sqn: Optional[float] = None
+        if r_covered_trades >= 2:
+            mean_r_f = sum(r_vals) / r_covered_trades
+            var_r = sum((x - mean_r_f) ** 2 for x in r_vals) / (r_covered_trades - 1)
+            s_r = math.sqrt(max(0.0, var_r))
+            r_std_dev = round(s_r, 2)
+            if s_r > 1e-12:
+                r_sqn = round(math.sqrt(r_covered_trades) * (mean_r_f / s_r), 2)
+
+        largest_gain_r: Optional[float] = None
+        largest_gain_r_trade: Optional[Dict[str, Any]] = None
+        if best_r_win_rec is not None:
+            lgr_v = round(float(best_r_win_rec["r_dec"]), 2) or 0.0
+            largest_gain_r = lgr_v
+            largest_gain_r_trade = {
+                "trade_id": best_r_win_rec["trade_id"],
+                "date": best_r_win_rec["exit_d_str"],
+                "symbol": best_r_win_rec["symbol"],
+                "r": lgr_v,
+                "pnl": round(float(best_r_win_rec["p_dec"]), 2),
+                "is_multiday": bool(best_r_win_rec["entry_d_str"] != best_r_win_rec["exit_d_str"]),
+            }
+
+        largest_loss_r: Optional[float] = None
+        largest_loss_r_trade: Optional[Dict[str, Any]] = None
+        if worst_r_loss_rec is not None:
+            llr_v = round(float(worst_r_loss_rec["r_dec"]), 2) or 0.0
+            largest_loss_r = llr_v
+            largest_loss_r_trade = {
+                "trade_id": worst_r_loss_rec["trade_id"],
+                "date": worst_r_loss_rec["exit_d_str"],
+                "symbol": worst_r_loss_rec["symbol"],
+                "r": llr_v,
+                "pnl": round(float(worst_r_loss_rec["p_dec"]), 2),
+                "is_multiday": bool(worst_r_loss_rec["entry_d_str"] != worst_r_loss_rec["exit_d_str"]),
+            }
+
+        extreme_day_r: Optional[Dict[str, Any]] = None
+        if r_days_covered > 0:
+            ex_dr_entry = (
+                min(r_day_entries, key=lambda e: (-e[3], e[0]))
+                if is_win_cohort
+                else min(r_day_entries, key=lambda e: (e[3], e[0]))
+            )
+            dr_d, dr_pnl_d, dr_cnt, dr_r_d, dr_rcov = ex_dr_entry
+            dr_closed_p = round(float(dr_pnl_d), 2) or 0.0
+            dr_lot_p = (
+                (round(lot_day_pnl_by_date[dr_d], 2) or 0.0)
+                if dr_d in lot_day_pnl_by_date
+                else None
+            )
+            extreme_day_r = {
+                "date": dr_d,
+                "r": round(float(dr_r_d), 2) or 0.0,
+                "pnl": dr_closed_p,
+                "r_trades": dr_rcov,
+                "total_trades": dr_cnt,
+                "partial_r": bool(dr_rcov < dr_cnt),
+                "lot_day_pnl": dr_lot_p,
+                "basis_mismatch": bool(dr_lot_p is None or round(abs(dr_closed_p - dr_lot_p), 2) >= 0.01),
+            }
+
+        cohort_r_metrics: Dict[str, Any] = {
+            "r_covered_trades": r_covered_trades,
+            "r_total_trades": n_trades,
+            "r_untagged_trades": n_trades - r_covered_trades,
+            "r_coverage_pct": round(100.0 * r_covered_trades / n_trades, 1) if n_trades > 0 else 0.0,
+            "r_days_covered": r_days_covered,
+            "r_days_partial": r_days_partial,
+            "total_r": (round(float(total_r_d), 2) or 0.0) if r_covered_trades > 0 else None,
+            "avg_r": (round(float(total_r_d) / r_covered_trades, 2) or 0.0) if r_covered_trades > 0 else None,
+            "avg_daily_r": (round(float(total_r_d / r_days_covered), 2) or 0.0) if r_days_covered > 0 else None,
+            "median_r": (round(float(statistics.median(r_decimals)), 2) or 0.0) if r_decimals else None,
+            "r_wins": r_wins,
+            "r_losses": r_losses,
+            "r_scratches": r_scratches,
+            "r_win_rate": r_win_rate,
+            "avg_win_r": avg_win_r,
+            "avg_loss_r": avg_loss_r,
+            "median_win_r": med_win_r,
+            "median_loss_r": med_loss_r,
+            "r_payoff_ratio": r_payoff_ratio,
+            "r_profit_factor": r_profit_factor,
+            "r_profit_factor_infinite": r_profit_factor_inf,
+            "r_std_dev": r_std_dev,
+            "r_sqn": r_sqn,
+            "best_r": (round(float(max(r_decimals)), 2) or 0.0) if r_decimals else None,
+            "worst_r": (round(float(min(r_decimals)), 2) or 0.0) if r_decimals else None,
+            "largest_gain_r": largest_gain_r,
+            "largest_gain_r_trade": largest_gain_r_trade,
+            "largest_loss_r": largest_loss_r,
+            "largest_loss_r_trade": largest_loss_r_trade,
+            "extreme_day_r": extreme_day_r,
+        }
+
+        cohort_out: Dict[str, Any] = {
+            "day_count": day_count,
+            "total_pnl": round(float(total_active_d), 2) or 0.0,
+            "gross_pnl": round(float(total_gross_d), 2) or 0.0,
+            "net_pnl": round(float(total_net_d), 2) or 0.0,
+            "avg_daily_pnl": (round(float(total_active_d / day_count), 2) or 0.0) if day_count > 0 else None,
+            "avg_daily_volume": round(float(total_rt_vol_d / day_count), 2) if day_count > 0 else None,
+            "avg_trades_per_day": round(n_trades / day_count, 2) if day_count > 0 else None,
+            "extreme_day": extreme_day,
+            "total_trades": n_trades,
+            "winning_trades": n_wins,
+            "losing_trades": n_losses,
+            "scratch_trades": n_scratches,
+            "winning_pct": winning_pct,
+            "losing_pct": losing_pct,
+            "scratch_pct": scratch_pct,
+            "winning_pct_ex_scratch": winning_pct_ex_scratch,
+            "losing_pct_ex_scratch": losing_pct_ex_scratch,
+            "avg_trade_pnl": avg_trade_pnl,
+            "avg_per_share_pnl": avg_per_share_pnl,
+            "avg_winning_trade": avg_winning_trade,
+            "avg_losing_trade": avg_losing_trade,
+            "median_winning_trade": median_winning_trade,
+            "median_losing_trade": median_losing_trade,
+            "median_trade_pnl": median_trade_pnl,
+            "median_payoff_ratio": median_payoff_ratio,
+            "payoff_ratio": payoff_ratio,
+            "profit_factor": profit_factor,
+            "profit_factor_infinite": profit_factor_infinite,
+            "largest_gain": largest_gain,
+            "largest_gain_trade": largest_gain_trade,
+            "largest_loss": largest_loss,
+            "largest_loss_trade": largest_loss_trade,
+            "avg_hold_win_seconds": int(round(sum(hold_wins) / len(hold_wins))) if hold_wins else None,
+            "avg_hold_loss_seconds": int(round(sum(hold_losses) / len(hold_losses))) if hold_losses else None,
+            "avg_hold_scratch_seconds": int(round(sum(hold_scratches) / len(hold_scratches))) if hold_scratches else None,
+            "median_hold_win_seconds": int(round(float(statistics.median(hold_wins)))) if hold_wins else None,
+            "median_hold_loss_seconds": int(round(float(statistics.median(hold_losses)))) if hold_losses else None,
+            "max_consecutive_wins": max_consec_wins,
+            "max_consecutive_losses": max_consec_losses,
+            "trade_pnl_std_dev": std_dev,
+            "sqn": sqn,
+            "prob_random_chance_pct": prob_random_pct,
+            "kelly_pct": kelly_pct,
+            "k_ratio": k_ratio,
+            "total_commissions": round(float(total_comm_d), 2) or 0.0,
+            "total_fees": round(float(total_fees_d), 2) or 0.0,
+            "total_commissions_and_fees": round(float(total_comm_d + total_fees_d), 2) or 0.0,
+            "provisional_fee_trades": provisional_fee_trades,
+            "unavailable_fee_trades": unavailable_fee_trades,
+            "avg_mae": round(sum(maes) / len(maes), 2) if maes else None,
+            "avg_mfe": round(sum(mfes) / len(mfes), 2) if mfes else None,
+            "total_volume": round(float(total_rt_vol_d), 2),
+            "equity_trades_count": equity_trades_count,
+            "option_trades_count": option_trades_count,
+            "other_trades_count": other_trades_count,
+            "r_metrics": cohort_r_metrics,
+        }
+
+        raw_meta: Dict[str, Any] = {
+            "day_count": day_count,
+            "n_trades": n_trades,
+            "n_losses": n_losses,
+            "total_active_d": total_active_d,
+            "total_rt_vol_d": total_rt_vol_d,
+            "total_loss_pnl_d": total_loss_pnl_d,
+            "r_days_covered": r_days_covered,
+            "total_r_d": total_r_d,
+            "r_losses": r_losses,
+            "r_loss_signed_sum_d": r_loss_signed_sum_d,
+            "hold_losses": hold_losses,
+        }
+        return cohort_out, raw_meta
+
+    @classmethod
+    def _compute_wld_cohort_stats(
+        cls,
+        cohort_kind: str,
+        day_entries: List[Tuple[str, Decimal, int, Decimal, int]],
+        trade_recs: List[Dict[str, Any]],
+        lot_day_pnl_by_date: Dict[str, float],
+        pnl_col: str,
+    ) -> Dict[str, Any]:
+        cohort_out, _ = cls._compute_wld_cohort_with_raw(
+            cohort_kind=cohort_kind,
+            day_entries=day_entries,
+            trade_recs=trade_recs,
+            lot_day_pnl_by_date=lot_day_pnl_by_date,
+            pnl_col=pnl_col,
+        )
+        return cohort_out
+
+    @classmethod
+    def _build_win_loss_days_report(
+        cls,
+        wld_trade_records: List[Dict[str, Any]],
+        lot_day_pnl_by_date: Dict[str, float],
+        lot_trading_days: int,
+        lot_win_days: int,
+        lot_loss_days: int,
+        lot_basis_diff: float,
+        pnl_col: str,
+    ) -> Dict[str, Any]:
+        def _build_scope(scope_recs: List[Dict[str, Any]], include_basis: bool) -> Dict[str, Any]:
+            by_day: Dict[str, Dict[str, Any]] = {}
+            eq_cnt = 0
+            opt_cnt = 0
+            oth_cnt = 0
+            scope_r_cov = 0
+            for rec in scope_recs:
+                d_str = rec["exit_d_str"]
+                if d_str not in by_day:
+                    by_day[d_str] = {
+                        "pnl_d": DEC_ZERO,
+                        "trades": 0,
+                        "r_sum_d": DEC_ZERO,
+                        "r_cov": 0,
+                        "vol_d": DEC_ZERO,
+                    }
+                dd = by_day[d_str]
+                dd["pnl_d"] += rec["p_dec"]
+                dd["trades"] += 1
+                dd["vol_d"] += rec["rt_vol_d"]
+                if rec["r_dec"] is not None:
+                    dd["r_sum_d"] += rec["r_dec"]
+                    dd["r_cov"] += 1
+                    scope_r_cov += 1
+                a_lbl = rec["asset_lbl"]
+                if a_lbl == "Equity":
+                    eq_cnt += 1
+                elif a_lbl == "Option":
+                    opt_cnt += 1
+                else:
+                    oth_cnt += 1
+
+            win_day_entries: List[Tuple[str, Decimal, int, Decimal, int]] = []
+            loss_day_entries: List[Tuple[str, Decimal, int, Decimal, int]] = []
+            win_date_set: set[str] = set()
+            loss_date_set: set[str] = set()
+            flat_day_cnt = 0
+            flat_trades_cnt = 0
+            flat_pnl_d = DEC_ZERO
+            flat_vol_d = DEC_ZERO
+            flat_r_cnt = 0
+            flat_r_d = DEC_ZERO
+
+            for d_str in sorted(by_day.keys()):
+                dd = by_day[d_str]
+                day_cent = round(float(dd["pnl_d"]), 2) or 0.0
+                entry_t = (d_str, dd["pnl_d"], dd["trades"], dd["r_sum_d"], dd["r_cov"])
+                if day_cent > 0.0:
+                    win_day_entries.append(entry_t)
+                    win_date_set.add(d_str)
+                elif day_cent < 0.0:
+                    loss_day_entries.append(entry_t)
+                    loss_date_set.add(d_str)
+                else:
+                    flat_day_cnt += 1
+                    flat_trades_cnt += dd["trades"]
+                    flat_pnl_d += dd["pnl_d"]
+                    flat_vol_d += dd["vol_d"]
+                    flat_r_cnt += dd["r_cov"]
+                    flat_r_d += dd["r_sum_d"]
+
+            win_trade_recs = [r for r in scope_recs if r["exit_d_str"] in win_date_set]
+            loss_trade_recs = [r for r in scope_recs if r["exit_d_str"] in loss_date_set]
+
+            win_cohort, win_raw = cls._compute_wld_cohort_with_raw(
+                "win", win_day_entries, win_trade_recs, lot_day_pnl_by_date, pnl_col
+            )
+            loss_cohort, loss_raw = cls._compute_wld_cohort_with_raw(
+                "loss", loss_day_entries, loss_trade_recs, lot_day_pnl_by_date, pnl_col
+            )
+
+            win_day_cnt = len(win_day_entries)
+            loss_day_cnt = len(loss_day_entries)
+            total_days = win_day_cnt + loss_day_cnt + flat_day_cnt
+            n_scope_trades = len(scope_recs)
+
+            # Comparison cues from unrounded underlying values
+            avg_daily_pnl_ratio: Optional[float] = None
+            if win_day_cnt > 0 and loss_day_cnt > 0:
+                win_avg_day_d = win_raw["total_active_d"] / win_day_cnt
+                loss_avg_day_d = loss_raw["total_active_d"] / loss_day_cnt
+                if win_avg_day_d > DEC_ZERO:
+                    avg_daily_pnl_ratio = round(float(abs(loss_avg_day_d) / win_avg_day_d), 2)
+
+            avg_daily_r_ratio: Optional[float] = None
+            win_r_days = win_raw["r_days_covered"]
+            loss_r_days = loss_raw["r_days_covered"]
+            if win_r_days > 0 and loss_r_days > 0:
+                win_avg_day_r_d = win_raw["total_r_d"] / win_r_days
+                loss_avg_day_r_d = loss_raw["total_r_d"] / loss_r_days
+                if win_avg_day_r_d > DEC_ZERO and loss_avg_day_r_d < DEC_ZERO:
+                    avg_daily_r_ratio = round(float(abs(loss_avg_day_r_d) / win_avg_day_r_d), 2)
+
+            avg_daily_vol_diff_pct: Optional[float] = None
+            if win_day_cnt > 0 and loss_day_cnt > 0:
+                win_avg_vol_d = win_raw["total_rt_vol_d"] / win_day_cnt
+                loss_avg_vol_d = loss_raw["total_rt_vol_d"] / loss_day_cnt
+                if win_avg_vol_d > DEC_ZERO:
+                    avg_daily_vol_diff_pct = (
+                        round(float(Decimal("100") * (loss_avg_vol_d - win_avg_vol_d) / win_avg_vol_d), 1)
+                        or 0.0
+                    )
+
+            avg_tpd_diff_pct: Optional[float] = None
+            if win_day_cnt > 0 and loss_day_cnt > 0:
+                win_tpd_raw = win_raw["n_trades"] / win_day_cnt
+                loss_tpd_raw = loss_raw["n_trades"] / loss_day_cnt
+                if win_tpd_raw > 0:
+                    avg_tpd_diff_pct = (
+                        round(100.0 * (loss_tpd_raw - win_tpd_raw) / win_tpd_raw, 1)
+                        or 0.0
+                    )
+
+            avg_losing_trade_ratio: Optional[float] = None
+            if win_raw["n_losses"] > 0 and loss_raw["n_losses"] > 0:
+                win_avg_loser_d = win_raw["total_loss_pnl_d"] / win_raw["n_losses"]
+                loss_avg_loser_d = loss_raw["total_loss_pnl_d"] / loss_raw["n_losses"]
+                if abs(win_avg_loser_d) > DEC_ZERO:
+                    avg_losing_trade_ratio = round(
+                        float(abs(loss_avg_loser_d) / abs(win_avg_loser_d)), 2
+                    )
+
+            avg_losing_trade_r_ratio: Optional[float] = None
+            if win_raw["r_losses"] > 0 and loss_raw["r_losses"] > 0:
+                win_avg_loser_r_d = win_raw["r_loss_signed_sum_d"] / win_raw["r_losses"]
+                loss_avg_loser_r_d = loss_raw["r_loss_signed_sum_d"] / loss_raw["r_losses"]
+                if abs(win_avg_loser_r_d) > DEC_ZERO:
+                    avg_losing_trade_r_ratio = round(
+                        float(abs(loss_avg_loser_r_d) / abs(win_avg_loser_r_d)), 2
+                    )
+
+            avg_hold_loss_ratio: Optional[float] = None
+            win_hl = win_raw["hold_losses"]
+            loss_hl = loss_raw["hold_losses"]
+            if win_hl and loss_hl:
+                win_mean_hl = sum(win_hl) / len(win_hl)
+                loss_mean_hl = sum(loss_hl) / len(loss_hl)
+                if win_mean_hl > 0:
+                    avg_hold_loss_ratio = round(loss_mean_hl / win_mean_hl, 2)
+
+            scope_out: Dict[str, Any] = {
+                "total_days": total_days,
+                "total_trades": n_scope_trades,
+                "winning_days_pct": round(100.0 * win_day_cnt / total_days, 1) if total_days > 0 else None,
+                "losing_days_pct": round(100.0 * loss_day_cnt / total_days, 1) if total_days > 0 else None,
+                "win_days": win_cohort,
+                "loss_days": loss_cohort,
+                "flat_days": {
+                    "day_count": flat_day_cnt,
+                    "total_trades": flat_trades_cnt,
+                    "total_pnl": round(float(flat_pnl_d), 2) or 0.0,
+                    "total_volume": round(float(flat_vol_d), 2),
+                    "r_covered_trades": flat_r_cnt,
+                    "total_r": (round(float(flat_r_d), 2) or 0.0) if flat_r_cnt > 0 else None,
+                },
+                "unit_counts": {
+                    "equity_trades_count": eq_cnt,
+                    "option_trades_count": opt_cnt,
+                    "other_trades_count": oth_cnt,
+                },
+                "r_summary": {
+                    "r_covered_trades": scope_r_cov,
+                    "r_total_trades": n_scope_trades,
+                    "r_coverage_pct": (
+                        round(100.0 * scope_r_cov / n_scope_trades, 1)
+                        if n_scope_trades > 0
+                        else 0.0
+                    ),
+                },
+                "comparison_cues": {
+                    "avg_daily_pnl_loss_to_win_ratio": avg_daily_pnl_ratio,
+                    "avg_daily_r_loss_to_win_ratio": avg_daily_r_ratio,
+                    "avg_daily_volume_diff_pct": avg_daily_vol_diff_pct,
+                    "avg_trades_per_day_diff_pct": avg_tpd_diff_pct,
+                    "avg_losing_trade_ratio": avg_losing_trade_ratio,
+                    "avg_losing_trade_r_ratio": avg_losing_trade_r_ratio,
+                    "avg_hold_loss_ratio": avg_hold_loss_ratio,
+                },
+            }
+
+            if include_basis:
+                all_dates = set(by_day.keys()) | set(lot_day_pnl_by_date.keys())
+                mismatched_dates_count = 0
+                for d_k in all_dates:
+                    closed_c = (round(float(by_day[d_k]["pnl_d"]), 2) or 0.0) if d_k in by_day else 0.0
+                    lot_c = (
+                        (round(float(lot_day_pnl_by_date[d_k]), 2) or 0.0)
+                        if d_k in lot_day_pnl_by_date
+                        else 0.0
+                    )
+                    if closed_c != lot_c:
+                        mismatched_dates_count += 1
+                scope_out["basis"] = {
+                    "closed_trade_days": total_days,
+                    "closed_win_days": win_day_cnt,
+                    "closed_loss_days": loss_day_cnt,
+                    "closed_flat_days": flat_day_cnt,
+                    "lot_trading_days": lot_trading_days,
+                    "lot_win_days": lot_win_days,
+                    "lot_loss_days": lot_loss_days,
+                    "lot_basis_diff": lot_basis_diff,
+                    "mismatched_dates_count": mismatched_dates_count,
+                    "has_lot_day_divergence": bool(
+                        mismatched_dates_count > 0
+                        or win_day_cnt != lot_win_days
+                        or loss_day_cnt != lot_loss_days
+                        or total_days != lot_trading_days
+                    ),
+                }
+            return scope_out
+
+        intraday_recs = [r for r in wld_trade_records if r["is_intraday"]]
+        multiday_pnl_d = sum(
+            (r["p_dec"] for r in wld_trade_records if not r["is_intraday"]),
+            DEC_ZERO,
+        )
+        all_closed_scope = _build_scope(wld_trade_records, include_basis=True)
+        intraday_scope = _build_scope(intraday_recs, include_basis=False)
+        intraday_scope["excluded_multiday_trades"] = len(wld_trade_records) - len(intraday_recs)
+        intraday_scope["excluded_multiday_pnl"] = round(float(multiday_pnl_d), 2) or 0.0
+        return {
+            "all_closed": all_closed_scope,
+            "intraday_only": intraday_scope,
+        }
+
     def get_detailed_stats(
         self,
         symbol: Optional[str] = None,
@@ -23130,6 +23886,7 @@ class JournalDB:
         trade_notional_meta: List[Tuple[str, Decimal, Decimal, str]] = []
         first_trade_by_day: Dict[str, Tuple[Tuple[str, str, str], sqlite3.Row, Decimal, str]] = {}
         beh_records: List[Dict[str, Any]] = []
+        wld_trade_records: List[Dict[str, Any]] = []
         trade_outcomes: List[Tuple[Decimal, str]] = []
 
         for idx_tr, tr in enumerate(closed_trades, start=1):
@@ -23432,6 +24189,30 @@ class JournalDB:
                     "active_pnl_d": p_dec,
                 }
             )
+            wld_trade_records.append(
+                {
+                    "trade_id": tid_s,
+                    "symbol": str(tr["symbol"] or ""),
+                    "exit_time_utc": str(tr["exit_time_utc"] or ""),
+                    "entry_d_str": entry_d_str,
+                    "exit_d_str": exit_d_str,
+                    "is_intraday": bool(entry_d_str and exit_d_str and entry_d_str == exit_d_str),
+                    "g_d": g_d,
+                    "n_d": n_d,
+                    "p_dec": p_dec,
+                    "c_d": c_d,
+                    "f_d": f_d,
+                    "sh_d": sh_d,
+                    "rt_vol_d": rt_vol_d,
+                    "outcome": outcome,
+                    "hold_seconds": h_sec,
+                    "fees_status": str(tr["fees_status"] or ""),
+                    "asset_lbl": asset_lbl,
+                    "mae": float(tr["mae"]) if tr["mae"] is not None else None,
+                    "mfe": float(tr["mfe"]) if tr["mfe"] is not None else None,
+                    "r_dec": r_dec,
+                }
+            )
 
         # Build contiguous RTH-anchored 1-hour and 30-min maps extending to earliest/latest active slot
         min_h_1h = min([9] + active_hours_1h)
@@ -23567,8 +24348,8 @@ class JournalDB:
             "r_payoff_ratio": r_payoff_ratio,
             "r_profit_factor": r_profit_factor,
             "r_profit_factor_infinite": r_profit_factor_inf,
-            "best_r": round(float(max(r_decimals)), 2) if r_decimals else None,
-            "worst_r": round(float(min(r_decimals)), 2) if r_decimals else None,
+            "best_r": (round(float(max(r_decimals)), 2) or 0.0) if r_decimals else None,
+            "worst_r": (round(float(min(r_decimals)), 2) or 0.0) if r_decimals else None,
             "r_std_dev": r_std_dev,
             "r_sqn": r_sqn,
             "max_r_drawdown": (round(float(max_dd_trade_r_d), 2) or 0.0) if r_covered_trades > 0 else None,
@@ -23650,7 +24431,7 @@ class JournalDB:
                 r_ratio = mean_win_raw / mean_loss_abs_raw
                 if r_ratio > 0:
                     payoff_ratio = round(r_ratio, 2)
-                    kelly_pct = round(100.0 * (w_prob - (1.0 - w_prob) / r_ratio), 2)
+                    kelly_pct = round(100.0 * (w_prob - (1.0 - w_prob) / r_ratio), 2) or 0.0
                     be_raw = 100.0 / (1.0 + r_ratio)
                     breakeven_win_rate_pct = round(be_raw, 2)
                     win_rate_edge_pts = round((100.0 * w_prob) - be_raw, 2)
@@ -23961,6 +24742,16 @@ class JournalDB:
                 out.sort(key=lambda r: (1 if r["label"] == "Untagged" else 0, -r["pnl"], -r["trades"], r["label"].lower()))
             return out
 
+        win_loss_days = self._build_win_loss_days_report(
+            wld_trade_records=wld_trade_records,
+            lot_day_pnl_by_date=lot_day_pnl_by_date,
+            lot_trading_days=n_days,
+            lot_win_days=win_days,
+            lot_loss_days=loss_days,
+            lot_basis_diff=lot_basis_diff,
+            pnl_col=pnl_col,
+        )
+
         return {
             "pnl_mode": "gross" if pnl_col == "gross_pnl" else "net",
             "metrics": {
@@ -24135,6 +24926,7 @@ class JournalDB:
                 "by_trade_r_total": r_covered_trades,
                 "by_trade_r_downsampled": by_trade_r_downsampled,
             },
+            "win_loss_days": win_loss_days,
         }
 
     def get_stats_drilldown(

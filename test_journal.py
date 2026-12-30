@@ -6513,7 +6513,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.11.0")
+        self.assertEqual(APP_VERSION, "2.12.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -39658,6 +39658,739 @@ class TestV211MultiLegOptionSpreadsAndContainerFIFO(SandboxedJournalTestCase):
         self.assertEqual(bf_ctx["trade_bridges"][0]["trade_id"], bf_tr["trade_id"])
         bf_spec = journal_db.resolve_chart_instrument_spec(bf_tr["symbol"], underlying_hint="NVDA", asset_type="OPTION")
         self.assertEqual(bf_spec["strikes"], [140.0, 145.0, 155.0])
+
+
+class TestWinLossDaysComparisonReport(SandboxedJournalTestCase):
+    """Comprehensive verification for Tradervue-style Win vs. Loss Days Comparison Report (View 3)."""
+
+    @staticmethod
+    def _eq_exec(
+        symbol: str,
+        side: str,
+        pos_effect: str,
+        qty: str,
+        price: str,
+        dt_utc: str,
+        dt_et: str,
+        d_et: str,
+        seq: int,
+        comm: str = "0",
+        fees: str = "0",
+        fees_status: str = "final",
+        account: str = "SCHWAB_WLD",
+    ) -> dict:
+        return {
+            "account": account,
+            "symbol": symbol,
+            "underlying": symbol,
+            "asset_type": "EQUITY",
+            "multiplier": "1",
+            "side": side,
+            "pos_effect": pos_effect,
+            "qty": Decimal(qty),
+            "price": Decimal(price),
+            "commission": Decimal(comm),
+            "fees": Decimal(fees),
+            "fees_status": fees_status,
+            "exec_time_utc": dt_utc,
+            "exec_time_et": dt_et,
+            "trade_date_et": d_et,
+            "source": "tos_csv",
+            "source_key": f"wld_{seq}",
+            "source_seq": seq,
+            "raw_ref": f"wld_{seq}",
+        }
+
+    def test_reconciliation_sign_parity_and_unrounded_comparison_cues(self) -> None:
+        # 2 Winning Days (2026-06-01: +$300 / -$100 = +$200; 2026-06-02: +$400)
+        # 1 Losing Day   (2026-06-03: +$50 / -$250 / -$200 = -$400)
+        # 1 Flat Day     (2026-06-04: +$100 / -$100 = $0.00)
+        execs = [
+            # Day 1 (Win +$200): AAPL +$300 (hold 60s), MSFT -$100 (hold 120s)
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "100", "2026-06-01T14:00:00Z", "2026-06-01 10:00:00", "2026-06-01", 1),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "103", "2026-06-01T14:01:00Z", "2026-06-01 10:01:00", "2026-06-01", 2),
+            self._eq_exec("MSFT", "BUY", "TO OPEN", "100", "200", "2026-06-01T15:00:00Z", "2026-06-01 11:00:00", "2026-06-01", 3),
+            self._eq_exec("MSFT", "SELL", "TO CLOSE", "100", "199", "2026-06-01T15:02:00Z", "2026-06-01 11:02:00", "2026-06-01", 4),
+            # Day 2 (Win +$400): NVDA +$400 (hold 180s)
+            self._eq_exec("NVDA", "BUY", "TO OPEN", "200", "100", "2026-06-02T14:00:00Z", "2026-06-02 10:00:00", "2026-06-02", 5),
+            self._eq_exec("NVDA", "SELL", "TO CLOSE", "200", "102", "2026-06-02T14:03:00Z", "2026-06-02 10:03:00", "2026-06-02", 6),
+            # Day 3 (Loss -$400): AMD +$50 (hold 60s), TSLA -$250 (hold 300s), META -$200 (hold 180s)
+            self._eq_exec("AMD", "BUY", "TO OPEN", "100", "50", "2026-06-03T14:00:00Z", "2026-06-03 10:00:00", "2026-06-03", 7),
+            self._eq_exec("AMD", "SELL", "TO CLOSE", "100", "50.5", "2026-06-03T14:01:00Z", "2026-06-03 10:01:00", "2026-06-03", 8),
+            self._eq_exec("TSLA", "BUY", "TO OPEN", "250", "200", "2026-06-03T14:10:00Z", "2026-06-03 10:10:00", "2026-06-03", 9),
+            self._eq_exec("TSLA", "SELL", "TO CLOSE", "250", "199", "2026-06-03T14:15:00Z", "2026-06-03 10:15:00", "2026-06-03", 10),
+            self._eq_exec("META", "BUY", "TO OPEN", "200", "300", "2026-06-03T15:00:00Z", "2026-06-03 11:00:00", "2026-06-03", 11),
+            self._eq_exec("META", "SELL", "TO CLOSE", "200", "299", "2026-06-03T15:03:00Z", "2026-06-03 11:03:00", "2026-06-03", 12),
+            # Day 4 (Flat $0.00): SPY +$100, QQQ -$100
+            self._eq_exec("SPY", "BUY", "TO OPEN", "50", "500", "2026-06-04T14:00:00Z", "2026-06-04 10:00:00", "2026-06-04", 13),
+            self._eq_exec("SPY", "SELL", "TO CLOSE", "50", "502", "2026-06-04T14:02:00Z", "2026-06-04 10:02:00", "2026-06-04", 14),
+            self._eq_exec("QQQ", "BUY", "TO OPEN", "50", "450", "2026-06-04T15:00:00Z", "2026-06-04 11:00:00", "2026-06-04", 15),
+            self._eq_exec("QQQ", "SELL", "TO CLOSE", "50", "448", "2026-06-04T15:02:00Z", "2026-06-04 11:02:00", "2026-06-04", 16),
+        ]
+        self.db.ingest_executions(execs)
+        # Set 1R = $100 on all trades so R cues are also populated cleanly
+        self.db.batch_apply_trade_risk(mode="set_default_dollars", default_risk_dollars="100")
+
+        stats = self.db.get_detailed_stats(pnl_mode="net")
+        eq_daily = stats["equity_curve"]["daily"]
+        all_s = stats["win_loss_days"]["all_closed"]
+        w = all_s["win_days"]
+        l = all_s["loss_days"]
+        f = all_s["flat_days"]
+
+        # 1. Exact day-count and sign parity with equity_curve.daily
+        self.assertEqual(w["day_count"] + l["day_count"] + f["day_count"], len(eq_daily))
+        self.assertEqual(w["day_count"], sum(1 for d in eq_daily if d["pnl"] > 0))
+        self.assertEqual(l["day_count"], sum(1 for d in eq_daily if d["pnl"] < 0))
+        self.assertEqual(f["day_count"], sum(1 for d in eq_daily if d["pnl"] == 0))
+        self.assertEqual((w["day_count"], l["day_count"], f["day_count"]), (2, 1, 1))
+        self.assertEqual(all_s["winning_days_pct"], 50.0)
+        self.assertEqual(all_s["losing_days_pct"], 25.0)
+        self.assertNotIn("dates", f)
+
+        # 2. Exact P&L, trades, and volume reconciliation against Overview
+        self.assertAlmostEqual(
+            w["total_pnl"] + l["total_pnl"] + f["total_pnl"],
+            stats["metrics"]["total_pnl"],
+            places=2,
+        )
+        self.assertEqual(
+            w["total_trades"] + l["total_trades"] + f["total_trades"],
+            stats["metrics"]["total_trades"],
+        )
+        ov_side_vol = sum(b["volume"] for b in stats["breakdowns"]["side"])
+        self.assertAlmostEqual(
+            w["total_volume"] + l["total_volume"] + f["total_volume"],
+            ov_side_vol,
+            places=2,
+        )
+        self.assertFalse(all_s["basis"]["has_lot_day_divergence"])
+        self.assertEqual(all_s["basis"]["mismatched_dates_count"], 0)
+
+        # 3. Exact unrounded comparison_cues math:
+        # Win avg daily = 600/2 = 300; Loss avg daily = -400/1 = -400 -> ratio = 400/300 = 1.33
+        # Win avg vol = (200+200+400)/2 = 400; Loss avg vol = (200+500+400)/1 = 1100 -> diff = (1100-400)/400 = +175.0%
+        # Win avg tpd = 3/2 = 1.5; Loss avg tpd = 3/1 = 3.0 -> diff = +100.0%
+        # Win avg loser = -100; Loss avg loser = (-250 + -200)/2 = -225 -> ratio = 2.25
+        # Win avg loser hold = 120s; Loss avg loser hold = (300 + 180)/2 = 240s -> ratio = 2.0
+        cues = all_s["comparison_cues"]
+        self.assertEqual(cues["avg_daily_pnl_loss_to_win_ratio"], 1.33)
+        self.assertEqual(cues["avg_daily_r_loss_to_win_ratio"], 1.33)
+        self.assertEqual(cues["avg_daily_volume_diff_pct"], 175.0)
+        self.assertEqual(cues["avg_trades_per_day_diff_pct"], 100.0)
+        self.assertEqual(cues["avg_losing_trade_ratio"], 2.25)
+        self.assertEqual(cues["avg_losing_trade_r_ratio"], 2.25)
+        self.assertEqual(cues["avg_hold_loss_ratio"], 2.0)
+
+        # Extreme day & trade checks
+        self.assertEqual(w["extreme_day"]["date"], "2026-06-02")
+        self.assertEqual(w["extreme_day"]["pnl"], 400.0)
+        self.assertFalse(w["extreme_day"]["basis_mismatch"])
+        self.assertEqual(l["extreme_day"]["date"], "2026-06-03")
+        self.assertEqual(l["extreme_day"]["pnl"], -400.0)
+        self.assertEqual(l["largest_loss_trade"]["symbol"], "TSLA")
+        self.assertEqual(l["largest_loss_trade"]["pnl"], -250.0)
+
+    def test_single_cohort_parity_across_net_gross_scratch_and_multileg_spread(self) -> None:
+        # All days are Winning Days, including a TOS 2-leg VERTICAL option spread + equity wins/losses/scratches
+        # with commissions/fees > 0, mae/mfe populated, and planned_risk_dollars > 0.
+        ath_rows = [
+            # Close 2-contract SPY VERTICAL spread for +$300 gross (bought @ 1.00, sold @ 2.50 -> +1.50 * 100 * 2 = +$300)
+            ',06/10/26 11:00:00,VERTICAL,SELL,-2,TO CLOSE,SPY,4.50,19 JUN 26,600,CALL,2.50,LMT',
+            ',,,BUY,+2,TO CLOSE,SPY,2.00,19 JUN 26,605,CALL,,LMT',
+            # Open 2-contract SPY VERTICAL spread @ 1.00 DR (4 total entry contracts, normalized total_shares = 2)
+            ',06/10/26 10:00:00,VERTICAL,BUY,+2,TO OPEN,SPY,3.00,19 JUN 26,600,CALL,1.00,LMT',
+            ',,,SELL,-2,TO OPEN,SPY,2.00,19 JUN 26,605,CALL,,LMT',
+        ]
+        cb_rows = [
+            '06/10/26,10:00:00,TRD,="1","BOT +2 VERTICAL SPY 100 19 JUN 26 600/605 CALL @1.00 CBOE",-0.24,-2.60,-200.00,10000.00',
+            '06/10/26,11:00:00,TRD,="2","SOLD -2 VERTICAL SPY 100 19 JUN 26 600/605 CALL @2.50 CBOE",-0.24,-2.60,500.00,10500.00',
+        ]
+        raw_csv = _build_tos_csv(
+            "*****888SCHW",
+            "since 06/10/26 through 06/10/26",
+            cb_rows=cb_rows,
+            ath_rows_newest_first=ath_rows,
+        ).encode("utf-8-sig")
+        self.db.import_csv_files([("2026-06-10-AccountStatement.csv", raw_csv)])
+
+        # Also add equity trades on 2026-06-10 (one small scratch within $5 tol, one loss -$80) and 2026-06-11 (win +$220, loss -$60)
+        eq_execs = [
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "100", "2026-06-10T15:30:00Z", "2026-06-10 11:30:00", "2026-06-10", 101, comm="1.00", fees="0.25"),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "100.03", "2026-06-10T15:31:00Z", "2026-06-10 11:31:00", "2026-06-10", 102, comm="1.00", fees="0.25"),
+            self._eq_exec("MSFT", "BUY", "TO OPEN", "100", "200", "2026-06-10T16:00:00Z", "2026-06-10 12:00:00", "2026-06-10", 103, comm="1.50", fees="0.30"),
+            self._eq_exec("MSFT", "SELL", "TO CLOSE", "100", "199.20", "2026-06-10T16:05:00Z", "2026-06-10 12:05:00", "2026-06-10", 104, comm="1.50", fees="0.30"),
+            self._eq_exec("NVDA", "BUY", "TO OPEN", "100", "120", "2026-06-11T14:00:00Z", "2026-06-11 10:00:00", "2026-06-11", 105, comm="1.00", fees="0.20"),
+            self._eq_exec("NVDA", "SELL", "TO CLOSE", "100", "122.20", "2026-06-11T14:04:00Z", "2026-06-11 10:04:00", "2026-06-11", 106, comm="1.00", fees="0.20"),
+            self._eq_exec("AMD", "BUY", "TO OPEN", "100", "80", "2026-06-11T15:00:00Z", "2026-06-11 11:00:00", "2026-06-11", 107, comm="0.50", fees="0.10"),
+            self._eq_exec("AMD", "SELL", "TO CLOSE", "100", "79.40", "2026-06-11T15:06:00Z", "2026-06-11 11:06:00", "2026-06-11", 108, comm="0.50", fees="0.10"),
+        ]
+        self.db.ingest_executions(eq_execs)
+        # Seed MAE/MFE + 1R on all trades
+        conn = self.db._connect()
+        try:
+            conn.execute("UPDATE trades SET mae = -25.0, mfe = 95.0 WHERE status = 'CLOSED'")
+            conn.commit()
+        finally:
+            conn.close()
+        self.db.batch_apply_trade_risk(mode="set_default_dollars", default_risk_dollars="100")
+
+        for mode in ("net", "gross"):
+            stats = self.db.get_detailed_stats(pnl_mode=mode, scratch_threshold=5.0)
+            # Overview top-level keys remain intact
+            for top_k in ("pnl_mode", "metrics", "r_metrics", "breakdowns", "equity_curve", "win_loss_days"):
+                self.assertIn(top_k, stats)
+
+            m = stats["metrics"]
+            rm = stats["r_metrics"]
+            all_s = stats["win_loss_days"]["all_closed"]
+            w = all_s["win_days"]
+            l = all_s["loss_days"]
+            self.assertEqual(w["day_count"], 2)
+            self.assertEqual(l["day_count"], 0)
+            self.assertEqual(all_s["flat_days"]["day_count"], 0)
+            self.assertGreater(w["option_trades_count"], 0)
+            self.assertGreater(w["equity_trades_count"], 0)
+            self.assertGreater(w["scratch_trades"], 0)
+
+            # Exact key-for-key parity between single-cohort win_days and Overview metrics
+            shared_metric_keys = (
+                "total_pnl", "gross_pnl", "net_pnl", "total_trades",
+                "winning_trades", "losing_trades", "scratch_trades",
+                "winning_pct", "losing_pct", "scratch_pct",
+                "winning_pct_ex_scratch", "losing_pct_ex_scratch",
+                "avg_trade_pnl", "avg_per_share_pnl",
+                "avg_winning_trade", "avg_losing_trade",
+                "median_winning_trade", "median_losing_trade", "median_trade_pnl", "median_payoff_ratio",
+                "payoff_ratio", "profit_factor", "profit_factor_infinite",
+                "largest_gain", "largest_loss",
+                "avg_hold_win_seconds", "avg_hold_loss_seconds", "avg_hold_scratch_seconds",
+                "median_hold_win_seconds", "median_hold_loss_seconds",
+                "max_consecutive_wins", "max_consecutive_losses",
+                "trade_pnl_std_dev", "sqn", "prob_random_chance_pct", "kelly_pct", "k_ratio",
+                "total_commissions", "total_fees", "total_commissions_and_fees",
+                "avg_mae", "avg_mfe",
+            )
+            for k in shared_metric_keys:
+                self.assertEqual(w[k], m[k], msg=f"Mismatch on metrics[{k!r}] in mode={mode}")
+
+            # Spread volume parity: rt_vol_d (tot_ct_st * 2 = 8 for 2-contract vertical) matches breakdowns.side volume
+            ov_side_vol = sum(b["volume"] for b in stats["breakdowns"]["side"])
+            self.assertAlmostEqual(w["total_volume"], ov_side_vol, places=2)
+
+            # Exact key-for-key parity on r_metrics
+            w_rm = w["r_metrics"]
+            shared_r_keys = (
+                "r_covered_trades", "r_total_trades", "r_untagged_trades", "r_coverage_pct",
+                "total_r", "avg_r", "median_r",
+                "r_wins", "r_losses", "r_scratches", "r_win_rate",
+                "avg_win_r", "avg_loss_r", "median_win_r", "median_loss_r",
+                "r_payoff_ratio", "r_profit_factor", "r_profit_factor_infinite",
+                "r_std_dev", "r_sqn", "best_r", "worst_r",
+            )
+            for rk in shared_r_keys:
+                self.assertEqual(w_rm[rk], rm[rk], msg=f"Mismatch on r_metrics[{rk!r}] in mode={mode}")
+
+    def test_net_gross_cohort_flip_and_scratch_tolerance_isolation(self) -> None:
+        # Day 1: Gross +$8.00, Commissions $12.00 -> Net -$4.00 (flips win_days <-> loss_days!)
+        # Day 2: Gross +$6.00, Commissions $0.00 -> Net +$6.00 (stays winning day even when scratch_threshold=10)
+        execs = [
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "100.00", "2026-06-15T14:00:00Z", "2026-06-15 10:00:00", "2026-06-15", 201, comm="6.00"),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "100.08", "2026-06-15T14:05:00Z", "2026-06-15 10:05:00", "2026-06-15", 202, comm="6.00"),
+            self._eq_exec("MSFT", "BUY", "TO OPEN", "100", "200.00", "2026-06-16T14:00:00Z", "2026-06-16 10:00:00", "2026-06-16", 203, comm="0.00"),
+            self._eq_exec("MSFT", "SELL", "TO CLOSE", "100", "200.06", "2026-06-16T14:05:00Z", "2026-06-16 10:05:00", "2026-06-16", 204, comm="0.00"),
+        ]
+        self.db.ingest_executions(execs)
+
+        st_gross = self.db.get_detailed_stats(pnl_mode="gross", scratch_threshold=0.0)["win_loss_days"]["all_closed"]
+        st_net = self.db.get_detailed_stats(pnl_mode="net", scratch_threshold=0.0)["win_loss_days"]["all_closed"]
+        self.assertEqual((st_gross["win_days"]["day_count"], st_gross["loss_days"]["day_count"]), (2, 0))
+        self.assertEqual((st_net["win_days"]["day_count"], st_net["loss_days"]["day_count"]), (1, 1))
+        self.assertEqual(st_net["loss_days"]["extreme_day"]["date"], "2026-06-15")
+        self.assertEqual(st_net["loss_days"]["extreme_day"]["pnl"], -4.0)
+
+        # Raising scratch_threshold to $10 classifies all trades as Scratch, MUST NOT change day cohort counts,
+        # and profit_factor must be None with profit_factor_infinite == False!
+        st_scr = self.db.get_detailed_stats(pnl_mode="net", scratch_threshold=10.0)["win_loss_days"]["all_closed"]
+        self.assertEqual((st_scr["win_days"]["day_count"], st_scr["loss_days"]["day_count"]), (1, 1))
+        self.assertEqual(st_scr["win_days"]["scratch_trades"], 1)
+        self.assertEqual(st_scr["win_days"]["winning_trades"], 0)
+        self.assertIsNone(st_scr["win_days"]["profit_factor"])
+        self.assertFalse(st_scr["win_days"]["profit_factor_infinite"])
+        self.assertIsNone(st_scr["win_days"]["largest_gain"])
+        self.assertIsNone(st_scr["win_days"]["largest_gain_trade"])
+
+    def test_intraday_only_vs_all_closed_and_multiday_partial_exit_divergence(self) -> None:
+        # Day 1 (2026-06-20): Intraday AAPL +$150 AND open 200 MSFT @ 100 -> partial sell 100 @ 102 (+$200 lot on Day 1)
+        # Day 2 (2026-06-21): Final sell 100 MSFT @ 103 (+$300 lot on Day 2 -> closed trade total +$500 on Day 2!)
+        #                     Plus intraday NVDA -$120 on Day 2.
+        # Day 1: closed_pnl = +$150, lot_pnl = +$350 (mismatch!)
+        # Day 2: closed_pnl = +$380 (+500 - 120), lot_pnl = +$180 (+300 - 120) (mismatch!)
+        execs = [
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "50.00", "2026-06-20T14:00:00Z", "2026-06-20 10:00:00", "2026-06-20", 301),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "51.50", "2026-06-20T14:30:00Z", "2026-06-20 10:30:00", "2026-06-20", 302),
+            self._eq_exec("MSFT", "BUY", "TO OPEN", "200", "100.00", "2026-06-20T15:00:00Z", "2026-06-20 11:00:00", "2026-06-20", 303),
+            self._eq_exec("MSFT", "SELL", "TO CLOSE", "100", "102.00", "2026-06-20T16:00:00Z", "2026-06-20 12:00:00", "2026-06-20", 304),
+            self._eq_exec("MSFT", "SELL", "TO CLOSE", "100", "103.00", "2026-06-21T14:00:00Z", "2026-06-21 10:00:00", "2026-06-21", 305),
+            self._eq_exec("NVDA", "BUY", "TO OPEN", "100", "100.00", "2026-06-21T15:00:00Z", "2026-06-21 11:00:00", "2026-06-21", 306),
+            self._eq_exec("NVDA", "SELL", "TO CLOSE", "100", "98.80", "2026-06-21T15:20:00Z", "2026-06-21 11:20:00", "2026-06-21", 307),
+        ]
+        self.db.ingest_executions(execs)
+
+        stats = self.db.get_detailed_stats(pnl_mode="net")
+        all_s = stats["win_loss_days"]["all_closed"]
+        intra_s = stats["win_loss_days"]["intraday_only"]
+
+        # Basis divergence flagged on all_closed and extreme_day
+        self.assertGreater(all_s["basis"]["mismatched_dates_count"], 0)
+        self.assertTrue(all_s["basis"]["has_lot_day_divergence"])
+        self.assertEqual(all_s["win_days"]["extreme_day"]["date"], "2026-06-21")
+        self.assertEqual(all_s["win_days"]["extreme_day"]["pnl"], 380.0)
+        self.assertEqual(all_s["win_days"]["extreme_day"]["lot_day_pnl"], 180.0)
+        self.assertTrue(all_s["win_days"]["extreme_day"]["basis_mismatch"])
+
+        # Intraday Only excludes the multi-day MSFT swing (+$500), flipping Day 2 from Win (+$380) to Loss (-$120)!
+        self.assertEqual(intra_s["excluded_multiday_trades"], 1)
+        self.assertEqual(intra_s["excluded_multiday_pnl"], 500.0)
+        self.assertEqual(intra_s["win_days"]["day_count"], 1)
+        self.assertEqual(intra_s["loss_days"]["day_count"], 1)
+        self.assertAlmostEqual(
+            intra_s["win_days"]["total_pnl"]
+            + intra_s["loss_days"]["total_pnl"]
+            + intra_s["flat_days"]["total_pnl"]
+            + intra_s["excluded_multiday_pnl"],
+            stats["metrics"]["total_pnl"],
+            places=2,
+        )
+
+    def test_partial_1r_coverage_and_edge_guards(self) -> None:
+        # 1. Empty DB guard (0 trades)
+        st0 = self.db.get_detailed_stats(pnl_mode="net")["win_loss_days"]
+        for sc_k in ("all_closed", "intraday_only"):
+            sc = st0[sc_k]
+            self.assertEqual(sc["total_days"], 0)
+            self.assertEqual(sc["total_trades"], 0)
+            self.assertIsNone(sc["winning_days_pct"])
+            self.assertIsNone(sc["losing_days_pct"])
+            self.assertIsNone(sc["win_days"]["avg_daily_pnl"])
+            self.assertIsNone(sc["win_days"]["extreme_day"])
+            self.assertIsNone(sc["win_days"]["r_metrics"]["total_r"])
+            self.assertIsNone(sc["win_days"]["r_metrics"]["extreme_day_r"])
+            for cue_v in sc["comparison_cues"].values():
+                self.assertIsNone(cue_v)
+
+        # 2. All-Flat day guard
+        self.db.ingest_executions([
+            self._eq_exec("FLAT", "BUY", "TO OPEN", "100", "50", "2026-07-01T14:00:00Z", "2026-07-01 10:00:00", "2026-07-01", 401),
+            self._eq_exec("FLAT", "SELL", "TO CLOSE", "100", "50", "2026-07-01T14:01:00Z", "2026-07-01 10:01:00", "2026-07-01", 402),
+        ])
+        st_flat = self.db.get_detailed_stats(pnl_mode="net")["win_loss_days"]["all_closed"]
+        self.assertEqual(st_flat["win_days"]["day_count"], 0)
+        self.assertEqual(st_flat["loss_days"]["day_count"], 0)
+        self.assertEqual(st_flat["flat_days"]["day_count"], 1)
+        self.assertEqual(st_flat["flat_days"]["total_trades"], 1)
+
+        # 3. 1-trade & 2-identical-P&L-trades (s == 0 -> sqn None, prob_random None) + 0s hold guard + partial 1R + R outcome gating
+        # Reset fresh DB via new temp DB path
+        db2 = journal_db.JournalDB(self.tmp_path / "edge_guards.db")
+        # Single multi-day trade only -> intraday_only is empty!
+        db2.ingest_executions([
+            self._eq_exec("SWG", "BUY", "TO OPEN", "100", "10", "2026-07-02T14:00:00Z", "2026-07-02 10:00:00", "2026-07-02", 501),
+            self._eq_exec("SWG", "SELL", "TO CLOSE", "100", "11", "2026-07-03T14:00:00Z", "2026-07-03 10:00:00", "2026-07-03", 502),
+        ])
+        st1 = db2.get_detailed_stats(pnl_mode="net")["win_loss_days"]
+        self.assertEqual(st1["all_closed"]["win_days"]["total_trades"], 1)
+        self.assertIsNone(st1["all_closed"]["win_days"]["trade_pnl_std_dev"])
+        self.assertIsNone(st1["all_closed"]["win_days"]["sqn"])
+        self.assertIsNone(st1["all_closed"]["win_days"]["k_ratio"])
+        self.assertEqual(st1["intraday_only"]["total_trades"], 0)
+        self.assertEqual(st1["intraday_only"]["excluded_multiday_trades"], 1)
+
+        # Fresh DB for 2 identical-P&L trades on Win Day + 0s loser hold + partial 1R where ONLY the loser on a Win Day is R-tagged
+        db3 = journal_db.JournalDB(self.tmp_path / "r_and_zero_hold.db")
+        db3.ingest_executions([
+            # Day 1 (Win +$200): W1 +$300 (untagged 1R), L1 -$100 (hold 0s, tagged 1R=$100 -> -1.0R)
+            self._eq_exec("WIN1", "BUY", "TO OPEN", "100", "100", "2026-07-10T14:00:00Z", "2026-07-10 10:00:00", "2026-07-10", 601),
+            self._eq_exec("WIN1", "SELL", "TO CLOSE", "100", "103", "2026-07-10T14:05:00Z", "2026-07-10 10:05:00", "2026-07-10", 602),
+            self._eq_exec("LOS1", "BUY", "TO OPEN", "100", "100", "2026-07-10T15:00:00Z", "2026-07-10 11:00:00", "2026-07-10", 603),
+            self._eq_exec("LOS1", "SELL", "TO CLOSE", "100", "99", "2026-07-10T15:00:00Z", "2026-07-10 11:00:00", "2026-07-10", 604),
+            # Day 2 (Loss -$200): 2 identical -$100 trades (s == 0 -> sqn None, prob_random None; hold 60s)
+            self._eq_exec("EQA", "BUY", "TO OPEN", "100", "100", "2026-07-11T14:00:00Z", "2026-07-11 10:00:00", "2026-07-11", 605),
+            self._eq_exec("EQA", "SELL", "TO CLOSE", "100", "99", "2026-07-11T14:01:00Z", "2026-07-11 10:01:00", "2026-07-11", 606),
+            self._eq_exec("EQB", "BUY", "TO OPEN", "100", "100", "2026-07-11T15:00:00Z", "2026-07-11 11:00:00", "2026-07-11", 607),
+            self._eq_exec("EQB", "SELL", "TO CLOSE", "100", "99", "2026-07-11T15:01:00Z", "2026-07-11 11:01:00", "2026-07-11", 608),
+        ])
+        # Tag ONLY LOS1 on Day 1 (partial R coverage: 1 of 2 trades) and EQA on Day 2
+        conn3 = db3._connect()
+        try:
+            conn3.execute("UPDATE trades SET planned_risk_dollars = 100.0 WHERE symbol IN ('LOS1', 'EQA')")
+            conn3.commit()
+        finally:
+            conn3.close()
+
+        st3 = db3.get_detailed_stats(pnl_mode="net")["win_loss_days"]["all_closed"]
+        w3 = st3["win_days"]
+        l3 = st3["loss_days"]
+        # Day counts invariant: 1 Win Day, 1 Loss Day
+        self.assertEqual((w3["day_count"], l3["day_count"]), (1, 1))
+        # Partial R coverage flagged on Day 1
+        self.assertEqual(w3["r_metrics"]["r_days_covered"], 1)
+        self.assertEqual(w3["r_metrics"]["r_days_partial"], 1)
+        self.assertTrue(w3["r_metrics"]["extreme_day_r"]["partial_r"])
+        # Because only a losing trade (-1.0R) is R-tagged on the Win Day:
+        # best_r == -1.0 (Overview parity), while largest_gain_r_trade MUST be None (strictly outcome == 'W')!
+        self.assertEqual(w3["r_metrics"]["best_r"], -1.0)
+        self.assertIsNone(w3["r_metrics"]["largest_gain_r"])
+        self.assertIsNone(w3["r_metrics"]["largest_gain_r_trade"])
+        self.assertIsNotNone(w3["r_metrics"]["largest_loss_r_trade"])
+        self.assertEqual(w3["r_metrics"]["largest_loss_r_trade"]["symbol"], "LOS1")
+        # 2 identical-P&L trades on Day 2 -> std_dev == 0.0, sqn/prob_random == None
+        self.assertEqual(l3["trade_pnl_std_dev"], 0.0)
+        self.assertIsNone(l3["sqn"])
+        self.assertIsNone(l3["prob_random_chance_pct"])
+        # 0s loser hold on Win Day -> avg_hold_loss_ratio MUST be None (division-by-zero guard)
+        self.assertEqual(w3["avg_hold_loss_seconds"], 0)
+        self.assertIsNone(st3["comparison_cues"]["avg_hold_loss_ratio"])
+        # Win Day avg_daily_r is -1.0R (not > 0), so avg_daily_r_loss_to_win_ratio MUST be None
+        self.assertIsNone(st3["comparison_cues"]["avg_daily_r_loss_to_win_ratio"])
+
+    def test_http_api_stats_static_dom_integrity_and_node_harness(self) -> None:
+        # 1. Seed trades & verify HTTP GET /api/stats returns win_loss_days cleanly
+        self.db.ingest_executions([
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "100", "2026-08-03T14:00:00Z", "2026-08-03 10:00:00", "2026-08-03", 701),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "103", "2026-08-03T14:05:00Z", "2026-08-03 10:05:00", "2026-08-03", 702),
+            self._eq_exec("TSLA", "BUY", "TO OPEN", "100", "200", "2026-08-04T14:00:00Z", "2026-08-04 10:00:00", "2026-08-04", 703),
+            self._eq_exec("TSLA", "SELL", "TO CLOSE", "100", "198", "2026-08-04T14:08:00Z", "2026-08-04 10:08:00", "2026-08-04", 704),
+        ])
+        self.db.batch_apply_trade_risk(mode="set_default_dollars", default_risk_dollars="100")
+
+        sandbox_cfg = str(self.tmp_path / "sandbox_wld_cfg.json")
+        sandbox_tok = str(self.tmp_path / "sandbox_wld_tok.json")
+        srv, ctx = journal_server.create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=sandbox_cfg,
+            token_path=sandbox_tok,
+        )
+        port = ctx.bound_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req_stats = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/stats?pnl_mode=net",
+                headers={"X-Journal-Token": ctx.csrf_token},
+            )
+            with opener.open(req_stats, timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+                payload = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("win_loss_days", payload)
+            wld_http = payload["win_loss_days"]["all_closed"]
+            self.assertEqual(wld_http["win_days"]["day_count"], 1)
+            self.assertEqual(wld_http["loss_days"]["day_count"], 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3.0)
+
+        # 2. Static HTML/JS integrity: zero external URLs, js_ids - html_ids == set(), required DOM IDs
+        html_s = journal_server.DASHBOARD_HTML_TEMPLATE
+        self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", html_s), [])
+        m_sc = re.search(r"<script>(.*)</script>", html_s, flags=re.DOTALL)
+        self.assertIsNotNone(m_sc)
+        assert m_sc is not None
+        js_code = m_sc.group(1)
+
+        html_ids = set(re.findall(r'\bid="([^"]+)"', html_s))
+        js_ids = set(re.findall(r'document\.getElementById\("([^"]+)"\)', js_code))
+        self.assertEqual(js_ids - html_ids, set())
+        for req_id in (
+            "statsSubTabBar",
+            "statsSubTabOverviewBtn",
+            "statsSubTabWldBtn",
+            "statsBatchRiskPanel",
+            "statsOverviewPane",
+            "statsWinLossDaysPane",
+            "wldCohortSummaryPills",
+            "wldOpenBatchRiskBtn",
+            "wldScopeAllBtn",
+            "wldScopeIntradayBtn",
+            "wldScopeNotice",
+            "wldTableHost",
+            "wldBasisFootnote",
+        ):
+            self.assertIn(req_id, html_ids)
+        self.assertIn("ctrl.focusSpotlightTrade = function(", js_code)
+        # Verify loadDetailedStats renders Win vs. Loss Days synchronously BEFORE awaiting AI reviews
+        m_lds = re.search(r"async function loadDetailedStats\(.*?\n  \}", js_code, re.DOTALL)
+        self.assertIsNotNone(m_lds)
+        lds_s = m_lds.group(0)
+        self.assertGreater(lds_s.find("renderWinLossDaysReport();"), 0)
+        self.assertGreater(lds_s.find('await loadAiReviewsForScope("range")'), 0)
+        self.assertLess(lds_s.find("renderWinLossDaysReport();"), lds_s.find('await loadAiReviewsForScope("range")'))
+        self.assertLess(lds_s.find("syncStatsSubTabUi();"), lds_s.find('await loadAiReviewsForScope("range")'))
+        # Verify captureNavFilterSnapshot / restoreNavFilterSnapshot preserve statsSubTab & wldScope
+        self.assertIn("statsSubTab: state.statsSubTab", js_code)
+        self.assertIn("wldScope: state.wldScope", js_code)
+        self.assertIn("if (snap.statsSubTab) state.statsSubTab = snap.statsSubTab;", js_code)
+        self.assertIn("if (snap.wldScope) state.wldScope = snap.wldScope;", js_code)
+
+        # 3. Node.js syntax check + behavioral harness
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+
+        js_file = self.tmp_path / "dashboard_wld_syntax.js"
+        js_file.write_text(js_code, encoding="utf-8")
+        chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(chk.returncode, 0, msg=f"Embedded JS syntax error:\n{chk.stderr}")
+
+        # Extract actual functions from DASHBOARD_HTML_TEMPLATE for behavioral execution
+        m_fmt = re.search(r"(function fmtMoney\(val, showPlus\).*?function fmtHold\(sec\)\s*\{.*?\n  \})", js_code, re.DOTALL)
+        m_pnl_cls = re.search(r"(function pnlClass\(val\)\s*\{.*?\n  \})", js_code, re.DOTALL)
+        m_iso = re.search(r"(function isValidIsoDate\(s\)\s*\{.*?\n  \})", js_code, re.DOTALL)
+        m_wld = re.search(
+            r"(/\* ---------------- WIN VS\. LOSS DAYS COMPARISON REPORT \(VIEW 3\) ---------------- \*/.*?\n  \}\n)\n  /\* ---------------- BACKGROUND JOB POLLING",
+            js_code,
+            re.DOTALL,
+        )
+        m_unit = re.search(
+            r"(function setPnlUnitModeFromTopbar\(nextUnit\)\s*\{.*?\n  \})",
+            js_code,
+            re.DOTALL,
+        )
+        m_wld_wire = re.search(
+            r"(// View 3 Sub-Tabs \(Overview & Breakdowns vs\. Win vs\. Loss Days\) & Scope Switcher.*?document\.getElementById\(\"statusCloseBtn\"\))",
+            js_code,
+            re.DOTALL,
+        )
+        m_focus = re.search(
+            r"(ctrl\.focusSpotlightTrade = function\(tid\)\s*\{.*?\n    \};)",
+            js_code,
+            re.DOTALL,
+        )
+        for nm, m_obj in (("fmt", m_fmt), ("pnlClass", m_pnl_cls), ("iso", m_iso), ("wld", m_wld), ("unit", m_unit), ("wire", m_wld_wire), ("focus", m_focus)):
+            self.assertIsNotNone(m_obj, msg=f"Could not extract {nm} slice from DASHBOARD_HTML_TEMPLATE")
+
+        wld_wire_code = m_wld_wire.group(1).rsplit('document.getElementById("statusCloseBtn")', 1)[0]
+        sample_stats_json = json.dumps(payload)
+
+        harness_code = "\n".join([
+            "const assert = require('assert');",
+            "function esc(s) { return String(s === null || s === undefined ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;'); }",
+            "function makeEl(id) {",
+            "  const cls = new Set();",
+            "  const attrs = {};",
+            "  const listeners = {};",
+            "  return {",
+            "    id, style: {}, innerHTML: '', textContent: '', value: '', scrolled: false,",
+            "    classList: { add: c => cls.add(c), remove: c => cls.delete(c), toggle: (c, f) => { if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c); }, contains: c => cls.has(c) },",
+            "    setAttribute: (k, v) => { attrs[k] = String(v); },",
+            "    getAttribute: k => (k in attrs ? attrs[k] : null),",
+            "    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); },",
+            "    dispatchClick: (target) => { (listeners.click || []).forEach(fn => fn({ target })); },",
+            "    scrollIntoView: function() { this.scrolled = true; }",
+            "  };",
+            "}",
+            "const dom = {};",
+            "['statsSubTabOverviewBtn','statsSubTabWldBtn','statsOverviewPane','statsWinLossDaysPane','wldCohortSummaryPills','wldOpenBatchRiskBtn','wldScopeAllBtn','wldScopeIntradayBtn','wldScopeNotice','wldTableHost','wldBasisFootnote','statsBatchRiskPanel','statsBatchRiskDollarsIn','day-tk-chart-panel-1','day-tk-trades-1'].forEach(id => { dom[id] = makeEl(id); });",
+            "const document = { getElementById: id => dom[id] || null };",
+            "const window = { scrollY: 420, requestAnimationFrame: cb => cb(), matchMedia: () => ({ matches: true }) };",
+            "const state = {",
+            "  activeView: 'stats', pnlMode: 'net', pnlUnitMode: 'dollar', statsSubTab: 'overview', wldScope: 'all_closed',",
+            "  statsCache: " + sample_stats_json + ",",
+            "  navActionSeq: 1, selectedDate: null, defaultRiskDollars: 150,",
+            "  currentDayDetailData: null, currentDayTradesBySymbol: new Map(), currentDayExpandableSymbols: [],",
+            "  dayChartSpotlightByDate: new Map(),",
+            "  dayChartViewports: new Map()",
+            "};",
+            "let heroRenders = 0, reportTabRenders = 0, uiActionCalls = 0, refreshStarted = false, refreshResolved = false;",
+            "const navCommits = [];",
+            "const chartOpenCalls = [], tradesOpenCalls = [], spotSyncCalls = [], focusCalls = [];",
+            "let postNavScrolls = [];",
+            "const dayChartRegistry = new Map();",
+            "function renderHeroEquityCurve() { heroRenders += 1; }",
+            "function renderActiveReportTab() { reportTabRenders += 1; }",
+            "function syncPnlUnitToggleUi() {}",
+            "function sanitizeScrollY(y) { return Number(y || 0); }",
+            "function apiCall() { return Promise.resolve({}); }",
+            "let pendingRefreshResolve = null;",
+            "function refreshCurrentView() { refreshStarted = true; return new Promise(r => { pendingRefreshResolve = () => { refreshResolved = true; r(true); }; }); }",
+            "function runUiAction(fn) { uiActionCalls += 1; const seq = ++state.navActionSeq; return Promise.resolve(fn(seq)); }",
+            "function commitNavHistory(mode, opts) { navCommits.push({ mode, opts }); }",
+            "function applyPostNavScroll(y) { postNavScrolls.push(y); }",
+            "function getBoundedSpotlightMap(d, create) { if (!state.dayChartSpotlightByDate.has(d) && create) state.dayChartSpotlightByDate.set(d, new Map()); return state.dayChartSpotlightByDate.get(d) || new Map(); }",
+            "function setTickerChartOpen(idx, sym, want, cnt) { chartOpenCalls.push({ idx, sym, want, cnt }); }",
+            "function setTickerTradesOpen(idx, sym, want, cnt) { tradesOpenCalls.push({ idx, sym, want, cnt }); }",
+            "function syncSubTableSpotlightClasses(idx, sym) { spotSyncCalls.push({ idx, sym }); }",
+            "function findElByAttr() { return null; }",
+            "let nextDayDetail = null;",
+            "async function openDayView(dTarget) {",
+            "  state.selectedDate = dTarget;",
+            "  state.activeView = 'day';",
+            "  state.currentDayDetailData = nextDayDetail.detail;",
+            "  state.currentDayTradesBySymbol = nextDayDetail.bySym;",
+            "  state.currentDayExpandableSymbols = nextDayDetail.expandable;",
+            "  return true;",
+            "}",
+            m_fmt.group(1),
+            m_pnl_cls.group(1),
+            m_iso.group(1),
+            m_wld.group(1),
+            m_unit.group(1),
+            wld_wire_code,
+            "",
+            "// A. Synchronous sub-tab & scope switching without runUiAction",
+            "dom.statsSubTabWldBtn.dispatchClick(dom.statsSubTabWldBtn);",
+            "assert.strictEqual(state.statsSubTab, 'win_loss_days');",
+            "assert.strictEqual(uiActionCalls, 0);",
+            "assert.strictEqual(dom.statsOverviewPane.style.display, 'none');",
+            "assert.strictEqual(dom.statsWinLossDaysPane.style.display, '');",
+            "const rowMatches = dom.wldTableHost.innerHTML.match(/<tr class=\"wld-row\">/g) || [];",
+            "assert.strictEqual(rowMatches.length, 30, 'Expected exact 30 comparison rows, got ' + rowMatches.length);",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('wld-delta-chip'), 'Expected neutral comparison delta chips');",
+            "assert.strictEqual(dom.wldOpenBatchRiskBtn.style.display, 'none');",
+            "",
+            "// B. Instant $ <-> R hook updates Win vs. Loss Days BEFORE refreshCurrentView resolves",
+            "setPnlUnitModeFromTopbar('r');",
+            "assert.strictEqual(state.pnlUnitMode, 'r');",
+            "assert.strictEqual(refreshResolved, false);",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('Total R'), 'Table must switch to R immediately');",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('Best Trade (R)'));",
+            "assert.strictEqual(dom.wldOpenBatchRiskBtn.style.display, 'inline-flex');",
+            "if (pendingRefreshResolve) pendingRefreshResolve();",
+            "",
+            "// C. Batch Set 1R static button opens shared panel and prefills defaultRiskDollars",
+            "dom.wldOpenBatchRiskBtn.dispatchClick(dom.wldOpenBatchRiskBtn);",
+            "assert.ok(dom.statsBatchRiskPanel.classList.contains('open'));",
+            "assert.strictEqual(dom.statsBatchRiskDollarsIn.value, '150');",
+            "",
+            "// D. Intraday Only scope switch + back to Overview triggers SVG re-render",
+            "dom.wldScopeIntradayBtn.dispatchClick(dom.wldScopeIntradayBtn);",
+            "assert.strictEqual(state.wldScope, 'intraday_only');",
+            "assert.strictEqual(dom.wldScopeNotice.style.display, 'block');",
+            "dom.statsSubTabOverviewBtn.dispatchClick(dom.statsSubTabOverviewBtn);",
+            "assert.strictEqual(state.statsSubTab, 'overview');",
+            "assert.strictEqual(heroRenders, 1);",
+            "assert.strictEqual(reportTabRenders, 1);",
+            "",
+            "// E. Null-safe empty & partial-1R + basis_mismatch rendering",
+            "dom.statsSubTabWldBtn.dispatchClick(dom.statsSubTabWldBtn);",
+            "dom.wldScopeAllBtn.dispatchClick(dom.wldScopeAllBtn);",
+            "state.statsCache = {",
+            "  pnl_mode: 'net',",
+            "  win_loss_days: {",
+            "    all_closed: {",
+            "      total_days: 1, total_trades: 2, winning_days_pct: 100.0, losing_days_pct: 0.0,",
+            "      win_days: {",
+            "        day_count: 1, total_pnl: 300, gross_pnl: 300, net_pnl: 300, total_trades: 2,",
+            "        extreme_day: { date: '2026-08-03', pnl: 300, trades: 2, lot_day_pnl: 180, basis_mismatch: true },",
+            "        r_metrics: {",
+            "          r_covered_trades: 0, r_total_trades: 2, r_untagged_trades: 2, r_coverage_pct: 0.0,",
+            "          r_days_covered: 0, r_days_partial: 0, total_r: null, avg_r: null, avg_daily_r: null,",
+            "          extreme_day_r: { date: '2026-08-03', r: 2.0, pnl: 300, r_trades: 1, total_trades: 2, partial_r: true, lot_day_pnl: 180, basis_mismatch: true }",
+            "        }",
+            "      },",
+            "      loss_days: { day_count: 0, total_trades: 0, r_metrics: {} },",
+            "      flat_days: { day_count: 0 }, unit_counts: { equity_trades_count: 2 },",
+            "      r_summary: { r_covered_trades: 0, r_total_trades: 2, r_coverage_pct: 0.0 },",
+            "      comparison_cues: {},",
+            "      basis: { closed_trade_days: 1, closed_win_days: 1, closed_loss_days: 0, closed_flat_days: 0, lot_trading_days: 2, lot_win_days: 2, lot_loss_days: 0, mismatched_dates_count: 2, has_lot_day_divergence: true }",
+            "    },",
+            "    intraday_only: { total_days: 0, total_trades: 0, win_days: { day_count: 0, r_metrics: {} }, loss_days: { day_count: 0, r_metrics: {} }, flat_days: { day_count: 0 }, unit_counts: {}, r_summary: {}, comparison_cues: {} }",
+            "  }",
+            "};",
+            "renderWinLossDaysReport();",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('wld-r-hint'), 'Expected R-tagging hint banner when 0 R-tagged in R mode');",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('Session shows +$180.00 lot-realized'), 'Expected basis_mismatch subtext');",
+            "assert.strictEqual(dom.wldBasisFootnote.style.display, 'block');",
+            "assert.ok(dom.wldBasisFootnote.textContent.includes('across 1 closed-trade day,'));",
+            "assert.ok(dom.wldBasisFootnote.textContent.includes('across 2 days; 2 dates differ'));",
+            "state.statsCache.win_loss_days.all_closed.total_trades = 0;",
+            "renderWinLossDaysReport();",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('No closed trades match'));",
+            "",
+            "// F. Already-mounted & async-loading chart ctrl.focusSpotlightTrade(tid) clears stale savedVp & centers cluster",
+            "(function() {",
+            "  const ctrl = { destroyed: false, idx: 1, sym: 'SPY 260619C600/605', computed: { clusters: [{ tradeIds: ['t_other'] }, { tradeIds: ['t_spread'] }] } };",
+            "  const vpKey = '2026-08-03|' + ctrl.sym;",
+            "  let savedVp = { mode: 'candles', scopePreset: 'trades', clusterIdx: 0 };",
+            "  state.dayChartViewports.set(vpKey, savedVp);",
+            "  let spotArgs = null, vpArgs = null, tbCalls = 0, drawCalls = 0;",
+            "  function setSpotlightState(tid, z) { spotArgs = { tid, z }; }",
+            "  function applyViewport(reason, opts) { vpArgs = { reason, opts }; }",
+            "  function renderToolbarAndSubtitle() { tbCalls += 1; }",
+            "  function scheduleDraw() { drawCalls += 1; }",
+            "  " + m_focus.group(1),
+            "  ctrl.focusSpotlightTrade('t_spread');",
+            "  assert.strictEqual(savedVp, null);",
+            "  assert.strictEqual(state.dayChartViewports.has(vpKey), false);",
+            "  assert.deepStrictEqual(spotArgs, { tid: 't_spread', z: false });",
+            "  assert.deepStrictEqual(vpArgs, { reason: 'cluster', opts: { preset: 'trades', clusterIdx: 1 } });",
+            "  assert.strictEqual(tbCalls, 1);",
+            "  assert.strictEqual(drawCalls, 1);",
+            "  // Async fallback when ctrl.computed is still null while bars fetch is in flight",
+            "  ctrl.computed = null;",
+            "  savedVp = { mode: 'candles', scopePreset: 'custom', startUnit: 570, endUnit: 600 };",
+            "  state.dayChartViewports.set(vpKey, savedVp);",
+            "  vpArgs = null;",
+            "  ctrl.focusSpotlightTrade('t_spread');",
+            "  assert.strictEqual(savedVp, null);",
+            "  assert.strictEqual(state.dayChartViewports.has(vpKey), false);",
+            "  assert.strictEqual(vpArgs, null);",
+            "})();",
+            "",
+            "// G. Multi-leg spread (show) click resolves spread symbol dynamically & preserves prior zoomToTrade for focusSpotlightTrade on already-mounted charts",
+            "(async function() {",
+            "  const spreadSym = 'SPY 260619C600/605';",
+            "  getBoundedSpotlightMap('2026-08-03', true).set(spreadSym, { tradeId: 't_prev', zoomToTrade: true });",
+            "  let prevZoomSeenInFocus = false;",
+            "  dayChartRegistry.set(spreadSym, { focusSpotlightTrade: tid => {",
+            "    const prevSpot = getBoundedSpotlightMap('2026-08-03', false).get(spreadSym);",
+            "    prevZoomSeenInFocus = Boolean(prevSpot && prevSpot.zoomToTrade === true);",
+            "    focusCalls.push(tid);",
+            "  } });",
+            "  nextDayDetail = {",
+            "    detail: { date: '2026-08-03', tickers: [{ symbol: 'AAPL' }, { symbol: spreadSym }] },",
+            "    bySym: new Map([['AAPL', [{ trade_id: 't_aapl' }]], [spreadSym, [{ trade_id: 't_spread_1' }]]]),",
+            "    expandable: [{ symbol: 'AAPL', idx: 0, count: 1 }, { symbol: spreadSym, idx: 1, count: 1 }]",
+            "  };",
+            "  const fakeBtn = { closest: sel => sel === '.wld-show-link' ? fakeBtn : null, getAttribute: k => (k === 'data-show-date' ? '2026-08-03' : (k === 'data-show-tid' ? 't_spread_1' : '')) };",
+            "  dom.statsWinLossDaysPane.dispatchClick(fakeBtn);",
+            "  await new Promise(r => setTimeout(r, 20));",
+            "  assert.strictEqual(state.selectedDate, '2026-08-03');",
+            "  assert.strictEqual(navCommits.length, 1);",
+            "  assert.strictEqual(navCommits[0].opts.departingScrollY, 420);",
+            "  assert.deepStrictEqual(chartOpenCalls[0], { idx: 1, sym: spreadSym, want: true, cnt: 1 });",
+            "  assert.strictEqual(prevZoomSeenInFocus, true, 'Existing spotlight zoomToTrade must reach focusSpotlightTrade before reset');",
+            "  assert.deepStrictEqual(focusCalls, ['t_spread_1']);",
+            "  assert.strictEqual(dom['day-tk-chart-panel-1'].scrolled, true);",
+            "",
+            "  // H. Day-level (show) auto-expands single ticker using non-zero onlyIt.idx",
+            "  nextDayDetail = {",
+            "    detail: { date: '2026-08-04', tickers: [{ symbol: 'TSLA' }] },",
+            "    bySym: new Map([['TSLA', [{ trade_id: 't_tsla' }]]]),",
+            "    expandable: [{ symbol: 'TSLA', idx: 2, count: 1 }]",
+            "  };",
+            "  const dayBtn = { closest: sel => sel === '.wld-show-link' ? dayBtn : null, getAttribute: k => (k === 'data-show-date' ? '2026-08-04' : '') };",
+            "  dom.statsWinLossDaysPane.dispatchClick(dayBtn);",
+            "  await new Promise(r => setTimeout(r, 20));",
+            "  assert.deepStrictEqual(tradesOpenCalls[0], { idx: 2, sym: 'TSLA', want: true, cnt: 1 });",
+            "",
+            "  // I. Simulating popstate Back to View 3 preserves statsSubTab === 'win_loss_days'",
+            "  state.activeView = 'stats';",
+            "  syncStatsSubTabUi();",
+            "  assert.strictEqual(state.statsSubTab, 'win_loss_days');",
+            "  assert.strictEqual(dom.statsWinLossDaysPane.style.display, '');",
+            "  assert.strictEqual(dom.statsOverviewPane.style.display, 'none');",
+            "})().catch(err => { console.error(err); process.exit(1); });",
+        ])
+
+        harness_file = self.tmp_path / "wld_harness.js"
+        harness_file.write_text(harness_code, encoding="utf-8")
+        run_h = subprocess.run([node_bin, str(harness_file)], capture_output=True, text=True, timeout=10.0)
+        self.assertEqual(run_h.returncode, 0, msg=f"Node WLD harness failed:\nSTDOUT:\n{run_h.stdout}\nSTDERR:\n{run_h.stderr}")
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):
