@@ -6513,7 +6513,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.12.0")
+        self.assertEqual(APP_VERSION, "2.12.1")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -32270,6 +32270,518 @@ class TestV280AnalyticsPriceFilterAndCalendarOverlays(SandboxedJournalTestCase):
         self.assertEqual(run_js.returncode, 0, msg=f"V280 JS harness failed:\nSTDOUT: {run_js.stdout}\nSTDERR: {run_js.stderr}")
         self.assertIn("V280_JS_HARNESS_OK", run_js.stdout)
 
+    def test_sizing_baselines_spread_unit_precision_order_independence_pooling_and_drilldown_parity(self) -> None:
+        # 1. Spread peak_qty unit precision (NO 4x inflation, NO 1/4x double-division)
+        ic_ldoc = {
+            "contracts_per_unit": 4,
+            "total_entry_contracts": 4,
+            "defined_max_loss": 350.0,
+            "legs": [
+                {"avg_entry": 1.20, "ratio": 1},
+                {"avg_entry": 0.50, "ratio": 1},
+                {"avg_entry": 1.10, "ratio": 1},
+                {"avg_entry": 0.40, "ratio": 1},
+            ],
+        }
+        vert_ldoc = {
+            "contracts_per_unit": 2,
+            "total_entry_contracts": 4,
+            "defined_max_loss": 400.0,
+            "legs": [{"avg_entry": 2.00, "ratio": 1}, {"avg_entry": 1.00, "ratio": 1}],
+        }
+        straddle_ldoc = {
+            "contracts_per_unit": 2,
+            "total_entry_contracts": 4,
+            "defined_max_loss": None,
+            "legs": [{"avg_entry": 2.50, "ratio": 1}, {"avg_entry": 1.80, "ratio": 1}],
+        }
+        spread_inputs = [
+            {
+                "trade_id": "ic_1",
+                "exit_d_str": "2026-06-01",
+                "exit_time_utc": "2026-06-01T15:00:00Z",
+                "entry_time_utc": "2026-06-01T14:00:00Z",
+                "asset_lbl": "Option",
+                "symbol": "SPY IC",
+                "underlying": "SPY",
+                "sh_d": Decimal("1"),
+                "peak_qty_d": Decimal("1"),  # already normalized to spread units!
+                "avg_entry_d": Decimal("1.40"),
+                "mult_d": Decimal("100"),
+                "ldoc": ic_ldoc,
+            },
+            {
+                "trade_id": "vert_2",
+                "exit_d_str": "2026-06-02",
+                "exit_time_utc": "2026-06-02T15:00:00Z",
+                "entry_time_utc": "2026-06-02T14:00:00Z",
+                "asset_lbl": "Option",
+                "symbol": "SPY VERT",
+                "underlying": "SPY",
+                "sh_d": Decimal("2"),
+                "peak_qty_d": Decimal("2"),
+                "avg_entry_d": Decimal("1.00"),
+                "mult_d": Decimal("100"),
+                "ldoc": vert_ldoc,
+            },
+            {
+                "trade_id": "strad_2",
+                "exit_d_str": "2026-06-03",
+                "exit_time_utc": "2026-06-03T15:00:00Z",
+                "entry_time_utc": "2026-06-03T14:00:00Z",
+                "asset_lbl": "Option",
+                "symbol": "SPY STRADDLE",
+                "underlying": "SPY",
+                "sh_d": Decimal("2"),
+                "peak_qty_d": Decimal("2"),
+                "avg_entry_d": Decimal("4.30"),
+                "mult_d": Decimal("100"),
+                "ldoc": straddle_ldoc,
+            },
+        ]
+        res_sp = JournalDB._classify_trade_sizing_baselines(spread_inputs)["by_trade_id"]
+        self.assertEqual(res_sp["ic_1"]["regime"], ("OPT_SPREAD_MAXLOSS", ""))
+        self.assertEqual(res_sp["ic_1"]["capital_basis_d"], Decimal("350.0"))
+        self.assertEqual(res_sp["vert_2"]["regime"], ("OPT_SPREAD_MAXLOSS", ""))
+        self.assertEqual(res_sp["vert_2"]["capital_basis_d"], Decimal("400.0"))
+        self.assertEqual(res_sp["strad_2"]["regime"], ("OPT_SPREAD_PREMIUM", ""))
+        self.assertEqual(res_sp["strad_2"]["capital_basis_d"], Decimal("860.0"))
+
+        # 2. Caller-order independence across a >30-trade mid-day boundary
+        many_inputs = []
+        for idx in range(36):
+            day_num = 1 + (idx // 6)
+            hh = 14 + (idx % 6)
+            sh = Decimal("100") if idx < 30 else (Decimal("400") if idx % 2 == 0 else Decimal("120"))
+            many_inputs.append(
+                {
+                    "trade_id": f"ord_{idx:02d}",
+                    "exit_d_str": f"2026-07-{day_num:02d}",
+                    "exit_time_utc": f"2026-07-{day_num:02d}T{hh:02d}:10:00Z",
+                    "entry_time_utc": f"2026-07-{day_num:02d}T{hh:02d}:00:00Z",
+                    "asset_lbl": "Equity",
+                    "symbol": "AAPL",
+                    "underlying": "AAPL",
+                    "sh_d": sh,
+                    "peak_qty_d": sh,
+                    "avg_entry_d": Decimal("10.00"),
+                    "mult_d": Decimal("1"),
+                    "ldoc": None,
+                }
+            )
+        base_out = JournalDB._classify_trade_sizing_baselines(many_inputs)["by_trade_id"]
+        rev_out = JournalDB._classify_trade_sizing_baselines(list(reversed(many_inputs)))["by_trade_id"]
+        # Deterministic interleaved permutation
+        perm_inputs = many_inputs[1::3] + many_inputs[2::3] + many_inputs[0::3]
+        perm_out = JournalDB._classify_trade_sizing_baselines(perm_inputs)["by_trade_id"]
+        self.assertEqual(base_out, rev_out)
+        self.assertEqual(base_out, perm_out)
+        # Verify trailing-30 rolling baseline engaged after >= 10 prior-day trades (day 3+)
+        self.assertEqual(base_out["ord_00"]["baseline_source"], "scope_median")
+        self.assertEqual(base_out["ord_12"]["baseline_source"], "rolling_30")
+        self.assertTrue(base_out["ord_30"]["is_oversized"])
+        self.assertFalse(base_out["ord_31"]["is_oversized"])
+
+        # 3. Single-symbol price-boundary pooling (`SEED` $0.88-$1.08: 6 SUB1 + 4 SMALL -> 0 uncovered)
+        seed_inputs = []
+        for i in range(10):
+            px = Decimal("0.88") if i < 6 else Decimal("1.08")
+            seed_inputs.append(
+                {
+                    "trade_id": f"seed_{i}",
+                    "exit_d_str": f"2026-07-{10 + (i // 2):02d}",
+                    "exit_time_utc": f"2026-07-{10 + (i // 2):02d}T14:{10 + i:02d}:00Z",
+                    "entry_time_utc": f"2026-07-{10 + (i // 2):02d}T14:{i:02d}:00Z",
+                    "asset_lbl": "Equity",
+                    "symbol": "SEED",
+                    "underlying": "SEED",
+                    "sh_d": Decimal("1000"),
+                    "peak_qty_d": Decimal("1000"),
+                    "avg_entry_d": px,
+                    "mult_d": Decimal("1"),
+                    "ldoc": None,
+                }
+            )
+        seed_res = JournalDB._classify_trade_sizing_baselines(seed_inputs)["by_trade_id"]
+        self.assertTrue(all(v["regime"] == ("EQUITY", "SINGLE_SYM") for v in seed_res.values()))
+        self.assertTrue(all(v["rel_size_d"] is not None for v in seed_res.values()))
+
+        # 4. Multi-symbol keeps SUB1 isolated from populated MID_LARGE (pennies never pool with mid-caps)
+        multi_inputs = []
+        for i in range(2):
+            multi_inputs.append(
+                {
+                    "trade_id": f"pen_{i}",
+                    "exit_d_str": "2026-07-20",
+                    "exit_time_utc": f"2026-07-20T14:0{i}:00Z",
+                    "entry_time_utc": f"2026-07-20T13:5{i}:00Z",
+                    "asset_lbl": "Equity",
+                    "symbol": "PENNY",
+                    "underlying": "PENNY",
+                    "sh_d": Decimal("1000"),
+                    "peak_qty_d": Decimal("1000"),
+                    "avg_entry_d": Decimal("0.50"),
+                    "mult_d": Decimal("1"),
+                    "ldoc": None,
+                }
+            )
+        for i in range(6):
+            multi_inputs.append(
+                {
+                    "trade_id": f"mid_{i}",
+                    "exit_d_str": "2026-07-20",
+                    "exit_time_utc": f"2026-07-20T15:0{i}:00Z",
+                    "entry_time_utc": f"2026-07-20T14:5{i}:00Z",
+                    "asset_lbl": "Equity",
+                    "symbol": "NVDA",
+                    "underlying": "NVDA",
+                    "sh_d": Decimal("100"),
+                    "peak_qty_d": Decimal("100"),
+                    "avg_entry_d": Decimal("20.00"),
+                    "mult_d": Decimal("1"),
+                    "ldoc": None,
+                }
+            )
+        multi_res = JournalDB._classify_trade_sizing_baselines(multi_inputs)["by_trade_id"]
+        self.assertIsNone(multi_res["pen_0"]["rel_size_d"])
+        self.assertEqual(multi_res["pen_0"]["tier"], journal_db.SIZING_TIER_UNCOVERED)
+        self.assertEqual(multi_res["mid_0"]["regime"], ("EQUITY", "MID_LARGE"))
+        self.assertIsNotNone(multi_res["mid_0"]["rel_size_d"])
+
+        # 5. Live DB parity between Tile 38 & get_stats_drilldown("oversized") + missing-trade_executions fallback
+        execs = []
+        # 5 normal $1k AAPL trades + 2 oversized ($2k and $4k) + 1 missing-scan trade
+        specs = [
+            ("2026-08-03 09:35:00", "2026-08-03 09:40:00", "100", "10.00", "10.50"),
+            ("2026-08-03 09:45:00", "2026-08-03 09:50:00", "100", "10.00", "9.80"),
+            ("2026-08-03 10:00:00", "2026-08-03 10:05:00", "100", "10.00", "10.20"),
+            ("2026-08-03 10:15:00", "2026-08-03 10:20:00", "100", "10.00", "10.10"),
+            ("2026-08-03 10:30:00", "2026-08-03 10:35:00", "100", "10.00", "9.90"),
+            ("2026-08-04 09:35:00", "2026-08-04 09:40:00", "200", "10.00", "10.50"),  # 2.00x -> +$100
+            ("2026-08-04 09:45:00", "2026-08-04 09:50:00", "400", "10.00", "9.50"),   # 4.00x -> -$200
+        ]
+        for idx, (e_et, x_et, q_s, p_in, p_out) in enumerate(specs, start=1):
+            execs.append(self._mk_exec(exec_id=f"ov_{idx}a", dt_et=e_et, symbol="AAPL", side="BUY", pos_effect="TO OPEN", qty=q_s, price=p_in))
+            execs.append(self._mk_exec(exec_id=f"ov_{idx}b", dt_et=x_et, symbol="AAPL", side="SELL", pos_effect="TO CLOSE", qty=q_s, price=p_out))
+        self.db.ingest_executions(execs)
+        self.db.rebuild_trades()
+
+        # Delete trade_executions for the 400-share trade to test missing-scan fallback (`scan_info is None`)
+        conn = self.db._connect()
+        try:
+            row_400 = conn.execute("SELECT trade_id FROM trades WHERE total_shares = 400").fetchone()
+            self.assertIsNotNone(row_400)
+            tid_400 = str(row_400["trade_id"])
+            conn.execute("DELETE FROM trade_executions WHERE trade_id = ?", (tid_400,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        st = self.db.get_detailed_stats()
+        m = st["metrics"]
+        dd = self.db.get_stats_drilldown("oversized")
+        self.assertTrue(m["oversized_ready"])
+        self.assertEqual(m["oversized_trades_count"], 2)
+        self.assertAlmostEqual(m["oversized_trades_pnl"], -100.0, places=2)
+        self.assertAlmostEqual(m["oversized_trades_win_rate"], 50.0, places=1)
+        self.assertEqual(dd["total_count"], m["oversized_trades_count"])
+        self.assertAlmostEqual(dd["total_pnl"], m["oversized_trades_pnl"], places=2)
+        self.assertEqual(dd["win_rate"], m["oversized_trades_win_rate"])
+        # Sorted descending by rel_size_d: 4.00x first, 2.00x second
+        self.assertEqual([t["badge"] for t in dd["trades"]], ["4.00x base", "2.00x base"])
+        self.assertEqual(dd["trades"][0]["trade_id"], tid_400)
+        # Verify sizing_tiers breakdown reconciles oversized sum
+        st_tiers = {b["label"]: b for b in st["breakdowns"]["sizing_tiers"]}
+        self.assertEqual(
+            st_tiers["1.50x \u2013 2.50x (Oversized)"]["trades"] + st_tiers["> 2.50x (Heavy)"]["trades"],
+            m["oversized_trades_count"],
+        )
+
+    def test_ecn_sweep_coalescing_multileg_clustering_and_avg_down(self) -> None:
+        execs = [
+            # T1: 0..2s cross-second ECN sweep entry (09:30:00, :01, :02) + 1 exit -> 1-Shot
+            self._mk_exec(exec_id="ec1_a", dt_et="2026-08-10 09:30:00", symbol="AAPL", side="BUY", pos_effect="TO OPEN", qty="50", price="10.00"),
+            self._mk_exec(exec_id="ec1_b", dt_et="2026-08-10 09:30:01", symbol="AAPL", side="BUY", pos_effect="TO OPEN", qty="30", price="10.01"),
+            self._mk_exec(exec_id="ec1_c", dt_et="2026-08-10 09:30:02", symbol="AAPL", side="BUY", pos_effect="TO OPEN", qty="20", price="10.02"),
+            self._mk_exec(exec_id="ec1_x", dt_et="2026-08-10 09:32:00", symbol="AAPL", side="SELL", pos_effect="TO CLOSE", qty="100", price="10.50"),
+            # T2: Interleaved E/X/E/X fast scalp within 0..2s -> 1-Shot
+            self._mk_exec(exec_id="ec2_e1", dt_et="2026-08-10 09:35:00", symbol="MSFT", side="BUY", pos_effect="TO OPEN", qty="100", price="20.00"),
+            self._mk_exec(exec_id="ec2_x1", dt_et="2026-08-10 09:35:01", symbol="MSFT", side="SELL", pos_effect="TO CLOSE", qty="50", price="20.10"),
+            self._mk_exec(exec_id="ec2_e2", dt_et="2026-08-10 09:35:02", symbol="MSFT", side="BUY", pos_effect="TO OPEN", qty="50", price="20.05"),
+            self._mk_exec(exec_id="ec2_x2", dt_et="2026-08-10 09:35:02", symbol="MSFT", side="SELL", pos_effect="TO CLOSE", qty="100", price="20.20"),
+            # T3: Long Scale-In avg-down (entry at 09:40:00 @ 10.00, add at 09:40:05 @ 9.50 -> avg_down=True!)
+            self._mk_exec(exec_id="ec3_e1", dt_et="2026-08-10 09:40:00", symbol="NVDA", side="BUY", pos_effect="TO OPEN", qty="100", price="10.00"),
+            self._mk_exec(exec_id="ec3_e2", dt_et="2026-08-10 09:40:05", symbol="NVDA", side="BUY", pos_effect="TO OPEN", qty="100", price="9.50"),
+            self._mk_exec(exec_id="ec3_x1", dt_et="2026-08-10 09:45:00", symbol="NVDA", side="SELL", pos_effect="TO CLOSE", qty="200", price="9.60"),
+            # T4: Short Scale-In avg-down (short at 09:50:00 @ 20.00, add short at 09:51:00 @ 20.50 -> avg_down=True!)
+            self._mk_exec(exec_id="ec4_e1", dt_et="2026-08-10 09:50:00", symbol="AMD", side="SELL", pos_effect="TO OPEN", qty="100", price="20.00"),
+            self._mk_exec(exec_id="ec4_e2", dt_et="2026-08-10 09:51:00", symbol="AMD", side="SELL", pos_effect="TO OPEN", qty="100", price="20.50"),
+            self._mk_exec(exec_id="ec4_x1", dt_et="2026-08-10 09:55:00", symbol="AMD", side="BUY", pos_effect="TO CLOSE", qty="200", price="20.10"),
+            # T5: Long Scale-In winner (not avg-down: 10.00 then 10.50 -> avg_down=False)
+            self._mk_exec(exec_id="ec5_e1", dt_et="2026-08-10 10:00:00", symbol="META", side="BUY", pos_effect="TO OPEN", qty="100", price="10.00"),
+            self._mk_exec(exec_id="ec5_e2", dt_et="2026-08-10 10:01:00", symbol="META", side="BUY", pos_effect="TO OPEN", qty="100", price="10.50"),
+            self._mk_exec(exec_id="ec5_x1", dt_et="2026-08-10 10:05:00", symbol="META", side="SELL", pos_effect="TO CLOSE", qty="200", price="11.00"),
+            # T6: Scale-Out only (1 entry, 2 exits 60s apart -> scale_out)
+            self._mk_exec(exec_id="ec6_e1", dt_et="2026-08-10 10:10:00", symbol="GOOG", side="BUY", pos_effect="TO OPEN", qty="200", price="50.00"),
+            self._mk_exec(exec_id="ec6_x1", dt_et="2026-08-10 10:12:00", symbol="GOOG", side="SELL", pos_effect="TO CLOSE", qty="100", price="50.50"),
+            self._mk_exec(exec_id="ec6_x2", dt_et="2026-08-10 10:15:00", symbol="GOOG", side="SELL", pos_effect="TO CLOSE", qty="100", price="51.00"),
+            # T7: Staggered 4-leg Iron Condor fills (1-Shot, peak_qty == 1 spread unit, is_avg_down == False)
+            {**self._mk_exec(exec_id="ic_e1", dt_et="2026-08-10 10:30:00", symbol="SPY 260821P540", underlying="SPY", asset_type="OPTION", multiplier="100", side="BUY", pos_effect="TO OPEN", qty="1", price="0.50"), "combo_group_id": "cg_ic_open", "combo_strategy": "IRON CONDOR"},
+            {**self._mk_exec(exec_id="ic_e2", dt_et="2026-08-10 10:30:05", symbol="SPY 260821P545", underlying="SPY", asset_type="OPTION", multiplier="100", side="SELL", pos_effect="TO OPEN", qty="1", price="1.50"), "combo_group_id": "cg_ic_open", "combo_strategy": "IRON CONDOR"},
+            {**self._mk_exec(exec_id="ic_e3", dt_et="2026-08-10 10:30:05", symbol="SPY 260821C565", underlying="SPY", asset_type="OPTION", multiplier="100", side="SELL", pos_effect="TO OPEN", qty="1", price="1.50"), "combo_group_id": "cg_ic_open", "combo_strategy": "IRON CONDOR"},
+            {**self._mk_exec(exec_id="ic_e4", dt_et="2026-08-10 10:30:10", symbol="SPY 260821C570", underlying="SPY", asset_type="OPTION", multiplier="100", side="BUY", pos_effect="TO OPEN", qty="1", price="0.50"), "combo_group_id": "cg_ic_open", "combo_strategy": "IRON CONDOR"},
+            {**self._mk_exec(exec_id="ic_x1", dt_et="2026-08-10 11:00:00", symbol="SPY 260821P540", underlying="SPY", asset_type="OPTION", multiplier="100", side="SELL", pos_effect="TO CLOSE", qty="1", price="0.30"), "combo_group_id": "cg_ic_close", "combo_strategy": "IRON CONDOR"},
+            {**self._mk_exec(exec_id="ic_x2", dt_et="2026-08-10 11:00:05", symbol="SPY 260821P545", underlying="SPY", asset_type="OPTION", multiplier="100", side="BUY", pos_effect="TO CLOSE", qty="1", price="1.00"), "combo_group_id": "cg_ic_close", "combo_strategy": "IRON CONDOR"},
+            {**self._mk_exec(exec_id="ic_x3", dt_et="2026-08-10 11:00:05", symbol="SPY 260821C565", underlying="SPY", asset_type="OPTION", multiplier="100", side="BUY", pos_effect="TO CLOSE", qty="1", price="1.00"), "combo_group_id": "cg_ic_close", "combo_strategy": "IRON CONDOR"},
+            {**self._mk_exec(exec_id="ic_x4", dt_et="2026-08-10 11:00:10", symbol="SPY 260821C570", underlying="SPY", asset_type="OPTION", multiplier="100", side="SELL", pos_effect="TO CLOSE", qty="1", price="0.30"), "combo_group_id": "cg_ic_close", "combo_strategy": "IRON CONDOR"},
+        ]
+        self.db.ingest_executions(execs)
+        self.db.rebuild_trades()
+
+        conn = self.db._connect()
+        try:
+            scan = JournalDB._scan_closed_trade_executions(conn, "", [])
+            rows = conn.execute("SELECT trade_id, symbol, legs_json FROM trades WHERE status='CLOSED'").fetchall()
+        finally:
+            conn.close()
+        by_sym = {str(r["symbol"]): scan[str(r["trade_id"])] for r in rows}
+        self.assertEqual(by_sym["AAPL"]["exec_style"], "oneshot")
+        self.assertEqual(by_sym["AAPL"]["cluster_count"], 2)
+        self.assertEqual(by_sym["MSFT"]["exec_style"], "oneshot")
+        self.assertEqual(by_sym["NVDA"]["exec_style"], "scale_in")
+        self.assertTrue(by_sym["NVDA"]["is_avg_down"])
+        self.assertEqual(by_sym["AMD"]["exec_style"], "scale_in")
+        self.assertTrue(by_sym["AMD"]["is_avg_down"])
+        self.assertEqual(by_sym["META"]["exec_style"], "scale_in")
+        self.assertFalse(by_sym["META"]["is_avg_down"])
+        self.assertEqual(by_sym["GOOG"]["exec_style"], "scale_out")
+        self.assertFalse(by_sym["GOOG"]["is_avg_down"])
+
+        ic_rows = [r for r in rows if r["legs_json"]]
+        self.assertEqual(len(ic_rows), 1)
+        ic_scan = scan[str(ic_rows[0]["trade_id"])]
+        self.assertEqual(ic_scan["exec_style"], "oneshot")
+        self.assertEqual(ic_scan["peak_qty"], Decimal("1"))
+        self.assertFalse(ic_scan["is_avg_down"])
+
+        st = self.db.get_detailed_stats()
+        m = st["metrics"]
+        es_bd = {b["label"]: b["trades"] for b in st["breakdowns"]["execution_style"]}
+        self.assertEqual(sum(es_bd.values()), m["total_trades"])
+        self.assertEqual(es_bd["1-Shot"], 3)
+        self.assertEqual(es_bd["Scale-Out"], 1)
+        self.assertEqual(es_bd["Scale-In (Other)"], 1)
+        self.assertEqual(es_bd["Scale-In (Avg Down)"], 2)
+        self.assertEqual(m["oneshot_trades_count"], 3)
+        self.assertEqual(m["scaled_trades_count"], 4)
+
+    def test_frontend_session_behavior_tab_nav_snapshot_and_oversized_drilldown_js(self) -> None:
+        html_txt = journal_server.DASHBOARD_HTML_TEMPLATE
+        m_script = re.search(r"<script>(.*)</script>", html_txt, re.DOTALL)
+        assert m_script is not None
+        js_code = m_script.group(1)
+
+        # Static DOM checks for #reportBehaviorCards, 6th tab, Tile 38 oversized drilldown
+        html_ids = set(re.findall(r'\bid="([^"]+)"', html_txt))
+        js_ids = set(re.findall(r'document\.getElementById\("([^"]+)"\)', js_code))
+        self.assertEqual(js_ids - html_ids, set())
+        self.assertIn("reportBehaviorCards", html_ids)
+        self.assertIn('data-rtab="session_behavior"', html_txt)
+        self.assertIn('oversized: "Oversized Trades (>1.5x Regime Baseline)"', js_code)
+        self.assertIn('drill: m.oversized_ready ? "oversized" : ""', js_code)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        def _extract_fn(src: str, sig: str) -> str:
+            idx = src.index(sig)
+            brace = src.index("{", idx)
+            depth = 0
+            in_str = None
+            esc_ch = False
+            in_sl = False
+            in_ml = False
+            i = brace
+            while i < len(src):
+                ch = src[i]
+                nxt = src[i + 1] if i + 1 < len(src) else ""
+                if in_sl:
+                    if ch == "\n":
+                        in_sl = False
+                elif in_ml:
+                    if ch == "*" and nxt == "/":
+                        in_ml = False
+                        i += 1
+                elif in_str:
+                    if esc_ch:
+                        esc_ch = False
+                    elif ch == "\\":
+                        esc_ch = True
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch == "/" and nxt == "/":
+                        in_sl = True
+                        i += 1
+                    elif ch == "/" and nxt == "*":
+                        in_ml = True
+                        i += 1
+                    elif ch in ("'", '"', "`"):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return src[idx : i + 1]
+                i += 1
+            raise AssertionError(f"Could not extract {sig}")
+
+        fns_js = "\n\n".join(
+            _extract_fn(js_code, sig)
+            for sig in (
+                "function captureNavFilterSnapshot(",
+                "function restoreNavFilterSnapshot(",
+                "function getReportTableSpecs(",
+                "function renderSessionBehaviorCharts(",
+                "function renderBreakdownTable(",
+                "function renderActiveReportTab(",
+                "function renderStatsDrilldownTable(",
+            )
+        )
+        harness = (
+            "const assert = require('assert');\n"
+            "function esc(s) { return String(s === null || s === undefined ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;'); }\n"
+            "function fmtMoney(v, sp) { const n = Number(v || 0); return (n < 0 ? '-$' : (n > 0 && sp ? '+$' : '$')) + Math.abs(n).toFixed(2); }\n"
+            "function fmtR(v, sp) { const n = Number(v || 0); return (n < 0 ? '-' : (n > 0 && sp ? '+' : '')) + Math.abs(n).toFixed(2) + 'R'; }\n"
+            "function fmtInt(v) { return String(Math.round(Number(v || 0))); }\n"
+            "function fmtShares(v) { return String(Number(v || 0)); }\n"
+            "function fmtHold(s) { return String(s) + 's'; }\n"
+            "function fmtSpreadPrice(p) { return '$' + Number(p || 0).toFixed(2); }\n"
+            "function pnlClass(v) { return Number(v) > 0 ? 'pos' : (Number(v) < 0 ? 'neg' : 'flat'); }\n"
+            "function normalizePriceFilterObj(p) { return Object.assign({ min: null, max: null, max_lt: null }, p || {}); }\n"
+            "function safeStorageSet() {}\n"
+            "function applyWeekModeButtons() {}\n"
+            "function syncFilterBarHighlights() {}\n"
+            "function syncStatsSubTabUi() {}\n"
+            "function switchView() {}\n"
+            "function getActiveTodBreakdown() { return { rows: [], title: '1H', fmt: x => x }; }\n"
+            "function shortDowLabel(x) { return x; }\n"
+            "function buildTopSymbolsChartRows(r) { return r; }\n"
+            "function renderDonutChart() {}\n"
+            "function renderEquityCurveChart() {}\n"
+            "const chartCalls = [];\n"
+            "function renderHorizontalBarChart(el, rows, opts) { chartCalls.push({ id: el && el.id, rows, opts }); }\n"
+            "function makeNode(tag, id) {\n"
+            "  const attrs = {}; const listeners = {}; const cls = new Set();\n"
+            "  const n = {\n"
+            "    tagName: (tag || 'DIV').toUpperCase(), id: id || '', style: {}, innerHTML: '', textContent: '', value: '', className: '', children: [],\n"
+            "    classList: { toggle: (c, f) => { if (f) cls.add(c); else cls.delete(c); }, add: c => cls.add(c), remove: c => cls.delete(c), contains: c => cls.has(c) },\n"
+            "    setAttribute: (k, v) => { attrs[k] = String(v); }, getAttribute: k => (k in attrs ? attrs[k] : null),\n"
+            "    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); },\n"
+            "    click: () => { (listeners.click || []).forEach(fn => fn({ target: n })); },\n"
+            "    appendChild: c => { if (c && c.isFrag) { c.children.forEach(x => n.appendChild(x)); c.children = []; return c; } n.children.push(c); return c; },\n"
+            "    removeChild: c => { const i = n.children.indexOf(c); if (i >= 0) n.children.splice(i, 1); return c; },\n"
+            "    get firstChild() { return n.children[0] || null; },\n"
+            "    querySelector: sel => {\n"
+            "      if (sel.startsWith('#')) return makeNode('div', sel.slice(1));\n"
+            "      return null;\n"
+            "    },\n"
+            "    querySelectorAll: sel => {\n"
+            "      if (sel === '.subtab') {\n"
+            "        const matches = [...n.innerHTML.matchAll(/data-tkey=\"([^\"]+)\"/g)];\n"
+            "        n._pills = matches.map(m => {\n"
+            "          const p = makeNode('button'); p.setAttribute('data-tkey', m[1]); return p;\n"
+            "        });\n"
+            "        return n._pills;\n"
+            "      }\n"
+            "      return [];\n"
+            "    }\n"
+            "  };\n"
+            "  return n;\n"
+            "}\n"
+            "const dom = {};\n"
+            "['reportBehaviorCards','reportChartsHost','breakdownTablePills','breakdownTableHead','breakdownTableBody','breakdownTableTitle','modeNetBtn','modeGrossBtn','drilldownTableBody','drilldownControlsBar','drillFilterSymBtn'].forEach(id => { dom[id] = makeNode('div', id); });\n"
+            "const tabBtns = ['days_times','session_behavior'].map(k => { const b = makeNode('button'); b.setAttribute('data-rtab', k); return b; });\n"
+            "const document = {\n"
+            "  getElementById: id => dom[id] || null,\n"
+            "  querySelectorAll: sel => (sel === '#reportTabBar .report-tab' ? tabBtns : []),\n"
+            "  createElement: tag => makeNode(tag),\n"
+            "  createDocumentFragment: () => ({ isFrag: true, children: [], appendChild(c) { this.children.push(c); return c; } })\n"
+            "};\n"
+            "const state = {\n"
+            "  activeView: 'stats', calYear: 2026, calMonth: 8, calWeekMode: 'workweek', selectedDate: null,\n"
+            "  pnlMode: 'net', pnlUnitMode: 'dollar', accountFilter: 'ALL', symbol: '', priceFilter: { min: null, max: null, max_lt: null },\n"
+            "  yearFilter: 'ALL', dateFrom: '', dateTo: '', activePreset: null, scratchThreshold: 0,\n"
+            "  statsSubTab: 'overview', wldScope: 'all_closed', reportTab: 'session_behavior', tableDatasetKey: 'sizing_tiers', todTimeframe: '1h', priceHideEmpty: false,\n"
+            "  drilldownState: { open: true, subset: 'oversized', bwFilter: 'all', data: { trades: [{ date: '2026-08-04', entry_time_et: '2026-08-04 09:35:00', exit_time_et: '2026-08-04 09:40:00', symbol: 'AAPL', side: 'Long', shares: 400, avg_entry: 10, hold_seconds: 300, badge: '4.00x base', pnl: -200 }] } },\n"
+            "  statsCache: {\n"
+            "    metrics: { total_trades: 4, non_equity_trades: 0 }, r_metrics: {}, equity_curve: {},\n"
+            "    session_diagnostics: {\n"
+            "      flip_floor: 50, total_days: 2,\n"
+            "      cushion: { days: 2, held_days: 1, held_pct: 50.0, faded_days: 0, faded_pct: 0.0, g2r_days: 1, g2r_pct: 50.0, green_cushion_days: 1, green_cushion_kept_pct: 80.0, all_cushion_avg_peak: 300, all_cushion_avg_end: -50, all_cushion_r_days: 0, all_cushion_avg_peak_r: null, all_cushion_avg_end_r: null, post_peak_new_entry_giveback_pct: 100.0 },\n"
+            "      red_hole: { breached_days: 1, breached_ep_days: 1, r2g_days: 0, r2g_pct: 0.0, stopped_after_breach_days: 0, stopped_after_breach_pct: 0.0, post_breach_new_entries: { trades: 2, win_rate: 0.0, avg_pnl: -150, r_covered: 0, avg_r: null, partial_r: false } },\n"
+            "      first_print_and_outliers: { after_first_win: { days: 1, rest_green_days: 1, rest_green_pct: 100.0, avg_rest_pnl: 120, r_days: 0, avg_rest_r: null }, after_first_loss: { days: 1, rest_green_days: 0, rest_green_pct: 0.0, avg_rest_pnl: -200, r_days: 0, avg_rest_r: null }, loss_multi_trade_days: 1, loss_single_trade_days: 0, loss_flipped_green_ex_worst_days: 1, loss_flipped_green_ex_worst_pct: 100.0 }\n"
+            "    },\n"
+            "    breakdowns: {\n"
+            "      sizing_tiers: [{ label: '< 0.75x (Light)', trades: 1, wins: 1, losses: 0, scratches: 0, win_rate: 100, pnl: 50, avg_pnl: 50, volume: 200, r_covered: 0 }],\n"
+            "      execution_style: [{ label: '1-Shot', trades: 3, wins: 2, losses: 1, scratches: 0, win_rate: 66.7, pnl: 100, avg_pnl: 33.33, volume: 600, r_covered: 0 }],\n"
+            "      prior_loss_streak: [{ label: 'After 0 Losses', trades: 4, wins: 2, losses: 2, scratches: 0, win_rate: 50, pnl: -50, avg_pnl: -12.5, volume: 800, r_covered: 0 }],\n"
+            "      ticker_loss_streak: [{ label: '0 Prior Ticker Losses', trades: 4, wins: 2, losses: 2, scratches: 0, win_rate: 50, pnl: -50, avg_pnl: -12.5, volume: 800, r_covered: 0 }],\n"
+            "      day_of_week: [], month_of_year: [], hold_duration: []\n"
+            "    }\n"
+            "  }\n"
+            "};\n"
+            + fns_js
+            + "\n"
+            "// 1. Session & Behavior renders 3 diagnostic cards + paired charts\n"
+            "renderActiveReportTab();\n"
+            "assert.strictEqual(dom.reportBehaviorCards.style.display, 'grid');\n"
+            "assert.strictEqual((dom.reportBehaviorCards.innerHTML.match(/class=\"beh-diag-card\"/g) || []).length, 3);\n"
+            "assert.ok(dom.reportBehaviorCards.innerHTML.includes('Green-Close Peak Kept:'));\n"
+            "assert.ok(dom.reportChartsHost.innerHTML.includes('Position Sizing Tiers'));\n"
+            "assert.strictEqual(chartCalls.length, 2);\n"
+            "// 2. Clicking execution_style sub-pill updates BOTH charts and breakdown table\n"
+            "const esPill = dom.breakdownTablePills._pills.find(p => p.getAttribute('data-tkey') === 'execution_style');\n"
+            "assert.ok(esPill);\n"
+            "esPill.click();\n"
+            "assert.strictEqual(state.tableDatasetKey, 'execution_style');\n"
+            "assert.ok(dom.reportChartsHost.innerHTML.includes('Execution Style'));\n"
+            "assert.ok(dom.breakdownTableBody.innerHTML.includes('1-Shot'));\n"
+            "assert.strictEqual(chartCalls.length, 4);\n"
+            "// 3. R mode with r_covered==0 renders em-dash, never 0.00R\n"
+            "state.pnlUnitMode = 'r';\n"
+            "renderActiveReportTab();\n"
+            "assert.ok(!dom.reportBehaviorCards.innerHTML.includes('0.00R'));\n"
+            "assert.ok(dom.reportBehaviorCards.innerHTML.includes('\\u2014'));\n"
+            "// 4. Capture & restore nav snapshot round-trips reportTab and tableDatasetKey\n"
+            "const snap = captureNavFilterSnapshot();\n"
+            "assert.strictEqual(snap.reportTab, 'session_behavior');\n"
+            "assert.strictEqual(snap.tableDatasetKey, 'execution_style');\n"
+            "// 5. Switching away from session_behavior hides & clears #reportBehaviorCards\n"
+            "state.reportTab = 'days_times';\n"
+            "state.tableDatasetKey = 'day_of_week';\n"
+            "renderActiveReportTab();\n"
+            "assert.strictEqual(dom.reportBehaviorCards.style.display, 'none');\n"
+            "assert.strictEqual(dom.reportBehaviorCards.innerHTML, '');\n"
+            "// Restore snapshot brings back session_behavior & execution_style\n"
+            "restoreNavFilterSnapshot(snap);\n"
+            "assert.strictEqual(state.reportTab, 'session_behavior');\n"
+            "assert.strictEqual(state.tableDatasetKey, 'execution_style');\n"
+            "assert.strictEqual(dom.reportBehaviorCards.style.display, 'grid');\n"
+            "// 6. Oversized drilldown badge receives .warn styling\n"
+            "renderStatsDrilldownTable();\n"
+            "const rowTr = dom.drilldownTableBody.children[0];\n"
+            "const badgeSpan = rowTr.children[7].children[0];\n"
+            "assert.strictEqual(badgeSpan.className, 'drilldown-badge warn');\n"
+            "assert.strictEqual(badgeSpan.textContent, '4.00x base');\n"
+            "console.log('SESSION_BEHAVIOR_JS_OK');\n"
+        )
+        run_sb = _run_node_harness(node_bin, self.tmp_path, "session_behavior_harness.js", harness)
+        self.assertEqual(run_sb.returncode, 0, msg=f"Session & Behavior JS harness failed:\nSTDOUT: {run_sb.stdout}\nSTDERR: {run_sb.stderr}")
+        self.assertIn("SESSION_BEHAVIOR_JS_OK", run_sb.stdout)
+
 
 class TestTailscaleServeRemoteAccessPhase1(SandboxedJournalTestCase):
     """Phase 1 Tailscale Serve (`https://*.ts.net` -> `127.0.0.1`) security, routing, lifecycle & redaction suite."""
@@ -40086,7 +40598,9 @@ class TestWinLossDaysComparisonReport(SandboxedJournalTestCase):
                 self.assertEqual(resp.status, 200)
                 payload = json.loads(resp.read().decode("utf-8"))
             self.assertIn("win_loss_days", payload)
+            self.assertIn("session_diagnostics", payload)
             wld_http = payload["win_loss_days"]["all_closed"]
+            self.assertIn("behavior", wld_http)
             self.assertEqual(wld_http["win_days"]["day_count"], 1)
             self.assertEqual(wld_http["loss_days"]["day_count"], 1)
         finally:
@@ -40119,6 +40633,7 @@ class TestWinLossDaysComparisonReport(SandboxedJournalTestCase):
             "wldScopeNotice",
             "wldTableHost",
             "wldBasisFootnote",
+            "reportBehaviorCards",
         ):
             self.assertIn(req_id, html_ids)
         self.assertIn("ctrl.focusSpotlightTrade = function(", js_code)
@@ -40130,11 +40645,15 @@ class TestWinLossDaysComparisonReport(SandboxedJournalTestCase):
         self.assertGreater(lds_s.find('await loadAiReviewsForScope("range")'), 0)
         self.assertLess(lds_s.find("renderWinLossDaysReport();"), lds_s.find('await loadAiReviewsForScope("range")'))
         self.assertLess(lds_s.find("syncStatsSubTabUi();"), lds_s.find('await loadAiReviewsForScope("range")'))
-        # Verify captureNavFilterSnapshot / restoreNavFilterSnapshot preserve statsSubTab & wldScope
+        # Verify captureNavFilterSnapshot / restoreNavFilterSnapshot preserve statsSubTab, wldScope, reportTab & tableDatasetKey
         self.assertIn("statsSubTab: state.statsSubTab", js_code)
         self.assertIn("wldScope: state.wldScope", js_code)
+        self.assertIn("reportTab: state.reportTab", js_code)
+        self.assertIn("tableDatasetKey: state.tableDatasetKey", js_code)
         self.assertIn("if (snap.statsSubTab) state.statsSubTab = snap.statsSubTab;", js_code)
         self.assertIn("if (snap.wldScope) state.wldScope = snap.wldScope;", js_code)
+        self.assertIn("if (snap.reportTab) state.reportTab = snap.reportTab;", js_code)
+        self.assertIn("if (snap.tableDatasetKey) state.tableDatasetKey = snap.tableDatasetKey;", js_code)
 
         # 3. Node.js syntax check + behavioral harness
         node_bin = shutil.which("node")
@@ -40248,8 +40767,11 @@ class TestWinLossDaysComparisonReport(SandboxedJournalTestCase):
             "assert.strictEqual(dom.statsOverviewPane.style.display, 'none');",
             "assert.strictEqual(dom.statsWinLossDaysPane.style.display, '');",
             "const rowMatches = dom.wldTableHost.innerHTML.match(/<tr class=\"wld-row\">/g) || [];",
-            "assert.strictEqual(rowMatches.length, 30, 'Expected exact 30 comparison rows, got ' + rowMatches.length);",
+            "assert.strictEqual(rowMatches.length, 45, 'Expected exact 45 core comparison rows when conditional session rows are empty, got ' + rowMatches.length);",
             "assert.ok(dom.wldTableHost.innerHTML.includes('wld-delta-chip'), 'Expected neutral comparison delta chips');",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('Session Windows &amp; Opening Tone'));",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('Intraday Trajectory &amp; Tail Resilience'));",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('Sizing, Execution &amp; Behavioral Discipline'));",
             "assert.strictEqual(dom.wldOpenBatchRiskBtn.style.display, 'none');",
             "",
             "// B. Instant $ <-> R hook updates Win vs. Loss Days BEFORE refreshCurrentView resolves",
@@ -40296,12 +40818,28 @@ class TestWinLossDaysComparisonReport(SandboxedJournalTestCase):
             "      flat_days: { day_count: 0 }, unit_counts: { equity_trades_count: 2 },",
             "      r_summary: { r_covered_trades: 0, r_total_trades: 2, r_coverage_pct: 0.0 },",
             "      comparison_cues: {},",
+            "      behavior: {",
+            "        flip_floor: 50.0,",
+            "        win_days: {",
+            "          session_windows: { pre_0930: { trades: 1, wins: 1, losses: 0, win_rate: 100, trade_share_pct: 50, total_pnl: 100, avg_daily_pnl: 100, r_covered: 0, total_r: null, avg_daily_r: null, partial_r: false }, open_0930_1030: { trades: 1, wins: 1, losses: 0, win_rate: 100, trade_share_pct: 50, total_pnl: 200, avg_daily_pnl: 200, r_covered: 0, total_r: null, avg_daily_r: null, partial_r: false }, mid_1030_1400: { trades: 0 }, late_1400_1600: { trades: 0 }, ah_1600_plus: { trades: 1, wins: 1, losses: 0, win_rate: 100, trade_share_pct: 10, total_pnl: 10, avg_daily_pnl: 10, r_covered: 0, total_r: null, avg_daily_r: null, partial_r: false }, carried_in: { trades: 1, wins: 1, losses: 0, win_rate: 100, trade_share_pct: 10, total_pnl: 20, avg_daily_pnl: 20, r_covered: 0, total_r: null, avg_daily_r: null, partial_r: false } },",
+            "          flips: { r2g_days: 1, r2g_pct: 100.0, best_r2g_day: { date: '2026-08-03', pnl: 300, trough_pnl: -80, bounce_pnl: 380, r: null, trough_r: null, bounce_r: null, r_trades: 0, trades: 2, partial_r: false, lot_day_pnl: 180, basis_mismatch: true }, g2r_days: 0, g2r_pct: 0.0, worst_g2r_day: null }",
+            "        },",
+            "        loss_days: { session_windows: {}, flips: { r2g_days: 0, g2r_days: 0, worst_g2r_day: null } },",
+            "        cues: {}",
+            "      },",
             "      basis: { closed_trade_days: 1, closed_win_days: 1, closed_loss_days: 0, closed_flat_days: 0, lot_trading_days: 2, lot_win_days: 2, lot_loss_days: 0, mismatched_dates_count: 2, has_lot_day_divergence: true }",
             "    },",
             "    intraday_only: { total_days: 0, total_trades: 0, win_days: { day_count: 0, r_metrics: {} }, loss_days: { day_count: 0, r_metrics: {} }, flat_days: { day_count: 0 }, unit_counts: {}, r_summary: {}, comparison_cues: {} }",
             "  }",
             "};",
             "renderWinLossDaysReport();",
+            "const condRowMatches = dom.wldTableHost.innerHTML.match(/<tr class=\"wld-row\">/g) || [];",
+            "assert.strictEqual(condRowMatches.length, 48, 'Expected 48 rows when all 3 conditional session windows are active, got ' + condRowMatches.length);",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('Before 09:30 ET (by entry)'));",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('16:00+ ET (After-Hours, by entry)'));",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('Carried-In (Multi-Day)'));",
+            "assert.ok(dom.wldTableHost.innerHTML.includes('R2G: 1/1 (100.0%)'));",
+            "assert.ok(!dom.wldTableHost.innerHTML.includes('0.00R'), 'Non-empty untagged subsets must never render 0.00R');",
             "assert.ok(dom.wldTableHost.innerHTML.includes('wld-r-hint'), 'Expected R-tagging hint banner when 0 R-tagged in R mode');",
             "assert.ok(dom.wldTableHost.innerHTML.includes('Session shows +$180.00 lot-realized'), 'Expected basis_mismatch subtext');",
             "assert.strictEqual(dom.wldBasisFootnote.style.display, 'block');",
@@ -40391,6 +40929,182 @@ class TestWinLossDaysComparisonReport(SandboxedJournalTestCase):
         harness_file.write_text(harness_code, encoding="utf-8")
         run_h = subprocess.run([node_bin, str(harness_file)], capture_output=True, text=True, timeout=10.0)
         self.assertEqual(run_h.returncode, 0, msg=f"Node WLD harness failed:\nSTDOUT:\n{run_h.stdout}\nSTDERR:\n{run_h.stderr}")
+
+    def test_session_diagnostics_bounded_ratios_zero_r_guards_flips_ex1_and_r_invariance(self) -> None:
+        # 1. Opposite-sign post-peak drag decomposition strictly bounded in [0.0, 100.0]
+        # Day A (2026-09-01): Peak +$500 at 09:35; prior-open T2 closes -$800 at 09:40; new-entry T3 closes +$300 at 09:50
+        # -> Giveback = $500, new_pnl = +$300 (new_drag = 0), prior_pnl = -$800 (prior_drag = 800) => 0.0% (never -60%!)
+        day_a_execs = [
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "10.00", "2026-09-01T13:30:00Z", "2026-09-01 09:30:00", "2026-09-01", 901),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "15.00", "2026-09-01T13:35:00Z", "2026-09-01 09:35:00", "2026-09-01", 902),
+            self._eq_exec("MSFT", "BUY", "TO OPEN", "100", "20.00", "2026-09-01T13:32:00Z", "2026-09-01 09:32:00", "2026-09-01", 903),
+            self._eq_exec("MSFT", "SELL", "TO CLOSE", "100", "12.00", "2026-09-01T13:40:00Z", "2026-09-01 09:40:00", "2026-09-01", 904),
+            self._eq_exec("NVDA", "BUY", "TO OPEN", "100", "10.00", "2026-09-01T13:45:00Z", "2026-09-01 09:45:00", "2026-09-01", 905),
+            self._eq_exec("NVDA", "SELL", "TO CLOSE", "100", "13.00", "2026-09-01T13:50:00Z", "2026-09-01 09:50:00", "2026-09-01", 906),
+        ]
+        self.db.ingest_executions(day_a_execs)
+        st_a = self.db.get_detailed_stats()
+        sd_a = st_a["session_diagnostics"]
+        self.assertEqual(sd_a["cushion"]["post_peak_new_entry_giveback_pct"], 0.0)
+        self.assertGreaterEqual(sd_a["cushion"]["green_cushion_kept_pct"], 0.0)
+        self.assertLessEqual(sd_a["cushion"]["green_cushion_kept_pct"], 100.0)
+
+        # Reverse test in a clean temp DB: new_pnl = -$800, prior_pnl = +$300 after peak_ep -> 100.0% (never +160%!)
+        rev_db = JournalDB(str(self.tmp_path / "rev_drag.db"))
+        rev_execs = [
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "10.00", "2026-09-02T13:30:00Z", "2026-09-02 09:30:00", "2026-09-02", 911),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "15.00", "2026-09-02T13:35:00Z", "2026-09-02 09:35:00", "2026-09-02", 912),
+            # Prior-open MSFT opened at 09:32, closes at 09:50 for +$300
+            self._eq_exec("MSFT", "BUY", "TO OPEN", "100", "20.00", "2026-09-02T13:32:00Z", "2026-09-02 09:32:00", "2026-09-02", 913),
+            # New entry NVDA opened at 09:36 (> peak_ep), closes at 09:40 for -$800 (G2R to -$300, then MSFT brings back to $0)
+            self._eq_exec("NVDA", "BUY", "TO OPEN", "100", "20.00", "2026-09-02T13:36:00Z", "2026-09-02 09:36:00", "2026-09-02", 914),
+            self._eq_exec("NVDA", "SELL", "TO CLOSE", "100", "12.00", "2026-09-02T13:40:00Z", "2026-09-02 09:40:00", "2026-09-02", 915),
+            self._eq_exec("MSFT", "SELL", "TO CLOSE", "100", "23.00", "2026-09-02T13:50:00Z", "2026-09-02 09:50:00", "2026-09-02", 916),
+        ]
+        rev_db.ingest_executions(rev_execs)
+        sd_rev = rev_db.get_detailed_stats()["session_diagnostics"]
+        self.assertEqual(sd_rev["cushion"]["post_peak_new_entry_giveback_pct"], 100.0)
+
+        # 2. Net-negative cushion range, flip tie-breakers, Ex-1 1-trade exclusion, zero-1R guards, phase additivity, $ <-> R invariance
+        diag_db = JournalDB(str(self.tmp_path / "diag_full.db"))
+        diag_execs = [
+            # Day 1 (2026-09-10, WIN +$150, R2G bounce = $350 from -$200 trough):
+            # T1 premarket 09:15 -> 09:20: -$200; T2 open 09:35 -> 09:45: +$350
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "10.00", "2026-09-10T13:15:00Z", "2026-09-10 09:15:00", "2026-09-10", 1001),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "8.00", "2026-09-10T13:20:00Z", "2026-09-10 09:20:00", "2026-09-10", 1002),
+            self._eq_exec("MSFT", "BUY", "TO OPEN", "100", "10.00", "2026-09-10T13:35:00Z", "2026-09-10 09:35:00", "2026-09-10", 1003),
+            self._eq_exec("MSFT", "SELL", "TO CLOSE", "100", "13.50", "2026-09-10T13:45:00Z", "2026-09-10 09:45:00", "2026-09-10", 1004),
+            # Day 2 (2026-09-11, WIN +$150, EQUAL R2G bounce = $350 from -$200 trough -> tie-breaker picks earliest date 2026-09-10!)
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "10.00", "2026-09-11T13:35:00Z", "2026-09-11 09:35:00", "2026-09-11", 1005),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "8.00", "2026-09-11T13:40:00Z", "2026-09-11 09:40:00", "2026-09-11", 1006),
+            self._eq_exec("MSFT", "BUY", "TO OPEN", "100", "10.00", "2026-09-11T14:35:00Z", "2026-09-11 10:35:00", "2026-09-11", 1007),
+            self._eq_exec("MSFT", "SELL", "TO CLOSE", "100", "13.50", "2026-09-11T14:45:00Z", "2026-09-11 10:45:00", "2026-09-11", 1008),
+            # Day 3 (2026-09-14, LOSS -$400, G2R giveback = $700 from +$300 peak; multi-trade day flips green ex-worst -$700!)
+            self._eq_exec("NVDA", "BUY", "TO OPEN", "100", "10.00", "2026-09-14T13:35:00Z", "2026-09-14 09:35:00", "2026-09-14", 1009),
+            self._eq_exec("NVDA", "SELL", "TO CLOSE", "100", "13.00", "2026-09-14T13:45:00Z", "2026-09-14 09:45:00", "2026-09-14", 1010),
+            self._eq_exec("NVDA", "BUY", "TO OPEN", "100", "20.00", "2026-09-14T15:00:00Z", "2026-09-14 11:00:00", "2026-09-14", 1011),
+            self._eq_exec("NVDA", "SELL", "TO CLOSE", "100", "13.00", "2026-09-14T15:10:00Z", "2026-09-14 11:10:00", "2026-09-14", 1012),
+            # Day 4 (2026-09-15, LOSS -$400, EQUAL G2R giveback = $700 from +$300 peak -> tie-breaker picks 2026-09-14!)
+            # Also includes multi-day partial lot mismatch setup: buy 200 AMD on Day 3, sell 100 Day 3, sell 100 Day 5 -> skip here, keep Day 4 clean G2R
+            self._eq_exec("AMD", "BUY", "TO OPEN", "100", "10.00", "2026-09-15T13:35:00Z", "2026-09-15 09:35:00", "2026-09-15", 1013),
+            self._eq_exec("AMD", "SELL", "TO CLOSE", "100", "13.00", "2026-09-15T13:45:00Z", "2026-09-15 09:45:00", "2026-09-15", 1014),
+            self._eq_exec("AMD", "BUY", "TO OPEN", "100", "20.00", "2026-09-15T18:05:00Z", "2026-09-15 14:05:00", "2026-09-15", 1015),
+            self._eq_exec("AMD", "SELL", "TO CLOSE", "100", "13.00", "2026-09-15T18:10:00Z", "2026-09-15 14:10:00", "2026-09-15", 1016),
+            # Day 5 (2026-09-16, 1-TRADE LOSS -$100 -> MUST be excluded from Ex-Worst multi_trade_days denominator!)
+            self._eq_exec("META", "BUY", "TO OPEN", "100", "10.00", "2026-09-16T20:10:00Z", "2026-09-16 16:10:00", "2026-09-16", 1017),
+            self._eq_exec("META", "SELL", "TO CLOSE", "100", "9.00", "2026-09-16T20:15:00Z", "2026-09-16 16:15:00", "2026-09-16", 1018),
+        ]
+        diag_db.ingest_executions(diag_execs)
+        st_no_r = diag_db.get_detailed_stats()
+        beh_no_r = st_no_r["win_loss_days"]["all_closed"]["behavior"]
+        ov_no_r = st_no_r["session_diagnostics"]
+
+        # Net-negative cushion range: 2 green cushion days (+150, +150) + 2 G2R cushion days (-400, -400) -> avg_end = -$125 < 0!
+        self.assertEqual(ov_no_r["cushion"]["days"], 4)
+        self.assertEqual(ov_no_r["cushion"]["held_days"], 2)
+        self.assertEqual(ov_no_r["cushion"]["g2r_days"], 2)
+        self.assertEqual(ov_no_r["cushion"]["green_cushion_kept_pct"], 100.0)
+        self.assertGreater(ov_no_r["cushion"]["all_cushion_avg_peak"], 0.0)
+        self.assertLess(ov_no_r["cushion"]["all_cushion_avg_end"], 0.0)
+        self.assertIsNone(ov_no_r["cushion"]["all_cushion_avg_peak_r"])
+
+        # Tie-breakers on equal bounce / giveback pick earliest ISO date
+        self.assertEqual(beh_no_r["win_days"]["flips"]["r2g_days"], 2)
+        self.assertEqual(beh_no_r["win_days"]["flips"]["best_r2g_day"]["date"], "2026-09-10")
+        self.assertEqual(beh_no_r["win_days"]["flips"]["best_r2g_day"]["bounce_pnl"], 350.0)
+        self.assertIsNone(beh_no_r["win_days"]["flips"]["best_r2g_day"]["r"])
+        self.assertEqual(beh_no_r["loss_days"]["flips"]["g2r_days"], 2)
+        self.assertEqual(beh_no_r["loss_days"]["flips"]["worst_g2r_day"]["date"], "2026-09-14")
+        self.assertEqual(beh_no_r["loss_days"]["flips"]["worst_g2r_day"]["giveback_pnl"], 700.0)
+        self.assertIsNone(beh_no_r["loss_days"]["flips"]["worst_g2r_day"]["r"])
+
+        # 1-trade red day excluded from Ex-Worst multi_trade_days denominator (2 multi-trade, 1 single-trade)
+        ex_l = beh_no_r["loss_days"]["ex1_resilience"]
+        self.assertEqual(ex_l["multi_trade_days"], 2)
+        self.assertEqual(ex_l["single_trade_days"], 1)
+        self.assertEqual(ex_l["flipped_green_ex_worst_days"], 2)
+        self.assertEqual(ex_l["flipped_green_ex_worst_pct"], 100.0)
+
+        # Zero-1R guards: non-empty subsets with r_covered == 0 MUST return None (never 0.0)
+        w_pre = beh_no_r["win_days"]["session_windows"]["pre_0930"]
+        self.assertEqual(w_pre["trades"], 1)
+        self.assertIsNone(w_pre["total_r"])
+        self.assertIsNone(w_pre["avg_daily_r"])
+        self.assertIsNone(w_pre["avg_r"])
+        self.assertIsNone(beh_no_r["win_days"]["first_print"]["avg_r"])
+        self.assertIsNone(ov_no_r["red_hole"]["post_breach_new_entries"]["avg_r"])
+
+        # Phase additivity on both cohorts
+        for coh_k in ("win_days", "loss_days"):
+            sw_map = beh_no_r[coh_k]["session_windows"]
+            coh_ref = st_no_r["win_loss_days"]["all_closed"][coh_k]
+            self.assertEqual(sum(v["trades"] for v in sw_map.values()), coh_ref["total_trades"])
+            self.assertAlmostEqual(sum(v["total_pnl"] for v in sw_map.values()), coh_ref["total_pnl"], places=2)
+
+        # Tag ONLY Day 1's trades with 1R = $100 -> verify $ <-> R event count invariance & partial-R guards
+        conn = diag_db._connect()
+        try:
+            conn.execute("UPDATE trades SET planned_risk_dollars = 100.0 WHERE trade_date_et = '2026-09-10'")
+            conn.commit()
+        finally:
+            conn.close()
+        st_part_r = diag_db.get_detailed_stats()
+        beh_part_r = st_part_r["win_loss_days"]["all_closed"]["behavior"]
+        # Cohort membership & event counts identical after adding 1R
+        self.assertEqual(beh_part_r["win_days"]["day_count"], beh_no_r["win_days"]["day_count"])
+        self.assertEqual(beh_part_r["loss_days"]["day_count"], beh_no_r["loss_days"]["day_count"])
+        self.assertEqual(beh_part_r["win_days"]["flips"]["r2g_days"], beh_no_r["win_days"]["flips"]["r2g_days"])
+        self.assertEqual(beh_part_r["loss_days"]["flips"]["g2r_days"], beh_no_r["loss_days"]["flips"]["g2r_days"])
+        self.assertEqual(beh_part_r["loss_days"]["tail_losses"]["trades"], beh_no_r["loss_days"]["tail_losses"]["trades"])
+        self.assertEqual(beh_part_r["loss_days"]["ex1_resilience"]["flipped_green_ex_worst_days"], beh_no_r["loss_days"]["ex1_resilience"]["flipped_green_ex_worst_days"])
+        # Day 1 pre_0930 is now R-covered (-2.0R), while Day 2 mid_1030_1400 is still untagged (None, NEVER 0.0R!)
+        self.assertEqual(beh_part_r["win_days"]["session_windows"]["pre_0930"]["total_r"], -2.0)
+        self.assertEqual(beh_part_r["win_days"]["session_windows"]["mid_1030_1400"]["trades"], 1)
+        self.assertIsNone(beh_part_r["win_days"]["session_windows"]["mid_1030_1400"]["total_r"])
+        self.assertIsNone(beh_part_r["win_days"]["session_windows"]["mid_1030_1400"]["avg_daily_r"])
+
+        # All-G2R cushion scope -> green_cushion_kept_pct must be None (never negative!)
+        g2r_db = JournalDB(str(self.tmp_path / "all_g2r.db"))
+        g2r_db.ingest_executions([
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "10.00", "2026-09-20T13:30:00Z", "2026-09-20 09:30:00", "2026-09-20", 1101),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "13.00", "2026-09-20T13:35:00Z", "2026-09-20 09:35:00", "2026-09-20", 1102),
+            self._eq_exec("AAPL", "BUY", "TO OPEN", "100", "15.00", "2026-09-20T13:40:00Z", "2026-09-20 09:40:00", "2026-09-20", 1103),
+            self._eq_exec("AAPL", "SELL", "TO CLOSE", "100", "9.00", "2026-09-20T13:45:00Z", "2026-09-20 09:45:00", "2026-09-20", 1104),
+        ])
+        g2r_cush = g2r_db.get_detailed_stats()["session_diagnostics"]["cushion"]
+        self.assertEqual(g2r_cush["days"], 1)
+        self.assertEqual(g2r_cush["g2r_days"], 1)
+        self.assertIsNone(g2r_cush["green_cushion_kept_pct"])
+        self.assertEqual(g2r_cush["all_cushion_avg_peak"], 300.0)
+        self.assertEqual(g2r_cush["all_cushion_avg_end"], -300.0)
+
+        # Verify build_behavioral_digest still uses allowlisted keys only (zero session_diagnostics leakage)
+        digest = diag_db.build_behavioral_digest(scope_type="range", date_from="2026-09-01", date_to="2026-09-30")
+        self.assertNotIn("session_diagnostics", digest)
+        self.assertNotIn("win_loss_days", digest)
+
+        # Audit MEDIUM-1 & MEDIUM-2 regression: same-second ungrouped spread close must net atomically
+        # (zero phantom peak/G2R flip AND spread-safe prior_same_ticker_losses)
+        ss_db = JournalDB(str(self.tmp_path / "same_sec_spread.db"))
+        ss_execs = [
+            # Ungrouped 2-leg SPY close at exact same second 10:00:00: Leg A +$500, Leg B -$600 -> net -$100 (NO phantom +$500 peak!)
+            {**self._eq_exec("SPY 261016C550", "BUY", "TO OPEN", "1", "2.00", "2026-09-25T13:30:00Z", "2026-09-25 09:30:00", "2026-09-25", 1201), "underlying": "SPY", "asset_type": "OPTION", "multiplier": "100"},
+            {**self._eq_exec("SPY 261016C555", "SELL", "TO OPEN", "1", "8.00", "2026-09-25T13:30:00Z", "2026-09-25 09:30:00", "2026-09-25", 1202), "underlying": "SPY", "asset_type": "OPTION", "multiplier": "100"},
+            {**self._eq_exec("SPY 261016C550", "SELL", "TO CLOSE", "1", "7.00", "2026-09-25T14:00:00Z", "2026-09-25 10:00:00", "2026-09-25", 1203), "underlying": "SPY", "asset_type": "OPTION", "multiplier": "100"},
+            {**self._eq_exec("SPY 261016C555", "BUY", "TO CLOSE", "1", "14.00", "2026-09-25T14:00:00Z", "2026-09-25 10:00:00", "2026-09-25", 1204), "underlying": "SPY", "asset_type": "OPTION", "multiplier": "100"},
+            # Follow-up SPY trade at 10:10:00 -> must see exactly 1 prior SPY loss event (NOT 0 or 2), even if both legs had lost
+            self._eq_exec("SPY", "BUY", "TO OPEN", "100", "550.00", "2026-09-25T14:10:00Z", "2026-09-25 10:10:00", "2026-09-25", 1205),
+            self._eq_exec("SPY", "SELL", "TO CLOSE", "100", "549.50", "2026-09-25T14:15:00Z", "2026-09-25 10:15:00", "2026-09-25", 1206),
+        ]
+        ss_db.ingest_executions(ss_execs)
+        ss_st = ss_db.get_detailed_stats()
+        ss_beh = ss_st["win_loss_days"]["all_closed"]["behavior"]
+        self.assertEqual(ss_beh["loss_days"]["flips"]["g2r_days"], 0)
+        self.assertEqual(ss_beh["loss_days"]["trajectory"]["avg_peak_pnl"], 0.0)
+        self.assertEqual(ss_beh["loss_days"]["discipline"]["same_ticker_revenge"]["trades"], 0)
+        tls_map = {b["label"]: b["trades"] for b in ss_st["breakdowns"]["ticker_loss_streak"]}
+        self.assertEqual(tls_map["1 Prior Ticker Loss"], 1)
+        self.assertEqual(tls_map["2 Prior Ticker Losses"], 0)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):

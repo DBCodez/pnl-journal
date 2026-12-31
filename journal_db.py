@@ -4291,6 +4291,7 @@ STATS_DRILLDOWN_SUBSETS = frozenset(
         "tilt_streak",
         "ticker_churn",
         "best_worst_ticker",
+        "oversized",
     }
 )
 
@@ -4701,6 +4702,37 @@ FILL_SPAN_BUCKETS_ORDERED = [
     "$5 - $9.99",
     "$10+",
 ]
+
+SIZING_TIERS_ORDERED = [
+    "< 0.75x (Light)",
+    "0.75x \u2013 1.50x (Normal)",
+    "1.50x \u2013 2.50x (Oversized)",
+    "> 2.50x (Heavy)",
+]
+SIZING_TIER_UNCOVERED = "Uncovered (<5 in regime)"
+
+EXECUTION_STYLE_BUCKETS_ORDERED = [
+    "1-Shot",
+    "Scale-Out",
+    "Scale-In (Other)",
+    "Scale-In (Avg Down)",
+]
+
+PRIOR_LOSS_STREAK_BUCKETS_ORDERED = [
+    "After 0 Losses",
+    "After 1 Loss",
+    "After 2 Losses",
+    "After 3+ Losses (Tilt)",
+]
+
+TICKER_LOSS_STREAK_BUCKETS_ORDERED = [
+    "0 Prior Ticker Losses",
+    "1 Prior Ticker Loss",
+    "2 Prior Ticker Losses",
+    "3+ Prior Ticker Losses",
+]
+
+BEHAVIOR_CARRIED_IN_BUCKET = "Carried-In / N/A"
 
 
 def classify_fill_price_span(price_span: Any) -> str:
@@ -22587,13 +22619,16 @@ class JournalDB:
         t_params: Sequence[Any],
     ) -> Dict[str, Dict[str, Any]]:
         """Single linear pass over `trade_executions` for filtered CLOSED non-excluded trades.
-        Computes per-trade `(min_fill, max_fill, max_leg_span, peak_qty, cluster_count)`
-        computing price span per contract leg (never cross-leg price diff on spreads) and
-        normalizing `peak_qty` by `contracts_per_unit` on multi-leg spreads."""
+        Computes per-trade `(min_fill, max_fill, max_leg_span, peak_qty, cluster_count,
+        entry_clusters, exit_clusters, exec_style, is_avg_down)` computing price span per
+        contract leg (never cross-leg price diff on spreads), coalescing `0..2s` ECN sweeps
+        independently per `(leg_role, exec_symbol)`, and normalizing `peak_qty` by
+        `contracts_per_unit` on multi-leg spreads."""
         exec_rows = conn.execute(
             f"""
             SELECT te.trade_id, te.leg_role, te.matched_qty, te.price, te.exec_time_et,
-                   e.symbol AS exec_symbol, t.legs_json AS trade_legs_json
+                   e.symbol AS exec_symbol, t.legs_json AS trade_legs_json,
+                   t.side AS trade_side
               FROM trade_executions te
               JOIN trades t ON t.trade_id = te.trade_id
               LEFT JOIN executions e ON e.exec_id = te.exec_id
@@ -22606,17 +22641,42 @@ class JournalDB:
             list(t_params),
         ).fetchall()
 
+        _epoch_ref = dt.datetime(1970, 1, 1)
+        _et_sec_cache: Dict[str, Optional[int]] = {}
+
+        def _et_sec(s: str) -> Optional[int]:
+            if s in _et_sec_cache:
+                return _et_sec_cache[s]
+            s_clean = s.strip()
+            if not s_clean:
+                _et_sec_cache[s] = None
+                return None
+            try:
+                d_obj = dt.datetime.fromisoformat(s_clean)
+                if d_obj.tzinfo is not None:
+                    d_obj = d_obj.replace(tzinfo=None)
+                val: Optional[int] = int((d_obj - _epoch_ref).total_seconds())
+            except Exception:
+                val = None
+            _et_sec_cache[s] = val
+            return val
+
         out: Dict[str, Dict[str, Any]] = {}
         cur_tid: Optional[str] = None
         cur_legs_json: str = ""
+        cur_side: str = "Long"
         per_leg_min: Dict[str, Decimal] = {}
         per_leg_max: Dict[str, Decimal] = {}
         min_f: Optional[Decimal] = None
         max_f: Optional[Decimal] = None
         open_q = DEC_ZERO
         peak_q = DEC_ZERO
-        clusters = 0
-        last_ck: Optional[Tuple[str, str]] = None
+        role_leg_start_ep: Dict[Tuple[str, str], int] = {}
+        role_leg_clusters: Dict[Tuple[str, str], int] = {}
+        c1_qty = DEC_ZERO
+        c1_notional = DEC_ZERO
+        add_qty = DEC_ZERO
+        add_notional = DEC_ZERO
 
         def _flush() -> None:
             if cur_tid is not None:
@@ -22633,12 +22693,44 @@ class JournalDB:
                     sp_v = max(DEC_ZERO, mx_v - mn_v)
                     if max_span is None or sp_v > max_span:
                         max_span = sp_v
+                entry_clusters = max(
+                    (c for (rl, _), c in role_leg_clusters.items() if rl == "ENTRY"),
+                    default=0,
+                )
+                exit_clusters = max(
+                    (c for (rl, _), c in role_leg_clusters.items() if rl == "EXIT"),
+                    default=0,
+                )
+                cluster_count = entry_clusters + exit_clusters
+                if cluster_count <= 2:
+                    exec_style = "oneshot"
+                elif entry_clusters >= 2:
+                    exec_style = "scale_in"
+                else:
+                    exec_style = "scale_out"
+                is_avg_down = False
+                if (
+                    ldoc is None
+                    and exec_style == "scale_in"
+                    and c1_qty > DEC_ZERO
+                    and add_qty > DEC_ZERO
+                ):
+                    c1_vwap = c1_notional / c1_qty
+                    add_vwap = add_notional / add_qty
+                    if cur_side.lower() == "short":
+                        is_avg_down = bool(add_vwap > c1_vwap)
+                    else:
+                        is_avg_down = bool(add_vwap < c1_vwap)
                 out[cur_tid] = {
                     "min_fill": min_f,
                     "max_fill": max_f,
                     "max_leg_span": max_span,
                     "peak_qty": norm_peak,
-                    "cluster_count": clusters,
+                    "cluster_count": cluster_count,
+                    "entry_clusters": entry_clusters,
+                    "exit_clusters": exit_clusters,
+                    "exec_style": exec_style,
+                    "is_avg_down": is_avg_down,
                 }
 
         for r in exec_rows:
@@ -22647,22 +22739,27 @@ class JournalDB:
                 _flush()
                 cur_tid = tid
                 cur_legs_json = str(r["trade_legs_json"] or "")
+                cur_side = str(r["trade_side"] or "Long").strip()
                 per_leg_min = {}
                 per_leg_max = {}
                 min_f = None
                 max_f = None
                 open_q = DEC_ZERO
                 peak_q = DEC_ZERO
-                clusters = 0
-                last_ck = None
+                role_leg_start_ep = {}
+                role_leg_clusters = {}
+                c1_qty = DEC_ZERO
+                c1_notional = DEC_ZERO
+                add_qty = DEC_ZERO
+                add_notional = DEC_ZERO
 
+            lsym = str(r["exec_symbol"] or "")
             p_d = to_decimal(r["price"], None)
             if p_d is not None:
                 if min_f is None or p_d < min_f:
                     min_f = p_d
                 if max_f is None or p_d > max_f:
                     max_f = p_d
-                lsym = str(r["exec_symbol"] or "")
                 if lsym not in per_leg_min or p_d < per_leg_min[lsym]:
                     per_leg_min[lsym] = p_d
                 if lsym not in per_leg_max or p_d > per_leg_max[lsym]:
@@ -22677,10 +22774,24 @@ class JournalDB:
             else:
                 open_q = max(DEC_ZERO, open_q - q_d)
 
-            ck = (role, str(r["exec_time_et"] or ""))
-            if ck != last_ck:
-                clusters += 1
-                last_ck = ck
+            ep = _et_sec(str(r["exec_time_et"] or ""))
+            key = (role, lsym)
+            if key in role_leg_start_ep and ep is not None and 0 <= (ep - role_leg_start_ep[key]) <= 2:
+                pass
+            else:
+                role_leg_clusters[key] = role_leg_clusters.get(key, 0) + 1
+                if ep is not None:
+                    role_leg_start_ep[key] = ep
+                else:
+                    role_leg_start_ep.pop(key, None)
+
+            if role == "ENTRY" and p_d is not None and p_d > DEC_ZERO and q_d > DEC_ZERO:
+                if role_leg_clusters[key] == 1:
+                    c1_qty += q_d
+                    c1_notional += q_d * p_d
+                else:
+                    add_qty += q_d
+                    add_notional += q_d * p_d
 
         _flush()
         return out
@@ -22713,6 +22824,8 @@ class JournalDB:
                 "prior_loss_streak": 0,
                 "attempt_num": 1,
                 "is_ticker_churn": False,
+                "intraday_prior_loss_streak": None,
+                "prior_same_ticker_losses": None,
             }
             for _ in range(n)
         ]
@@ -22721,6 +22834,9 @@ class JournalDB:
         # 1. Build per-day & per-(day, account) spread-safe close events
         # day -> {(close_ep, acct) -> [items]}
         raw_day_events: Dict[str, Dict[Tuple[int, str], List[Dict[str, Any]]]] = collections.defaultdict(
+            lambda: collections.defaultdict(list)
+        )
+        raw_day_und_events: Dict[Tuple[str, str], Dict[Tuple[int, str], List[Dict[str, Any]]]] = collections.defaultdict(
             lambda: collections.defaultdict(list)
         )
         parsed_meta: List[Dict[str, Any]] = []
@@ -22745,6 +22861,7 @@ class JournalDB:
                 {
                     "trade_id": tid,
                     "account": acct,
+                    "und_key": und_key,
                     "d_close": d_close,
                     "d_entry": d_entry,
                     "ent_ep": ent_ep,
@@ -22754,14 +22871,14 @@ class JournalDB:
             )
 
             if d_close and cls_ep is not None:
-                raw_day_events[d_close][(cls_ep, acct)].append(
-                    {
-                        "trade_id": tid,
-                        "entry_ep": ent_ep,
-                        "carried_in": carried_in,
-                        "pnl_d": pnl_d,
-                    }
-                )
+                ev_item = {
+                    "trade_id": tid,
+                    "entry_ep": ent_ep,
+                    "carried_in": carried_in,
+                    "pnl_d": pnl_d,
+                }
+                raw_day_events[d_close][(cls_ep, acct)].append(ev_item)
+                raw_day_und_events[(d_close, und_key)][(cls_ep, acct)].append(ev_item)
 
             churn_groups[(d_entry, und_key)].append((ent_utc, cls_utc, tid, idx))
 
@@ -22834,7 +22951,12 @@ class JournalDB:
                 return None
             return sum((it["pnl_d"] for it in elig), DEC_ZERO)
 
-        # 4. Evaluate per-record Rapid Re-Entry (<2m) and Intraday Loss Streak (3L+)
+        day_und_events_sorted: Dict[Tuple[str, str], List[Tuple[int, str, List[Dict[str, Any]]]]] = {
+            k: [(ts, ac, ev_map[(ts, ac)]) for (ts, ac) in sorted(ev_map.keys())]
+            for k, ev_map in raw_day_und_events.items()
+        }
+
+        # 4. Evaluate per-record Rapid Re-Entry (<2m), Intraday Loss Streak (3L+), and Prior Same-Ticker Losses
         for idx, meta in enumerate(parsed_meta):
             if not meta["intraday"] or meta["ent_ep"] is None:
                 continue
@@ -22874,9 +22996,20 @@ class JournalDB:
                     loss_streak += 1
                 else:
                     loss_streak = 0
+            per_record[idx]["intraday_prior_loss_streak"] = int(loss_streak)
             if loss_streak >= 3:
                 per_record[idx]["tilt_streak"] = True
                 per_record[idx]["prior_loss_streak"] = loss_streak
+
+            # 4c. Prior same-ticker losing close events on `(d_k, und_key)` (spread-safe & strictly causal)
+            prior_tk_losses = 0
+            for c_ts, _ac, items in day_und_events_sorted.get((d_k, meta["und_key"])) or ():
+                if c_ts > cand_ent_ep:
+                    break
+                ev_pnl = _eligible_event_pnl(c_ts, items, cand_tid, cand_ent_ep)
+                if ev_pnl is not None and round(float(ev_pnl), 2) < -scratch_tol:
+                    prior_tk_losses += 1
+            per_record[idx]["prior_same_ticker_losses"] = prior_tk_losses
 
         return {"per_record": per_record, "per_day": per_day}
 
@@ -23400,6 +23533,1203 @@ class JournalDB:
         )
         return cohort_out
 
+    @staticmethod
+    def _classify_trade_sizing_baselines(
+        sizing_inputs: Sequence[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Pure, caller-order-independent regime-stratified prior-day trailing-30 sizing classifier.
+
+        Shared by `get_detailed_stats` (Tile 38, `sizing_tiers` breakdown, WLD behavior)
+        and `get_stats_drilldown("oversized")` so counts, ratios, and badges match 100%.
+        Note: `peak_qty_d` is ALREADY normalized to spread units when `ldoc is not None`
+        and must NEVER be divided by `contracts_per_unit` a second time.
+        """
+        ordered = sorted(
+            sizing_inputs,
+            key=lambda it: (
+                str(it.get("exit_d_str") or ""),
+                str(it.get("exit_time_utc") or ""),
+                str(it.get("entry_time_utc") or ""),
+                str(it.get("trade_id") or ""),
+            ),
+        )
+
+        # 1. Compute capital_basis_d & initial regime key per trade
+        enriched: List[Dict[str, Any]] = []
+        distinct_eq_syms: set[str] = set()
+        eq_pos_count = 0
+        eq_sub_counts: Dict[Tuple[str, str], int] = collections.defaultdict(int)
+
+        for it in ordered:
+            tid = str(it.get("trade_id") or "")
+            exit_d_str = str(it.get("exit_d_str") or "")
+            asset_lbl = str(it.get("asset_lbl") or "").strip()
+            asset_up = asset_lbl.upper()
+            sym = str(it.get("symbol") or "").strip()
+            und = (str(it.get("underlying") or "").strip() or sym).upper()
+            sh_d: Decimal = it["sh_d"]
+            peak_qty_d: Decimal = it["peak_qty_d"]
+            avg_entry_d: Decimal = it["avg_entry_d"]
+            abs_entry_d = abs(avg_entry_d)
+            mult_d: Decimal = it["mult_d"]
+            ldoc = it.get("ldoc")
+
+            if asset_up == "EQUITY":
+                cap_d = peak_qty_d * abs_entry_d
+                if abs_entry_d < Decimal("1"):
+                    reg: Tuple[str, str] = ("EQUITY", "SUB1")
+                elif abs_entry_d < Decimal("5"):
+                    reg = ("EQUITY", "SMALL")
+                else:
+                    reg = ("EQUITY", "MID_LARGE")
+                if cap_d > DEC_ZERO:
+                    if und:
+                        distinct_eq_syms.add(und)
+                    eq_pos_count += 1
+                    eq_sub_counts[reg] += 1
+            elif asset_up == "OPTION":
+                if ldoc is None:
+                    reg = ("OPT_SINGLE", "")
+                    cap_d = peak_qty_d * abs_entry_d * mult_d
+                else:
+                    k_d = to_decimal(ldoc.get("contracts_per_unit"), DEC_ONE) or DEC_ONE
+                    tot_ct_d = to_decimal(ldoc.get("total_entry_contracts"), DEC_ZERO) or DEC_ZERO
+                    entry_units_d = (
+                        (tot_ct_d / k_d)
+                        if (tot_ct_d > DEC_ZERO and k_d > DEC_ZERO)
+                        else sh_d
+                    )
+                    dml_d = to_decimal(ldoc.get("defined_max_loss"), None)
+                    if dml_d is not None and dml_d > DEC_ZERO and entry_units_d > DEC_ZERO:
+                        reg = ("OPT_SPREAD_MAXLOSS", "")
+                        cap_d = peak_qty_d * (dml_d / entry_units_d)
+                    else:
+                        reg = ("OPT_SPREAD_PREMIUM", "")
+                        unit_prem_d = (
+                            sum(
+                                (
+                                    abs(to_decimal(lg.get("avg_entry"), DEC_ZERO) or DEC_ZERO)
+                                    * (to_decimal(lg.get("ratio"), DEC_ONE) or DEC_ONE)
+                                    for lg in (ldoc.get("legs") or [])
+                                    if isinstance(lg, dict)
+                                ),
+                                DEC_ZERO,
+                            )
+                            * mult_d
+                        )
+                        cap_d = peak_qty_d * unit_prem_d
+            else:
+                reg = (asset_up or "OTHER", und)
+                cap_d = peak_qty_d * abs_entry_d * mult_d
+
+            enriched.append(
+                {
+                    "trade_id": tid,
+                    "exit_d_str": exit_d_str,
+                    "asset_up": asset_up,
+                    "regime": reg,
+                    "capital_basis_d": cap_d,
+                }
+            )
+
+        # 2. Equity pooling rules
+        if eq_pos_count >= 5 and eq_sub_counts:
+            if len(distinct_eq_syms) == 1 and any(cnt < 5 for cnt in eq_sub_counts.values()):
+                for row in enriched:
+                    if row["asset_up"] == "EQUITY":
+                        row["regime"] = ("EQUITY", "SINGLE_SYM")
+            elif len(distinct_eq_syms) > 1 and all(cnt < 5 for cnt in eq_sub_counts.values()):
+                for row in enriched:
+                    if row["asset_up"] == "EQUITY":
+                        row["regime"] = ("EQUITY", "ALL")
+
+        # 3. Scope-median fallback per regime (>= 5 positive trades)
+        scope_vals: Dict[Tuple[str, str], List[Decimal]] = collections.defaultdict(list)
+        for row in enriched:
+            if row["capital_basis_d"] > DEC_ZERO:
+                scope_vals[row["regime"]].append(row["capital_basis_d"])
+        scope_median: Dict[Tuple[str, str], Decimal] = {
+            reg: Decimal(str(statistics.median(vals)))
+            for reg, vals in scope_vals.items()
+            if len(vals) >= 5
+        }
+
+        # 4. Walk dates in ascending order, resolving strict prior-day trailing-30 -> scope-median
+        by_day_reg: Dict[str, Dict[Tuple[str, str], List[Dict[str, Any]]]] = collections.defaultdict(
+            lambda: collections.defaultdict(list)
+        )
+        for row in enriched:
+            by_day_reg[row["exit_d_str"]][row["regime"]].append(row)
+
+        prior_caps: Dict[Tuple[str, str], List[Decimal]] = collections.defaultdict(list)
+        by_trade_id: Dict[str, Dict[str, Any]] = {}
+        any_covered = False
+
+        for d_str in sorted(by_day_reg.keys()):
+            reg_map = by_day_reg[d_str]
+            for reg, rows_rd in reg_map.items():
+                prior_list = prior_caps[reg]
+                if len(prior_list) >= 10:
+                    base_d: Optional[Decimal] = Decimal(str(statistics.median(prior_list[-30:])))
+                    base_src = "rolling_30"
+                elif reg in scope_median:
+                    base_d = scope_median[reg]
+                    base_src = "scope_median"
+                else:
+                    base_d = None
+                    base_src = "uncovered"
+
+                day_pos_caps: List[Decimal] = []
+                for row in rows_rd:
+                    cap_d = row["capital_basis_d"]
+                    if cap_d > DEC_ZERO:
+                        day_pos_caps.append(cap_d)
+                    if base_d is not None and base_d > DEC_ZERO and cap_d > DEC_ZERO:
+                        rel_d: Optional[Decimal] = cap_d / base_d
+                        is_ov = bool(rel_d > Decimal("1.5"))
+                        if rel_d < Decimal("0.75"):
+                            tier = SIZING_TIERS_ORDERED[0]
+                        elif rel_d <= Decimal("1.50"):
+                            tier = SIZING_TIERS_ORDERED[1]
+                        elif rel_d <= Decimal("2.50"):
+                            tier = SIZING_TIERS_ORDERED[2]
+                        else:
+                            tier = SIZING_TIERS_ORDERED[3]
+                        any_covered = True
+                    else:
+                        rel_d = None
+                        is_ov = False
+                        tier = SIZING_TIER_UNCOVERED
+                    by_trade_id[row["trade_id"]] = {
+                        "regime": reg,
+                        "capital_basis_d": cap_d,
+                        "baseline_d": base_d,
+                        "rel_size_d": rel_d,
+                        "is_oversized": is_ov,
+                        "tier": tier,
+                        "baseline_source": base_src if rel_d is not None else "uncovered",
+                    }
+                if day_pos_caps:
+                    prior_caps[reg].extend(day_pos_caps)
+
+        return {
+            "by_trade_id": by_trade_id,
+            "oversized_ready": bool(any_covered),
+        }
+
+    @classmethod
+    def _build_session_diagnostics(
+        cls,
+        scope_recs: Sequence[Dict[str, Any]],
+        lot_day_pnl_by_date: Dict[str, float],
+        scratch_tol: float,
+    ) -> Dict[str, Any]:
+        """Pure local-fills session & behavioral diagnostics engine for both WLD scopes
+        (`win_loss_days[scope]["behavior"]`) and Overview (`stats["session_diagnostics"]`)."""
+
+        def _resolve_ep(utc_s: Any, et_s: Any) -> Optional[int]:
+            ep = cls._parse_utc_iso_epoch(str(utc_s or "").strip())
+            if ep is not None:
+                return ep
+            et_clean = str(et_s or "").strip()
+            if not et_clean:
+                return None
+            try:
+                return cls._parse_utc_iso_epoch(et_str_to_utc_iso(et_clean))
+            except Exception:
+                return None
+
+        def _new_sub() -> Dict[str, Any]:
+            return {
+                "trades": 0,
+                "wins": 0,
+                "losses": 0,
+                "scratches": 0,
+                "pnl_d": DEC_ZERO,
+                "r_covered": 0,
+                "r_sum_d": DEC_ZERO,
+            }
+
+        def _add_sub(acc: Dict[str, Any], r: Dict[str, Any]) -> None:
+            acc["trades"] += 1
+            acc["pnl_d"] += r["p_dec"]
+            oc = r["outcome"]
+            if oc == "W":
+                acc["wins"] += 1
+            elif oc == "L":
+                acc["losses"] += 1
+            else:
+                acc["scratches"] += 1
+            if r["r_dec"] is not None:
+                acc["r_covered"] += 1
+                acc["r_sum_d"] += r["r_dec"]
+
+        def _finalize_subset_metrics(
+            acc: Dict[str, Any],
+            cohort_day_count: int,
+            cohort_r_days_covered: int,
+            cohort_total_trades: int = 0,
+        ) -> Dict[str, Any]:
+            trades = int(acc["trades"])
+            wins = int(acc["wins"])
+            losses = int(acc["losses"])
+            scratches = int(acc["scratches"])
+            pnl_d: Decimal = acc["pnl_d"]
+            r_covered = int(acc["r_covered"])
+            r_sum_d: Decimal = acc["r_sum_d"]
+
+            denom = wins + losses
+            wr = round(100.0 * wins / denom, 1) if denom > 0 else (0.0 if trades > 0 else None)
+            trade_share_pct = (
+                round(100.0 * trades / cohort_total_trades, 1) if cohort_total_trades > 0 else None
+            )
+            trades_per_day = round(trades / cohort_day_count, 2) if cohort_day_count > 0 else None
+
+            if trades == 0:
+                total_pnl = 0.0
+                avg_pnl: Optional[float] = None
+                avg_daily_pnl = 0.0 if cohort_day_count > 0 else None
+                total_r = 0.0 if cohort_r_days_covered > 0 else None
+                avg_daily_r = 0.0 if cohort_r_days_covered > 0 else None
+                avg_r: Optional[float] = None
+                partial_r = False
+            else:
+                total_pnl = round(float(pnl_d), 2) or 0.0
+                avg_pnl = round(float(pnl_d / trades), 2) or 0.0
+                avg_daily_pnl = (
+                    (round(float(pnl_d / cohort_day_count), 2) or 0.0)
+                    if cohort_day_count > 0
+                    else None
+                )
+                if r_covered == 0:
+                    total_r = None
+                    avg_daily_r = None
+                    avg_r = None
+                else:
+                    total_r = round(float(r_sum_d), 2) or 0.0
+                    avg_r = round(float(r_sum_d / r_covered), 2) or 0.0
+                    avg_daily_r = (
+                        (round(float(r_sum_d / cohort_r_days_covered), 2) or 0.0)
+                        if cohort_r_days_covered > 0
+                        else None
+                    )
+                partial_r = bool(0 < r_covered < trades)
+
+            return {
+                "trades": trades,
+                "wins": wins,
+                "losses": losses,
+                "scratches": scratches,
+                "win_rate": wr,
+                "trade_share_pct": trade_share_pct,
+                "trades_per_day": trades_per_day,
+                "total_pnl": total_pnl,
+                "avg_pnl": avg_pnl,
+                "avg_daily_pnl": avg_daily_pnl,
+                "r_covered": r_covered,
+                "total_r": total_r,
+                "avg_r": avg_r,
+                "avg_daily_r": avg_daily_r,
+                "partial_r": partial_r,
+            }
+
+        def _p90_decimal(vals: Sequence[Decimal]) -> Optional[float]:
+            if not vals:
+                return None
+            s = sorted(float(v) for v in vals)
+            if len(s) == 1:
+                return round(s[0], 2)
+            pos = 0.9 * (len(s) - 1)
+            lo_i = int(math.floor(pos))
+            hi_i = int(math.ceil(pos))
+            frac = pos - lo_i
+            return round(s[lo_i] + frac * (s[hi_i] - s[lo_i]), 2)
+
+        def _session_window_key(r: Dict[str, Any]) -> str:
+            if not r.get("is_intraday", True):
+                return "carried_in"
+            ent_et = str(r.get("entry_time_et") or "")
+            hm = _parse_et_hhmm(ent_et)
+            if hm < (9, 30):
+                return "pre_0930"
+            if hm < (10, 30):
+                return "open_0930_1030"
+            if hm < (14, 0):
+                return "mid_1030_1400"
+            if hm < (16, 0):
+                return "late_1400_1600"
+            return "ah_1600_plus"
+
+        # 1. Group records by ET exit day
+        day_recs_map: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        for rec in scope_recs:
+            day_recs_map[str(rec["exit_d_str"])].append(rec)
+
+        day_totals_map: Dict[str, Decimal] = {
+            d_str: sum((r["p_dec"] for r in recs), DEC_ZERO)
+            for d_str, recs in day_recs_map.items()
+        }
+
+        # 2. Adaptive Dollar Noise Floor (F_$)
+        non_flat_day_abs = [
+            abs(dp) for dp in day_totals_map.values() if (round(float(dp), 2) or 0.0) != 0.0
+        ]
+        non_scratch_trade_abs = [abs(r["p_dec"]) for r in scope_recs if r["outcome"] != "S"]
+        med_day_d = (
+            Decimal(str(statistics.median(non_flat_day_abs))) if non_flat_day_abs else DEC_ZERO
+        )
+        med_tr_d = (
+            Decimal(str(statistics.median(non_scratch_trade_abs)))
+            if non_scratch_trade_abs
+            else DEC_ZERO
+        )
+        flip_floor_d = max(
+            Decimal(str(scratch_tol)),
+            Decimal("1.00"),
+            (Decimal("0.25") * med_day_d).quantize(Decimal("0.01")),
+            (Decimal("0.50") * med_tr_d).quantize(Decimal("0.01")),
+        )
+        flip_floor_f = round(float(flip_floor_d), 2)
+
+        # 3. Scope-Anchored Dollar Tail-Loss Threshold (thr_$)
+        scope_loss_abs = [abs(r["p_dec"]) for r in scope_recs if r["outcome"] == "L"]
+        tail_ready = len(scope_loss_abs) >= 3
+        tail_thr_d: Optional[Decimal] = (
+            Decimal("2") * Decimal(str(statistics.median(scope_loss_abs))) if tail_ready else None
+        )
+        tail_thr_f: Optional[float] = (
+            round(float(tail_thr_d), 2) if tail_thr_d is not None else None
+        )
+
+        # 4. Cohort accumulators (win / loss) + Overview accumulators
+        def _new_cohort_acc() -> Dict[str, Any]:
+            return {
+                "day_count": 0,
+                "r_days_covered": 0,
+                "total_trades": 0,
+                "gross_loss_d": DEC_ZERO,
+                "max_intraday_win_streak": 0,
+                "max_intraday_loss_streak": 0,
+                "days_3plus_win_streak": 0,
+                "days_3plus_loss_streak": 0,
+                "first_print": _new_sub(),
+                "early_active_days": 0,
+                "early_late_start_days": 0,
+                "early_green_days": 0,
+                "early_red_days": 0,
+                "early_pnl_sum_d": DEC_ZERO,
+                "early_r_days": 0,
+                "early_r_sum_d": DEC_ZERO,
+                "session_windows": {
+                    k: _new_sub()
+                    for k in (
+                        "pre_0930",
+                        "open_0930_1030",
+                        "mid_1030_1400",
+                        "late_1400_1600",
+                        "ah_1600_plus",
+                        "carried_in",
+                    )
+                },
+                "sum_peak_d": DEC_ZERO,
+                "sum_end_d": DEC_ZERO,
+                "sum_trough_d": DEC_ZERO,
+                "sum_giveback_d": DEC_ZERO,
+                "sum_bounce_d": DEC_ZERO,
+                "sum_peak_r_d": DEC_ZERO,
+                "sum_end_r_d": DEC_ZERO,
+                "sum_trough_r_d": DEC_ZERO,
+                "sum_giveback_r_d": DEC_ZERO,
+                "sum_bounce_r_d": DEC_ZERO,
+                "sum_new_drag_d": DEC_ZERO,
+                "sum_prior_drag_d": DEC_ZERO,
+                "r2g_days": 0,
+                "g2r_days": 0,
+                "best_r2g_key": None,
+                "best_r2g_day": None,
+                "worst_g2r_key": None,
+                "worst_g2r_day": None,
+                "multi_trade_days": 0,
+                "single_trade_days": 0,
+                "kept_green_ex_best_days": 0,
+                "sum_ex_best_pnl_d": DEC_ZERO,
+                "ex_best_r_days": 0,
+                "sum_ex_best_r_d": DEC_ZERO,
+                "flipped_green_ex_worst_days": 0,
+                "sum_ex_worst_pnl_d": DEC_ZERO,
+                "ex_worst_r_days": 0,
+                "sum_ex_worst_r_d": DEC_ZERO,
+                "tail_sub": _new_sub(),
+                "days_with_tail": 0,
+                "rel_vals": [],
+                "oversized_sub": _new_sub(),
+                "scale_in_sub": _new_sub(),
+                "scale_in_avg_down_trades": 0,
+                "scale_out_sub": _new_sub(),
+                "oneshot_sub": _new_sub(),
+                "revenge_sub": _new_sub(),
+                "try_4plus_trades": 0,
+                "rapid_sub": _new_sub(),
+                "tilt_sub": _new_sub(),
+            }
+
+        coh_accs: Dict[str, Dict[str, Any]] = {
+            "win": _new_cohort_acc(),
+            "loss": _new_cohort_acc(),
+        }
+
+        # Overview accumulators across all days in scope
+        all_r_days_covered = 0
+        cush_days = 0
+        cush_held_days = 0
+        cush_faded_days = 0
+        cush_g2r_days = 0
+        cush_non_g2r_end_sum_d = DEC_ZERO
+        cush_non_g2r_peak_sum_d = DEC_ZERO
+        cush_all_peak_sum_d = DEC_ZERO
+        cush_all_end_sum_d = DEC_ZERO
+        cush_r_days = 0
+        cush_all_peak_r_sum_d = DEC_ZERO
+        cush_all_end_r_sum_d = DEC_ZERO
+        cush_new_drag_d = DEC_ZERO
+        cush_prior_drag_d = DEC_ZERO
+
+        breached_days = 0
+        breached_ep_days = 0
+        breached_ep_r_days = 0
+        breached_r2g_days = 0
+        stopped_after_breach_days = 0
+        post_breach_sub = _new_sub()
+
+        fp_after_win = {
+            "days": 0,
+            "rest_green_days": 0,
+            "sum_rod_pnl_d": DEC_ZERO,
+            "r_days": 0,
+            "sum_rod_r_d": DEC_ZERO,
+        }
+        fp_after_loss = {
+            "days": 0,
+            "rest_green_days": 0,
+            "sum_rod_pnl_d": DEC_ZERO,
+            "r_days": 0,
+            "sum_rod_r_d": DEC_ZERO,
+        }
+
+        # 5. Walk each trading day chronologically
+        for d_str in sorted(day_recs_map.keys()):
+            day_recs = day_recs_map[d_str]
+            day_items: List[Tuple[Dict[str, Any], Optional[int], Optional[int]]] = []
+            for r in day_recs:
+                cep = _resolve_ep(r.get("exit_time_utc"), r.get("exit_time_et"))
+                eep = _resolve_ep(r.get("entry_time_utc"), r.get("entry_time_et"))
+                day_items.append((r, cep, eep))
+            day_items.sort(
+                key=lambda x: (
+                    x[1] is None,
+                    x[1] if x[1] is not None else 0,
+                    str(x[0].get("exit_time_utc") or ""),
+                    str(x[0].get("trade_id") or ""),
+                )
+            )
+
+            # Chronological PnL & R trajectory + true single-day streaks
+            cum_d = DEC_ZERO
+            peak_d = DEC_ZERO
+            peak_ep: Optional[int] = None
+            trough_d = DEC_ZERO
+            breach_ep: Optional[int] = None
+
+            day_r_cov = 0
+            cum_r_d = DEC_ZERO
+            peak_r_d = DEC_ZERO
+            trough_r_d = DEC_ZERO
+
+            cw = 0
+            cl = 0
+            max_cw = 0
+            max_cl = 0
+
+            idx_di = 0
+            n_di = len(day_items)
+            while idx_di < n_di:
+                batch_cep = day_items[idx_di][1]
+                j_di = idx_di + 1
+                if batch_cep is not None:
+                    while j_di < n_di and day_items[j_di][1] == batch_cep:
+                        j_di += 1
+                batch_had_r = False
+                for r, _cep, _eep in day_items[idx_di:j_di]:
+                    cum_d += r["p_dec"]
+                    r_dec = r["r_dec"]
+                    if r_dec is not None:
+                        day_r_cov += 1
+                        cum_r_d += r_dec
+                        batch_had_r = True
+                    oc = r["outcome"]
+                    if oc == "W":
+                        cw += 1
+                        cl = 0
+                        if cw > max_cw:
+                            max_cw = cw
+                    elif oc == "L":
+                        cl += 1
+                        cw = 0
+                        if cl > max_cl:
+                            max_cl = cl
+                    else:
+                        cw = 0
+                        cl = 0
+                if cum_d > peak_d:
+                    peak_d = cum_d
+                    peak_ep = batch_cep
+                if cum_d < trough_d:
+                    trough_d = cum_d
+                if breach_ep is None and cum_d <= -flip_floor_d:
+                    breach_ep = batch_cep
+                if batch_had_r:
+                    if cum_r_d > peak_r_d:
+                        peak_r_d = cum_r_d
+                    if cum_r_d < trough_r_d:
+                        trough_r_d = cum_r_d
+                idx_di = j_di
+
+            end_d = cum_d
+            giveback_d = peak_d - end_d
+            bounce_d = end_d - trough_d
+            day_cent = round(float(end_d), 2) or 0.0
+            cohort_tag = "win" if day_cent > 0.0 else ("loss" if day_cent < 0.0 else "flat")
+
+            if day_r_cov > 0:
+                all_r_days_covered += 1
+                end_r_d: Optional[Decimal] = cum_r_d
+                giveback_r_d: Optional[Decimal] = peak_r_d - cum_r_d
+                bounce_r_d: Optional[Decimal] = cum_r_d - trough_r_d
+            else:
+                end_r_d = None
+                giveback_r_d = None
+                bounce_r_d = None
+
+            # Bounded post-peak new-entry drag decomposition
+            day_new_drag_d = DEC_ZERO
+            day_prior_drag_d = DEC_ZERO
+            if peak_d > DEC_ZERO and giveback_d > DEC_ZERO and peak_ep is not None:
+                new_pnl_d = DEC_ZERO
+                prior_pnl_d = DEC_ZERO
+                for r, cep, eep in day_items:
+                    if cep is not None and cep > peak_ep:
+                        if r.get("is_intraday", True) and eep is not None and eep > peak_ep:
+                            new_pnl_d += r["p_dec"]
+                        else:
+                            prior_pnl_d += r["p_dec"]
+                day_new_drag_d = max(DEC_ZERO, -new_pnl_d)
+                day_prior_drag_d = max(DEC_ZERO, -prior_pnl_d)
+
+            # Session flips & Overview Card 1 / Card 2
+            is_r2g = bool(day_cent > 0.0 and trough_d <= -flip_floor_d)
+            is_g2r = bool(day_cent < 0.0 and peak_d >= flip_floor_d)
+
+            if peak_d >= flip_floor_d:
+                cush_days += 1
+                cush_all_peak_sum_d += peak_d
+                cush_all_end_sum_d += end_d
+                if day_r_cov > 0 and end_r_d is not None:
+                    cush_r_days += 1
+                    cush_all_peak_r_sum_d += peak_r_d
+                    cush_all_end_r_sum_d += end_r_d
+                if day_cent < 0.0:
+                    cush_g2r_days += 1
+                elif day_cent > 0.0 and end_d >= Decimal("0.5") * peak_d:
+                    cush_held_days += 1
+                    cush_non_g2r_end_sum_d += max(DEC_ZERO, end_d)
+                    cush_non_g2r_peak_sum_d += peak_d
+                else:
+                    cush_faded_days += 1
+                    cush_non_g2r_end_sum_d += max(DEC_ZERO, end_d)
+                    cush_non_g2r_peak_sum_d += peak_d
+                if giveback_d > DEC_ZERO:
+                    cush_new_drag_d += day_new_drag_d
+                    cush_prior_drag_d += day_prior_drag_d
+
+            if trough_d <= -flip_floor_d:
+                breached_days += 1
+                if is_r2g:
+                    breached_r2g_days += 1
+                if breach_ep is not None:
+                    breached_ep_days += 1
+                    if day_r_cov > 0:
+                        breached_ep_r_days += 1
+                    pb_new = [
+                        r
+                        for (r, _cep, eep) in day_items
+                        if r.get("is_intraday", True) and eep is not None and eep > breach_ep
+                    ]
+                    if not pb_new:
+                        stopped_after_breach_days += 1
+                    else:
+                        for pb_r in pb_new:
+                            _add_sub(post_breach_sub, pb_r)
+
+            # First Print (earliest same-day close using resolved epoch)
+            intraday_day_items = [it for it in day_items if it[0].get("is_intraday", True)]
+            first_print_rec: Optional[Dict[str, Any]] = None
+            if intraday_day_items:
+                first_print_rec = min(
+                    intraday_day_items,
+                    key=lambda it: (
+                        it[1] is None,
+                        it[1] if it[1] is not None else 0,
+                        it[2] is None,
+                        it[2] if it[2] is not None else 0,
+                        str(it[0].get("trade_id") or ""),
+                    ),
+                )[0]
+                if len(day_recs) >= 2:
+                    rod_pnl_d = end_d - first_print_rec["p_dec"]
+                    rod_green = (round(float(rod_pnl_d), 2) or 0.0) > 0.0
+                    rod_r_vals = [
+                        r["r_dec"]
+                        for r in day_recs
+                        if r["trade_id"] != first_print_rec["trade_id"] and r["r_dec"] is not None
+                    ]
+                    fp_bucket = (
+                        fp_after_win
+                        if first_print_rec["outcome"] == "W"
+                        else (fp_after_loss if first_print_rec["outcome"] == "L" else None)
+                    )
+                    if fp_bucket is not None:
+                        fp_bucket["days"] += 1
+                        if rod_green:
+                            fp_bucket["rest_green_days"] += 1
+                        fp_bucket["sum_rod_pnl_d"] += rod_pnl_d
+                        if rod_r_vals:
+                            fp_bucket["r_days"] += 1
+                            fp_bucket["sum_rod_r_d"] += sum(rod_r_vals, DEC_ZERO)
+
+            # Per-cohort accumulation (win / loss only; flat days stay in Overview only)
+            if cohort_tag not in coh_accs:
+                continue
+            ca = coh_accs[cohort_tag]
+            ca["day_count"] += 1
+            if day_r_cov > 0:
+                ca["r_days_covered"] += 1
+            ca["total_trades"] += len(day_recs)
+            if max_cw > ca["max_intraday_win_streak"]:
+                ca["max_intraday_win_streak"] = max_cw
+            if max_cl > ca["max_intraday_loss_streak"]:
+                ca["max_intraday_loss_streak"] = max_cl
+            if max_cw >= 3:
+                ca["days_3plus_win_streak"] += 1
+            if max_cl >= 3:
+                ca["days_3plus_loss_streak"] += 1
+
+            if first_print_rec is not None:
+                _add_sub(ca["first_print"], first_print_rec)
+
+            # Early < 10:00 ET checkpoint
+            early_recs = [
+                r
+                for r in day_recs
+                if str(r.get("exit_time_et") or "").strip()
+                and _parse_et_hhmm(str(r.get("exit_time_et") or "")) < (10, 0)
+            ]
+            if early_recs:
+                ca["early_active_days"] += 1
+                early_pnl_d = sum((r["p_dec"] for r in early_recs), DEC_ZERO)
+                ca["early_pnl_sum_d"] += early_pnl_d
+                early_cent = round(float(early_pnl_d), 2) or 0.0
+                if early_cent > 0.0:
+                    ca["early_green_days"] += 1
+                elif early_cent < 0.0:
+                    ca["early_red_days"] += 1
+                early_r_vals = [r["r_dec"] for r in early_recs if r["r_dec"] is not None]
+                if early_r_vals:
+                    ca["early_r_days"] += 1
+                    ca["early_r_sum_d"] += sum(early_r_vals, DEC_ZERO)
+            else:
+                ca["early_late_start_days"] += 1
+
+            # Trajectory & Giveback sums
+            ca["sum_peak_d"] += peak_d
+            ca["sum_end_d"] += end_d
+            ca["sum_trough_d"] += trough_d
+            ca["sum_giveback_d"] += giveback_d
+            ca["sum_bounce_d"] += bounce_d
+            if day_r_cov > 0 and end_r_d is not None and giveback_r_d is not None and bounce_r_d is not None:
+                ca["sum_peak_r_d"] += peak_r_d
+                ca["sum_end_r_d"] += end_r_d
+                ca["sum_trough_r_d"] += trough_r_d
+                ca["sum_giveback_r_d"] += giveback_r_d
+                ca["sum_bounce_r_d"] += bounce_r_d
+            if peak_d > DEC_ZERO and giveback_d > DEC_ZERO:
+                ca["sum_new_drag_d"] += day_new_drag_d
+                ca["sum_prior_drag_d"] += day_prior_drag_d
+
+            # Extreme flip days (`best_r2g_day` / `worst_g2r_day`)
+            closed_p = round(float(end_d), 2) or 0.0
+            lot_p_raw = lot_day_pnl_by_date.get(d_str)
+            lot_p: Optional[float] = (
+                (round(float(lot_p_raw), 2) or 0.0) if lot_p_raw is not None else None
+            )
+            basis_mismatch = bool(lot_p is None or round(abs(closed_p - lot_p), 2) >= 0.01)
+
+            if is_r2g:
+                ca["r2g_days"] += 1
+                r2g_k = (-(end_d - trough_d), d_str)
+                if ca["best_r2g_key"] is None or r2g_k < ca["best_r2g_key"]:
+                    ca["best_r2g_key"] = r2g_k
+                    ca["best_r2g_day"] = {
+                        "date": d_str,
+                        "pnl": closed_p,
+                        "trough_pnl": round(float(trough_d), 2) or 0.0,
+                        "bounce_pnl": round(float(bounce_d), 2) or 0.0,
+                        "r": (round(float(end_r_d), 2) or 0.0) if day_r_cov > 0 and end_r_d is not None else None,
+                        "trough_r": (round(float(trough_r_d), 2) or 0.0) if day_r_cov > 0 else None,
+                        "bounce_r": (round(float(bounce_r_d), 2) or 0.0) if day_r_cov > 0 and bounce_r_d is not None else None,
+                        "r_trades": day_r_cov,
+                        "trades": len(day_recs),
+                        "partial_r": bool(0 < day_r_cov < len(day_recs)),
+                        "lot_day_pnl": lot_p,
+                        "basis_mismatch": basis_mismatch,
+                    }
+
+            if is_g2r:
+                ca["g2r_days"] += 1
+                g2r_k = (-(peak_d - end_d), d_str)
+                if ca["worst_g2r_key"] is None or g2r_k < ca["worst_g2r_key"]:
+                    ca["worst_g2r_key"] = g2r_k
+                    ca["worst_g2r_day"] = {
+                        "date": d_str,
+                        "pnl": closed_p,
+                        "peak_pnl": round(float(peak_d), 2) or 0.0,
+                        "giveback_pnl": round(float(giveback_d), 2) or 0.0,
+                        "r": (round(float(end_r_d), 2) or 0.0) if day_r_cov > 0 and end_r_d is not None else None,
+                        "peak_r": (round(float(peak_r_d), 2) or 0.0) if day_r_cov > 0 else None,
+                        "giveback_r": (round(float(giveback_r_d), 2) or 0.0) if day_r_cov > 0 and giveback_r_d is not None else None,
+                        "r_trades": day_r_cov,
+                        "trades": len(day_recs),
+                        "partial_r": bool(0 < day_r_cov < len(day_recs)),
+                        "lot_day_pnl": lot_p,
+                        "basis_mismatch": basis_mismatch,
+                    }
+
+            # Multi-trade Ex-1 Outlier Resilience
+            if len(day_recs) == 1:
+                ca["single_trade_days"] += 1
+            elif len(day_recs) >= 2:
+                ca["multi_trade_days"] += 1
+                if cohort_tag == "win":
+                    best_tr = max(
+                        day_recs,
+                        key=lambda r: (r["p_dec"], str(r.get("trade_id") or "")),
+                    )
+                    ex_best_d = end_d - best_tr["p_dec"]
+                    ca["sum_ex_best_pnl_d"] += ex_best_d
+                    if (round(float(ex_best_d), 2) or 0.0) > 0.0:
+                        ca["kept_green_ex_best_days"] += 1
+                    rem_r = [
+                        r["r_dec"]
+                        for r in day_recs
+                        if r["trade_id"] != best_tr["trade_id"] and r["r_dec"] is not None
+                    ]
+                    if rem_r:
+                        ca["ex_best_r_days"] += 1
+                        ca["sum_ex_best_r_d"] += sum(rem_r, DEC_ZERO)
+                else:
+                    worst_tr = min(
+                        day_recs,
+                        key=lambda r: (r["p_dec"], str(r.get("trade_id") or "")),
+                    )
+                    ex_worst_d = end_d - worst_tr["p_dec"]
+                    ca["sum_ex_worst_pnl_d"] += ex_worst_d
+                    if (round(float(ex_worst_d), 2) or 0.0) > 0.0:
+                        ca["flipped_green_ex_worst_days"] += 1
+                    rem_r = [
+                        r["r_dec"]
+                        for r in day_recs
+                        if r["trade_id"] != worst_tr["trade_id"] and r["r_dec"] is not None
+                    ]
+                    if rem_r:
+                        ca["ex_worst_r_days"] += 1
+                        ca["sum_ex_worst_r_d"] += sum(rem_r, DEC_ZERO)
+
+            # Per-trade metrics within cohort day
+            day_had_tail = False
+            for r in day_recs:
+                w_key = _session_window_key(r)
+                _add_sub(ca["session_windows"][w_key], r)
+
+                if r["outcome"] == "L":
+                    ca["gross_loss_d"] += r["p_dec"]
+                    if tail_ready and tail_thr_d is not None and abs(r["p_dec"]) > tail_thr_d:
+                        _add_sub(ca["tail_sub"], r)
+                        day_had_tail = True
+
+                rel_d = r.get("rel_size_d")
+                if rel_d is not None:
+                    ca["rel_vals"].append(rel_d)
+                if r.get("is_oversized"):
+                    _add_sub(ca["oversized_sub"], r)
+
+                es = str(r.get("exec_style") or "oneshot")
+                if es == "scale_in":
+                    _add_sub(ca["scale_in_sub"], r)
+                    if r.get("is_avg_down"):
+                        ca["scale_in_avg_down_trades"] += 1
+                elif es == "scale_out":
+                    _add_sub(ca["scale_out_sub"], r)
+                else:
+                    _add_sub(ca["oneshot_sub"], r)
+
+                ptl = r.get("prior_same_ticker_losses")
+                if ptl is not None and int(ptl) >= 2:
+                    _add_sub(ca["revenge_sub"], r)
+                if r.get("is_ticker_churn"):
+                    ca["try_4plus_trades"] += 1
+                if r.get("rapid_reentry"):
+                    _add_sub(ca["rapid_sub"], r)
+                if r.get("tilt_streak"):
+                    _add_sub(ca["tilt_sub"], r)
+
+            if day_had_tail:
+                ca["days_with_tail"] += 1
+
+        # 6. Finalize cohorts
+        def _finalize_cohort(tag: str) -> Dict[str, Any]:
+            ca = coh_accs[tag]
+            dc = int(ca["day_count"])
+            rdc = int(ca["r_days_covered"])
+            nt = int(ca["total_trades"])
+            ea = int(ca["early_active_days"])
+            mt = int(ca["multi_trade_days"])
+
+            tot_drag = ca["sum_new_drag_d"] + ca["sum_prior_drag_d"]
+            pp_new_pct = (
+                round(100.0 * float(ca["sum_new_drag_d"] / tot_drag), 1)
+                if tot_drag > DEC_ZERO
+                else None
+            )
+            peak_kept_pct: Optional[float] = None
+            if tag == "win" and ca["sum_peak_d"] > DEC_ZERO:
+                raw_kept = Decimal("100") * max(DEC_ZERO, ca["sum_end_d"]) / ca["sum_peak_d"]
+                peak_kept_pct = round(float(min(Decimal("100"), max(DEC_ZERO, raw_kept))), 1)
+
+            tail_fin = _finalize_subset_metrics(ca["tail_sub"], dc, rdc, nt)
+            tail_gross_loss_pct: Optional[float] = None
+            if tail_ready and dc > 0:
+                if ca["gross_loss_d"] < DEC_ZERO:
+                    tail_gross_loss_pct = round(
+                        100.0 * float(abs(ca["tail_sub"]["pnl_d"]) / abs(ca["gross_loss_d"])),
+                        1,
+                    )
+                else:
+                    tail_gross_loss_pct = 0.0
+
+            rel_vals = ca["rel_vals"]
+            med_rel = round(float(statistics.median(rel_vals)), 2) if rel_vals else None
+            p90_rel = _p90_decimal(rel_vals)
+            ov_fin = _finalize_subset_metrics(ca["oversized_sub"], dc, rdc, nt)
+
+            si_fin = _finalize_subset_metrics(ca["scale_in_sub"], dc, rdc, nt)
+            so_fin = _finalize_subset_metrics(ca["scale_out_sub"], dc, rdc, nt)
+            os_fin = _finalize_subset_metrics(ca["oneshot_sub"], dc, rdc, nt)
+            scaled_cnt = si_fin["trades"] + so_fin["trades"]
+
+            rev_fin = _finalize_subset_metrics(ca["revenge_sub"], dc, rdc, nt)
+            rev_fin["try_4plus_trades"] = int(ca["try_4plus_trades"])
+
+            return {
+                "day_count": dc,
+                "r_days_covered": rdc,
+                "total_trades": nt,
+                "streaks": {
+                    "max_intraday_win_streak": int(ca["max_intraday_win_streak"]),
+                    "max_intraday_loss_streak": int(ca["max_intraday_loss_streak"]),
+                    "days_3plus_win_streak": int(ca["days_3plus_win_streak"]),
+                    "days_3plus_win_streak_pct": (
+                        round(100.0 * ca["days_3plus_win_streak"] / dc, 1) if dc > 0 else None
+                    ),
+                    "days_3plus_loss_streak": int(ca["days_3plus_loss_streak"]),
+                    "days_3plus_loss_streak_pct": (
+                        round(100.0 * ca["days_3plus_loss_streak"] / dc, 1) if dc > 0 else None
+                    ),
+                },
+                "first_print": _finalize_subset_metrics(ca["first_print"], dc, rdc, nt),
+                "early_10am": {
+                    "active_days": ea,
+                    "late_start_days": int(ca["early_late_start_days"]),
+                    "green_days": int(ca["early_green_days"]),
+                    "green_pct": round(100.0 * ca["early_green_days"] / ea, 1) if ea > 0 else None,
+                    "red_days": int(ca["early_red_days"]),
+                    "red_pct": round(100.0 * ca["early_red_days"] / ea, 1) if ea > 0 else None,
+                    "avg_pnl": (
+                        (round(float(ca["early_pnl_sum_d"] / ea), 2) or 0.0) if ea > 0 else None
+                    ),
+                    "r_days": int(ca["early_r_days"]),
+                    "avg_r": (
+                        (round(float(ca["early_r_sum_d"] / ca["early_r_days"]), 2) or 0.0)
+                        if ca["early_r_days"] > 0
+                        else None
+                    ),
+                },
+                "session_windows": {
+                    k: _finalize_subset_metrics(v, dc, rdc, nt)
+                    for k, v in ca["session_windows"].items()
+                },
+                "trajectory": {
+                    "avg_peak_pnl": (round(float(ca["sum_peak_d"] / dc), 2) or 0.0) if dc > 0 else None,
+                    "avg_end_pnl": (round(float(ca["sum_end_d"] / dc), 2) or 0.0) if dc > 0 else None,
+                    "avg_trough_pnl": (round(float(ca["sum_trough_d"] / dc), 2) or 0.0) if dc > 0 else None,
+                    "avg_giveback_pnl": (round(float(ca["sum_giveback_d"] / dc), 2) or 0.0) if dc > 0 else None,
+                    "avg_bounce_pnl": (round(float(ca["sum_bounce_d"] / dc), 2) or 0.0) if dc > 0 else None,
+                    "r_days": rdc,
+                    "avg_peak_r": (round(float(ca["sum_peak_r_d"] / rdc), 2) or 0.0) if rdc > 0 else None,
+                    "avg_end_r": (round(float(ca["sum_end_r_d"] / rdc), 2) or 0.0) if rdc > 0 else None,
+                    "avg_trough_r": (round(float(ca["sum_trough_r_d"] / rdc), 2) or 0.0) if rdc > 0 else None,
+                    "avg_giveback_r": (round(float(ca["sum_giveback_r_d"] / rdc), 2) or 0.0) if rdc > 0 else None,
+                    "avg_bounce_r": (round(float(ca["sum_bounce_r_d"] / rdc), 2) or 0.0) if rdc > 0 else None,
+                    "peak_kept_pct": peak_kept_pct,
+                    "post_peak_new_entry_giveback_pct": pp_new_pct,
+                },
+                "flips": {
+                    "r2g_days": int(ca["r2g_days"]),
+                    "r2g_pct": round(100.0 * ca["r2g_days"] / dc, 1) if dc > 0 else None,
+                    "best_r2g_day": ca["best_r2g_day"],
+                    "g2r_days": int(ca["g2r_days"]),
+                    "g2r_pct": round(100.0 * ca["g2r_days"] / dc, 1) if dc > 0 else None,
+                    "worst_g2r_day": ca["worst_g2r_day"],
+                },
+                "ex1_resilience": {
+                    "multi_trade_days": mt,
+                    "single_trade_days": int(ca["single_trade_days"]),
+                    "kept_green_ex_best_days": int(ca["kept_green_ex_best_days"]),
+                    "kept_green_ex_best_pct": (
+                        round(100.0 * ca["kept_green_ex_best_days"] / mt, 1) if mt > 0 else None
+                    ),
+                    "avg_ex_best_pnl": (
+                        (round(float(ca["sum_ex_best_pnl_d"] / mt), 2) or 0.0)
+                        if (tag == "win" and mt > 0)
+                        else None
+                    ),
+                    "avg_ex_best_r": (
+                        (round(float(ca["sum_ex_best_r_d"] / ca["ex_best_r_days"]), 2) or 0.0)
+                        if (tag == "win" and ca["ex_best_r_days"] > 0)
+                        else None
+                    ),
+                    "flipped_green_ex_worst_days": int(ca["flipped_green_ex_worst_days"]),
+                    "flipped_green_ex_worst_pct": (
+                        round(100.0 * ca["flipped_green_ex_worst_days"] / mt, 1) if mt > 0 else None
+                    ),
+                    "avg_ex_worst_pnl": (
+                        (round(float(ca["sum_ex_worst_pnl_d"] / mt), 2) or 0.0)
+                        if (tag == "loss" and mt > 0)
+                        else None
+                    ),
+                    "avg_ex_worst_r": (
+                        (round(float(ca["sum_ex_worst_r_d"] / ca["ex_worst_r_days"]), 2) or 0.0)
+                        if (tag == "loss" and ca["ex_worst_r_days"] > 0)
+                        else None
+                    ),
+                },
+                "tail_losses": {
+                    "ready": bool(tail_ready),
+                    "threshold": tail_thr_f,
+                    "trades": tail_fin["trades"],
+                    "days_with_tail": int(ca["days_with_tail"]),
+                    "days_with_tail_pct": (
+                        round(100.0 * ca["days_with_tail"] / dc, 1) if dc > 0 else None
+                    ),
+                    "total_pnl": tail_fin["total_pnl"],
+                    "avg_daily_pnl": tail_fin["avg_daily_pnl"],
+                    "r_covered": tail_fin["r_covered"],
+                    "total_r": tail_fin["total_r"],
+                    "avg_daily_r": tail_fin["avg_daily_r"],
+                    "partial_r": tail_fin["partial_r"],
+                    "pct_of_cohort_gross_loss": tail_gross_loss_pct,
+                },
+                "sizing": {
+                    "covered_trades": len(rel_vals),
+                    "median_rel_size": med_rel,
+                    "p90_rel_size": p90_rel,
+                    "oversized": ov_fin,
+                },
+                "execution_style": {
+                    "scaled_trades": scaled_cnt,
+                    "scaled_pct": round(100.0 * scaled_cnt / nt, 1) if nt > 0 else None,
+                    "scale_in_trades": si_fin["trades"],
+                    "scale_in_pct": round(100.0 * si_fin["trades"] / nt, 1) if nt > 0 else None,
+                    "scale_in_win_rate": si_fin["win_rate"],
+                    "scale_in_avg_down_trades": int(ca["scale_in_avg_down_trades"]),
+                    "scale_out_trades": so_fin["trades"],
+                    "scale_out_pct": round(100.0 * so_fin["trades"] / nt, 1) if nt > 0 else None,
+                    "scale_out_win_rate": so_fin["win_rate"],
+                    "oneshot_trades": os_fin["trades"],
+                    "oneshot_pct": round(100.0 * os_fin["trades"] / nt, 1) if nt > 0 else None,
+                    "oneshot_win_rate": os_fin["win_rate"],
+                },
+                "discipline": {
+                    "same_ticker_revenge": rev_fin,
+                    "rapid_reentry": _finalize_subset_metrics(ca["rapid_sub"], dc, rdc, nt),
+                    "tilt_streak": _finalize_subset_metrics(ca["tilt_sub"], dc, rdc, nt),
+                },
+            }
+
+        win_beh = _finalize_cohort("win")
+        loss_beh = _finalize_cohort("loss")
+
+        # 7. Overview diagnostic summary payload
+        cush_non_g2r_days = cush_held_days + cush_faded_days
+        green_cushion_kept_pct: Optional[float] = None
+        if cush_non_g2r_days > 0 and cush_non_g2r_peak_sum_d > DEC_ZERO:
+            raw_gk = Decimal("100") * cush_non_g2r_end_sum_d / cush_non_g2r_peak_sum_d
+            green_cushion_kept_pct = round(float(min(Decimal("100"), max(DEC_ZERO, raw_gk))), 1)
+        cush_tot_drag = cush_new_drag_d + cush_prior_drag_d
+        cush_pp_new_pct = (
+            round(100.0 * float(cush_new_drag_d / cush_tot_drag), 1)
+            if cush_tot_drag > DEC_ZERO
+            else None
+        )
+
+        def _fin_fp_rod(b: Dict[str, Any]) -> Dict[str, Any]:
+            d_c = int(b["days"])
+            r_d = int(b["r_days"])
+            return {
+                "days": d_c,
+                "rest_green_days": int(b["rest_green_days"]),
+                "rest_green_pct": round(100.0 * b["rest_green_days"] / d_c, 1) if d_c > 0 else None,
+                "avg_rest_pnl": (round(float(b["sum_rod_pnl_d"] / d_c), 2) or 0.0) if d_c > 0 else None,
+                "r_days": r_d,
+                "avg_rest_r": (round(float(b["sum_rod_r_d"] / r_d), 2) or 0.0) if r_d > 0 else None,
+            }
+
+        overview_out: Dict[str, Any] = {
+            "flip_floor": flip_floor_f,
+            "tail_loss_ready": bool(tail_ready),
+            "tail_loss_threshold": tail_thr_f,
+            "total_days": len(day_recs_map),
+            "cushion": {
+                "days": cush_days,
+                "held_days": cush_held_days,
+                "held_pct": round(100.0 * cush_held_days / cush_days, 1) if cush_days > 0 else None,
+                "faded_days": cush_faded_days,
+                "faded_pct": round(100.0 * cush_faded_days / cush_days, 1) if cush_days > 0 else None,
+                "g2r_days": cush_g2r_days,
+                "g2r_pct": round(100.0 * cush_g2r_days / cush_days, 1) if cush_days > 0 else None,
+                "green_cushion_days": cush_non_g2r_days,
+                "green_cushion_kept_pct": green_cushion_kept_pct,
+                "all_cushion_avg_peak": (
+                    (round(float(cush_all_peak_sum_d / cush_days), 2) or 0.0)
+                    if cush_days > 0
+                    else None
+                ),
+                "all_cushion_avg_end": (
+                    (round(float(cush_all_end_sum_d / cush_days), 2) or 0.0)
+                    if cush_days > 0
+                    else None
+                ),
+                "all_cushion_r_days": cush_r_days,
+                "all_cushion_avg_peak_r": (
+                    (round(float(cush_all_peak_r_sum_d / cush_r_days), 2) or 0.0)
+                    if cush_r_days > 0
+                    else None
+                ),
+                "all_cushion_avg_end_r": (
+                    (round(float(cush_all_end_r_sum_d / cush_r_days), 2) or 0.0)
+                    if cush_r_days > 0
+                    else None
+                ),
+                "post_peak_new_entry_giveback_pct": cush_pp_new_pct,
+            },
+            "red_hole": {
+                "breached_days": breached_days,
+                "breached_ep_days": breached_ep_days,
+                "r2g_days": breached_r2g_days,
+                "r2g_pct": (
+                    round(100.0 * breached_r2g_days / breached_days, 1)
+                    if breached_days > 0
+                    else None
+                ),
+                "stopped_after_breach_days": stopped_after_breach_days,
+                "stopped_after_breach_pct": (
+                    round(100.0 * stopped_after_breach_days / breached_ep_days, 1)
+                    if breached_ep_days > 0
+                    else None
+                ),
+                "post_breach_new_entries": _finalize_subset_metrics(
+                    post_breach_sub,
+                    breached_ep_days,
+                    breached_ep_r_days,
+                    len(scope_recs),
+                ),
+            },
+            "first_print_and_outliers": {
+                "after_first_win": _fin_fp_rod(fp_after_win),
+                "after_first_loss": _fin_fp_rod(fp_after_loss),
+                "loss_multi_trade_days": loss_beh["ex1_resilience"]["multi_trade_days"],
+                "loss_single_trade_days": loss_beh["ex1_resilience"]["single_trade_days"],
+                "loss_flipped_green_ex_worst_days": loss_beh["ex1_resilience"]["flipped_green_ex_worst_days"],
+                "loss_flipped_green_ex_worst_pct": loss_beh["ex1_resilience"]["flipped_green_ex_worst_pct"],
+                "win_multi_trade_days": win_beh["ex1_resilience"]["multi_trade_days"],
+                "win_kept_green_ex_best_days": win_beh["ex1_resilience"]["kept_green_ex_best_days"],
+                "win_kept_green_ex_best_pct": win_beh["ex1_resilience"]["kept_green_ex_best_pct"],
+            },
+        }
+
+        # 8. Comparison cues (Losing-Day deltas)
+        def _diff_pts(lv: Optional[float], wv: Optional[float]) -> Optional[float]:
+            if lv is None or wv is None:
+                return None
+            return round(lv - wv, 1) or 0.0
+
+        w_med_rel = win_beh["sizing"]["median_rel_size"]
+        l_med_rel = loss_beh["sizing"]["median_rel_size"]
+        med_rel_ratio = (
+            round(l_med_rel / w_med_rel, 2)
+            if (w_med_rel is not None and l_med_rel is not None and w_med_rel > 0)
+            else None
+        )
+        cues_out: Dict[str, Any] = {
+            "days_3plus_loss_streak_diff_pts": _diff_pts(
+                loss_beh["streaks"]["days_3plus_loss_streak_pct"],
+                win_beh["streaks"]["days_3plus_loss_streak_pct"],
+            ),
+            "tail_loss_burden_diff_pts": _diff_pts(
+                loss_beh["tail_losses"]["pct_of_cohort_gross_loss"],
+                win_beh["tail_losses"]["pct_of_cohort_gross_loss"],
+            ),
+            "median_rel_size_ratio": med_rel_ratio,
+            "oversized_incidence_diff_pts": (
+                _diff_pts(
+                    loss_beh["sizing"]["oversized"]["trade_share_pct"],
+                    win_beh["sizing"]["oversized"]["trade_share_pct"],
+                )
+                if (win_beh["sizing"]["covered_trades"] > 0 and loss_beh["sizing"]["covered_trades"] > 0)
+                else None
+            ),
+            "same_ticker_revenge_incidence_diff_pts": _diff_pts(
+                loss_beh["discipline"]["same_ticker_revenge"]["trade_share_pct"],
+                win_beh["discipline"]["same_ticker_revenge"]["trade_share_pct"],
+            ),
+            "rapid_reentry_incidence_diff_pts": _diff_pts(
+                loss_beh["discipline"]["rapid_reentry"]["trade_share_pct"],
+                win_beh["discipline"]["rapid_reentry"]["trade_share_pct"],
+            ),
+            "tilt_streak_incidence_diff_pts": _diff_pts(
+                loss_beh["discipline"]["tilt_streak"]["trade_share_pct"],
+                win_beh["discipline"]["tilt_streak"]["trade_share_pct"],
+            ),
+        }
+
+        return {
+            "flip_floor": flip_floor_f,
+            "tail_loss_ready": bool(tail_ready),
+            "tail_loss_threshold": tail_thr_f,
+            "overview": overview_out,
+            "win_days": win_beh,
+            "loss_days": loss_beh,
+            "cues": cues_out,
+        }
+
     @classmethod
     def _build_win_loss_days_report(
         cls,
@@ -23410,6 +24740,7 @@ class JournalDB:
         lot_loss_days: int,
         lot_basis_diff: float,
         pnl_col: str,
+        scratch_tol: float = 0.0,
     ) -> Dict[str, Any]:
         def _build_scope(scope_recs: List[Dict[str, Any]], include_basis: bool) -> Dict[str, Any]:
             by_day: Dict[str, Dict[str, Any]] = {}
@@ -23589,6 +24920,11 @@ class JournalDB:
                     "avg_losing_trade_r_ratio": avg_losing_trade_r_ratio,
                     "avg_hold_loss_ratio": avg_hold_loss_ratio,
                 },
+                "behavior": cls._build_session_diagnostics(
+                    scope_recs=scope_recs,
+                    lot_day_pnl_by_date=lot_day_pnl_by_date,
+                    scratch_tol=scratch_tol,
+                ),
             }
 
             if include_basis:
@@ -23820,6 +25156,10 @@ class JournalDB:
         bd_fill_span = _make_bucket_map(FILL_SPAN_BUCKETS_ORDERED)
         bd_side = _make_bucket_map(SIDE_BUCKETS_ORDERED)
         bd_asset = _make_bucket_map(ASSET_TYPE_BUCKETS_ORDERED)
+        bd_sizing_tiers = _make_bucket_map(SIZING_TIERS_ORDERED)
+        bd_execution_style = _make_bucket_map(EXECUTION_STYLE_BUCKETS_ORDERED)
+        bd_prior_loss_streak = _make_bucket_map(PRIOR_LOSS_STREAK_BUCKETS_ORDERED)
+        bd_ticker_loss_streak = _make_bucket_map(TICKER_LOSS_STREAK_BUCKETS_ORDERED)
         bd_strategy_tag: Dict[str, Dict[str, Any]] = {}
         tag_display_casing: Dict[str, str] = {}
 
@@ -23882,8 +25222,7 @@ class JournalDB:
         opt_peaks: List[Decimal] = []
         other_peaks: List[Decimal] = []
         all_notionals: List[Decimal] = []
-        notionals_by_asset: Dict[str, List[Decimal]] = collections.defaultdict(list)
-        trade_notional_meta: List[Tuple[str, Decimal, Decimal, str]] = []
+        sizing_inputs: List[Dict[str, Any]] = []
         first_trade_by_day: Dict[str, Tuple[Tuple[str, str, str], sqlite3.Row, Decimal, str]] = {}
         beh_records: List[Dict[str, Any]] = []
         wld_trade_records: List[Dict[str, Any]] = []
@@ -24129,12 +25468,16 @@ class JournalDB:
                 max_fill_v = scan_info["max_fill"]
                 peak_qty_d = scan_info["peak_qty"] if scan_info["peak_qty"] > DEC_ZERO else sh_d
                 cluster_cnt = int(scan_info["cluster_count"])
+                exec_style_s = str(scan_info.get("exec_style") or ("oneshot" if cluster_cnt <= 2 else "scale_out"))
+                is_avg_down_b = bool(scan_info.get("is_avg_down", False))
             else:
                 max_leg_span_v = None
                 min_fill_v = None
                 max_fill_v = None
                 peak_qty_d = sh_d
                 cluster_cnt = 2
+                exec_style_s = "oneshot"
+                is_avg_down_b = False
 
             if max_leg_span_v is not None:
                 span_d = max(DEC_ZERO, max_leg_span_v)
@@ -24157,13 +25500,35 @@ class JournalDB:
             avg_ent_d = to_decimal(tr["avg_entry"], DEC_ZERO) or DEC_ZERO
             entry_notional_d = sh_d * abs(avg_ent_d) * mult_d
             all_notionals.append(entry_notional_d)
-            notionals_by_asset[asset_lbl].append(entry_notional_d)
-            trade_notional_meta.append((asset_lbl, entry_notional_d, p_dec, outcome))
+            sizing_inputs.append(
+                {
+                    "trade_id": tid_s,
+                    "exit_d_str": exit_d_str,
+                    "exit_time_utc": str(tr["exit_time_utc"] or ""),
+                    "entry_time_utc": str(tr["entry_time_utc"] or ""),
+                    "asset_lbl": asset_lbl,
+                    "symbol": str(tr["symbol"] or ""),
+                    "underlying": str(tr["underlying"] or tr["symbol"] or ""),
+                    "sh_d": sh_d,
+                    "peak_qty_d": peak_qty_d,
+                    "avg_entry_d": avg_ent_d,
+                    "mult_d": mult_d,
+                    "ldoc": ldoc_st,
+                }
+            )
 
             if cluster_cnt >= 3:
                 _acc_sub(acc_scaled, p_dec, outcome)
             else:
                 _acc_sub(acc_oneshot, p_dec, outcome)
+
+            if exec_style_s == "scale_in":
+                es_lbl = "Scale-In (Avg Down)" if is_avg_down_b else "Scale-In (Other)"
+            elif exec_style_s == "scale_out":
+                es_lbl = "Scale-Out"
+            else:
+                es_lbl = "1-Shot"
+            _acc_bucket(bd_execution_style, es_lbl, p_dec, outcome, rt_vol_d, r_dec)
 
             side_lbl = str(tr["side"] or "Long")
             _acc_bucket(bd_side, side_lbl, p_dec, outcome, rt_vol_d, r_dec)
@@ -24193,7 +25558,10 @@ class JournalDB:
                 {
                     "trade_id": tid_s,
                     "symbol": str(tr["symbol"] or ""),
+                    "entry_time_utc": str(tr["entry_time_utc"] or ""),
                     "exit_time_utc": str(tr["exit_time_utc"] or ""),
+                    "entry_time_et": str(tr["entry_time_et"] or ""),
+                    "exit_time_et": str(tr["exit_time_et"] or tr["entry_time_et"] or ""),
                     "entry_d_str": entry_d_str,
                     "exit_d_str": exit_d_str,
                     "is_intraday": bool(entry_d_str and exit_d_str and entry_d_str == exit_d_str),
@@ -24211,6 +25579,8 @@ class JournalDB:
                     "mae": float(tr["mae"]) if tr["mae"] is not None else None,
                     "mfe": float(tr["mfe"]) if tr["mfe"] is not None else None,
                     "r_dec": r_dec,
+                    "exec_style": exec_style_s,
+                    "is_avg_down": is_avg_down_b,
                 }
             )
 
@@ -24518,6 +25888,17 @@ class JournalDB:
         acc_tries_1_3 = _new_sub_acc()
         for idx_b, b_info in enumerate(beh_per_rec):
             p_dec_i, oc_i = trade_outcomes[idx_b]
+            w_rec = wld_trade_records[idx_b]
+            rt_vol_i = w_rec["rt_vol_d"]
+            r_dec_i = w_rec["r_dec"]
+
+            w_rec["rapid_reentry"] = bool(b_info["rapid_reentry"])
+            w_rec["tilt_streak"] = bool(b_info["tilt_streak"])
+            w_rec["is_ticker_churn"] = bool(b_info["is_ticker_churn"])
+            w_rec["attempt_num"] = int(b_info["attempt_num"])
+            w_rec["intraday_prior_loss_streak"] = b_info["intraday_prior_loss_streak"]
+            w_rec["prior_same_ticker_losses"] = b_info["prior_same_ticker_losses"]
+
             if b_info["rapid_reentry"]:
                 _acc_sub(acc_rr, p_dec_i, oc_i)
                 if b_info["is_zero_sec_flip"]:
@@ -24528,6 +25909,32 @@ class JournalDB:
                 _acc_sub(acc_churn, p_dec_i, oc_i)
             else:
                 _acc_sub(acc_tries_1_3, p_dec_i, oc_i)
+
+            pls = b_info["intraday_prior_loss_streak"]
+            if pls is None:
+                pls_lbl = BEHAVIOR_CARRIED_IN_BUCKET
+            elif pls == 0:
+                pls_lbl = PRIOR_LOSS_STREAK_BUCKETS_ORDERED[0]
+            elif pls == 1:
+                pls_lbl = PRIOR_LOSS_STREAK_BUCKETS_ORDERED[1]
+            elif pls == 2:
+                pls_lbl = PRIOR_LOSS_STREAK_BUCKETS_ORDERED[2]
+            else:
+                pls_lbl = PRIOR_LOSS_STREAK_BUCKETS_ORDERED[3]
+            _acc_bucket(bd_prior_loss_streak, pls_lbl, p_dec_i, oc_i, rt_vol_i, r_dec_i)
+
+            ptl = b_info["prior_same_ticker_losses"]
+            if ptl is None:
+                ptl_lbl = BEHAVIOR_CARRIED_IN_BUCKET
+            elif ptl == 0:
+                ptl_lbl = TICKER_LOSS_STREAK_BUCKETS_ORDERED[0]
+            elif ptl == 1:
+                ptl_lbl = TICKER_LOSS_STREAK_BUCKETS_ORDERED[1]
+            elif ptl == 2:
+                ptl_lbl = TICKER_LOSS_STREAK_BUCKETS_ORDERED[2]
+            else:
+                ptl_lbl = TICKER_LOSS_STREAK_BUCKETS_ORDERED[3]
+            _acc_bucket(bd_ticker_loss_streak, ptl_lbl, p_dec_i, oc_i, rt_vol_i, r_dec_i)
 
         # New KPI #8: 1st Trade of Day
         acc_first = _new_sub_acc()
@@ -24594,18 +26001,39 @@ class JournalDB:
         avg_position_notional = (
             round(float(sum(all_notionals, DEC_ZERO) / len(all_notionals)), 2) if all_notionals else None
         )
-        med_notional_by_asset: Dict[str, Decimal] = {
-            a_lbl: Decimal(str(statistics.median(n_list)))
-            for a_lbl, n_list in notionals_by_asset.items()
-            if len(n_list) >= 5
-        }
-        oversized_ready = bool(med_notional_by_asset)
+        sizing_res = self._classify_trade_sizing_baselines(sizing_inputs)
+        sizing_by_tid = sizing_res["by_trade_id"]
+        oversized_ready = bool(sizing_res["oversized_ready"])
         acc_oversized = _new_sub_acc()
-        if oversized_ready:
-            for a_lbl, not_d, p_dec_i, oc_i in trade_notional_meta:
-                med_n = med_notional_by_asset.get(a_lbl)
-                if med_n is not None and med_n > DEC_ZERO and not_d > Decimal("1.5") * med_n:
+        for idx_s, w_rec in enumerate(wld_trade_records):
+            p_dec_i, oc_i = trade_outcomes[idx_s]
+            s_info = sizing_by_tid.get(w_rec["trade_id"])
+            if s_info is not None:
+                w_rec["rel_size_d"] = s_info["rel_size_d"]
+                w_rec["is_oversized"] = bool(s_info["is_oversized"])
+                w_rec["sizing_tier"] = str(s_info["tier"])
+                if s_info["is_oversized"]:
                     _acc_sub(acc_oversized, p_dec_i, oc_i)
+                _acc_bucket(
+                    bd_sizing_tiers,
+                    str(s_info["tier"]),
+                    p_dec_i,
+                    oc_i,
+                    w_rec["rt_vol_d"],
+                    w_rec["r_dec"],
+                )
+            else:
+                w_rec["rel_size_d"] = None
+                w_rec["is_oversized"] = False
+                w_rec["sizing_tier"] = SIZING_TIER_UNCOVERED
+                _acc_bucket(
+                    bd_sizing_tiers,
+                    SIZING_TIER_UNCOVERED,
+                    p_dec_i,
+                    oc_i,
+                    w_rec["rt_vol_d"],
+                    w_rec["r_dec"],
+                )
 
         # New KPI #15: Median Hold & Ratio
         med_hold_win_raw = float(statistics.median(hold_wins)) if hold_wins else None
@@ -24750,6 +26178,7 @@ class JournalDB:
             lot_loss_days=loss_days,
             lot_basis_diff=lot_basis_diff,
             pnl_col=pnl_col,
+            scratch_tol=scratch_tol,
         )
 
         return {
@@ -24913,6 +26342,10 @@ class JournalDB:
                 "fill_price_span": _finalize_breakdown(bd_fill_span),
                 "side": _finalize_breakdown(bd_side),
                 "asset_type": _finalize_breakdown(bd_asset),
+                "sizing_tiers": _finalize_breakdown(bd_sizing_tiers),
+                "execution_style": _finalize_breakdown(bd_execution_style),
+                "prior_loss_streak": _finalize_breakdown(bd_prior_loss_streak),
+                "ticker_loss_streak": _finalize_breakdown(bd_ticker_loss_streak),
             },
             "equity_curve": {
                 "basis": "trade_close",
@@ -24927,6 +26360,7 @@ class JournalDB:
                 "by_trade_r_downsampled": by_trade_r_downsampled,
             },
             "win_loss_days": win_loss_days,
+            "session_diagnostics": win_loss_days["all_closed"]["behavior"]["overview"],
         }
 
     def get_stats_drilldown(
@@ -24973,10 +26407,13 @@ class JournalDB:
         )
 
         conn = self._connect()
+        exec_scan_map: Dict[str, Dict[str, Any]] = {}
         try:
+            if sub_norm == "oversized":
+                conn.execute("BEGIN DEFERRED;")
             closed_trades = conn.execute(
                 f"""
-                SELECT trade_id, account, symbol, underlying, asset_type, side,
+                SELECT trade_id, account, symbol, underlying, asset_type, multiplier, side,
                        entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
                        entry_date_et, trade_date_et, hold_seconds, total_shares,
                        avg_entry, avg_exit, gross_pnl, net_pnl, strategy_type, legs_json
@@ -24988,7 +26425,15 @@ class JournalDB:
                 """,
                 t_params,
             ).fetchall()
+            if sub_norm == "oversized":
+                exec_scan_map = self._scan_closed_trade_executions(conn, t_where, t_params)
+                conn.execute("COMMIT;")
         finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except Exception:
+                pass
             conn.close()
 
         trade_meta: List[Tuple[sqlite3.Row, Decimal, str]] = []
@@ -25112,6 +26557,49 @@ class JournalDB:
                             ((str(tr["exit_time_utc"] or ""), str(tr["trade_id"])), _make_item(tr, p_dec, "Worst Ticker"), p_dec, oc)
                         )
                 matched_rows.sort(key=lambda x: x[0], reverse=True)
+        elif sub_norm == "oversized":
+            sizing_inputs_dd: List[Dict[str, Any]] = []
+            for tr, _p_dec, _oc in trade_meta:
+                tid_s = str(tr["trade_id"])
+                sh_d = Decimal(str(tr["total_shares"]))
+                scan_info = exec_scan_map.get(tid_s)
+                peak_qty_d = (
+                    scan_info["peak_qty"]
+                    if (scan_info is not None and scan_info["peak_qty"] > DEC_ZERO)
+                    else sh_d
+                )
+                sizing_inputs_dd.append(
+                    {
+                        "trade_id": tid_s,
+                        "exit_d_str": str(tr["trade_date_et"] or tr["entry_date_et"] or ""),
+                        "exit_time_utc": str(tr["exit_time_utc"] or ""),
+                        "entry_time_utc": str(tr["entry_time_utc"] or ""),
+                        "asset_lbl": _normalize_asset_type_label(tr["asset_type"]),
+                        "symbol": str(tr["symbol"] or ""),
+                        "underlying": str(tr["underlying"] or tr["symbol"] or ""),
+                        "sh_d": sh_d,
+                        "peak_qty_d": peak_qty_d,
+                        "avg_entry_d": to_decimal(tr["avg_entry"], DEC_ZERO) or DEC_ZERO,
+                        "mult_d": to_decimal(tr["multiplier"], DEC_ONE) or DEC_ONE,
+                        "ldoc": parse_trade_legs_json(tr["legs_json"]),
+                    }
+                )
+            sizing_dd = self._classify_trade_sizing_baselines(sizing_inputs_dd)["by_trade_id"]
+            for tr, p_dec, oc in trade_meta:
+                tid_s = str(tr["trade_id"])
+                s_info = sizing_dd.get(tid_s)
+                if s_info is not None and s_info["is_oversized"] and s_info["rel_size_d"] is not None:
+                    rel_d: Decimal = s_info["rel_size_d"]
+                    badge = f"{float(rel_d):.2f}x base"
+                    matched_rows.append(
+                        (
+                            (-rel_d, str(tr["exit_time_utc"] or ""), tid_s),
+                            _make_item(tr, p_dec, badge),
+                            p_dec,
+                            oc,
+                        )
+                    )
+            matched_rows.sort(key=lambda x: x[0])
 
         total_count = len(matched_rows)
         total_pnl_d = sum((x[2] for x in matched_rows), DEC_ZERO)
