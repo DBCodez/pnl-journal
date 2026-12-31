@@ -102,6 +102,7 @@ python journal_server.py --db demo.db
 | **Market Data & Offline CSV** | Load `1m` bars free via **Schwab** OAuth sync, **Webull OpenAPI** (free `Nasdaq Basic Non-Display`), or **`Import CSV`** (TradingView & Thinkorswim OHLCV exports, with interactive post-trade split confirmation). Toggle **`Auto-Load`** anytime to pause automatic background bar fetches. |
 
 </details>
+
 - **Optional Read-Only Broker Sync (`Settings` Modal & Topbar `Sync X/Y ▾`):**
   - Works 100% offline in CSV-only mode out of the box with zero token prompts.
   - **Adaptive Watermark Sync & Quick Lookbacks (`Sync X/Y ▾`):** Multi-account sync checkboxes in both the topbar **`Sync X/Y ▾`** menu and **Settings** let you choose which discovered Schwab and Webull accounts sync (uncheck 401k/IRA accounts anytime), with adaptive watermark auto-sync and manual `1D` / `2D` / `7D` / `30D` / `58D` lookback options (plus sliding-window rate-limit pacing and targeted historical Webull fee backfill).
