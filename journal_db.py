@@ -5681,28 +5681,62 @@ _WEBULL_STRICT_TS_RE = re.compile(
     r"^(\d{2})/(\d{2})/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+([A-Z]{2,4})$"
 )
 
-_WEBULL_TERMINAL_STATUSES = {
-    "FILLED",
-    "CANCELLED",
-    "CANCELED",
-    "EXPIRED",
-    "FAILED",
-    "REJECTED",
-}
+def normalize_webull_status(raw: Any) -> str:
+    return re.sub(r"[\s_-]+", " ", str(raw or "").strip().upper())
 
-_WEBULL_ACTIVE_PARTIAL_STATUSES = {
-    "PARTIAL FILLED",
-    "PARTIALLY FILLED",
-    "PARTIAL_FILLED",
-    "PARTIALLY_FILLED",
-    "WORKING",
-    "OPEN",
-    "NEW",
-    "SUBMITTED",
-    "PENDING",
-    "PENDING CANCEL",
-    "PENDING_CANCEL",
-}
+
+WEBULL_TERMINAL_STATUSES = frozenset(
+    {
+        "FILLED",
+        "CANCELLED",
+        "CANCELED",
+        "EXPIRED",
+        "FAILED",
+        "REJECTED",
+        "PARTIAL CANCELED",
+        "PARTIAL CANCELLED",
+        "PARTIALLY CANCELED",
+        "PARTIALLY CANCELLED",
+        "PARTIAL FILLED CANCELED",
+        "PARTIAL FILLED CANCELLED",
+        "PARTIALLY FILLED CANCELED",
+        "PARTIALLY FILLED CANCELLED",
+        "CANCELED PARTIAL",
+        "CANCELLED PARTIAL",
+        "PARTIAL EXPIRED",
+        "PARTIALLY EXPIRED",
+        "PARTIAL FILLED EXPIRED",
+        "PARTIALLY FILLED EXPIRED",
+        "EXPIRED PARTIAL",
+    }
+)
+_WEBULL_TERMINAL_STATUSES = WEBULL_TERMINAL_STATUSES
+
+WEBULL_REPLACED_STATUSES = frozenset(
+    {
+        "REPLACE",
+        "REPLACED",
+        "PARTIAL REPLACED",
+        "PARTIALLY REPLACED",
+    }
+)
+
+_WEBULL_ACTIVE_PARTIAL_STATUSES = frozenset(
+    {
+        "PARTIAL FILLED",
+        "PARTIALLY FILLED",
+        "WORKING",
+        "OPEN",
+        "NEW",
+        "SUBMITTED",
+        "PENDING",
+        "PENDING CANCEL",
+        "PENDING REPLACE",
+        "CANCELING",
+        "CANCELLING",
+        *WEBULL_REPLACED_STATUSES,
+    }
+)
 
 _WEBULL_STRICT_OCC_RE = re.compile(r"^([A-Z]{1,6})\s*(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
 _WEBULL_STRICT_EQUITY_RE = re.compile(r"^[A-Z]{1,6}(?:[./][A-Z]{1,2})?$")
@@ -5903,7 +5937,7 @@ def parse_webull_orders_csv_bytes(
             continue
 
         filled_d = to_decimal(filled_raw)
-        status_u = re.sub(r"\s+", " ", status_raw.strip().upper())
+        status_u = normalize_webull_status(status_raw)
 
         if filled_d is None or filled_d <= DEC_ZERO:
             if status_u == "FILLED":
@@ -29591,6 +29625,7 @@ DIAG_ALLOWED_QUARANTINE_REASONS = frozenset(
         "webull_unrecognized_side",
         "webull_unrecognized_symbol",
         "webull_multi_leg_no_leg_price",
+        "webull_multi_leg_partial_ambiguous_qty",
         "webull_invalid_qty",
         "webull_invalid_price",
         "webull_unparseable_time",

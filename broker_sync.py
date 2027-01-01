@@ -79,6 +79,8 @@ from journal_db import (
     JournalDB,
     PRICE_QUANT,
     QTY_QUANT,
+    WEBULL_REPLACED_STATUSES,
+    WEBULL_TERMINAL_STATUSES,
     _WEBULL_STRICT_OCC_RE,
     _ALLOWED_INDEX_CACHE_SYMBOLS,
     _decimal_frac_scale,
@@ -107,6 +109,7 @@ from journal_db import (
     normalize_chart_symbol,
     normalize_raw_combo_strategy,
     normalize_webull_side_fail_closed,
+    normalize_webull_status,
     now_et_date_str,
     parse_active_webull_fee_attempted_dates,
     parse_iso_to_utc_et_and_us,
@@ -339,14 +342,7 @@ _SHARED_TOKEN_MINTED_AT: Dict[str, Tuple[str, float]] = {}
 # lock_key -> {"access_token", "expires_at", "disk_mtime_ns", "needs_recovery_promote", "warning", "write_warning_code"}
 _SHARED_INMEM_FALLBACK_CACHE: Dict[str, Dict[str, Any]] = {}
 
-_WEBULL_TERMINAL_STATUSES = {
-    "FILLED",
-    "CANCELLED",
-    "CANCELED",
-    "EXPIRED",
-    "FAILED",
-    "REJECTED",
-}
+_WEBULL_TERMINAL_STATUSES = WEBULL_TERMINAL_STATUSES
 
 # Prefer epoch-ms strings (`filled_time`, `place_time`) ahead of ISO `_at` strings ("first parseable wins").
 # Keep true fill timestamps strictly separated from terminal update_time fallbacks (`|ft=update`).
@@ -3959,12 +3955,32 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         cached_label_map: Dict[str, str] = creds.get("cached_label_map") or {}
         extra_secrets = [access_token, selected_hash]
         did_retry_401 = False
+        did_readonly_reread_401 = False
         warnings: List[str] = []
         write_error_code: Optional[str] = (
             str(creds["write_warning_code"]) if creds.get("write_warning_code") else None
         )
         if creds.get("warning"):
             warnings.append(str(creds["warning"]))
+
+        def _reread_readonly_token_on_401(failed_tok: str) -> str:
+            re_creds = self._load_readonly_credentials(allow_enforcer_wait=False)
+            new_tok = str(re_creds.get("access_token") or "").strip()
+            if re_creds.get("ready") and new_tok and new_tok != failed_tok:
+                self._record_diag_cache_from_creds(re_creds)
+                return new_tok
+            if (
+                self._is_enforcer_open()
+                and self._enforcer_wait_sec > 0
+                and ((self._http_get_fn is None) or (self._sleep_fn is not time.sleep))
+            ):
+                self._sleep_fn(self._enforcer_wait_sec)
+                re_creds2 = self._load_readonly_credentials(allow_enforcer_wait=False)
+                new_tok2 = str(re_creds2.get("access_token") or "").strip()
+                if re_creds2.get("ready") and new_tok2 and new_tok2 != failed_tok:
+                    self._record_diag_cache_from_creds(re_creds2)
+                    return new_tok2
+            return ""
 
         try:
             st_acc, acc_list = self._http_get_json(f"{SCHWAB_API_BASE}/accounts/accountNumbers", access_token)
@@ -4014,6 +4030,25 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                     "skipped_fills": 0,
                     "upgraded_fills": 0,
                 }
+        elif st_acc == 401 and (not can_auto_refresh) and (not did_readonly_reread_401):
+            did_readonly_reread_401 = True
+            new_acc_tok = _reread_readonly_token_on_401(access_token)
+            if new_acc_tok:
+                access_token = new_acc_tok
+                extra_secrets.append(access_token)
+                try:
+                    st_acc, acc_list = self._http_get_json(f"{SCHWAB_API_BASE}/accounts/accountNumbers", access_token)
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "broker": self.broker_name,
+                        "status": "network_error",
+                        "enforcer_running": creds["enforcer_running"],
+                        "message": f"Schwab network error: {_redact_sensitive(str(exc), extra_secrets)}",
+                        "new_fills": 0,
+                        "skipped_fills": 0,
+                        "upgraded_fills": 0,
+                    }
 
         if st_acc in (401, 403):
             if self.owns_token:
@@ -4188,7 +4223,7 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
         token_state: Dict[str, Any] = {
             "access_token": access_token,
             "did_retry_401": did_retry_401,
-            "did_readonly_reread_401": False,
+            "did_readonly_reread_401": did_readonly_reread_401,
             "write_error_code": write_error_code,
             "reauth_abort": None,
         }
@@ -4373,9 +4408,8 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                             }
                     elif (not can_auto_refresh) and (not token_state["did_readonly_reread_401"]):
                         token_state["did_readonly_reread_401"] = True
-                        re_creds = self._load_readonly_credentials(allow_enforcer_wait=False)
-                        new_disk_tok = str(re_creds.get("access_token") or "").strip()
-                        if re_creds.get("ready") and new_disk_tok and new_disk_tok != token_state["access_token"]:
+                        new_disk_tok = _reread_readonly_token_on_401(token_state["access_token"])
+                        if new_disk_tok:
                             token_state["access_token"] = new_disk_tok
                             extra_secrets.append(new_disk_tok)
                             st_code, payload, is_oversize, call_exc = _call_once()
@@ -4605,8 +4639,11 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
                 if d_ord >= yesterday_et_str:
                     skipped_full_days.add(d_ord)
 
+            cov_info: Dict[str, Any] = {}
             tx_execs_raw, tx_quar_raw, covered_order_ids, tx_warns = _parse_schwab_transactions(
-                list(tx_res["raw_items"].values()), canon_acct
+                list(tx_res["raw_items"].values()),
+                canon_acct,
+                covered_order_days_out=cov_info,
             )
             warnings.extend(tx_warns)
 
@@ -4632,7 +4669,11 @@ class SchwabSyncAdapter(BrokerSyncAdapter):
             ord_execs_raw, ord_quar_raw, ord_warns = _parse_schwab_orders(
                 list(ord_res["raw_items"].values()),
                 canon_acct,
-                skip_order_ids=covered_order_ids,
+                skip_order_ids=cov_info.get("all_days_oids", covered_order_ids),
+                skip_order_days=cov_info.get("covered_days"),
+                any_tx_covered_oids=cov_info.get("all_oids", covered_order_ids),
+                tx_covered_et_bounds=(start_et_str, today_et_str),
+                tx_incomplete_et_days=tx_incomplete_days,
             )
             warnings.extend(ord_warns)
 
@@ -5394,13 +5435,38 @@ def _normalize_schwab_pos_effect(raw_pe: Any) -> str:
 
 
 def _parse_schwab_transactions(
-    tx_list: Sequence[Dict[str, Any]], canon_acct: str
+    tx_list: Sequence[Dict[str, Any]],
+    canon_acct: str,
+    *,
+    covered_order_days_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], set[str], List[str]]:
     execs: List[Dict[str, Any]] = []
     quarantined: List[Dict[str, Any]] = []
     covered_order_ids: set[str] = set()
+    all_days_oids: set[str] = set()
+    per_day_pairs: set[Tuple[str, str]] = set()
     warnings: List[str] = []
     raw_block_errors: set[Any] = set()
+
+    def _record_oid_coverage(oid_s: str, has_full_ts_b: bool, d_et_s: str, et_ts_s: str) -> None:
+        if not oid_s:
+            return
+        covered_order_ids.add(oid_s)
+        if not has_full_ts_b:
+            all_days_oids.add(oid_s)
+            return
+        per_day_pairs.add((oid_s, d_et_s))
+        if len(et_ts_s) >= 19:
+            hhmmss = et_ts_s[11:19]
+            try:
+                if hhmmss <= "00:00:59":
+                    adj_d = (dt.date.fromisoformat(d_et_s) - dt.timedelta(days=1)).isoformat()
+                    per_day_pairs.add((oid_s, adj_d))
+                elif hhmmss >= "23:59:00":
+                    adj_d = (dt.date.fromisoformat(d_et_s) + dt.timedelta(days=1)).isoformat()
+                    per_day_pairs.add((oid_s, adj_d))
+            except ValueError:
+                pass
 
     for tx in tx_list:
         if not isinstance(tx, dict):
@@ -5408,7 +5474,9 @@ def _parse_schwab_transactions(
         if str(tx.get("type") or "").strip().upper() != "TRADE":
             continue
         act_id = str(tx.get("activityId") or tx.get("transactionId") or "").strip()
-        time_str = str(tx.get("time") or tx.get("tradeDate") or "").strip()
+        raw_time_only = str(tx.get("time") or "").strip()
+        has_full_ts = bool(raw_time_only and "T" in raw_time_only.upper())
+        time_str = str(raw_time_only or tx.get("tradeDate") or "").strip()
         oid = str(tx.get("orderId") or "").strip()
         tx_blk_key = (canon_acct, f"oid|{oid}" if oid else f"act|{act_id}")
         if not act_id or not time_str:
@@ -5491,6 +5559,7 @@ def _parse_schwab_transactions(
 
             if sup_type is None:
                 raw_block_errors.add(tx_blk_key)
+                _record_oid_coverage(oid, has_full_ts, date_et, et_str)
                 quarantined.append(
                     {
                         "account": canon_acct,
@@ -5538,9 +5607,17 @@ def _parse_schwab_transactions(
                     "_combo_raw_strategy": None,
                 }
             )
-            if oid:
-                covered_order_ids.add(oid)
+            _record_oid_coverage(oid, has_full_ts, date_et, et_str)
 
+    if covered_order_days_out is not None:
+        covered_order_days_out.clear()
+        covered_order_days_out.update(
+            {
+                "all_oids": set(covered_order_ids),
+                "all_days_oids": set(all_days_oids),
+                "covered_days": set(per_day_pairs),
+            }
+        )
     finalize_parsed_combo_blocks(execs, raw_block_errors, warnings)
     return execs, quarantined, covered_order_ids, warnings
 
@@ -5564,6 +5641,11 @@ def _parse_schwab_orders(
     orders_payload: Sequence[Dict[str, Any]],
     canon_acct: str,
     skip_order_ids: Optional[set[str]] = None,
+    *,
+    skip_order_days: Optional[set[Tuple[str, str]]] = None,
+    any_tx_covered_oids: Optional[set[str]] = None,
+    tx_covered_et_bounds: Optional[Tuple[str, str]] = None,
+    tx_incomplete_et_days: Optional[set[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
     execs: List[Dict[str, Any]] = []
     quarantined: List[Dict[str, Any]] = []
@@ -5649,6 +5731,15 @@ def _parse_schwab_orders(
                         raw_block_errors.add(ord_blk_key)
                     warnings.append(f"Skipped order executionLeg with invalid time ({exc})")
                     continue
+
+                if skip_order_days and (oid, date_et) in skip_order_days:
+                    continue
+                if any_tx_covered_oids and oid in any_tx_covered_oids:
+                    if (tx_incomplete_et_days and date_et in tx_incomplete_et_days) or (
+                        tx_covered_et_bounds
+                        and (date_et < tx_covered_et_bounds[0] or date_et > tx_covered_et_bounds[1])
+                    ):
+                        continue
 
                 oid_int = int(oid) if oid.isdigit() else 0
                 act_id_int = int(act_id) if act_id.isdigit() else act_idx
@@ -6349,6 +6440,400 @@ def _is_webull_ip_whitelist_error(code_up: str, msg_up: str) -> bool:
     return any(kw in msg_up for kw in ("WHITELIST", "WHITE LIST", "ALLOWLIST", "MATCH", "CONFIGURED", "NOT ALLOWED"))
 
 
+_WEBULL_BENIGN_CODES = frozenset({"0", "00", "0000", "200", "OK", "SUCCESS"})
+_WEBULL_EXPLICIT_ERR_CODE_KEYS: Tuple[str, ...] = ("error_code", "err_code", "errorCode", "errCode", "error")
+_WEBULL_ORDER_DATA_LIST_KEYS: Tuple[str, ...] = ("orders", "order_list", "records", "data", "list", "items")
+_WEBULL_ACCOUNT_DATA_LIST_KEYS: Tuple[str, ...] = ("data", "accounts", "subscriptions", "list", "items")
+_WEBULL_ALL_DATA_LIST_KEYS: Tuple[str, ...] = (
+    "orders",
+    "order_list",
+    "records",
+    "accounts",
+    "subscriptions",
+    "result",
+    "bars",
+    "data",
+    "list",
+    "items",
+)
+_WEBULL_HTTP_MIRROR_CODES = frozenset({"400", "401", "403", "404", "429", "500", "502", "503"})
+_WEBULL_GENUINE_RECORD_KEYS = frozenset(
+    {
+        "order_id",
+        "client_order_id",
+        "combo_order_id",
+        "orderId",
+        "clientOrderId",
+        "comboOrderId",
+        "account_id",
+        "subscription_id",
+        "filled_qty",
+        "filled_quantity",
+        "total_filled_quantity",
+        "filledQuantity",
+        "totalFilledQuantity",
+        "order_status",
+        "legs",
+        "orders",
+        "sub_orders",
+        "child_orders",
+        "open",
+        "high",
+        "low",
+        "close",
+        "o",
+        "h",
+        "l",
+        "c",
+    }
+)
+
+
+def _is_webull_bare_error_only_dict(d: Dict[str, Any]) -> bool:
+    """Returns True ONLY when `d` is a bare error/envelope DTO carrying an explicit error indicator
+    and zero genuine order, account, or non-empty bar-record fields."""
+    if any(k in d for k in _WEBULL_GENUINE_RECORD_KEYS):
+        return False
+    if "id" in d and any(k in d for k in ("account_type", "type", "status", "symbol", "side")):
+        return False
+    if "status" in d and any(k in d for k in ("symbol", "side", "action", "qty", "quantity")):
+        return False
+    for lk in ("bars", "data", "list", "items", "candles", "kline", "result"):
+        lv = d.get(lk)
+        if isinstance(lv, list) and len(lv) > 0:
+            return False
+    if d.get("success") is False:
+        return True
+    for ek in ("error_code", "err_code", "errorCode", "errCode", "error", "err_msg", "errorMsg", "error_description"):
+        ev = d.get(ek)
+        if isinstance(ev, dict) and ev:
+            return True
+        if isinstance(ev, (str, int)) and not isinstance(ev, bool):
+            es = str(ev).strip().upper()
+            if es and es not in _WEBULL_BENIGN_CODES:
+                return True
+    if "code" in d:
+        cv = d.get("code")
+        if isinstance(cv, (str, int)) and not isinstance(cv, bool):
+            cs = str(cv).strip().upper()
+            if cs and cs not in _WEBULL_BENIGN_CODES:
+                return True
+    for mk in ("message", "msg", "detail"):
+        mv = d.get(mk)
+        if isinstance(mv, str) and mv.strip().upper() not in ("", *_WEBULL_BENIGN_CODES):
+            if "code" not in d:
+                return True
+            cv_m = d.get("code")
+            is_benign_c = (
+                isinstance(cv_m, (str, int))
+                and not isinstance(cv_m, bool)
+                and str(cv_m).strip().upper() in _WEBULL_BENIGN_CODES
+            )
+            if not is_benign_c:
+                return True
+    return False
+
+
+def _inspect_webull_http200_business_error(
+    payload: Any,
+    *,
+    data_keys: Sequence[str],
+    extra_secrets: Sequence[str] = (),
+) -> Optional[Dict[str, Any]]:
+    """Inspects an HTTP-200 Webull JSON response for business-error DTOs (`INVALID_TOKEN`,
+    `TOO_MANY_REQUESTS`, IP whitelist, `SYSTEM_ERROR`, `{"success": false}`, etc.) while
+    guaranteeing zero false positives on non-empty data lists or benign empty pages."""
+    if isinstance(payload, list):
+        if payload and all(isinstance(el, dict) and _is_webull_bare_error_only_dict(el) for el in payload):
+            return _inspect_webull_http200_business_error(
+                payload[0], data_keys=(), extra_secrets=extra_secrets
+            )
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    inner_data = payload.get("data") if isinstance(payload.get("data"), dict) else None
+    containers: List[Dict[str, Any]] = [payload]
+    if inner_data is not None:
+        containers.append(inner_data)
+    first_bare_list_err: Optional[Dict[str, Any]] = None
+    for cont in containers:
+        for dk in data_keys:
+            dv = cont.get(dk)
+            if isinstance(dv, list) and dv:
+                dict_els = [el for el in dv if isinstance(el, dict)]
+                if any(not _is_webull_bare_error_only_dict(el) for el in dict_els):
+                    return None
+                if dict_els and first_bare_list_err is None:
+                    first_bare_list_err = dict_els[0]
+
+    explicit_fail = (payload.get("success") is False) or (
+        inner_data is not None and inner_data.get("success") is False
+    )
+
+    has_distinct_err_code = False
+    err_dicts: List[Dict[str, Any]] = [payload]
+    for nk in ("error", "detail", "data"):
+        nv = payload.get(nk)
+        if isinstance(nv, dict):
+            err_dicts.append(nv)
+    for ed in err_dicts:
+        for ek in _WEBULL_EXPLICIT_ERR_CODE_KEYS:
+            ev = ed.get(ek)
+            if isinstance(ev, dict):
+                if _is_webull_bare_error_only_dict(ev):
+                    has_distinct_err_code = True
+                    break
+                continue
+            if isinstance(ev, (str, int)) and not isinstance(ev, bool):
+                es = str(ev).strip().upper()
+                if es and es not in _WEBULL_BENIGN_CODES:
+                    has_distinct_err_code = True
+                    break
+        if has_distinct_err_code:
+            break
+    if not has_distinct_err_code:
+        for nk in ("error", "detail"):
+            nd = payload.get(nk)
+            if isinstance(nd, dict):
+                nc = nd.get("code")
+                if isinstance(nc, (str, int)) and not isinstance(nc, bool):
+                    ncs = str(nc).strip().upper()
+                    if ncs and ncs not in _WEBULL_BENIGN_CODES:
+                        has_distinct_err_code = True
+                        break
+
+    has_explicit_err_msg = False
+    for mk in ("err_msg", "errorMsg", "error_description"):
+        mv = payload.get(mk)
+        if isinstance(mv, str):
+            ms = mv.strip().upper()
+            if ms and ms not in _WEBULL_BENIGN_CODES:
+                has_explicit_err_msg = True
+                break
+    if not has_explicit_err_msg:
+        for nk in ("error", "detail"):
+            nd = payload.get(nk)
+            if isinstance(nd, dict):
+                for mk in ("err_msg", "errorMsg", "error_description", "message", "msg", "detail"):
+                    mv = nd.get(mk)
+                    if isinstance(mv, str):
+                        ms = mv.strip().upper()
+                        if ms and ms not in _WEBULL_BENIGN_CODES:
+                            has_explicit_err_msg = True
+                            break
+            if has_explicit_err_msg:
+                break
+
+    top_raw_c = payload.get("code")
+    data_raw_c = inner_data.get("code") if inner_data is not None else None
+    raw_benign_c = top_raw_c if top_raw_c is not None else data_raw_c
+    inner_code_conflict = (
+        data_raw_c is not None
+        and isinstance(data_raw_c, (int, str))
+        and not isinstance(data_raw_c, bool)
+        and str(data_raw_c).strip().upper() not in ("", *_WEBULL_BENIGN_CODES)
+    )
+    if (
+        not explicit_fail
+        and not has_distinct_err_code
+        and not has_explicit_err_msg
+        and not inner_code_conflict
+        and isinstance(raw_benign_c, (int, str))
+        and not isinstance(raw_benign_c, bool)
+        and str(raw_benign_c).strip().upper() in _WEBULL_BENIGN_CODES
+    ):
+        if first_bare_list_err is not None:
+            return _inspect_webull_http200_business_error(
+                first_bare_list_err, data_keys=(), extra_secrets=extra_secrets
+            )
+        return None
+
+    err_code, err_msg = _extract_webull_error_info(payload, extra_secrets)
+    if err_code and err_code.strip().upper() in _WEBULL_BENIGN_CODES:
+        err_code = ""
+
+    # Guard `data.type` false positives (Council M1): e.g. `{"data": {"type": "MARGIN", "orders": []}}`
+    top_c_benign = (
+        top_raw_c is None
+        or (
+            isinstance(top_raw_c, (int, str))
+            and not isinstance(top_raw_c, bool)
+            and str(top_raw_c).strip().upper() in ("", *_WEBULL_BENIGN_CODES)
+        )
+    )
+    data_c_benign = (
+        data_raw_c is None
+        or (
+            isinstance(data_raw_c, (int, str))
+            and not isinstance(data_raw_c, bool)
+            and str(data_raw_c).strip().upper() in ("", *_WEBULL_BENIGN_CODES)
+        )
+    )
+    if (
+        err_code
+        and not has_distinct_err_code
+        and top_c_benign
+        and data_c_benign
+        and err_msg.upper() in ("", "OK", "SUCCESS")
+        and not explicit_fail
+        and inner_data is not None
+        and inner_data.get("type") is not None
+    ):
+        err_code = ""
+
+    mirror_code = ""
+    if not err_code:
+        mirror_cands: List[Any] = [payload.get("code")]
+        for nk in ("error", "detail", "data"):
+            nd = payload.get(nk)
+            if isinstance(nd, dict):
+                mirror_cands.append(nd.get("code"))
+        for raw_c in mirror_cands:
+            if isinstance(raw_c, (int, str)) and not isinstance(raw_c, bool):
+                cs = str(raw_c).strip()
+                if cs in _WEBULL_HTTP_MIRROR_CODES:
+                    mirror_code = cs
+                    break
+
+    eff_code = err_code or mirror_code
+    code_up = eff_code.upper()
+    msg_up = err_msg.upper()
+
+    is_benign = (
+        code_up in ("", *_WEBULL_BENIGN_CODES)
+        and msg_up in ("", "OK", "SUCCESS")
+        and not explicit_fail
+    )
+    if is_benign or (not eff_code and not err_msg and not explicit_fail):
+        if first_bare_list_err is not None:
+            return _inspect_webull_http200_business_error(
+                first_bare_list_err, data_keys=(), extra_secrets=extra_secrets
+            )
+        return None
+
+    if (
+        code_up == "429"
+        or any(
+            t in code_up
+            for t in ("TOO_MANY_REQUEST", "RATE_LIMIT", "QUOTA_EXCEED", "FREQUENCY_LIMIT", "THROTTL")
+        )
+        or any(t in msg_up for t in ("TOO MANY REQUEST", "RATE LIMIT", "EXCEEDED FREQUENCY"))
+    ):
+        return {
+            "kind": "rate_limited",
+            "virtual_status": 429,
+            "err_code": err_code,
+            "mirror_code": mirror_code,
+            "err_msg": err_msg,
+        }
+
+    is_explicit_tok_or_sig = bool(
+        "TOKEN" in code_up
+        or "SIGNATURE" in code_up
+        or "X-ACCESS-TOKEN" in msg_up
+        or "ACCESS TOKEN" in msg_up
+        or "SIGNATURE" in msg_up
+        or "X-SIGNATURE" in msg_up
+    )
+    if (
+        _is_webull_ip_whitelist_error(code_up, msg_up)
+        or code_up == "403"
+        or any(
+            t in code_up
+            for t in (
+                "FORBIDDEN",
+                "ACCESS_DENIED",
+                "NO_PERMISSION",
+                "PERMISSION_DENIED",
+                "INSUFFICIENT_PERMISSION",
+                "NO_AUTHORITY",
+            )
+        )
+        or (
+            not is_explicit_tok_or_sig
+            and any(t in msg_up for t in ("ACCESS DENIED", "FORBIDDEN", "NO PERMISSION", "NOT AUTHORIZED"))
+        )
+    ):
+        return {
+            "kind": "auth_failed",
+            "virtual_status": 403,
+            "err_code": err_code,
+            "mirror_code": mirror_code,
+            "err_msg": err_msg,
+        }
+
+    if (
+        "TOKEN" in code_up
+        or (
+            ("X-ACCESS-TOKEN" in msg_up or "ACCESS TOKEN" in msg_up)
+            and "SIGNATURE" not in msg_up
+            and "X-SIGNATURE" not in msg_up
+        )
+        or "SIGNATURE" in code_up
+        or "SIGNATURE" in msg_up
+        or "TIMESTAMP" in code_up
+        or "CLOCK" in code_up
+        or code_up
+        in (
+            "401",
+            "UNAUTHORIZED",
+            "UNAUTHENTICATED",
+            "INVALID_APP_KEY",
+            "AUTH_FAILED",
+            "SIGN_IN_REQUIRED",
+        )
+    ):
+        return {
+            "kind": "auth_failed",
+            "virtual_status": 401,
+            "err_code": err_code,
+            "mirror_code": mirror_code,
+            "err_msg": err_msg,
+        }
+
+    return {
+        "kind": "api_error",
+        "virtual_status": 200,
+        "err_code": err_code,
+        "mirror_code": mirror_code,
+        "err_msg": err_msg,
+    }
+
+
+def _is_webull_invalid_token_error(
+    status: int,
+    payload: Any,
+    extra_secrets: Sequence[str] = (),
+    *,
+    allow_http200: bool = False,
+) -> bool:
+    """Matches Webull token rejections on HTTP 401 (always) and optionally on HTTP-200 business-error
+    DTOs (`allow_http200=True`), keeping `_is_webull_invalid_token_401` strictly 401-only."""
+    if status == 401:
+        return _is_webull_invalid_token_401(401, payload, extra_secrets)
+    if status == 200 and allow_http200:
+        biz = _inspect_webull_http200_business_error(
+            payload,
+            data_keys=_WEBULL_ALL_DATA_LIST_KEYS,
+            extra_secrets=extra_secrets,
+        )
+        if biz is None:
+            return False
+        c_up = str(biz.get("err_code") or "").upper()
+        m_up = str(biz.get("err_msg") or "").upper()
+        return bool(
+            ("TOKEN" in c_up)
+            or (
+                m_up
+                and ("X-ACCESS-TOKEN" in m_up or "ACCESS TOKEN" in m_up)
+                and "SIGNATURE" not in m_up
+                and "X-SIGNATURE" not in m_up
+            )
+        )
+    return False
+
+
 _WEBULL_SYMBOL_WIRE_MEMO_LOCK = threading.Lock()
 _WEBULL_SYMBOL_WIRE_MEMO: "collections.OrderedDict[str, Tuple[str, str]]" = collections.OrderedDict()
 _WEBULL_SYMBOL_WIRE_MEMO_CAP = 512
@@ -6691,7 +7176,7 @@ def _classify_webull_md_failure(
     msg_up = err_m.upper()
 
     # Bucket 1: token_401 or ip_whitelist
-    if _is_webull_invalid_token_401(st_code, payload, extra_secrets):
+    if _is_webull_invalid_token_error(st_code, payload, extra_secrets, allow_http200=True):
         return {
             "bucket": "token_401",
             "reason": "webull_token_rejected",
@@ -7734,6 +8219,45 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 on_http_dispatch_fn=on_http_dispatch_fn,
             )
 
+        def _biz_on_2xx(st_c: int, pay_c: Any) -> Optional[Dict[str, Any]]:
+            if 200 <= st_c < 300:
+                return _inspect_webull_http200_business_error(
+                    pay_c,
+                    data_keys=_WEBULL_ALL_DATA_LIST_KEYS,
+                    extra_secrets=extra_secrets,
+                )
+            return None
+
+        def _is_post_auth_get_route_or_param_200(biz_d: Optional[Dict[str, Any]]) -> bool:
+            if biz_d is None or biz_d.get("kind") != "api_error":
+                return False
+            mc = str(biz_d.get("mirror_code") or "").strip()
+            if mc in ("400", "404"):
+                return True
+            cu = str(biz_d.get("err_code") or "").upper()
+            return any(
+                t in cu
+                for t in (
+                    "PATH_NOT_FOUND",
+                    "ROUTE_NOT_FOUND",
+                    "ENDPOINT_NOT_FOUND",
+                    "PARAM",
+                    "DATE",
+                    "INVALID_ARGUMENT",
+                    "BAD_REQUEST",
+                )
+            )
+
+        def _is_post_md_miss(st_c: int, pay_c: Any, biz_d: Optional[Dict[str, Any]]) -> bool:
+            if st_c not in (200, 400):
+                return False
+            cls_pay = (
+                {"error_code": biz_d.get("err_code") or "", "message": biz_d.get("err_msg") or ""}
+                if (st_c == 200 and biz_d is not None)
+                else pay_c
+            )
+            return _classify_webull_md_failure(st_c, cls_pay, extra_secrets)["bucket"] == "symbol_or_category_miss"
+
         sent_tok = str(token_ctx.get("token") or "")
         meta1: Dict[str, Any] = {}
         try:
@@ -7741,7 +8265,11 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         except Exception:
             _commit_meta(meta1)
             raise
-        if sent_tok and not token_ctx.get("retried") and _is_webull_invalid_token_401(st, payload, extra_secrets):
+        if (
+            sent_tok
+            and not token_ctx.get("retried")
+            and _is_webull_invalid_token_error(st, payload, extra_secrets, allow_http200=True)
+        ):
             token_ctx["retried"] = True
             if (not self._has_mock_transport()) or self._sleep_fn is not time.sleep:
                 self._sleep_fn(pace_sec)
@@ -7797,15 +8325,12 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 except Exception:
                     _commit_meta(meta_alt)
                     raise
+                biz_alt = _biz_on_2xx(st_alt, payload_alt)
                 if (
-                    (200 <= st_alt < 300)
+                    ((200 <= st_alt < 300) and biz_alt is None)
                     or (method_u == "GET" and st_alt == 404)
-                    or (
-                        method_u == "POST"
-                        and st_alt == 400
-                        and _classify_webull_md_failure(400, payload_alt, extra_secrets)["bucket"]
-                        == "symbol_or_category_miss"
-                    )
+                    or (method_u == "GET" and st_alt == 200 and _is_post_auth_get_route_or_param_200(biz_alt))
+                    or (method_u == "POST" and _is_post_md_miss(st_alt, payload_alt, biz_alt))
                 ):
                     token_ctx["token"] = alt_tok
                     token_ctx["sdk_status"] = str(alt_cand.get("sdk_status") or "")
@@ -7814,7 +8339,13 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     token_ctx["display"] = alt_cand.get("display") or token_ctx.get("display")
                     _commit_meta(meta_alt)
                     return st_alt, payload_alt
-                if not _is_webull_invalid_token_401(st_alt, payload_alt, extra_secrets):
+                if not _is_webull_invalid_token_error(st_alt, payload_alt, extra_secrets, allow_http200=True):
+                    if biz_alt is not None:
+                        if biz_alt["kind"] == "auth_failed":
+                            _commit_meta(meta1)
+                            return st, payload
+                        _commit_meta(meta_alt)
+                        return st_alt, payload_alt
                     if st_alt in (401, 403) or (method_u != "GET" and st_alt == 404):
                         _commit_meta(meta1)
                         return st, payload
@@ -7832,15 +8363,12 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             except Exception:
                 _commit_meta(meta2)
                 raise
+            biz2 = _biz_on_2xx(st2, payload2)
             if (
-                (200 <= st2 < 300)
+                ((200 <= st2 < 300) and biz2 is None)
                 or (method_u == "GET" and st2 == 404)
-                or (
-                    method_u == "POST"
-                    and st2 == 400
-                    and _classify_webull_md_failure(400, payload2, extra_secrets)["bucket"]
-                    == "symbol_or_category_miss"
-                )
+                or (method_u == "GET" and st2 == 200 and _is_post_auth_get_route_or_param_200(biz2))
+                or (method_u == "POST" and _is_post_md_miss(st2, payload2, biz2))
             ):
                 token_ctx["token"] = ""
                 token_ctx["stale_ignored"] = True
@@ -7848,6 +8376,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     token_ctx["warnings"].append("Ignored stale Webull SDK token cache.")
                 _commit_meta(meta2)
                 return st2, payload2
+            if biz2 is not None and biz2["kind"] == "auth_failed":
+                _commit_meta(meta1)
+                return st, payload
             if st2 in (401, 403) or (method_u != "GET" and st2 == 404):
                 _commit_meta(meta1)
                 return st, payload
@@ -7910,6 +8441,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         key_masked = mask_key_tail(app_key)
         div_hint = str((divergence_info or {}).get("hint") or "")
         last_err_status: Optional[int] = None
+        last_biz_err: Optional[str] = None
         for uri, ver in (("/trading/accounts/list", "v3"), ("/app/subscriptions/list", "v2")):
             if before_request_fn is not None:
                 ab_why = before_request_fn()
@@ -7970,6 +8502,56 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         divergence_hint=div_hint,
                     ),
                 )
+            if st == 200:
+                biz = _inspect_webull_http200_business_error(
+                    payload,
+                    data_keys=_WEBULL_ACCOUNT_DATA_LIST_KEYS,
+                    extra_secrets=extra_secrets,
+                )
+                if biz is not None:
+                    if biz["kind"] == "rate_limited":
+                        return [], (429, "Webull rate limit reached (HTTP 429); sync paused briefly.")
+                    if biz["kind"] == "auth_failed":
+                        v_st = int(biz["virtual_status"])
+                        if auth_diag_out is not None:
+                            auth_diag_out.clear()
+                            auth_diag_out.update(
+                                _build_webull_auth_diagnostics(
+                                    http_code=200,
+                                    payload=payload,
+                                    transport_meta=req_meta,
+                                    standalone_mode=self.standalone_mode,
+                                    app_key_masked=key_masked,
+                                    config_display=config_display,
+                                    token_info=tok_ctx,
+                                    dual_config_diverged=bool(divergence_info),
+                                    extra_secrets=extra_secrets,
+                                )
+                            )
+                        return [], (
+                            v_st,
+                            _format_webull_auth_error(
+                                v_st,
+                                payload,
+                                standalone_mode=self.standalone_mode,
+                                token_info=tok_ctx,
+                                extra_secrets=extra_secrets,
+                                transport_meta=req_meta,
+                                app_key_masked=key_masked,
+                                config_display=config_display,
+                                app_version=self._app_version,
+                                divergence_hint=div_hint,
+                            ),
+                        )
+                    ec_b = str(biz.get("err_code") or biz.get("mirror_code") or "").strip()
+                    em_b = str(biz.get("err_msg") or "").strip()
+                    if ec_b and em_b:
+                        last_biz_err = f"{ec_b}: {em_b}"
+                    elif ec_b or em_b:
+                        last_biz_err = ec_b or em_b
+                    else:
+                        last_biz_err = "HTTP 200 business error"
+                    continue
             if st == 200 and payload:
                 items = payload if isinstance(payload, list) else (
                     payload.get("data") or payload.get("accounts") or payload.get("subscriptions") or []
@@ -7999,6 +8581,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 last_err_status = st
         if last_err_status is not None:
             return [], (last_err_status, f"Webull account discovery failed (HTTP {last_err_status}).")
+        if last_biz_err is not None:
+            return [], (502, f"Webull account discovery failed ({last_biz_err}).")
         return [], (404, "No active Webull accounts discovered from OpenAPI.")
 
     def discover_accounts(self, app_key: str, app_secret: str) -> Tuple[bool, List[Dict[str, str]], str, int]:
@@ -8681,6 +9265,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         succeeded_accounts = 0
         auth_failed_accounts = 0
         last_auth_code = 401
+        last_auth_raw_code = 401
         last_auth_payload: Any = None
         last_auth_meta: Dict[str, Any] = {}
         abort_all_accounts = False
@@ -8770,6 +9355,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
             acct_had_200 = False
             acct_completed_cleanly = True
             acct_non200_code: Optional[int] = None
+            acct_biz_err_label: Optional[str] = None
             acct_budget_exhausted = False
             acct_time_budget_exhausted = False
             acct_enforcer_became_live = False
@@ -9051,6 +9637,68 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     if not was_tok_retried and token_ctx.get("retried"):
                         _record_dispatch()
 
+                    raw_http_code = st_code
+                    if st_code == 200:
+                        biz = _inspect_webull_http200_business_error(
+                            payload,
+                            data_keys=_WEBULL_ORDER_DATA_LIST_KEYS,
+                            extra_secrets=extra_secrets,
+                        )
+                        if biz is not None:
+                            if biz["kind"] == "rate_limited":
+                                st_code = 429
+                            elif biz["kind"] == "auth_failed":
+                                st_code = int(biz["virtual_status"])
+                            else:
+                                code_u = str(biz.get("err_code") or "").upper()
+                                mirror_c = str(biz.get("mirror_code") or "").strip()
+                                if (
+                                    api_ver == "v2"
+                                    and page_idx == 0
+                                    and confirmed_api_ver is None
+                                    and (
+                                        mirror_c == "404"
+                                        or any(
+                                            t in code_u
+                                            for t in ("PATH_NOT_FOUND", "ROUTE_NOT_FOUND", "ENDPOINT_NOT_FOUND")
+                                        )
+                                    )
+                                ):
+                                    api_ver = "v3"
+                                    continue
+                                if (
+                                    not fee_backfill
+                                    and api_ver == "v2"
+                                    and win_idx == 0
+                                    and page_idx == 0
+                                    and w0_fallback_stage < 2
+                                    and (
+                                        mirror_c == "400"
+                                        or any(
+                                            t in code_u
+                                            for t in ("PARAM", "DATE", "INVALID_ARGUMENT", "BAD_REQUEST")
+                                        )
+                                    )
+                                ):
+                                    w0_fallback_stage += 1
+                                    continue
+                                ec_b = str(biz.get("err_code") or biz.get("mirror_code") or "").strip()
+                                em_b = str(biz.get("err_msg") or "").strip()
+                                if ec_b and em_b:
+                                    det = f" ({_redact_sensitive(f'{ec_b}: {em_b}', extra_secrets)})"
+                                elif ec_b or em_b:
+                                    det = f" ({_redact_sensitive(ec_b or em_b, extra_secrets)})"
+                                else:
+                                    det = ""
+                                warnings.append(
+                                    f"Webull historical-orders returned API error{det} on {acct_label} for {win_start}..{win_end}"
+                                )
+                                partial_history = True
+                                acct_completed_cleanly = False
+                                acct_biz_err_label = f"{acct_label} returned Webull API error"
+                                _add_partial_code(acct_ord, "api_error_200")
+                                break
+
                     if st_code == 404 and api_ver == "v2" and page_idx == 0 and confirmed_api_ver is None:
                         # Automatic one-time fallback to Webull OpenAPI v3 historical orders contract
                         api_ver = "v3"
@@ -9175,9 +9823,12 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                         acct_completed_cleanly = False
                         auth_failed_accounts += 1
                         last_auth_code = st_code
+                        last_auth_raw_code = raw_http_code
                         last_auth_payload = payload
                         last_auth_meta = dict(req_meta)
-                        if _is_webull_invalid_token_401(st_code, payload, extra_secrets):
+                        if _is_webull_invalid_token_error(
+                            raw_http_code, payload, extra_secrets, allow_http200=True
+                        ):
                             # Key-level 2FA token failure: abort immediately rather than firing redundant 401s per account
                             abort_all_accounts = True
                             if succeeded_accounts > 0:
@@ -9359,6 +10010,9 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     skipped_account_keys.append(canon_acct)
                 if rate_limited and acct_label not in rate_limited_skipped_labels:
                     rate_limited_skipped_labels.append(acct_label)
+                elif acct_biz_err_label is not None:
+                    if acct_biz_err_label not in partial_reasons:
+                        partial_reasons.append(acct_biz_err_label)
                 elif acct_non200_code in (400, 404):
                     stale_400_404_candidates.append((acct_label, acct_non200_code, acct_ord))
                 elif acct_non200_code is not None:
@@ -9368,6 +10022,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
 
             total_orders_fetched += len(raw_orders_by_key)
             succeeded_accounts += 1
+            if acct_biz_err_label is not None and acct_biz_err_label not in partial_reasons:
+                partial_reasons.append(acct_biz_err_label)
             if acct_non200_code is not None:
                 partial_reasons.append(f"{acct_label} returned HTTP {acct_non200_code}")
                 _add_partial_code(acct_ord, f"http_{acct_non200_code}")
@@ -9487,13 +10143,8 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                 for uo_open in _unwrap_webull_orders(list(raw_orders_by_key.values())):
                     if not isinstance(uo_open, dict):
                         continue
-                    st_u = (
-                        str(uo_open.get("status") or uo_open.get("order_status") or "")
-                        .strip()
-                        .upper()
-                        .replace("_", " ")
-                    )
-                    if st_u in _WEBULL_TERMINAL_STATUSES:
+                    st_u = normalize_webull_status(uo_open.get("status") or uo_open.get("order_status"))
+                    if st_u in WEBULL_TERMINAL_STATUSES or st_u in WEBULL_REPLACED_STATUSES:
                         continue
                     cand_open_ds: List[str] = []
                     p_ts_open = _first_parseable_webull_timestamp(uo_open, _WEBULL_PLACE_TIME_KEYS)
@@ -9523,6 +10174,10 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     for p in parsed_partials
                     if str(p.get("trade_date_et") or "").strip()
                     and floor_7d_str <= str(p.get("trade_date_et") or "").strip() <= today_et_str
+                    and not (
+                        str(p.get("trade_date_et") or "").strip() < today_et_str
+                        and normalize_webull_status(p.get("status")) in WEBULL_REPLACED_STATUSES
+                    )
                 ]
                 if pend_dates_acct:
                     pending_from_by_acct[canon_acct] = min(pend_dates_acct)
@@ -9609,7 +10264,7 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                     divergence_hint=div_hint,
                 ),
                 "auth_diagnostics": _build_webull_auth_diagnostics(
-                    http_code=last_auth_code,
+                    http_code=last_auth_raw_code,
                     payload=last_auth_payload,
                     transport_meta=last_auth_meta,
                     standalone_mode=self.standalone_mode,
@@ -10482,8 +11137,13 @@ class WebullSyncAdapter(BrokerSyncAdapter):
                             extra_secrets=extra_secrets,
                         )
                         if bucket == "token_401":
+                            tok_err_lbl = (
+                                "HTTP 401"
+                                if st_code == 401
+                                else (f"HTTP 200, {cls_f['err_code']}" if cls_f.get("err_code") else "HTTP 200")
+                            )
                             sub_txt = (
-                                f"Webull 2FA access token rejected for market data (HTTP 401){key_tag} — "
+                                f"Webull 2FA access token rejected for market data ({tok_err_lbl}){key_tag} — "
                                 "refresh token via PnL Enforcer or use Import 1m CSV."
                             )
                             post_tok = str(token_ctx.get("token") or "")
@@ -11125,33 +11785,68 @@ class WebullSyncAdapter(BrokerSyncAdapter):
         )
 
 
-def _extract_webull_container_key_or_cursor(ord_obj: Dict[str, Any], for_cursor: bool = False) -> str:
-    """Extracts an order's deduplication key or `last_client_order_id` cursor, falling back
-    to nested `orders[0]` / `orders[-1]` and `combo_order_id` for combo/OTO container envelopes."""
+_WEBULL_SUBORDER_LIST_KEYS: Tuple[str, ...] = (
+    "orders",
+    "sub_orders",
+    "child_orders",
+    "order_list",
+    "records",
+)
+
+
+def _first_nonblank_webull_id(obj: Dict[str, Any], keys: Sequence[str]) -> str:
+    for k in keys:
+        v = obj.get(k)
+        if v is not None and not isinstance(v, (bool, dict, list, tuple, set)):
+            s = str(v).strip()
+            if s:
+                return s
+    return ""
+
+
+def _extract_webull_container_key_or_cursor(
+    ord_obj: Dict[str, Any], for_cursor: bool = False, _depth: int = 0
+) -> str:
+    """Extracts an order's deduplication key or `last_client_order_id` cursor (legacy snake_case keys
+    strictly before camelCase), falling back across `_WEBULL_SUBORDER_LIST_KEYS` for container envelopes."""
+    if not isinstance(ord_obj, dict):
+        return ""
     if for_cursor:
-        top_c = str(ord_obj.get("client_order_id") or ord_obj.get("order_id") or "").strip()
+        top_c = _first_nonblank_webull_id(
+            ord_obj, ("client_order_id", "order_id", "clientOrderId", "orderId")
+        )
         if top_c:
             return top_c
-        sub = ord_obj.get("orders")
-        if isinstance(sub, list) and sub:
-            for cand in (sub[-1], sub[0]):
-                if isinstance(cand, dict):
-                    sub_c = str(cand.get("client_order_id") or cand.get("order_id") or "").strip()
-                    if sub_c:
-                        return sub_c
-        return str(ord_obj.get("combo_order_id") or "").strip()
+        if _depth < 4:
+            for sk in _WEBULL_SUBORDER_LIST_KEYS:
+                sub = ord_obj.get(sk)
+                if isinstance(sub, list) and sub:
+                    for cand in (sub[-1], sub[0]):
+                        if isinstance(cand, dict):
+                            sub_c = _extract_webull_container_key_or_cursor(
+                                cand, for_cursor=True, _depth=_depth + 1
+                            )
+                            if sub_c:
+                                return sub_c
+        return _first_nonblank_webull_id(ord_obj, ("combo_order_id", "comboOrderId"))
 
-    top_k = str(
-        ord_obj.get("order_id")
-        or ord_obj.get("client_order_id")
-        or ord_obj.get("combo_order_id")
-        or ""
-    ).strip()
+    top_k = _first_nonblank_webull_id(
+        ord_obj,
+        ("order_id", "client_order_id", "combo_order_id", "orderId", "clientOrderId", "comboOrderId"),
+    )
     if top_k:
         return top_k
-    sub = ord_obj.get("orders")
-    if isinstance(sub, list) and sub and isinstance(sub[0], dict):
-        return str(sub[0].get("order_id") or sub[0].get("client_order_id") or "").strip()
+    if _depth < 4:
+        for sk in _WEBULL_SUBORDER_LIST_KEYS:
+            sub = ord_obj.get(sk)
+            if isinstance(sub, list) and sub:
+                for cand in sub:
+                    if isinstance(cand, dict):
+                        sub_k = _extract_webull_container_key_or_cursor(
+                            cand, for_cursor=False, _depth=_depth + 1
+                        )
+                        if sub_k:
+                            return sub_k
     return ""
 
 
@@ -11170,50 +11865,59 @@ def _extract_webull_orders_page(
         return [], None, False
 
     inner = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    raw_list = (
-        payload.get("orders")
-        if isinstance(payload.get("orders"), list)
-        else (
-            payload.get("data")
-            if isinstance(payload.get("data"), list)
-            else (
-                inner.get("orders")
-                if isinstance(inner.get("orders"), list)
-                else (
-                    inner.get("list")
-                    if isinstance(inner.get("list"), list)
-                    else inner.get("items")
-                )
-            )
-        )
-    )
+    raw_list: Optional[List[Any]] = None
+    for top_lk in ("orders", "data", "order_list", "records"):
+        tv = payload.get(top_lk)
+        if isinstance(tv, list):
+            raw_list = tv
+            break
+    if raw_list is None:
+        for in_lk in ("orders", "list", "items", "order_list", "records"):
+            iv = inner.get(in_lk)
+            if isinstance(iv, list):
+                raw_list = iv
+                break
+
     orders = [x for x in (raw_list or []) if isinstance(x, dict)]
     if not orders:
         return [], None, False
 
-    has_next_flag = inner.get("has_next") if "has_next" in inner else payload.get("has_next")
+    has_next_flag: Optional[bool] = None
+    for hn_cand in (
+        inner.get("has_next"),
+        payload.get("has_next"),
+        inner.get("hasNext"),
+        payload.get("hasNext"),
+    ):
+        if isinstance(hn_cand, bool):
+            has_next_flag = hn_cand
+            break
     if has_next_flag is False:
         return orders, None, False
 
     if api_version == "v3":
-        p_key = str(
-            inner.get("pagination_key")
-            or inner.get("next_pagination_key")
-            or payload.get("pagination_key")
-            or payload.get("next_pagination_key")
-            or ""
-        ).strip()
+        p_key = ""
+        for pk in ("pagination_key", "next_pagination_key", "paginationKey", "nextPaginationKey"):
+            raw_pk = inner.get(pk) if inner.get(pk) not in (None, "") else payload.get(pk)
+            if raw_pk is not None and not isinstance(raw_pk, (bool, dict, list)):
+                s_pk = str(raw_pk).strip()
+                if s_pk:
+                    p_key = s_pk
+                    break
         if p_key:
             return orders, p_key, True
         if has_next_flag is True:
             return orders, None, True
         return orders, None, False
 
-    explicit_cursor = str(
-        inner.get("last_client_order_id")
-        or payload.get("last_client_order_id")
-        or ""
-    ).strip()
+    explicit_cursor = ""
+    for ck in ("last_client_order_id", "lastClientOrderId"):
+        raw_ck = inner.get(ck) if inner.get(ck) not in (None, "") else payload.get(ck)
+        if raw_ck is not None and not isinstance(raw_ck, (bool, dict, list)):
+            s_ck = str(raw_ck).strip()
+            if s_ck:
+                explicit_cursor = s_ck
+                break
     if explicit_cursor:
         has_more = True if has_next_flag is True else (len(orders) >= page_size)
         return orders, explicit_cursor if has_more else None, has_more
@@ -11612,6 +12316,79 @@ _WEBULL_FILL_PRICE_KEYS: Tuple[str, ...] = (
     "avg_price",
 )
 
+_WEBULL_FILLED_QTY_KEYS: Tuple[str, ...] = (
+    "filled_qty",
+    "filled_quantity",
+    "total_filled_quantity",
+    "filledQuantity",
+    "totalFilledQuantity",
+)
+
+
+def _extract_webull_filled_qty(
+    obj: Any,
+    *,
+    warnings_out: Optional[List[str]] = None,
+    seen_warn_keys: Optional[set[str]] = None,
+    strict: bool = False,
+) -> Optional[Decimal]:
+    """Explicit numeric Webull fill-quantity extractor across `_WEBULL_FILLED_QTY_KEYS`
+    (never `qty`/`quantity`/`total_quantity`). Treats `"0"` numerically rather than via
+    Python truthy `or` chaining so `"0"` never masks a later positive fill-quantity key."""
+    if not isinstance(obj, dict):
+        return None
+    pos_pairs: List[Tuple[str, Decimal]] = []
+    saw_zero = False
+    for k in _WEBULL_FILLED_QTY_KEYS:
+        if k not in obj:
+            continue
+        raw_v = obj.get(k)
+        if raw_v is None:
+            continue
+        if isinstance(raw_v, str):
+            s_strip = raw_v.strip()
+            if s_strip in ("", "-", "--") or s_strip.lower() in ("null", "none", "n/a"):
+                continue
+        if isinstance(raw_v, (bool, dict, list, tuple, set)) or (
+            isinstance(raw_v, float) and not math.isfinite(raw_v)
+        ):
+            if strict:
+                raise ValueError(f"Invalid Webull fill quantity in {k}")
+            continue
+        try:
+            d_val = to_decimal(raw_v)
+        except ValueError:
+            if strict:
+                raise
+            continue
+        if d_val is None:
+            if strict:
+                raise ValueError(f"Non-finite Webull fill quantity in {k}")
+            continue
+        if d_val < DEC_ZERO:
+            if strict:
+                raise ValueError(f"Negative Webull fill quantity in {k}")
+            continue
+        if d_val == DEC_ZERO:
+            saw_zero = True
+            continue
+        pos_pairs.append((k, d_val))
+
+    if pos_pairs:
+        if warnings_out is not None and len({v for _, v in pos_pairs}) > 1:
+            conflict_keys = ",".join(k for k, _ in pos_pairs)
+            sig = f"wb_fq_conflict:{conflict_keys}"
+            if seen_warn_keys is None or sig not in seen_warn_keys:
+                if seen_warn_keys is not None:
+                    seen_warn_keys.add(sig)
+                warnings_out.append(
+                    f"Conflicting positive Webull fill-quantity keys [{conflict_keys}]; using {pos_pairs[0][0]}."
+                )
+        return pos_pairs[0][1]
+    if saw_zero:
+        return DEC_ZERO
+    return None
+
 
 def _webull_dict_has_nonblank_fee(obj: Dict[str, Any]) -> bool:
     for k in ("commission", "fees", "regulatory_fees"):
@@ -11619,161 +12396,6 @@ def _webull_dict_has_nonblank_fee(obj: Dict[str, Any]) -> bool:
         if v is not None and not (isinstance(v, str) and not v.strip()):
             return True
     return False
-
-
-def _unwrap_webull_orders(
-    orders: Sequence[Dict[str, Any]],
-    warnings_out: Optional[List[str]] = None,
-    seen_warn_keys: Optional[set[str]] = None,
-) -> List[Dict[str, Any]]:
-    """Unwraps Webull combo/OTO/bracket container orders whose `orders` array holds the executable sub-orders.
-    When an unwrapped parent container carries `commission`/`fees`/`regulatory_fees` and none of its terminal
-    filled children carry their own fee fields, attaches a transient `_parent_fee_group` descriptor onto sibling
-    children so `_parse_webull_api_orders()` allocates the parent fee once pro-rata by filled qty."""
-    flat: List[Dict[str, Any]] = []
-    for ord_idx, ord_obj in enumerate(orders):
-        if not isinstance(ord_obj, dict):
-            continue
-        sub_orders = ord_obj.get("orders")
-        try:
-            top_filled = to_decimal(
-                ord_obj.get("filled_qty")
-                or ord_obj.get("filled_quantity")
-                or ord_obj.get("total_filled_quantity"),
-                DEC_ZERO,
-            ) or DEC_ZERO
-        except ValueError:
-            top_filled = DEC_ZERO
-        has_top_symbol_and_price = bool(
-            str(ord_obj.get("symbol") or "").strip()
-            and any(ord_obj.get(pk) not in (None, "") for pk in _WEBULL_FILL_PRICE_KEYS)
-        )
-        if isinstance(sub_orders, list) and sub_orders and (top_filled <= DEC_ZERO or not has_top_symbol_and_price):
-            parent_status = ord_obj.get("status") or ord_obj.get("order_status")
-            parent_has_fee_keys = any(k in ord_obj for k in ("commission", "fees", "regulatory_fees"))
-            any_terminal_filled_child_has_fee = False
-            if parent_has_fee_keys:
-                for child in sub_orders:
-                    if not isinstance(child, dict):
-                        continue
-                    c_stat_u = (
-                        str(child.get("status") or child.get("order_status") or parent_status or "")
-                        .strip()
-                        .upper()
-                        .replace("_", " ")
-                    )
-                    if c_stat_u not in _WEBULL_TERMINAL_STATUSES:
-                        continue
-                    try:
-                        c_fq = to_decimal(
-                            child.get("filled_qty")
-                            or child.get("filled_quantity")
-                            or child.get("total_filled_quantity"),
-                            DEC_ZERO,
-                        ) or DEC_ZERO
-                    except ValueError:
-                        c_fq = DEC_ZERO
-                    c_legs = child.get("legs") if isinstance(child.get("legs"), list) else (
-                        child.get("items") if isinstance(child.get("items"), list) else None
-                    )
-                    if c_fq <= DEC_ZERO and c_legs:
-                        for lg in c_legs:
-                            if isinstance(lg, dict):
-                                try:
-                                    lq = to_decimal(lg.get("filled_qty") or lg.get("filled_quantity") or lg.get("qty"), DEC_ZERO) or DEC_ZERO
-                                except ValueError:
-                                    lq = DEC_ZERO
-                                if lq > c_fq:
-                                    c_fq = lq
-                    if c_fq <= DEC_ZERO:
-                        continue
-                    if _webull_dict_has_nonblank_fee(child) or (
-                        c_legs and any(isinstance(lg, dict) and _webull_dict_has_nonblank_fee(lg) for lg in c_legs)
-                    ):
-                        any_terminal_filled_child_has_fee = True
-                        break
-
-            pfg_descriptor: Optional[Dict[str, Any]] = None
-            p_oid = str(ord_obj.get("order_id") or ord_obj.get("client_order_id") or ord_idx).strip()
-            if parent_has_fee_keys and not any_terminal_filled_child_has_fee:
-                pfg_descriptor = {
-                    "group_id": f"pfg|{ord_idx}|{p_oid}",
-                    "parent_fee_carrier": {
-                        k: ord_obj[k] for k in ("commission", "fees", "regulatory_fees") if k in ord_obj
-                    },
-                }
-
-            raw_parent_combo = str(
-                ord_obj.get("combo_type")
-                or ord_obj.get("option_strategy")
-                or ""
-            ).strip().upper()
-            raw_parent_combo_norm = " ".join(re.sub(r"[_-]+", " ", raw_parent_combo).split())
-            pcg_descriptor: Optional[Dict[str, Any]] = None
-            _wb_non_spread_parents = {
-                "", "OTO", "OCO", "OTOCO", "BRACKET", "MASTER", "STOP LOSS", "STOP PROFIT",
-                "STOP LOSS PROFIT", "ONE TRIGGERS OTHER", "ONE CANCELS OTHER",
-                "FIRST TRIGGERS OCO", "SINGLE", "NORMAL", "EQUITY", "NONE",
-            }
-            _wb_explicit_custom_combos = {
-                "CUSTOM", "COMBO", "SPREAD", "MULTI LEG", "MULTILEG", "OPTION COMBO", "ROLL",
-            }
-            if raw_parent_combo_norm and raw_parent_combo_norm not in _wb_non_spread_parents:
-                norm_parent_strat = normalize_raw_combo_strategy(raw_parent_combo_norm)
-                if (norm_parent_strat and norm_parent_strat != "CUSTOM") or (
-                    raw_parent_combo_norm in _wb_explicit_custom_combos
-                ):
-                    pcg_descriptor = {
-                        "effective_oid": p_oid,
-                        "raw_strategy": raw_parent_combo,
-                    }
-
-            for child in sub_orders:
-                if not isinstance(child, dict):
-                    continue
-                merged = dict(child)
-                if not (merged.get("status") or merged.get("order_status")) and parent_status:
-                    merged["status"] = parent_status
-                if not any(merged.get(k) not in (None, "") for k in _WEBULL_PLACE_TIME_KEYS):
-                    for k in _WEBULL_PLACE_TIME_KEYS:
-                        if ord_obj.get(k) not in (None, ""):
-                            merged[k] = ord_obj[k]
-                            break
-                if not any(merged.get(k) not in (None, "") for k in _WEBULL_TRUE_FILL_TIME_KEYS):
-                    copied_true_ft = False
-                    for k in _WEBULL_TRUE_FILL_TIME_KEYS:
-                        if ord_obj.get(k) not in (None, ""):
-                            merged[k] = ord_obj[k]
-                            copied_true_ft = True
-                            break
-                    if not copied_true_ft and not any(merged.get(k) not in (None, "") for k in _WEBULL_UPDATE_TIME_KEYS):
-                        for k in _WEBULL_UPDATE_TIME_KEYS:
-                            if ord_obj.get(k) not in (None, ""):
-                                merged[k] = ord_obj[k]
-                                break
-                if pfg_descriptor is not None:
-                    merged["_parent_fee_group"] = pfg_descriptor
-                if pcg_descriptor is not None:
-                    merged["_parent_combo_group"] = pcg_descriptor
-                flat.append(merged)
-        else:
-            if (
-                isinstance(sub_orders, list)
-                and len(sub_orders) > 1
-                and top_filled > DEC_ZERO
-                and has_top_symbol_and_price
-                and warnings_out is not None
-            ):
-                sig_c = "container_with_top_fill_and_suborders"
-                if seen_warn_keys is None or sig_c not in seen_warn_keys:
-                    if seen_warn_keys is not None:
-                        seen_warn_keys.add(sig_c)
-                    top_keys = ",".join(sorted(str(k) for k in ord_obj.keys())[:10])
-                    warnings_out.append(
-                        f"Webull container_with_top_fill_and_suborders detected (keys=[{top_keys}]); keeping parent order."
-                    )
-            flat.append(ord_obj)
-    return flat
 
 
 def _extract_webull_best_fill_price(item: Dict[str, Any], allow_zero: bool = False) -> Optional[Decimal]:
@@ -11824,6 +12446,387 @@ def _extract_webull_best_fill_price(item: Dict[str, Any], allow_zero: bool = Fal
     return None
 
 
+def _parent_has_explicit_occ(obj: Dict[str, Any]) -> bool:
+    tkr = obj.get("ticker") if isinstance(obj.get("ticker"), dict) else {}
+    for raw_occ in (
+        obj.get("occ_symbol"),
+        obj.get("option_symbol"),
+        obj.get("contract_symbol"),
+        obj.get("symbol"),
+        tkr.get("occ_symbol"),
+        tkr.get("option_symbol"),
+        tkr.get("contract_symbol"),
+        tkr.get("symbol"),
+    ):
+        s_occ = str(raw_occ or "").strip().upper()
+        if s_occ and _WEBULL_STRICT_OCC_RE.match(s_occ):
+            return True
+    return False
+
+
+def _webull_child_is_actionable(c: Any) -> bool:
+    if not isinstance(c, dict):
+        return False
+    for sk in _WEBULL_SUBORDER_LIST_KEYS:
+        sv = c.get(sk)
+        if isinstance(sv, list) and any(isinstance(x, dict) for x in sv):
+            return True
+    for lk in ("legs", "items"):
+        lv = c.get(lk)
+        if isinstance(lv, list) and any(isinstance(x, dict) for x in lv):
+            return True
+    ctkr = c.get("ticker") if isinstance(c.get("ticker"), dict) else {}
+    has_sym = any(
+        bool(str(raw_s or "").strip())
+        for raw_s in (
+            c.get("symbol"),
+            c.get("occ_symbol"),
+            c.get("option_symbol"),
+            c.get("contract_symbol"),
+            ctkr.get("symbol"),
+            ctkr.get("occ_symbol"),
+            ctkr.get("option_symbol"),
+            ctkr.get("contract_symbol"),
+        )
+    )
+    if not has_sym:
+        return False
+    if _extract_webull_filled_qty(c) is not None or any(fk in c for fk in _WEBULL_FILLED_QTY_KEYS):
+        return True
+    c_stat_u = normalize_webull_status(c.get("status") or c.get("order_status"))
+    if c_stat_u and c_stat_u not in WEBULL_TERMINAL_STATUSES:
+        return True
+    return False
+
+
+_WB_NON_SPREAD_PARENTS = frozenset(
+    {
+        "",
+        "OTO",
+        "OCO",
+        "OTOCO",
+        "BRACKET",
+        "MASTER",
+        "STOP LOSS",
+        "STOP PROFIT",
+        "STOP LOSS PROFIT",
+        "ONE TRIGGERS OTHER",
+        "ONE CANCELS OTHER",
+        "FIRST TRIGGERS OCO",
+        "SINGLE",
+        "NORMAL",
+        "EQUITY",
+        "NONE",
+    }
+)
+_WB_EXPLICIT_CUSTOM_COMBOS = frozenset(
+    {"CUSTOM", "COMBO", "SPREAD", "MULTI LEG", "MULTILEG", "OPTION COMBO", "ROLL"}
+)
+
+
+def _unwrap_webull_orders(
+    orders: Sequence[Dict[str, Any]],
+    warnings_out: Optional[List[str]] = None,
+    seen_warn_keys: Optional[set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Recursively unwraps (`max_depth = 4`) Webull combo/OTO/bracket container orders whose
+    sub-order list (`_WEBULL_SUBORDER_LIST_KEYS`) holds executable sub-orders, while preserving
+    H4-safe `legs[]` parent containers (`parentOid` + `wb_api1|acct|parentOid|leg` source keys)
+    and propagating status, timestamps, `_parent_combo_group`, and innermost `_parent_fee_group`."""
+    max_depth = 4
+    flat: List[Dict[str, Any]] = []
+
+    def _subtree_has_terminal_filled(sub_list: Sequence[Any], inh_status: Any, rem_d: int) -> bool:
+        for ch in sub_list:
+            if not isinstance(ch, dict):
+                continue
+            ch_raw_st = ch.get("status") or ch.get("order_status") or inh_status
+            ch_sub = None
+            if rem_d > 0:
+                for sk in _WEBULL_SUBORDER_LIST_KEYS:
+                    sv = ch.get(sk)
+                    if isinstance(sv, list) and any(isinstance(x, dict) for x in sv):
+                        ch_sub = sv
+                        break
+            if ch_sub is not None and _subtree_has_terminal_filled(ch_sub, ch_raw_st, rem_d - 1):
+                return True
+            if normalize_webull_status(ch_raw_st) not in WEBULL_TERMINAL_STATUSES:
+                continue
+            c_fq = _extract_webull_filled_qty(ch) or DEC_ZERO
+            c_legs = (
+                ch.get("legs")
+                if isinstance(ch.get("legs"), list) and ch.get("legs")
+                else (ch.get("items") if isinstance(ch.get("items"), list) and ch.get("items") else None)
+            )
+            if c_fq <= DEC_ZERO and c_legs:
+                pos_lqs = [
+                    q
+                    for q in (_extract_webull_filled_qty(lg) for lg in c_legs if isinstance(lg, dict))
+                    if q is not None and q > DEC_ZERO
+                ]
+                if pos_lqs:
+                    c_fq = max(pos_lqs)
+            if c_fq > DEC_ZERO:
+                return True
+        return False
+
+    def _subtree_any_terminal_filled_has_fee(sub_list: Sequence[Any], inh_status: Any, rem_d: int) -> bool:
+        for ch in sub_list:
+            if not isinstance(ch, dict):
+                continue
+            ch_raw_st = ch.get("status") or ch.get("order_status") or inh_status
+            ch_sub = None
+            if rem_d > 0:
+                for sk in _WEBULL_SUBORDER_LIST_KEYS:
+                    sv = ch.get(sk)
+                    if isinstance(sv, list) and any(isinstance(x, dict) for x in sv):
+                        ch_sub = sv
+                        break
+            if ch_sub is not None:
+                if _webull_dict_has_nonblank_fee(ch) and _subtree_has_terminal_filled(
+                    ch_sub, ch_raw_st, rem_d - 1
+                ):
+                    return True
+                if _subtree_any_terminal_filled_has_fee(ch_sub, ch_raw_st, rem_d - 1):
+                    return True
+            if normalize_webull_status(ch_raw_st) not in WEBULL_TERMINAL_STATUSES:
+                continue
+            c_fq = _extract_webull_filled_qty(ch) or DEC_ZERO
+            c_legs = (
+                ch.get("legs")
+                if isinstance(ch.get("legs"), list) and ch.get("legs")
+                else (ch.get("items") if isinstance(ch.get("items"), list) and ch.get("items") else None)
+            )
+            if c_fq <= DEC_ZERO and c_legs:
+                pos_lqs = [
+                    q
+                    for q in (_extract_webull_filled_qty(lg) for lg in c_legs if isinstance(lg, dict))
+                    if q is not None and q > DEC_ZERO
+                ]
+                if pos_lqs:
+                    c_fq = max(pos_lqs)
+            if c_fq <= DEC_ZERO:
+                continue
+            if _webull_dict_has_nonblank_fee(ch) or (
+                c_legs and any(isinstance(lg, dict) and _webull_dict_has_nonblank_fee(lg) for lg in c_legs)
+            ):
+                return True
+        return False
+
+    def _subtree_has_actionable_option_child(sub_list: Sequence[Any], rem_d: int) -> bool:
+        for ch in sub_list:
+            if not isinstance(ch, dict) or not _webull_child_is_actionable(ch):
+                continue
+            ch_legs = (
+                ch.get("legs")
+                if isinstance(ch.get("legs"), list) and ch.get("legs")
+                else (ch.get("items") if isinstance(ch.get("items"), list) and ch.get("items") else None)
+            )
+            if ch_legs:
+                if any(
+                    isinstance(lg, dict) and _classify_webull_api_instrument(lg)[0] == "OPTION"
+                    for lg in ch_legs
+                ):
+                    return True
+            elif _classify_webull_api_instrument(ch)[0] == "OPTION":
+                return True
+            if rem_d > 0:
+                for sk in _WEBULL_SUBORDER_LIST_KEYS:
+                    sv = ch.get(sk)
+                    if isinstance(sv, list) and any(isinstance(x, dict) for x in sv):
+                        if _subtree_has_actionable_option_child(sv, rem_d - 1):
+                            return True
+                        break
+        return False
+
+    def _visit(ord_obj: Dict[str, Any], idx_path: str, depth: int) -> None:
+        sub_orders: Optional[List[Any]] = None
+        if depth < max_depth:
+            for sk in _WEBULL_SUBORDER_LIST_KEYS:
+                sv = ord_obj.get(sk)
+                if isinstance(sv, list) and any(isinstance(x, dict) for x in sv):
+                    sub_orders = sv
+                    break
+
+        own_legs = (
+            ord_obj.get("legs")
+            if isinstance(ord_obj.get("legs"), list) and ord_obj.get("legs")
+            else (
+                ord_obj.get("items")
+                if isinstance(ord_obj.get("items"), list) and ord_obj.get("items")
+                else None
+            )
+        )
+        parent_has_own_legs = own_legs is not None
+        raw_top_filled = _extract_webull_filled_qty(ord_obj)
+        if raw_top_filled is not None and raw_top_filled > DEC_ZERO:
+            eff_top_filled = raw_top_filled
+        else:
+            pos_own_leg_qs = [
+                q
+                for q in (_extract_webull_filled_qty(lg) for lg in (own_legs or []) if isinstance(lg, dict))
+                if q is not None and q > DEC_ZERO
+            ]
+            eff_top_filled = max(pos_own_leg_qs) if pos_own_leg_qs else DEC_ZERO
+
+        top_pos_price = _extract_webull_best_fill_price(ord_obj, allow_zero=False)
+        top_sym = str(ord_obj.get("symbol") or "").strip()
+        top_side = normalize_webull_side_fail_closed(ord_obj.get("side") or ord_obj.get("action"))
+        top_asset_t = _classify_webull_api_instrument(ord_obj)[0] if not parent_has_own_legs else None
+
+        raw_parent_combo = str(
+            ord_obj.get("combo_type")
+            or ord_obj.get("option_strategy")
+            or ord_obj.get("strategy_type")
+            or ""
+        ).strip().upper()
+        raw_parent_combo_norm = " ".join(re.sub(r"[_-]+", " ", raw_parent_combo).split())
+        parent_is_spread_combo = False
+        if raw_parent_combo_norm and raw_parent_combo_norm not in _WB_NON_SPREAD_PARENTS:
+            norm_parent_strat = normalize_raw_combo_strategy(raw_parent_combo_norm)
+            if (norm_parent_strat and norm_parent_strat != "CUSTOM") or (
+                raw_parent_combo_norm in _WB_EXPLICIT_CUSTOM_COMBOS
+            ):
+                parent_is_spread_combo = True
+
+        should_unwrap = False
+        if sub_orders is not None and any(_webull_child_is_actionable(c) for c in sub_orders):
+            if parent_has_own_legs:
+                should_unwrap = eff_top_filled <= DEC_ZERO
+            else:
+                parent_has_occ = _parent_has_explicit_occ(ord_obj)
+                should_unwrap = (
+                    (eff_top_filled <= DEC_ZERO)
+                    or (top_pos_price is None)
+                    or (not top_sym)
+                    or (top_side is None)
+                    or (top_asset_t is None)
+                    or (
+                        not parent_has_occ
+                        and (
+                            top_asset_t == "OPTION"
+                            or parent_is_spread_combo
+                            or _subtree_has_actionable_option_child(sub_orders, max_depth - depth - 1)
+                        )
+                    )
+                )
+
+        if should_unwrap and sub_orders is not None:
+            parent_status = ord_obj.get("status") or ord_obj.get("order_status")
+            parent_has_fee_keys = any(k in ord_obj for k in ("commission", "fees", "regulatory_fees"))
+            any_terminal_filled_child_has_fee = False
+            if parent_has_fee_keys:
+                any_terminal_filled_child_has_fee = _subtree_any_terminal_filled_has_fee(
+                    sub_orders, parent_status, max_depth - depth - 1
+                )
+
+            p_oid = (
+                _first_nonblank_webull_id(
+                    ord_obj,
+                    (
+                        "order_id",
+                        "client_order_id",
+                        "combo_order_id",
+                        "orderId",
+                        "clientOrderId",
+                        "comboOrderId",
+                    ),
+                )
+                or idx_path
+            )
+            pfg_descriptor: Optional[Dict[str, Any]] = None
+            if parent_has_fee_keys and not any_terminal_filled_child_has_fee:
+                pfg_descriptor = {
+                    "group_id": f"pfg|{idx_path}|{p_oid}",
+                    "parent_fee_carrier": {
+                        k: ord_obj[k] for k in ("commission", "fees", "regulatory_fees") if k in ord_obj
+                    },
+                }
+            inherited_pfg = (
+                ord_obj.get("_parent_fee_group")
+                if isinstance(ord_obj.get("_parent_fee_group"), dict)
+                else None
+            )
+            eff_pfg = pfg_descriptor if pfg_descriptor is not None else inherited_pfg
+
+            pcg_descriptor: Optional[Dict[str, Any]] = (
+                {
+                    "effective_oid": p_oid,
+                    "raw_strategy": raw_parent_combo,
+                }
+                if parent_is_spread_combo
+                else None
+            )
+            inherited_pcg = (
+                ord_obj.get("_parent_combo_group")
+                if isinstance(ord_obj.get("_parent_combo_group"), dict)
+                else None
+            )
+            eff_pcg = pcg_descriptor if pcg_descriptor is not None else inherited_pcg
+
+            for c_idx, child in enumerate(sub_orders):
+                if not isinstance(child, dict):
+                    continue
+                merged = dict(child)
+                if not (merged.get("status") or merged.get("order_status")) and parent_status:
+                    merged["status"] = parent_status
+                if not any(merged.get(k) not in (None, "") for k in _WEBULL_PLACE_TIME_KEYS):
+                    for k in _WEBULL_PLACE_TIME_KEYS:
+                        if ord_obj.get(k) not in (None, ""):
+                            merged[k] = ord_obj[k]
+                            break
+                if not any(merged.get(k) not in (None, "") for k in _WEBULL_TRUE_FILL_TIME_KEYS):
+                    copied_true_ft = False
+                    for k in _WEBULL_TRUE_FILL_TIME_KEYS:
+                        if ord_obj.get(k) not in (None, ""):
+                            merged[k] = ord_obj[k]
+                            copied_true_ft = True
+                            break
+                    if not copied_true_ft and not any(
+                        merged.get(k) not in (None, "") for k in _WEBULL_UPDATE_TIME_KEYS
+                    ):
+                        for k in _WEBULL_UPDATE_TIME_KEYS:
+                            if ord_obj.get(k) not in (None, ""):
+                                merged[k] = ord_obj[k]
+                                break
+                if eff_pfg is not None:
+                    merged["_parent_fee_group"] = eff_pfg
+                if eff_pcg is not None:
+                    merged["_parent_combo_group"] = eff_pcg
+                _visit(merged, f"{idx_path}.{c_idx}", depth + 1)
+            return
+
+        if (
+            sub_orders is not None
+            and len(sub_orders) > 1
+            and eff_top_filled > DEC_ZERO
+            and top_pos_price is not None
+            and top_sym
+            and warnings_out is not None
+        ):
+            sig_c = "container_with_top_fill_and_suborders"
+            if seen_warn_keys is None or sig_c not in seen_warn_keys:
+                if seen_warn_keys is not None:
+                    seen_warn_keys.add(sig_c)
+                top_keys = ",".join(
+                    sorted(
+                        str(k)
+                        for k in ord_obj.keys()
+                        if k not in ("_parent_fee_group", "_parent_combo_group")
+                    )[:10]
+                )
+                warnings_out.append(
+                    f"Webull container_with_top_fill_and_suborders detected (keys=[{top_keys}]); keeping parent order."
+                )
+        flat.append(ord_obj)
+
+    for ord_idx, ord_obj in enumerate(orders):
+        if not isinstance(ord_obj, dict):
+            continue
+        _visit(ord_obj, str(ord_idx), 0)
+    return flat
+
+
 def _resolve_webull_fill_ts_preferring_true(
     *objs: Optional[Dict[str, Any]],
 ) -> Tuple[Optional[Tuple[str, str, str, int]], bool]:
@@ -11864,6 +12867,7 @@ def _parse_webull_api_orders(
     batch_any_explicit_fee_key = False
     aborted_exec_ids_local: set[int] = set()
     raw_combo_block_errors: set[Any] = set()
+    partial_pcg_blocks: set[Any] = set()
 
     def _get_or_init_pfg(pfg: Dict[str, Any]) -> Dict[str, Any]:
         gid = str(pfg["group_id"])
@@ -11879,21 +12883,33 @@ def _parse_webull_api_orders(
         )
 
     for order in _unwrap_webull_orders(orders, warnings_out=warnings, seen_warn_keys=seen_warn_keys):
-        oid = str(order.get("order_id") or order.get("client_order_id") or "").strip()
+        oid = _first_nonblank_webull_id(
+            order,
+            ("order_id", "client_order_id", "combo_order_id", "orderId", "clientOrderId", "comboOrderId"),
+        )
         pfg_info = order.get("_parent_fee_group") if isinstance(order.get("_parent_fee_group"), dict) else None
         pcg_info = order.get("_parent_combo_group") if isinstance(order.get("_parent_combo_group"), dict) else None
         pcg_blk_key = (canon_acct, f"wb_oid|{pcg_info['effective_oid']}") if pcg_info is not None else None
         if not oid:
             if pfg_info is not None or pcg_blk_key is not None:
-                try:
-                    no_oid_fq = to_decimal(
-                        order.get("filled_qty")
-                        or order.get("filled_quantity")
-                        or order.get("total_filled_quantity"),
-                        DEC_ZERO,
-                    ) or DEC_ZERO
-                except ValueError:
-                    no_oid_fq = DEC_ZERO
+                no_oid_fq = _extract_webull_filled_qty(order) or DEC_ZERO
+                no_oid_legs = (
+                    order.get("legs")
+                    if isinstance(order.get("legs"), list) and order.get("legs")
+                    else (
+                        order.get("items")
+                        if isinstance(order.get("items"), list) and order.get("items")
+                        else None
+                    )
+                )
+                if no_oid_fq <= DEC_ZERO and no_oid_legs:
+                    no_oid_pos_lqs = [
+                        q
+                        for q in (_extract_webull_filled_qty(lg) for lg in no_oid_legs if isinstance(lg, dict))
+                        if q is not None and q > DEC_ZERO
+                    ]
+                    if no_oid_pos_lqs:
+                        no_oid_fq = max(no_oid_pos_lqs)
                 if no_oid_fq > DEC_ZERO:
                     if pfg_info is not None:
                         _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
@@ -11903,45 +12919,57 @@ def _parse_webull_api_orders(
         oid_tail = oid[-6:] if len(oid) > 6 else oid
 
         try:
-            status_u = (
-                str(order.get("status") or order.get("order_status") or "")
-                .strip()
-                .upper()
-                .replace("_", " ")
-            )
-            sub_legs = order.get("legs") if isinstance(order.get("legs"), list) else (
-                order.get("items") if isinstance(order.get("items"), list) else None
+            status_u = normalize_webull_status(order.get("status") or order.get("order_status"))
+            sub_legs = (
+                order.get("legs")
+                if isinstance(order.get("legs"), list) and order.get("legs")
+                else (
+                    order.get("items")
+                    if isinstance(order.get("items"), list) and order.get("items")
+                    else None
+                )
             )
 
-            top_filled_q = to_decimal(
-                order.get("filled_qty")
-                or order.get("filled_quantity")
-                or order.get("total_filled_quantity")
+            top_filled_q = _extract_webull_filled_qty(
+                order,
+                warnings_out=warnings,
+                seen_warn_keys=seen_warn_keys,
+                strict=True,
             )
             if (top_filled_q is None or top_filled_q <= DEC_ZERO) and sub_legs:
-                leg_qs = [
-                    to_decimal(lg.get("filled_qty") or lg.get("filled_quantity") or lg.get("qty"), DEC_ZERO) or DEC_ZERO
-                    for lg in sub_legs
-                    if isinstance(lg, dict)
+                pos_leg_qs = [
+                    q
+                    for q in (
+                        _extract_webull_filled_qty(
+                            lg,
+                            warnings_out=warnings,
+                            seen_warn_keys=seen_warn_keys,
+                            strict=True,
+                        )
+                        for lg in sub_legs
+                        if isinstance(lg, dict)
+                    )
+                    if q is not None and q > DEC_ZERO
                 ]
-                if any(q > DEC_ZERO for q in leg_qs):
-                    top_filled_q = max(leg_qs)
+                if pos_leg_qs:
+                    top_filled_q = max(pos_leg_qs)
 
             # Terminal-only ingestion rule: working partials are surfaced in `pending_partials`, never frozen early
-            if status_u not in _WEBULL_TERMINAL_STATUSES:
+            if status_u not in WEBULL_TERMINAL_STATUSES:
                 if top_filled_q is not None and top_filled_q > DEC_ZERO:
                     if pfg_info is not None:
                         _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
                     if pcg_blk_key is not None:
                         raw_combo_block_errors.add(pcg_blk_key)
-                    first_leg = sub_legs[0] if (sub_legs and len(sub_legs) == 1 and isinstance(sub_legs[0], dict)) else None
-                    p_ts, _ = _resolve_webull_fill_ts_preferring_true(order, first_leg)
+                    dict_sub_legs = [lg for lg in (sub_legs or []) if isinstance(lg, dict)]
+                    p_ts, _ = _resolve_webull_fill_ts_preferring_true(order, *dict_sub_legs)
                     if p_ts is None:
-                        p_ts = _first_parseable_webull_timestamp(order, _WEBULL_PLACE_TIME_KEYS) or (
-                            _first_parseable_webull_timestamp(first_leg, _WEBULL_PLACE_TIME_KEYS)
-                            if first_leg is not None
-                            else None
-                        )
+                        p_ts = _first_parseable_webull_timestamp(order, _WEBULL_PLACE_TIME_KEYS)
+                        if p_ts is None:
+                            for d_lg in dict_sub_legs:
+                                p_ts = _first_parseable_webull_timestamp(d_lg, _WEBULL_PLACE_TIME_KEYS)
+                                if p_ts is not None:
+                                    break
                     p_date_et = p_ts[2] if p_ts is not None else ""
                     if min_trade_date_et and p_date_et and p_date_et < min_trade_date_et:
                         continue
@@ -11957,12 +12985,13 @@ def _parse_webull_api_orders(
                 continue
 
             if top_filled_q is None or top_filled_q <= DEC_ZERO:
+                if pcg_blk_key is not None:
+                    partial_pcg_blocks.add(pcg_blk_key)
                 continue
 
-            # Multi-leg order handling (`len(sub_legs) > 1`): check leg-level timestamps first before parent fallback
+            # Multi-leg order handling (`len(sub_legs) > 1`): partition filled vs unfilled legs and check leg timestamps
             if sub_legs and len(sub_legs) > 1:
                 valid_legs = [lg for lg in sub_legs if isinstance(lg, dict)]
-                leg_prices = [_extract_webull_best_fill_price(lg, allow_zero=True) for lg in valid_legs]
                 parent_place_ts = _first_parseable_webull_timestamp(order, _WEBULL_PLACE_TIME_KEYS)
                 effective_oid = str(pcg_info["effective_oid"]) if pcg_info is not None else oid
                 raw_combo_strat = (
@@ -11973,31 +13002,17 @@ def _parse_webull_api_orders(
                 ml_blk_key = (canon_acct, f"wb_oid|{effective_oid}")
                 ml_seed_base = f"wb_cg1|oid|{effective_oid}"
 
-                leg_classes = [_classify_webull_api_instrument(lg) for lg in valid_legs]
-                any_missing_or_neg = any(lp is None or lp < DEC_ZERO for lp in leg_prices)
-                any_pos_leg = any(lp is not None and lp > DEC_ZERO for lp in leg_prices)
-                invalid_zero_leg = any(
-                    (
-                        lp == DEC_ZERO
-                        and (
-                            cls_t[0] != "OPTION"
-                            or (not any_pos_leg and status_u != "FILLED")
-                        )
-                    )
-                    for lp, cls_t in zip(leg_prices, leg_classes)
-                )
-
-                if not valid_legs or any_missing_or_neg or invalid_zero_leg:
+                def _quarantine_multileg_order(reason_code: str) -> None:
                     if pfg_info is not None:
                         _get_or_init_pfg(pfg_info)["has_unemitted_filled_sibling"] = True
                     raw_combo_block_errors.add(ml_blk_key)
                     q_fill_ts, _ = _resolve_webull_fill_ts_preferring_true(order, *valid_legs)
                     if q_fill_ts is None:
                         warnings.append(f"Skipped Webull order ...{oid_tail} with missing/invalid filled_time")
-                        continue
+                        return
                     _, q_et_str, q_date_et, _ = q_fill_ts
                     if min_trade_date_et and q_date_et < min_trade_date_et:
-                        continue
+                        return
                     net_p = _extract_webull_best_fill_price(order) or DEC_ZERO
                     quarantined.append(
                         {
@@ -12010,28 +13025,88 @@ def _parse_webull_api_orders(
                             "pos_effect": None,
                             "qty": top_filled_q,
                             "price": abs(net_p),
-                            "reason": "webull_multi_leg_no_leg_price",
+                            "reason": reason_code,
                             "source": "webull_api",
                             "raw_ref": f"webull_api:...{oid_tail}",
                         }
                     )
+
+                if not valid_legs:
+                    _quarantine_multileg_order("webull_multi_leg_no_leg_price")
                     continue
+
+                filled_leg_entries: List[Tuple[int, Dict[str, Any], Decimal, Optional[Decimal], Any]] = []
+                ambiguous_partial_qty = False
+                for l_idx, lg in enumerate(valid_legs):
+                    leg_fq = _extract_webull_filled_qty(
+                        lg,
+                        warnings_out=warnings,
+                        seen_warn_keys=seen_warn_keys,
+                        strict=True,
+                    )
+                    lp_d = _extract_webull_best_fill_price(lg, allow_zero=True)
+                    cls_t = _classify_webull_api_instrument(lg)
+                    if (leg_fq is not None and leg_fq <= DEC_ZERO) or (
+                        status_u != "FILLED" and leg_fq is None and (lp_d is None or lp_d == DEC_ZERO)
+                    ):
+                        # Unfilled leg on a partially filled terminal multi-leg order: skip cleanly
+                        continue
+                    if status_u != "FILLED" and leg_fq is None and lp_d is not None and lp_d > DEC_ZERO:
+                        ambiguous_partial_qty = True
+                        continue
+                    if leg_fq is not None:
+                        l_qty = leg_fq
+                    else:
+                        l_qty_ord: Optional[Decimal] = None
+                        for qk in ("qty", "quantity"):
+                            raw_oq = lg.get(qk)
+                            if raw_oq is None or (isinstance(raw_oq, str) and raw_oq.strip() in ("", "-", "--")):
+                                continue
+                            cand_oq = to_decimal(raw_oq)
+                            if cand_oq is not None and cand_oq > DEC_ZERO:
+                                l_qty_ord = cand_oq
+                                break
+                        l_qty = l_qty_ord if l_qty_ord is not None else top_filled_q
+                    filled_leg_entries.append((l_idx, lg, l_qty, lp_d, cls_t))
+
+                if ambiguous_partial_qty:
+                    _quarantine_multileg_order("webull_multi_leg_partial_ambiguous_qty")
+                    continue
+
+                if not filled_leg_entries:
+                    _quarantine_multileg_order(
+                        "webull_multi_leg_no_leg_price"
+                        if any(_extract_webull_filled_qty(lg) is None for lg in valid_legs)
+                        else "webull_multi_leg_partial_ambiguous_qty"
+                    )
+                    continue
+
+                any_missing_or_neg = any(
+                    lp_d is None or lp_d < DEC_ZERO for _, _, _, lp_d, _ in filled_leg_entries
+                )
+                any_pos_leg = any(
+                    lp_d is not None and lp_d > DEC_ZERO for _, _, _, lp_d, _ in filled_leg_entries
+                )
+                allow_zero_wing = (len(filled_leg_entries) >= 2 and any_pos_leg) or (
+                    status_u == "FILLED" and any_pos_leg
+                )
+                invalid_zero_leg = any(
+                    (lp_d == DEC_ZERO and (cls_t[0] != "OPTION" or not allow_zero_wing))
+                    for _, _, _, lp_d, cls_t in filled_leg_entries
+                )
+                if any_missing_or_neg or invalid_zero_leg:
+                    _quarantine_multileg_order("webull_multi_leg_no_leg_price")
+                    continue
+
+                eff_raw_combo_strat = "" if len(filled_leg_entries) < len(valid_legs) else raw_combo_strat
 
                 emitted_legs: List[Dict[str, Any]] = []
                 any_leg_has_own_fees = False
                 any_leg_fee_abort = False
                 any_leg_unemitted = False
-                for l_idx, (lg, lp_d, cls_t) in enumerate(zip(valid_legs, leg_prices, leg_classes)):
+                for l_idx, lg, l_qty, lp_d, cls_t in filled_leg_entries:
                     assert lp_d is not None
                     l_id = str(lg.get("leg_id") or lg.get("id") or l_idx).strip()
-                    l_qty = to_decimal(
-                        lg.get("filled_qty") or lg.get("filled_quantity") or lg.get("qty") or top_filled_q,
-                        top_filled_q,
-                    ) or top_filled_q
-                    if l_qty <= DEC_ZERO:
-                        if cls_t[0] == "OPTION":
-                            any_leg_unemitted = True
-                        continue
 
                     leg_fill_ts, leg_used_upd = _resolve_webull_fill_ts_preferring_true(lg, order)
                     if leg_fill_ts is None:
@@ -12109,7 +13184,7 @@ def _parse_webull_api_orders(
                         "raw_ref": f"webull_api:...{oid_tail}:L{l_id}{l_placed_sfx}{l_ft_upd_sfx}",
                         "_combo_block_key": ml_blk_key if asset_t == "OPTION" else None,
                         "_combo_seed_base": ml_seed_base if asset_t == "OPTION" else None,
-                        "_combo_raw_strategy": raw_combo_strat if asset_t == "OPTION" else None,
+                        "_combo_raw_strategy": eff_raw_combo_strat if asset_t == "OPTION" else None,
                     }
                     if lg_abort[0]:
                         aborted_exec_ids_local.add(id(leg_exec))
@@ -12398,6 +13473,11 @@ def _parse_webull_api_orders(
                 e["commission"] = DEC_ZERO
                 e["fees"] = DEC_ZERO
                 e["fees_status"] = "final"
+
+    if partial_pcg_blocks:
+        for e in raw_emitted_execs:
+            if e.get("_combo_block_key") in partial_pcg_blocks:
+                e["_combo_raw_strategy"] = ""
 
     finalize_parsed_combo_blocks(raw_emitted_execs, raw_combo_block_errors, warnings)
     execs = [

@@ -9,6 +9,24 @@ Every `## [X.Y.Z] - YYYY-MM-DD` release section MUST contain two headings in thi
   2. `### Detailed Summary` — Complete technical breakdown rendered in the collapsible details pane and GitHub Release notes.
 -->
 
+## [2.12.2] - 2027-01-01
+
+### Friendly Summary
+- **Smarter Webull Error Detection & Automatic 2FA Token Hot-Reload:** Catches Webull OpenAPI rate-limit, IP-whitelist, and expired-2FA-token errors even when Webull wraps them inside an `HTTP 200` response — automatically hot-reloading a freshly rotated PnL Enforcer token or pausing cleanly for rate-limit cooldowns without marking failed date windows as complete.
+- **Accurate Webull Partial Fills, Multi-Leg Leg-Ins & Nested Combo Unwrapping:** Captures partially filled orders that were later canceled or expired (including partial leg-ins on multi-leg option spreads where only some legs filled before canceling, deriving the true filled-leg strategy and allocating 100% of fees across filled legs) while preventing prior-day replaced orders from dragging startup Auto-Sync back to 7 days.
+- **Multi-Day Schwab GTC Fills & Seamless Read-Only Token Recovery:** Multi-day GTC orders on Schwab that partially settle in `/transactions` on Day 1 and fill additional shares or spread legs in `/orders` on Day 2 now import both days cleanly without dropping Day 2 or duplicating Day 1, and read-only PnL Enforcer mode now recovers automatically if `/accounts/accountNumbers` catches Enforcer mid-refresh.
+
+### Detailed Summary
+- **Webull HTTP-200 Business-Error Inspector & Token Retry Ladder (`broker_sync.py`):**
+  - Preserved strict `status == 401` semantics on `_is_webull_invalid_token_401()` and added `_is_webull_invalid_token_error(..., allow_http200=True)` plus `_inspect_webull_http200_business_error()` (short-circuiting benign `code` `0`/`00`/`0000`/`200`/`OK`/`SUCCESS` empty pages with chatty messages, guarding `data.type` false positives, recovering numeric HTTP-status mirror codes, and evaluating `403` IP-whitelist errors ahead of generic `401` `UNAUTHORIZED`).
+  - Hardened `_http_request_with_token_retry()`, `_discover_accounts_readonly()`, `WebullSyncAdapter.sync_recent()`, `_classify_webull_md_failure()`, and `fetch_intraday_1m_bars()` so HTTP-200 token/rate-limit/API errors trigger rotated-token hot-reload or `429` backoff, preserve `token_ctx` when tokenless fallback also fails auth, fall back across v3 -> v2 discovery/orders routes, and never advance settled window watermarks or mislabel API errors as `stale_enforcer_entry`.
+- **Webull Partial Fills, Explicit Fill-Qty Extractor & Recursive Container Unwrapping (`journal_db.py`, `journal_server.py`, `broker_sync.py`):**
+  - Added shared `normalize_webull_status()`, expanded `WEBULL_TERMINAL_STATUSES` (compound cancel/expire terminal states), `WEBULL_REPLACED_STATUSES` (`REPLACE`, `REPLACED`, `PARTIAL REPLACED`, `PARTIALLY REPLACED`), and `_WEBULL_ACTIVE_PARTIAL_STATUSES` (`PENDING REPLACE`, `CANCELING`, `CANCELLING`), and excluded prior-day replaced orders from `obs_open_floor_by_acct` and `pending_from_by_acct`.
+  - Added `_extract_webull_filled_qty()` (never reading order-size `qty`/`quantity`, never letting `"0"` mask a positive sibling fill-qty key, and taking `max` positive leg `filled_qty` on partial leg-ins), partitioned terminal partially filled multi-leg orders into filled vs. unfilled legs with fail-closed `webull_multi_leg_partial_ambiguous_qty` quarantine (allowlisted in `DIAG_ALLOWED_QUARANTINE_REASONS` and `_SUPPORT_SAFE_LOWER_ENUM_TOKENS`), cleared stale combo labels when `len(filled_leg_entries) < len(valid_legs)`, and upgraded `_extract_webull_orders_page()` + H4-safe recursive `_unwrap_webull_orders()` (`max_depth = 4`).
+- **Schwab Read-Only 401 Fallback & Per-Day Multi-Day GTC Coverage (`broker_sync.py`, `test_journal.py`):**
+  - Unified read-only HTTP-401 disk token re-read (`_reread_readonly_token_on_401()`, with 1-shot live-Enforcer mid-refresh wait) across `/accounts/accountNumbers`, `/transactions`, and `/orders` (`at most 1` re-read per `sync_recent()`).
+  - Upgraded `_parse_schwab_transactions()` and `_parse_schwab_orders()` with per-day `(oid, date_et)` `covered_order_days` (including `00:00:59` / `23:59:00` ET midnight-straddle coverage, `tradeDate`-only whole-order C1 fallback, quarantined-leg coverage, and H5 window/incomplete-day guards before instruction/instrument checks) plus full regression tests in `test_journal.py`.
+
 ## [2.12.1] - 2026-12-30
 
 ### Friendly Summary

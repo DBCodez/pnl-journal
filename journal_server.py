@@ -400,7 +400,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.12.1"
+APP_VERSION = "2.12.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -5791,6 +5791,7 @@ _SUPPORT_SAFE_LOWER_ENUM_TOKENS = frozenset(
         "webull_api_5m",
         "webull_api_15m",
         # Closed quarantine, warning, market-data & diagnostic codes/schema keys
+        "webull_multi_leg_partial_ambiguous_qty",
         "webull_combo_missing_leg_prices",
         "webull_option_missing_occ_details",
         "webull_cross_account_twin",

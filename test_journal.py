@@ -968,6 +968,313 @@ class TestSchwabReadOnlySyncAndCrossSourceMerge(SandboxedJournalTestCase):
         wb = WebullSyncAdapter(config_path=str(self.tmp_path / "missing_wb_config.json"))
         self.assertFalse(wb.get_status()["ready"])
 
+    def test_v2122_readonly_401_reread_across_account_numbers_tx_orders_and_per_day_gtc_coverage(self) -> None:
+        tok_file = self.tmp_path / "schwab_ro_401.json"
+        cfg_file = self.tmp_path / "enforcer_ro_401.json"
+        cfg_file.write_text(
+            json.dumps({"brokers": {"SCHWAB": {"selected_account_id": "HASH_RO1"}}}),
+            encoding="utf-8",
+        )
+
+        # 1. Edge Check 4A: /accounts/accountNumbers hits 401 in read-only mode after Enforcer already rotated token on disk -> 0ms re-read succeeds!
+        tok_file.write_text(
+            json.dumps({"token": {"access_token": "OLD_RO_TOK", "expires_at": int(time.time()) + 1800}}),
+            encoding="utf-8",
+        )
+        seen_calls_a: list[tuple[str, str]] = []
+        sleeps_a: list[float] = []
+
+        def http_ro_a(url: str, tok: str):
+            seen_calls_a.append((url, tok))
+            if "/accounts/accountNumbers" in url and tok == "OLD_RO_TOK":
+                # Simulate Enforcer having just atomically rotated schwab_token.json on disk
+                tok_file.write_text(
+                    json.dumps({"token": {"access_token": "NEW_RO_TOK", "expires_at": int(time.time()) + 1800}}),
+                    encoding="utf-8",
+                )
+                return 401, None
+            if "/accounts/accountNumbers" in url and tok == "NEW_RO_TOK":
+                return 200, [{"accountNumber": "12348888", "hashValue": "HASH_RO1"}]
+            # Also trigger a 401 on /transactions to prove at-most-1 re-read per sync_recent!
+            if "/transactions" in url:
+                tok_file.write_text(
+                    json.dumps({"token": {"access_token": "THIRD_TOK_IGNORED", "expires_at": int(time.time()) + 1800}}),
+                    encoding="utf-8",
+                )
+                return 401, None
+            return 200, []
+
+        ad_ro_a = SchwabSyncAdapter(
+            token_path=str(tok_file),
+            config_path=str(cfg_file),
+            http_get_fn=http_ro_a,
+            enforcer_running_fn=lambda: True,
+            sleep_fn=lambda s: sleeps_a.append(s),
+            allow_shared_token_refresh=False,
+        )
+        db_ro_a = JournalDB(str(self.tmp_path / "ro_a.db"))
+        res_ro_a = ad_ro_a.sync_recent(db_ro_a, lookback_days=2)
+        self.assertEqual([tok for url, tok in seen_calls_a if "/accounts/accountNumbers" in url], ["OLD_RO_TOK", "NEW_RO_TOK"])
+        # No third token retry on /transactions because did_readonly_reread_401 was already consumed on /accounts/accountNumbers!
+        self.assertFalse(any(tok == "THIRD_TOK_IGNORED" for _, tok in seen_calls_a))
+        self.assertFalse(any(abs(s - ad_ro_a._enforcer_wait_sec) < 1e-6 for s in sleeps_a if s == 0.85))
+        self.assertFalse(res_ro_a["ok"])
+
+        # 2. Edge Check 4B: Enforcer is open & mid-refresh when /accounts/accountNumbers hits 401 -> sleeps once, re-reads NEW_MID_TOK, and syncs!
+        ad_ro_b_wait = 0.77
+        tok_file.write_text(
+            json.dumps({"token": {"access_token": "STALE_MID_TOK", "expires_at": int(time.time()) + 1800}}),
+            encoding="utf-8",
+        )
+        sleeps_b: list[float] = []
+
+        def sleep_finish_enforcer_refresh(sec: float) -> None:
+            sleeps_b.append(sec)
+            if abs(sec - ad_ro_b_wait) < 1e-6:
+                tok_file.write_text(
+                    json.dumps({"token": {"access_token": "FRESH_MID_TOK", "expires_at": int(time.time()) + 1800}}),
+                    encoding="utf-8",
+                )
+
+        def http_ro_b(url: str, tok: str):
+            if tok != "FRESH_MID_TOK":
+                return 401, None
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "12348888", "hashValue": "HASH_RO1"}]
+            return 200, []
+
+        ad_ro_b = SchwabSyncAdapter(
+            token_path=str(tok_file),
+            config_path=str(cfg_file),
+            http_get_fn=http_ro_b,
+            enforcer_running_fn=lambda: True,
+            enforcer_wait_sec=ad_ro_b_wait,
+            sleep_fn=sleep_finish_enforcer_refresh,
+            allow_shared_token_refresh=False,
+        )
+        db_ro_b = JournalDB(str(self.tmp_path / "ro_b.db"))
+        res_ro_b = ad_ro_b.sync_recent(db_ro_b, lookback_days=1)
+        self.assertTrue(res_ro_b["ok"])
+        self.assertIn(ad_ro_b_wait, sleeps_b)
+
+        # 3. Pillar 3.2: Multi-day GTC per-day covered_order_days + C1 tradeDate guard + H5 range/incomplete guard + spread combo parity
+        fake_today_utc = dt.datetime(2026, 12, 30, 21, 30, 0, tzinfo=dt.timezone.utc)  # 2026-12-30 16:30 ET
+        # 2d sync -> start_et_str = "2026-12-29", today_et_str = "2026-12-30" (while /orders queries 7d GTC cushion back to 2026-12-24!)
+        tx_payload = [
+            # OID 9001: Multi-day GTC equity order — Day 1 (2026-12-29) settled in /transactions
+            {
+                "type": "TRADE",
+                "activityId": "500101",
+                "orderId": "9001",
+                "time": "2026-12-29T15:00:00+0000",
+                "fees": {"commission": 0.0, "regFee": 0.02},
+                "transferItems": [
+                    {"amount": -50, "price": 200.00, "positionEffect": "CLOSING", "instrument": {"assetType": "EQUITY", "symbol": "AAPL"}}
+                ],
+            },
+            # OID 9002: Multi-day GTC 2-leg SPY Vertical — Day 1 (2026-12-29) 1 spread unit settled in /transactions
+            {
+                "type": "TRADE",
+                "activityId": "500102",
+                "orderId": "9002",
+                "time": "2026-12-29T15:10:00+0000",
+                "fees": {"commission": 1.30, "optRegFee": 0.04},
+                "transferItems": [
+                    {"amount": 1, "price": 2.50, "positionEffect": "OPENING", "instrument": {"assetType": "OPTION", "symbol": "SPY   270115C00600000", "underlyingSymbol": "SPY"}},
+                    {"amount": -1, "price": 1.20, "positionEffect": "OPENING", "instrument": {"assetType": "OPTION", "symbol": "SPY   270115C00605000", "underlyingSymbol": "SPY"}},
+                ],
+            },
+            # OID 9003: C1 date-only tradeDate fallback (no "time" field!) -> must skip whole order across ALL dates!
+            {
+                "type": "TRADE",
+                "activityId": "500103",
+                "orderId": "9003",
+                "tradeDate": "2026-12-29T00:00:00+0000",
+                "transferItems": [
+                    {"amount": 10, "price": 100.00, "positionEffect": "OPENING", "instrument": {"assetType": "EQUITY", "symbol": "MSFT"}}
+                ],
+            },
+            # OID 9004: 24/5 overnight midnight straddle at 2026-12-29 23:59:45 ET (2026-12-30T04:59:45Z) -> covers 2026-12-30 too!
+            {
+                "type": "TRADE",
+                "activityId": "500104",
+                "orderId": "9004",
+                "time": "2026-12-30T04:59:45+0000",
+                "transferItems": [
+                    {"amount": 10, "price": 500.00, "positionEffect": "OPENING", "instrument": {"assetType": "EQUITY", "symbol": "QQQ"}}
+                ],
+            },
+            # OID 9005: Quarantined FUTURE leg on 2026-12-29 -> marks (9005, 2026-12-29) covered so /orders does NOT double-quarantine!
+            {
+                "type": "TRADE",
+                "activityId": "500105",
+                "orderId": "9005",
+                "time": "2026-12-29T16:00:00+0000",
+                "transferItems": [
+                    {"amount": 1, "price": 6050.00, "positionEffect": "OPENING", "instrument": {"assetType": "FUTURE", "symbol": "/ESH27"}}
+                ],
+            },
+        ]
+        orders_payload = [
+            # OID 9001: carries Day-1 (2026-12-29, covered by tx), pre-window Day-0 (2026-12-26, H5 blocked!), AND Day-2 (2026-12-30, MUST INGEST!)
+            {
+                "orderId": "9001",
+                "filledQuantity": 120,
+                "orderLegCollection": [{"legId": 1, "instruction": "SELL", "instrument": {"assetType": "EQUITY", "symbol": "AAPL"}}],
+                "orderActivityCollection": [
+                    {"activityId": "7000", "activityType": "EXECUTION", "executionType": "FILL", "executionLegs": [{"legId": 1, "quantity": 20, "price": 199.00, "time": "2026-12-26T15:00:00+0000"}]},
+                    {"activityId": "7001", "activityType": "EXECUTION", "executionType": "FILL", "executionLegs": [{"legId": 1, "quantity": 50, "price": 200.00, "time": "2026-12-29T15:00:01+0000"}]},
+                    {"activityId": "7002", "activityType": "EXECUTION", "executionType": "FILL", "executionLegs": [{"legId": 1, "quantity": 50, "price": 205.00, "time": "2026-12-30T15:30:00+0000"}]},
+                ],
+            },
+            # OID 9002: Day-1 (2026-12-29, skipped) + Day-2 (2026-12-30, 2-leg spread fill -> gets identical sc_cg1|oid|9002|SPY combo_group_id!)
+            {
+                "orderId": "9002",
+                "filledQuantity": 2,
+                "complexOrderStrategyType": "VERTICAL",
+                "orderLegCollection": [
+                    {"legId": 1, "instruction": "BUY_TO_OPEN", "instrument": {"assetType": "OPTION", "symbol": "SPY   270115C00600000", "underlyingSymbol": "SPY"}},
+                    {"legId": 2, "instruction": "SELL_TO_OPEN", "instrument": {"assetType": "OPTION", "symbol": "SPY   270115C00605000", "underlyingSymbol": "SPY"}},
+                ],
+                "orderActivityCollection": [
+                    {
+                        "activityId": "7101",
+                        "activityType": "EXECUTION",
+                        "executionType": "FILL",
+                        "executionLegs": [
+                            {"legId": 1, "quantity": 1, "price": 2.50, "time": "2026-12-29T15:10:00+0000"},
+                            {"legId": 2, "quantity": 1, "price": 1.20, "time": "2026-12-29T15:10:00+0000"},
+                        ],
+                    },
+                    {
+                        "activityId": "7102",
+                        "activityType": "EXECUTION",
+                        "executionType": "FILL",
+                        "executionLegs": [
+                            {"legId": 1, "quantity": 1, "price": 2.60, "time": "2026-12-30T15:20:00+0000"},
+                            {"legId": 2, "quantity": 1, "price": 1.25, "time": "2026-12-30T15:20:00+0000"},
+                        ],
+                    },
+                ],
+            },
+            # OID 9003: C1 whole-order skip -> Day-2 fill on 2026-12-30 must be skipped!
+            {
+                "orderId": "9003",
+                "filledQuantity": 20,
+                "orderLegCollection": [{"legId": 1, "instruction": "BUY", "instrument": {"assetType": "EQUITY", "symbol": "MSFT"}}],
+                "orderActivityCollection": [
+                    {"activityId": "7201", "activityType": "EXECUTION", "executionType": "FILL", "executionLegs": [{"legId": 1, "quantity": 10, "price": 101.00, "time": "2026-12-30T15:00:00+0000"}]},
+                ],
+            },
+            # OID 9004: Midnight straddle order leg at 2026-12-30 00:00:02 ET (2026-12-30T05:00:02Z) -> skipped via adjacent-day guard!
+            {
+                "orderId": "9004",
+                "filledQuantity": 10,
+                "orderLegCollection": [{"legId": 1, "instruction": "BUY", "instrument": {"assetType": "EQUITY", "symbol": "QQQ"}}],
+                "orderActivityCollection": [
+                    {"activityId": "7301", "activityType": "EXECUTION", "executionType": "FILL", "executionLegs": [{"legId": 1, "quantity": 10, "price": 500.00, "time": "2026-12-30T05:00:02+0000"}]},
+                ],
+            },
+            # OID 9005: Same FUTURE leg on 2026-12-29 -> must NOT double-quarantine from /orders!
+            {
+                "orderId": "9005",
+                "filledQuantity": 1,
+                "orderLegCollection": [{"legId": 1, "instruction": "BUY", "instrument": {"assetType": "FUTURE", "symbol": "/ESH27"}}],
+                "orderActivityCollection": [
+                    {"activityId": "7401", "activityType": "EXECUTION", "executionType": "FILL", "executionLegs": [{"legId": 1, "quantity": 1, "price": 6050.00, "time": "2026-12-29T16:00:01+0000"}]},
+                ],
+            },
+        ]
+
+        tok_file.write_text(
+            json.dumps({"token": {"access_token": "GTC_VALID_TOK", "expires_at": int(time.time()) + 1800}}),
+            encoding="utf-8",
+        )
+
+        def http_gtc(url: str, tok: str):
+            if "/accounts/accountNumbers" in url:
+                return 200, [{"accountNumber": "12349999", "hashValue": "HASH_RO1"}]
+            if "/transactions" in url:
+                return 200, tx_payload
+            if "/orders" in url:
+                return 200, orders_payload
+            return 404, None
+
+        ad_gtc = SchwabSyncAdapter(
+            token_path=str(tok_file),
+            config_path=str(cfg_file),
+            http_get_fn=http_gtc,
+            enforcer_running_fn=lambda: False,
+            allow_shared_token_refresh=False,
+        )
+        db_gtc = JournalDB(str(self.tmp_path / "gtc_days.db"))
+        # Seed opening 100 AAPL shares so the 2x 50-share GTC closes match cleanly without orphan quarantine
+        db_gtc.ingest_executions(
+            [
+                {
+                    "account": "SCHWAB_9999",
+                    "exec_time_utc": "2026-12-29T14:35:00Z",
+                    "exec_time_et": "2026-12-29 09:35:00",
+                    "trade_date_et": "2026-12-29",
+                    "symbol": "AAPL",
+                    "underlying": "AAPL",
+                    "asset_type": "EQUITY",
+                    "multiplier": Decimal("1"),
+                    "side": "BUY",
+                    "pos_effect": "TO OPEN",
+                    "qty": Decimal("100"),
+                    "price": Decimal("195.00"),
+                    "commission": Decimal("0"),
+                    "fees": Decimal("0"),
+                    "fees_status": "final",
+                    "source": "schwab_tx",
+                    "source_key": "seed_aapl_open_100",
+                }
+            ],
+            source_label="schwab_tx",
+        )
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-30"), mock.patch(
+            "journal_db.now_et_date_str", return_value="2026-12-30"
+        ):
+            res_gtc = ad_gtc.sync_recent(db_gtc, lookback_days=2)
+        self.assertTrue(res_gtc["ok"], f"GTC sync failed: {res_gtc}")
+        # Only 1 quarantine row for OID 9005 (from schwab_tx, NOT double-quarantined from schwab_orders!)
+        self.assertEqual(res_gtc["quarantined_added"], 1)
+
+        conn_g = db_gtc._connect()
+        try:
+            aapl_rows = conn_g.execute(
+                "SELECT trade_date_et, qty, price, source FROM executions WHERE symbol = 'AAPL' AND side = 'SELL' ORDER BY trade_date_et"
+            ).fetchall()
+            self.assertEqual(
+                [(r["trade_date_et"], r["qty"], r["price"], r["source"]) for r in aapl_rows],
+                [
+                    ("2026-12-29", "50", "200", "schwab_tx"),
+                    ("2026-12-30", "50", "205", "schwab_orders"),
+                ],
+            )
+            # C1 guard kept MSFT to 1 fill (2026-12-28 from tradeDate UTC->ET), skipping Day-2 /orders
+            msft_cnt = conn_g.execute("SELECT COUNT(*) FROM executions WHERE symbol = 'MSFT'").fetchone()[0]
+            self.assertEqual(msft_cnt, 1)
+            # Midnight straddle kept QQQ to 1 fill (no duplicate on 2026-12-30)
+            qqq_cnt = conn_g.execute("SELECT COUNT(*) FROM executions WHERE symbol = 'QQQ'").fetchone()[0]
+            self.assertEqual(qqq_cnt, 1)
+            # Multi-day GTC 2-leg SPY spread got identical combo_group_id across Day 1 (schwab_tx) and Day 2 (schwab_orders)!
+            spy_rows = conn_g.execute(
+                "SELECT DISTINCT trade_date_et, source, combo_group_id FROM executions WHERE underlying = 'SPY' ORDER BY trade_date_et"
+            ).fetchall()
+            expected_cgid = journal_db.make_opaque_combo_group_id("sc_cg1|oid|9002|SPY")
+            self.assertEqual(
+                [(r["trade_date_et"], r["source"], r["combo_group_id"]) for r in spy_rows],
+                [
+                    ("2026-12-29", "schwab_tx", expected_cgid),
+                    ("2026-12-30", "schwab_orders", expected_cgid),
+                ],
+            )
+        finally:
+            conn_g.close()
+
+
 
 class TestStatisticalFormulas(SandboxedJournalTestCase):
     def test_student_t_table_benchmarks(self) -> None:
@@ -6513,7 +6820,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.12.1")
+        self.assertEqual(APP_VERSION, "2.12.2")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -10039,6 +10346,264 @@ class TestWebullAccessTokenAndAuthDiagnostics(SandboxedJournalTestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_v2122_http200_business_errors_token_hot_reload_benign_empty_pages_and_ip_whitelist_precedence(
+        self,
+    ) -> None:
+        from broker_sync import (
+            _WEBULL_ORDER_DATA_LIST_KEYS,
+            _inspect_webull_http200_business_error,
+            _is_webull_invalid_token_401,
+            _is_webull_invalid_token_error,
+        )
+
+        # 1. Council H1: _is_webull_invalid_token_401 remains strictly 401-only
+        tok_dto = {"error_code": "INVALID_TOKEN", "message": "Access token expired"}
+        self.assertFalse(_is_webull_invalid_token_401(200, tok_dto))
+        self.assertTrue(_is_webull_invalid_token_401(401, tok_dto))
+        self.assertFalse(_is_webull_invalid_token_error(200, tok_dto, allow_http200=False))
+        self.assertTrue(_is_webull_invalid_token_error(200, tok_dto, allow_http200=True))
+
+        # 2. Edge Check 1 benign empty pages + Council M1 data.type + non-empty REJECTED order record
+        for benign_p in (
+            {"code": 0, "msg": "Query successful", "orders": []},
+            {"code": "0000", "message": "Operation succeeded", "data": []},
+            {"code": "200", "msg": "No orders found", "data": {"orders": [], "has_next": False}},
+            {"data": {"type": "MARGIN", "orders": []}},
+            {"orders": [{"order_id": "R1", "status": "REJECTED", "msg": "Insufficient margin", "filled_qty": "0"}]},
+        ):
+            self.assertIsNone(
+                _inspect_webull_http200_business_error(benign_p, data_keys=_WEBULL_ORDER_DATA_LIST_KEYS),
+                f"Benign payload falsely flagged: {benign_p}",
+            )
+
+        # 3. Edge Check 1: IP-whitelist evaluated BEFORE generic UNAUTHORIZED (virtual_status=403, not 401)
+        ip_unauth = _inspect_webull_http200_business_error(
+            {"error_code": "UNAUTHORIZED", "message": "IP 203.0.113.5 is not in whitelist"},
+            data_keys=_WEBULL_ORDER_DATA_LIST_KEYS,
+        )
+        self.assertIsNotNone(ip_unauth)
+        assert ip_unauth is not None
+        self.assertEqual(ip_unauth["kind"], "auth_failed")
+        self.assertEqual(ip_unauth["virtual_status"], 403)
+
+        # Council M1 numeric mirror code recovery on HTTP 200
+        m401 = _inspect_webull_http200_business_error(
+            {"code": 401, "message": "Unauthorized"}, data_keys=_WEBULL_ORDER_DATA_LIST_KEYS
+        )
+        self.assertIsNotNone(m401)
+        assert m401 is not None
+        self.assertEqual((m401["kind"], m401["virtual_status"]), ("auth_failed", 401))
+        m429 = _inspect_webull_http200_business_error(
+            {"code": "429", "msg": "Too many requests"}, data_keys=_WEBULL_ORDER_DATA_LIST_KEYS
+        )
+        self.assertIsNotNone(m429)
+        assert m429 is not None
+        self.assertEqual((m429["kind"], m429["virtual_status"]), ("rate_limited", 429))
+
+        # 4. HTTP-200 token hot-reload ladder (Step 1 disk rotation + Step 3 _send(None) HTTP-200 auth_failed guard)
+        cfg_file = self.tmp_path / "enforcer_wb200.json"
+        self._write_cfg(
+            cfg_file,
+            "us.testkey200",
+            "testsecret200",
+            [{"id": "WB_200_A1", "label": "Webull A1"}, {"id": "WB_200_A2", "label": "Webull A2"}],
+        )
+        tok_file = self.tmp_path / "conf" / "token.txt"
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        old_tok = "11112222333344445555666677778888"
+        new_tok = "99998888777766665555444433332222"
+        tok_file.write_text(old_tok + "\n", encoding="utf-8")
+
+        calls_hot: list[tuple[Any, Any]] = []
+
+        def fake_http200_rot(uri, params, headers):
+            t_sent = headers.get("x-access-token")
+            calls_hot.append((params.get("account_id"), t_sent))
+            if t_sent == old_tok:
+                tok_file.write_text(new_tok + "\n", encoding="utf-8")
+                return 200, {"code": "INVALID_TOKEN", "msg": "x-access-token expired"}
+            if t_sent == new_tok:
+                return 200, {"code": 0, "msg": "Query successful", "orders": []}
+            return 200, {"code": "MISSING_TOKEN", "msg": "x-access-token required"}
+
+        ad_hot = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_http200_rot,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_hot = ad_hot.sync_recent(JournalDB(str(self.tmp_path / "wb_hot200.db")), lookback_days=2)
+        self.assertTrue(res_hot["ok"], f"HTTP-200 token hot-reload failed: {res_hot}")
+        self.assertEqual(calls_hot, [("WB_200_A1", old_tok), ("WB_200_A1", new_tok), ("WB_200_A2", new_tok)])
+
+        # Step 3 guard: unrotated HTTP-200 INVALID_TOKEN where _send(None) returns HTTP-200 MISSING_TOKEN
+        # MUST NOT clear token, MUST NOT emit "Ignored stale Webull SDK token cache.", MUST abort_all_accounts,
+        # and MUST record http_status=200 in auth_diagnostics!
+        tok_file.write_text(old_tok + "\n", encoding="utf-8")
+        calls_dead200: list[tuple[Any, Any]] = []
+
+        def fake_dead_http200(uri, params, headers):
+            t_sent = headers.get("x-access-token")
+            calls_dead200.append((params.get("account_id"), t_sent))
+            if t_sent is not None:
+                return 200, {"error_code": "TOKEN_EXPIRED", "message": "Access token expired"}
+            return 200, {"error_code": "MISSING_TOKEN", "message": "Header x-access-token required"}
+
+        ad_dead200 = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_dead_http200,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_dead200 = ad_dead200.sync_recent(JournalDB(str(self.tmp_path / "wb_dead200.db")), lookback_days=2)
+        self.assertFalse(res_dead200["ok"])
+        self.assertEqual(res_dead200["status"], "auth_failed")
+        self.assertEqual(calls_dead200, [("WB_200_A1", old_tok), ("WB_200_A1", None)])
+        self.assertEqual(res_dead200["auth_diagnostics"]["http_status"], 200)
+        self.assertEqual(res_dead200["auth_diagnostics"]["webull_error_code"], "TOKEN_EXPIRED")
+        self.assertNotIn("Ignored stale Webull SDK token cache.", res_dead200.get("warnings") or [])
+
+        # 5. Pillar 1.4: HTTP-200 api_error on Account 2 (Account 1 succeeds) -> partial_history, api_error_200, zero stale_enforcer_entry!
+        def fake_acct2_api_err(uri, params, headers):
+            if params.get("account_id") == "WB_200_A1":
+                return 200, {"code": 0, "msg": "Success", "orders": []}
+            return 200, {"error_code": "SYSTEM_ERROR", "message": "Upstream service unavailable"}
+
+        ad_mix = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_get_fn=fake_acct2_api_err,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        res_mix = ad_mix.sync_recent(JournalDB(str(self.tmp_path / "wb_mix200.db")), lookback_days=2)
+        self.assertTrue(res_mix["ok"])
+        self.assertEqual(res_mix["status"], "partial_synced")
+        self.assertIn("acct_2:api_error_200", res_mix["partial_reason_codes"])
+        self.assertNotIn("acct_2:stale_enforcer_entry", res_mix["partial_reason_codes"])
+        self.assertTrue(any("returned Webull API error" in r for r in res_mix["partial_reasons"]))
+
+        # Discovery v3 HTTP-200 business error falls back to v2; both failing returns 502
+        disc_calls: list[str] = []
+
+        def fake_disc_fallback(uri, params, headers):
+            disc_calls.append(uri)
+            if uri == "/trading/accounts/list":
+                return 200, {"error_code": "PATH_NOT_FOUND", "message": "Not enabled"}
+            return 200, {"subscriptions": [{"account_id": "WB_DISC_V2", "account_type": "MARGIN"}]}
+
+        ad_disc = WebullSyncAdapter(
+            config_path=str(self.tmp_path / "standalone_wb.json"),
+            standalone_mode=True,
+            http_get_fn=fake_disc_fallback,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        ok_d, found_d, _, code_d = ad_disc.discover_accounts("us.validkey12345", "validsecret12345")
+        self.assertTrue(ok_d)
+        self.assertEqual(code_d, 200)
+        self.assertEqual(disc_calls, ["/trading/accounts/list", "/app/subscriptions/list"])
+        self.assertEqual(len(found_d), 1)
+
+        ad_disc_fail = WebullSyncAdapter(
+            config_path=str(self.tmp_path / "standalone_wb_fail.json"),
+            standalone_mode=True,
+            http_get_fn=lambda _u, _p, _h: (200, {"error_code": "SYSTEM_ERROR", "message": "Gateway down"}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        ok_df, _, msg_df, code_df = ad_disc_fail.discover_accounts("us.validkey12345", "validsecret12345")
+        self.assertFalse(ok_df)
+        self.assertEqual(code_df, 502)
+        self.assertIn("SYSTEM_ERROR: Gateway down", msg_df)
+
+        # 6. Market-data Bucket 1 HTTP-200 token rejection label formats `(HTTP 200, INVALID_TOKEN)` (not HTTP 401)
+        ad_md200 = WebullSyncAdapter(
+            config_path=str(cfg_file),
+            http_post_fn=lambda _u, _b, _h: (200, {"error_code": "INVALID_TOKEN", "message": "Token expired"}),
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        md_res = ad_md200.fetch_intraday_1m_bars("SPY", "2026-12-29")
+        self.assertFalse(md_res["ok"])
+        self.assertEqual(md_res["reason"], "webull_token_rejected")
+        self.assertIn("(HTTP 200, INVALID_TOKEN)", md_res["subtitle"])
+        self.assertNotIn("(HTTP 401)", md_res["subtitle"])
+
+        # 7. Pass-1 Audit MEDIUM-1 & MEDIUM-2 regressions:
+        #    - Integer code:0 in per-item batch wrapper, empty "error": {} dict, code:200 + nested error.code:401,
+        #      per-item batch INVALID_TOKEN DTO, and Step 3 tokenless retry hitting HTTP-200 PATH_NOT_FOUND before v3->v2 fallback!
+        from broker_sync import _WEBULL_ALL_DATA_LIST_KEYS
+
+        self.assertIsNone(
+            _inspect_webull_http200_business_error(
+                {"result": [{"symbol": "SPY", "bars": [], "code": 0, "msg": "No bars"}]},
+                data_keys=_WEBULL_ALL_DATA_LIST_KEYS,
+            )
+        )
+        self.assertIsNone(
+            _inspect_webull_http200_business_error(
+                {"code": 0, "msg": "Query successful", "error": {}, "orders": []},
+                data_keys=_WEBULL_ORDER_DATA_LIST_KEYS,
+            )
+        )
+        nested_401 = _inspect_webull_http200_business_error(
+            {"code": 200, "error": {"code": 401, "message": "Unauthorized"}},
+            data_keys=_WEBULL_ORDER_DATA_LIST_KEYS,
+        )
+        self.assertIsNotNone(nested_401)
+        assert nested_401 is not None
+        self.assertEqual((nested_401["kind"], nested_401["virtual_status"]), ("auth_failed", 401))
+
+        batch_tok = _inspect_webull_http200_business_error(
+            {"result": [{"symbol": "SPY", "bars": [], "error_code": "INVALID_TOKEN", "message": "Token expired"}]},
+            data_keys=_WEBULL_ALL_DATA_LIST_KEYS,
+        )
+        self.assertIsNotNone(batch_tok)
+        assert batch_tok is not None
+        self.assertEqual((batch_tok["kind"], batch_tok["virtual_status"]), ("auth_failed", 401))
+        self.assertTrue(
+            _is_webull_invalid_token_error(
+                200,
+                {"result": [{"symbol": "SPY", "bars": [], "error_code": "INVALID_TOKEN", "message": "Token expired"}]},
+                allow_http200=True,
+            )
+        )
+
+        # MEDIUM-2: stale token on disk + v3 /trading/accounts/list returns HTTP-200 PATH_NOT_FOUND when retried tokenless ->
+        # latches stale_ignored so v2 /app/subscriptions/list succeeds without re-sending dead token!
+        tok_file.write_text(old_tok + "\n", encoding="utf-8")
+        m2_calls: list[tuple[str, Any]] = []
+
+        def fake_m2_disc(uri, params, headers):
+            t_sent = headers.get("x-access-token")
+            m2_calls.append((uri, t_sent))
+            if t_sent is not None:
+                return 200, {"error_code": "INVALID_TOKEN", "message": "Token expired"}
+            if uri == "/trading/accounts/list":
+                return 200, {"error_code": "PATH_NOT_FOUND", "message": "Route not enabled"}
+            return 200, {"subscriptions": [{"account_id": "WB_M2_V2", "account_type": "CASH"}]}
+
+        cfg_no_accts = self.tmp_path / "enforcer_m2_disc.json"
+        self._write_cfg(cfg_no_accts, "us.testkey200", "testsecret200", [])
+        ad_m2 = WebullSyncAdapter(
+            config_path=str(cfg_no_accts),
+            http_get_fn=fake_m2_disc,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        ok_m2, found_m2 = ad_m2._discover_accounts_readonly("us.testkey200", "testsecret200", 0.0, ["us.testkey200", "testsecret200"])
+        self.assertIsNone(found_m2)
+        self.assertEqual(len(ok_m2), 1)
+        self.assertEqual(
+            m2_calls,
+            [
+                ("/trading/accounts/list", old_tok),
+                ("/trading/accounts/list", None),
+                ("/app/subscriptions/list", None),
+            ],
+        )
+
 
 
 class TestDedicatedDataDirMigrationAndDualEnforcerLink(SandboxedJournalTestCase):
@@ -30168,6 +30733,70 @@ class TestShortLookbackSyncAndAdaptiveWatermarkAutoSync(SandboxedJournalTestCase
             srv_m.server_close()
             t_m.join(timeout=2.0)
 
+    def test_v2122_historical_webull_replaced_orders_do_not_drag_adaptive_autosync_to_7d(self) -> None:
+        cfg_p = self._write_wb_cfg(["WB_REP_RAW1"], tag="wb_rep_guard")
+        canon_wb = journal_db.canonicalize_webull_account("WB_REP_RAW1")
+        db_rep = JournalDB(str(self.tmp_path / "wb_rep_guard.db"))
+        fake_now_utc = dt.datetime(2026, 12, 20, 18, 0, 0, tzinfo=dt.timezone.utc)  # 2026-12-20 13:00 ET
+
+        # Historical 4-day-old orders with REPLACE / PARTIALLY_REPLACED + filled_qty > 0
+        rep_orders = [
+            {
+                "order_id": "REP_HIST_1",
+                "status": "PARTIALLY_REPLACED",
+                "side": "BUY",
+                "symbol": "AAPL",
+                "instrument_type": "EQUITY",
+                "filled_qty": "5",
+                "filled_price": "220.00",
+                "place_time_at": "2026-12-16T14:35:00Z",
+                "filled_time_at": "2026-12-16T14:36:00Z",
+            },
+            {
+                "order_id": "REP_HIST_2",
+                "status": "REPLACE",
+                "side": "BUY",
+                "symbol": "MSFT",
+                "instrument_type": "EQUITY",
+                "filled_qty": "3",
+                "filled_price": "410.00",
+                "place_time_at": "2026-12-16T15:00:00Z",
+                "filled_time_at": "2026-12-16T15:01:00Z",
+            },
+        ]
+
+        seen_modes: list[str] = []
+
+        def fake_wb_rep(uri, params, headers):
+            seen_modes.append("v3" if "start_time" in params else "v2")
+            return 200, {"orders": rep_orders, "has_next": False}
+
+        ad_rep = WebullSyncAdapter(
+            config_path=str(cfg_p),
+            http_get_fn=fake_wb_rep,
+            enforcer_running_fn=lambda: False,
+            sleep_fn=lambda _s: None,
+        )
+        # Initial 7d sync sees the prior-day replaced partials in-window -> surfaced in pending_partials,
+        # but MUST NOT anchor obs_open_floor_by_acct or pending_from_by_acct!
+        with mock.patch("broker_sync.now_et_date_str", return_value="2026-12-20"), mock.patch(
+            "journal_db.now_et_date_str", return_value="2026-12-20"
+        ):
+            r1 = ad_rep.sync_recent(db_rep, lookback_days=7)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["pending_partials_count"], 2)
+
+        wm = self._read_watermarks(db_rep)
+        wb_wm = (wm.get("accounts") or {}).get(canon_wb, {})
+        self.assertFalse(wb_wm.get("open_floor_et"))
+        self.assertFalse(wb_wm.get("open_order_floor_et"))
+        self.assertFalse(wb_wm.get("pending_from_et"))
+        self.assertFalse(wb_wm.get("pending_partial_from_et"))
+
+        plan_next = db_rep.resolve_adaptive_auto_sync_plan([canon_wb], today_et_str="2026-12-20")
+        self.assertEqual(plan_next["lookback_days"], 1)
+
+
 
 class TestLocalUnreleasedChangelogAndWhatsNewModal(SandboxedJournalTestCase):
     """Verifies local `## [Unreleased]` changelog parsing, truncation/overflow rules,
@@ -40170,6 +40799,280 @@ class TestV211MultiLegOptionSpreadsAndContainerFIFO(SandboxedJournalTestCase):
         self.assertEqual(bf_ctx["trade_bridges"][0]["trade_id"], bf_tr["trade_id"])
         bf_spec = journal_db.resolve_chart_instrument_spec(bf_tr["symbol"], underlying_hint="NVDA", asset_type="OPTION")
         self.assertEqual(bf_spec["strikes"], [140.0, 145.0, 155.0])
+
+    def test_v2122_webull_partial_fills_leg_qty_extractor_recursive_unwrap_and_support_allowlist(self) -> None:
+        from broker_sync import (
+            _extract_webull_filled_qty,
+            _extract_webull_orders_page,
+            _parse_webull_api_orders,
+            _unwrap_webull_orders,
+        )
+
+        # 1. Explicit numeric _extract_webull_filled_qty: "0" never masks later positive key; never reads qty/quantity
+        self.assertEqual(
+            _extract_webull_filled_qty({"filled_qty": "0", "total_filled_quantity": "3", "qty": "10"}),
+            Decimal("3"),
+        )
+        self.assertEqual(
+            _extract_webull_filled_qty({"filled_qty": "-", "filledQuantity": "4"}),
+            Decimal("4"),
+        )
+        self.assertEqual(_extract_webull_filled_qty({"filled_qty": "0", "filled_quantity": "0"}), Decimal("0"))
+        self.assertIsNone(_extract_webull_filled_qty({"qty": "10", "quantity": "10"}))
+        conflict_warns: list[str] = []
+        self.assertEqual(
+            _extract_webull_filled_qty(
+                {"filled_qty": "2", "totalFilledQuantity": "5"}, warnings_out=conflict_warns
+            ),
+            Decimal("2"),
+        )
+        self.assertEqual(len(conflict_warns), 1)
+        for bad_q in ({"filled_qty": "abc"}, {"filled_qty": "NaN"}, {"filled_qty": "-1"}, {"filled_qty": True}):
+            with self.assertRaises(ValueError):
+                _extract_webull_filled_qty(bad_q, strict=True)
+
+        # 2. Support Bundle enum allowlist & quarantine classifier for webull_multi_leg_partial_ambiguous_qty
+        self.assertEqual(
+            journal_db.classify_quarantine_reason_strict("webull_multi_leg_partial_ambiguous_qty"),
+            "webull_multi_leg_partial_ambiguous_qty",
+        )
+        scrubbed_q, scrub_hits = journal_server._scrub_support_acct_keys(
+            "reason=webull_multi_leg_partial_ambiguous_qty acct=WEBULL_1A2B3C4D"
+        )
+        self.assertIn("webull_multi_leg_partial_ambiguous_qty", scrubbed_q)
+        self.assertIn("[ACCT]", scrubbed_q)
+        self.assertEqual(scrub_hits, 1)
+
+        # 3. CSV compound cancel/expire terminal statuses & active partial/replace normalization
+        csv_wb = (
+            "Name,Symbol,Side,Status,Filled,Total Qty,Price,Avg Price,Time-in-Force,Placed Time,Filled Time\n"
+            "AAPL,AAPL,Buy,Partially_Canceled,4,10,@220.00,220.00,DAY,11/18/2026 09:31:00 EST,11/18/2026 09:31:05 EST\n"
+            "AAPL,AAPL,Sell,Partial-Filled-Cancelled,4,10,@222.00,222.00,DAY,11/18/2026 09:40:00 EST,11/18/2026 09:40:10 EST\n"
+            "MSFT,MSFT,Buy,Partially_Replaced,3,10,@410.00,410.00,DAY,11/18/2026 09:45:00 EST,11/18/2026 09:45:05 EST\n"
+        ).encode("utf-8")
+        csv_res = journal_db.parse_webull_orders_csv_bytes(csv_wb, "wb_v2122.csv", "WEBULL_CSV2122")
+        self.assertEqual(len(csv_res["executions"]), 2)
+        self.assertEqual(len(csv_res["pending_partials"]), 1)
+        self.assertEqual(csv_res["pending_partials"][0]["symbol"], "MSFT")
+
+        # 4. Webull API v3 partial leg-in (parent filled_qty="0", 2 of 4 IC legs filled -> derives VERTICAL, 100% pro-rata fees),
+        #    1-leg partial leg-in (clears combo_group_id=None), M4 ambiguous partial leg qty quarantine,
+        #    H4-safe legs[] container preservation ($0.00 even-money & -$0.45 credit), and 2-level recursive unwrap!
+        wb_acct = "WEBULL_P2TEST11"
+        api_orders = [
+            # (a) 4-leg IRON_CONDOR with parent filled_qty="0", only 2 Put legs filled (PARTIALLY_CANCELED), parent commission=$1.30
+            {
+                "orderId": "IC_PARTIAL_2LEG",
+                "status": "PARTIALLY-CANCELED",
+                "combo_type": "IRON_CONDOR",
+                "filled_qty": "0",
+                "commission": "1.30",
+                "fees": "0.08",
+                "filled_time": "2026-11-18T15:00:00Z",
+                "legs": [
+                    {"leg_id": "1", "side": "BUY", "symbol": "SPY261120P00590000", "instrument_type": "OPTION", "filled_qty": "2", "filled_price": "0.60"},
+                    {"leg_id": "2", "side": "SELL", "symbol": "SPY261120P00595000", "instrument_type": "OPTION", "filled_qty": "2", "filled_price": "1.40"},
+                    {"leg_id": "3", "side": "SELL", "symbol": "SPY261120C00605000", "instrument_type": "OPTION", "filled_qty": "0", "filled_price": "0"},
+                    {"leg_id": "4", "side": "BUY", "symbol": "SPY261120C00610000", "instrument_type": "OPTION"},
+                ],
+            },
+            # (b) 2-leg VERTICAL where only 1 leg filled (PARTIAL_EXPIRED) -> clears combo_group_id=None!
+            {
+                "order_id": "VERT_PARTIAL_1LEG",
+                "status": "PARTIAL_EXPIRED",
+                "combo_type": "VERTICAL",
+                "filled_qty": "0",
+                "filled_time": "2026-11-18T15:05:00Z",
+                "legs": [
+                    {"leg_id": "1", "side": "BUY", "symbol": "QQQ261120C00500000", "instrument_type": "OPTION", "filledQuantity": "3", "filled_price": "2.10"},
+                    {"leg_id": "2", "side": "SELL", "symbol": "QQQ261120C00505000", "instrument_type": "OPTION", "filledQuantity": "0"},
+                ],
+            },
+            # (c) Council M4: PARTIALLY_CANCELLED multi-leg where leg 2 lacks filled_qty while carrying positive filled_price -> quarantine!
+            {
+                "order_id": "AMBIG_M4_1",
+                "status": "PARTIALLY_CANCELLED",
+                "filled_qty": "1",
+                "filled_time": "2026-11-18T15:10:00Z",
+                "legs": [
+                    {"leg_id": "1", "side": "BUY", "symbol": "IWM261120C00220000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "1.50"},
+                    {"leg_id": "2", "side": "SELL", "symbol": "IWM261120C00225000", "instrument_type": "OPTION", "qty": "2", "filled_price": "0.75"},
+                ],
+            },
+            # (d) H4 Guard: Filled legs[] parent with $0.00 even-money net price AND sub_orders[] -> MUST keep parentOid!
+            {
+                "order_id": "H4_EVEN_PARENT",
+                "status": "FILLED",
+                "combo_type": "VERTICAL",
+                "filled_qty": "1",
+                "filled_price": "0.00",
+                "filled_time": "2026-11-18T15:15:00Z",
+                "legs": [
+                    {"leg_id": "L1", "side": "BUY", "symbol": "AMD261120C00150000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "1.25"},
+                    {"leg_id": "L2", "side": "SELL", "symbol": "AMD261120C00155000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "1.25"},
+                ],
+                "sub_orders": [
+                    {"order_id": "H4_CHILD_SHOULD_NOT_UNWRAP_1", "symbol": "AMD261120C00150000", "side": "BUY", "status": "FILLED", "filled_qty": "1", "filled_price": "1.25"},
+                ],
+            },
+            # (e) 2-level nested container: Outer OTO ($5.00 outer fee ignored in favor of inner $1.00 fee!) -> Inner underlying-only OPTION header ("SPY", avg_price="1.25", VERTICAL) -> 2 OCC child orders!
+            {
+                "order_id": "OUTER_NEST_0",
+                "combo_type": "OTO",
+                "status": "FILLED",
+                "commission": "5.00",
+                "sub_orders": [
+                    {
+                        "order_id": "INNER_COMBO_HDR",
+                        "symbol": "MSFT",
+                        "instrument_type": "OPTION",
+                        "side": "BUY",
+                        "combo_type": "VERTICAL",
+                        "filled_qty": "1",
+                        "avg_price": "1.10",
+                        "commission": "1.00",
+                        "filled_time": "2026-11-18T15:20:00Z",
+                        "child_orders": [
+                            {"order_id": "LEAF_M1", "side": "BUY", "symbol": "MSFT261120C00420000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "2.40"},
+                            {"order_id": "LEAF_M2", "side": "SELL", "symbol": "MSFT261120C00425000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "1.30"},
+                        ],
+                    }
+                ],
+            },
+        ]
+
+        unwrapped = _unwrap_webull_orders(api_orders)
+        unwrapped_oids = [str(u.get("order_id") or u.get("orderId")) for u in unwrapped]
+        self.assertIn("H4_EVEN_PARENT", unwrapped_oids)
+        self.assertNotIn("H4_CHILD_SHOULD_NOT_UNWRAP_1", unwrapped_oids)
+        self.assertIn("LEAF_M1", unwrapped_oids)
+        self.assertIn("LEAF_M2", unwrapped_oids)
+
+        execs, quar, partials, warns, had_err = _parse_webull_api_orders(
+            api_orders, canon_acct=wb_acct, today_et_str="2026-11-22"
+        )
+        self.assertFalse(had_err, f"Unexpected parse errors: {warns}")
+        self.assertEqual(len(partials), 0)
+        self.assertEqual([q["reason"] for q in quar], ["webull_multi_leg_partial_ambiguous_qty"])
+
+        by_sk = {e["source_key"]: e for e in execs}
+        # (a) 2 filled legs of 4-leg IC: 100% of $1.30 comm ($0.65 + $0.65) & $0.08 fees ($0.04 + $0.04), strategy cleared so DB derives VERTICAL!
+        ic_l1 = by_sk[f"wb_api1|{wb_acct}|IC_PARTIAL_2LEG|1"]
+        ic_l2 = by_sk[f"wb_api1|{wb_acct}|IC_PARTIAL_2LEG|2"]
+        self.assertEqual(ic_l1["commission"] + ic_l2["commission"], Decimal("1.30"))
+        self.assertEqual(ic_l1["fees"] + ic_l2["fees"], Decimal("0.08"))
+        self.assertIsNotNone(ic_l1["combo_group_id"])
+        self.assertEqual(ic_l1["combo_group_id"], ic_l2["combo_group_id"])
+        self.assertIsNone(ic_l1["combo_strategy"])
+
+        # (b) 1-leg partial leg-in cleared combo_group_id
+        v1 = by_sk[f"wb_api1|{wb_acct}|VERT_PARTIAL_1LEG|1"]
+        self.assertEqual(v1["qty"], Decimal("3"))
+        self.assertIsNone(v1["combo_group_id"])
+
+        # (d) H4 even-money legs[] parent preserved parentOid source keys
+        self.assertIn(f"wb_api1|{wb_acct}|H4_EVEN_PARENT|L1", by_sk)
+        self.assertIn(f"wb_api1|{wb_acct}|H4_EVEN_PARENT|L2", by_sk)
+
+        # (e) 2-level nested container unwrapped to LEAF_M1 + LEAF_M2 with INNER_COMBO_HDR VERTICAL combo & $1.00 innermost fee ($0.50 + $0.50)!
+        lm1 = by_sk[f"wb_api1|{wb_acct}|LEAF_M1"]
+        lm2 = by_sk[f"wb_api1|{wb_acct}|LEAF_M2"]
+        self.assertEqual(lm1["combo_strategy"], "VERTICAL")
+        self.assertEqual(lm1["combo_group_id"], lm2["combo_group_id"])
+        self.assertEqual(lm1["commission"] + lm2["commission"], Decimal("1.00"))
+
+        db_p2 = JournalDB(str(self.tmp_path / "wb_p2_strat.db"))
+        db_p2.ingest_executions([ic_l1, ic_l2], source_label="webull_api")
+        d18_p2 = db_p2.get_day_detail("2026-11-18", account=wb_acct)
+        self.assertEqual(len(d18_p2["open_positions"]), 1)
+        self.assertEqual(d18_p2["open_positions"][0]["strategy_type"], "VERTICAL")
+
+        # 5. _extract_webull_orders_page v3 camelCase + order_list/records + legacy ID priority over camelCase + LOW-2 null has_next
+        pg_orders, pg_cur, pg_more = _extract_webull_orders_page(
+            {
+                "data": {
+                    "order_list": [{"order_id": "LEGACY_1", "orderId": "CAMEL_1"}],
+                    "has_next": None,
+                    "hasNext": True,
+                    "nextPaginationKey": "CUR_V3_NEXT",
+                }
+            },
+            api_version="v3",
+        )
+        self.assertEqual(len(pg_orders), 1)
+        self.assertEqual(pg_cur, "CUR_V3_NEXT")
+        self.assertTrue(pg_more)
+        _, pg_cur_false, pg_more_false = _extract_webull_orders_page(
+            {"data": {"order_list": [{"order_id": "L1"}], "has_next": None, "hasNext": False, "paginationKey": "IGNORED"}},
+            api_version="v3",
+        )
+        self.assertIsNone(pg_cur_false)
+        self.assertFalse(pg_more_false)
+
+        # 6. Pass-1 Audit HIGH-1, HIGH-2, MEDIUM-3, LOW-1 regressions:
+        #    - HIGH-1: PARTIALLY_CANCELED multi-leg with parent filled_qty="2" and zero leg prices/qtys quarantines fail-closed (never silent drop!)
+        #    - HIGH-2: Underlying-only option combo header WITHOUT instrument_type="OPTION" unwraps into OCC children (never phantom 1x equity!)
+        #    - MEDIUM-3: Unwrapped 4-child IRON_CONDOR container with 2 CANCELED unfilled children clears stale IRON_CONDOR label -> derives VERTICAL,
+        #      and empty "legs": [] does NOT mask non-empty "items": [...]!
+        #    - LOW-1: PARTIALLY_FILLED_EXPIRED treated as terminal!
+        audit_orders = [
+            # HIGH-1: parent filled_qty="2", legs omit both filled_qty and filled_price
+            {
+                "order_id": "AUD_H1_NO_LEG_P",
+                "status": "PARTIALLY_CANCELED",
+                "filled_qty": "2",
+                "filled_price": "1.15",
+                "filled_time": "2026-11-18T16:00:00Z",
+                "legs": [
+                    {"leg_id": "1", "side": "BUY", "symbol": "SPY261120C00600000", "instrument_type": "OPTION"},
+                    {"leg_id": "2", "side": "SELL", "symbol": "SPY261120C00605000", "instrument_type": "OPTION"},
+                ],
+            },
+            # HIGH-2 + MEDIUM-3(1): Underlying-only combo header omitting instrument_type="OPTION" with 2 FILLED + 2 CANCELED children!
+            {
+                "order_id": "AUD_H2_M3_HDR",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "combo_type": "IRON_CONDOR",
+                "status": "PARTIALLY_FILLED_EXPIRED",
+                "filled_qty": "1",
+                "avg_price": "0.80",
+                "filled_time": "2026-11-18T16:05:00Z",
+                "orders": [
+                    {"order_id": "AUD_IC_C1", "side": "BUY", "symbol": "NVDA261120P00130000", "status": "FILLED", "filled_qty": "1", "filled_price": "0.50"},
+                    {"order_id": "AUD_IC_C2", "side": "SELL", "symbol": "NVDA261120P00135000", "status": "FILLED", "filled_qty": "1", "filled_price": "1.30"},
+                    {"order_id": "AUD_IC_C3", "side": "SELL", "symbol": "NVDA261120C00150000", "status": "EXPIRED", "filled_qty": "0"},
+                    {"order_id": "AUD_IC_C4", "side": "BUY", "symbol": "NVDA261120C00155000", "status": "EXPIRED", "filled_qty": "0"},
+                ],
+            },
+            # MEDIUM-3(2) + LOW-1: Empty "legs": [] alongside non-empty "items": [...] with PARTIAL_FILLED_EXPIRED
+            {
+                "order_id": "AUD_M3_ITEMS",
+                "status": "PARTIAL_FILLED_EXPIRED",
+                "filled_qty": "1",
+                "filled_time": "2026-11-18T16:10:00Z",
+                "legs": [],
+                "items": [
+                    {"leg_id": "I1", "side": "BUY", "symbol": "AAPL261120C00225000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "2.00"},
+                    {"leg_id": "I2", "side": "SELL", "symbol": "AAPL261120C00230000", "instrument_type": "OPTION", "filled_qty": "1", "filled_price": "0.95"},
+                ],
+            },
+        ]
+        aud_ex, aud_quar, aud_part, aud_warns, aud_err = _parse_webull_api_orders(
+            audit_orders, canon_acct=wb_acct, today_et_str="2026-11-22"
+        )
+        self.assertFalse(aud_err, f"Unexpected audit parse errors: {aud_warns}")
+        self.assertEqual(len(aud_part), 0)
+        self.assertEqual([q["reason"] for q in aud_quar], ["webull_multi_leg_no_leg_price"])
+        # Zero phantom 1x EQUITY fills! All 4 emitted fills are OPTION legs (2 NVDA + 2 AAPL).
+        self.assertEqual(len(aud_ex), 4)
+        self.assertTrue(all(e["asset_type"] == "OPTION" for e in aud_ex))
+        nvda_ex = [e for e in aud_ex if e["underlying"] == "NVDA"]
+        self.assertEqual(len(nvda_ex), 2)
+        self.assertIsNotNone(nvda_ex[0]["combo_group_id"])
+        self.assertEqual(nvda_ex[0]["combo_group_id"], nvda_ex[1]["combo_group_id"])
+        self.assertIsNone(nvda_ex[0]["combo_strategy"])
+
 
 
 class TestWinLossDaysComparisonReport(SandboxedJournalTestCase):
