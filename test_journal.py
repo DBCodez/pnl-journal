@@ -6820,7 +6820,7 @@ class TestV220Beta2HybridAIReviewPass2(SandboxedJournalTestCase):
     def test_schema_v2_preserved_validators_loopback_canonicalization_and_cloud_transport_guards(self) -> None:
         # 1. `SCHEMA_VERSION` MUST stay 2 so beta <-> main (v2.1.1) and `.prev` rollbacks stay compatible!
         self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(APP_VERSION, "2.12.2")
+        self.assertEqual(APP_VERSION, "2.13.0")
 
         # 2. Loopback URL regex + canonicalization (`localhost` -> `127.0.0.1`, `/v1` stripped for lmstudio only)
         self.assertEqual(
@@ -42008,6 +42008,1255 @@ class TestWinLossDaysComparisonReport(SandboxedJournalTestCase):
         tls_map = {b["label"]: b["trades"] for b in ss_st["breakdowns"]["ticker_loss_streak"]}
         self.assertEqual(tls_map["1 Prior Ticker Loss"], 1)
         self.assertEqual(tls_map["2 Prior Ticker Losses"], 0)
+
+
+class TestTradingDisciplineScorecard(SandboxedJournalTestCase):
+    """Comprehensive verification for Daily Trading Discipline Scorecard (schema, migration,
+    UTC+14 future-date ceiling, integer 80% tiers, criteria CRUD & last-active/open cleanup,
+    .pnlbak restore & schema validation, HTTP rev isolation & notes/flush, Tailscale & bug-route
+    census, single-pass Detailed Stats / 2x2 Matrix / engine counterpart / per-scope WLD /
+    Calendar reconciliation, Support Bundle & AI prompt privacy, and Node.js DOM/JS harness)."""
+
+    @staticmethod
+    def _mk_exec(
+        eid: str,
+        acct: str,
+        sym: str,
+        side: str,
+        pos_eff: str,
+        qty: float,
+        price: float,
+        et_str: str,
+        *,
+        atype: str = "EQUITY",
+        und: Optional[str] = None,
+        mult: float = 1.0,
+        comm: float = 0.0,
+        fees: float = 0.0,
+        source: str = "schwab_api",
+    ) -> Dict[str, Any]:
+        import journal_db as jdb
+
+        utc_s = jdb.et_str_to_utc_iso(et_str)
+        return {
+            "exec_id": eid,
+            "account": acct,
+            "symbol": sym,
+            "underlying": und or sym,
+            "asset_type": atype,
+            "multiplier": Decimal(str(mult)),
+            "side": side,
+            "pos_effect": pos_eff,
+            "qty": Decimal(str(qty)),
+            "price": Decimal(str(price)),
+            "exec_time_utc": utc_s,
+            "exec_time_et": et_str,
+            "trade_date_et": et_str[:10],
+            "commission": Decimal(str(comm)),
+            "fees": Decimal(str(fees)),
+            "fees_status": "final",
+            "source": source,
+            "source_key": f"{source}|{eid}",
+            "source_seq": 0,
+        }
+
+    def test_schema_migration_pre_v2_13_backup_and_builtin_seeding(self) -> None:
+        import journal_db as jdb
+
+        db_file = self.tmp_path / "mig_v2_13.db"
+        db1 = jdb.JournalDB(str(db_file))
+        db1.ingest_executions([
+            self._mk_exec("m1", "SCHWAB_1", "NVDA", "BUY", "TO OPEN", 100, 100.0, "2026-06-10 09:35:00"),
+            self._mk_exec("m2", "SCHWAB_1", "NVDA", "SELL", "TO CLOSE", 100, 102.0, "2026-06-10 09:45:00"),
+        ])
+
+        # Simulate a pre-v2.13 DB by dropping the 3 scorecard tables while keeping executions intact
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.execute("DROP TABLE IF EXISTS daily_scorecard_items")
+            conn.execute("DROP TABLE IF EXISTS daily_scorecards")
+            conn.execute("DROP TABLE IF EXISTS scorecard_criteria")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Re-open JournalDB -> must create verified pre-v2_13.bak and seed 7 built-ins
+        db2 = jdb.JournalDB(str(db_file))
+        self.assertEqual(jdb.SCHEMA_VERSION, 2)
+        backups_dir = self.tmp_path / "backups"
+        baks = list(backups_dir.glob("*pre-v2_13.bak"))
+        self.assertGreaterEqual(len(baks), 1, f"Expected pre-v2_13.bak in {backups_dir}")
+
+        bconn = sqlite3.connect(str(baks[0]))
+        try:
+            chk = bconn.execute("PRAGMA integrity_check").fetchone()[0]
+            self.assertEqual(chk, "ok")
+        finally:
+            bconn.close()
+
+        # Dynamic c7_circuit_breaker label resolution based on enforcer_active
+        crits_enf = db2.list_scorecard_criteria(include_archived=True, enforcer_active=True)
+        crits_std = db2.list_scorecard_criteria(include_archived=True, enforcer_active=False)
+        self.assertEqual(len(crits_enf), 7)
+        c7_enf = next(c for c in crits_enf if c["criterion_id"] == "c7_circuit_breaker")
+        c7_std = next(c for c in crits_std if c["criterion_id"] == "c7_circuit_breaker")
+        self.assertEqual(c7_enf["label"], "Walked away without overriding Enforcer")
+        self.assertEqual(c7_std["label"], "Walked away at my circuit-breaker / max-loss stop")
+        self.assertEqual(c7_enf["is_custom_label"], 0)
+
+        # User edit sets is_custom_label=1 and overrides dynamic label in both modes
+        db2.save_scorecard_criteria_mutation(
+            "update",
+            {"criterion_id": "c7_circuit_breaker", "label": "Closed platform after max loss"},
+            enforcer_active=True,
+        )
+        c7_custom_enf = next(
+            c for c in db2.list_scorecard_criteria(enforcer_active=True) if c["criterion_id"] == "c7_circuit_breaker"
+        )
+        c7_custom_std = next(
+            c for c in db2.list_scorecard_criteria(enforcer_active=False) if c["criterion_id"] == "c7_circuit_breaker"
+        )
+        self.assertEqual(c7_custom_enf["label"], "Closed platform after max loss")
+        self.assertEqual(c7_custom_std["label"], "Closed platform after max loss")
+        self.assertEqual(c7_custom_enf["is_custom_label"], 1)
+
+        # Reset built-ins restores is_custom_label=0 and dynamic label behavior
+        db2.save_scorecard_criteria_mutation("reset_builtins", {}, enforcer_active=False)
+        c7_rst_std = next(
+            c for c in db2.list_scorecard_criteria(enforcer_active=False) if c["criterion_id"] == "c7_circuit_breaker"
+        )
+        c7_rst_enf = next(
+            c for c in db2.list_scorecard_criteria(enforcer_active=True) if c["criterion_id"] == "c7_circuit_breaker"
+        )
+        self.assertEqual(c7_rst_std["label"], "Walked away at my circuit-breaker / max-loss stop")
+        self.assertEqual(c7_rst_enf["label"], "Walked away without overriding Enforcer")
+        self.assertEqual(c7_rst_std["is_custom_label"], 0)
+
+        # Audit MEDIUM-2: updating telemetry_kind while echoing resolved built-in label preserves is_custom_label=0
+        # AND preserves canonical label string in SQLite (never overwrites with telemetry_kind!)
+        db2.save_scorecard_criteria_mutation(
+            "update",
+            {
+                "criterion_id": "c7_circuit_breaker",
+                "label": "Walked away at my circuit-breaker / max-loss stop",
+                "telemetry_kind": "none",
+            },
+            enforcer_active=False,
+        )
+        db2.save_scorecard_criteria_mutation(
+            "update",
+            {
+                "criterion_id": "c1_daily_loss_limit",
+                "label": "Respected my daily loss limit",
+                "telemetry_kind": "daily_loss_limit",
+            },
+            enforcer_active=False,
+        )
+        c7_after_tk = next(
+            c for c in db2.list_scorecard_criteria(enforcer_active=True) if c["criterion_id"] == "c7_circuit_breaker"
+        )
+        self.assertEqual(c7_after_tk["is_custom_label"], 0)
+        self.assertEqual(c7_after_tk["label"], "Walked away without overriding Enforcer")
+        self.assertEqual(c7_after_tk["telemetry_kind"], "none")
+        chk_lbl_conn = db2._connect()
+        try:
+            raw_c7_lbl, raw_c7_cust = chk_lbl_conn.execute(
+                "SELECT label, is_custom_label FROM scorecard_criteria WHERE criterion_id = 'c7_circuit_breaker'"
+            ).fetchone()
+            raw_c1_lbl, raw_c1_cust = chk_lbl_conn.execute(
+                "SELECT label, is_custom_label FROM scorecard_criteria WHERE criterion_id = 'c1_daily_loss_limit'"
+            ).fetchone()
+            self.assertEqual(raw_c7_lbl, "Walked away without overriding Enforcer")
+            self.assertEqual(raw_c7_cust, 0)
+            self.assertEqual(raw_c1_lbl, "Respected my daily loss limit")
+            self.assertEqual(raw_c1_cust, 0)
+        finally:
+            chk_lbl_conn.close()
+        db2.save_scorecard_criteria_mutation("reset_builtins", {}, enforcer_active=False)
+
+    def test_future_date_utc_plus_14_ceiling_and_integer_tier_math(self) -> None:
+        import journal_db as jdb
+
+        db = jdb.JournalDB(self.db_path)
+
+        # 1. UTC+14 future-date ceiling: when UTC is 2026-06-15 15:00Z (11:00 ET),
+        #    now_utc + 14h is 2026-06-16 05:00Z -> 2026-06-16 (today_et + 1d) is ALLOWED,
+        #    while 2026-06-17 is REJECTED.
+        fixed_utc = dt.datetime(2026, 6, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
+        self.assertEqual(jdb.scorecard_future_date_ceiling_str(now_utc=fixed_utc), "2026-06-16")
+
+        with mock.patch.object(jdb, "scorecard_future_date_ceiling_str", return_value="2026-06-16"):
+            ok_res = db.save_daily_scorecard("2026-06-16", {"c1_daily_loss_limit": "pass"})
+            self.assertEqual(ok_res["trade_date_et"], "2026-06-16")
+            self.assertEqual(ok_res["tier"], "incomplete")
+            with self.assertRaises(ValueError) as ctx_err:
+                db.save_daily_scorecard("2026-06-17", {"c1_daily_loss_limit": "pass"})
+            self.assertIn("future", str(ctx_err.exception).lower())
+
+        # Far-future against real clock is rejected
+        far_future = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5)).date().isoformat()
+        with self.assertRaises(ValueError):
+            db.save_daily_scorecard(far_future, {"c1_daily_loss_limit": "pass"})
+
+        # 2. Pure integer 80% tier partition across 7/6/5/4/1/0 applicable items
+        tier_cases = [
+            # (pass, fail, na, expected, want_tier)
+            (6, 1, 0, 7, "high"),  # 6*5=30 >= 7*4=28
+            (5, 2, 0, 7, "low"),   # 5*5=25 < 28
+            (5, 1, 1, 7, "high"),  # 6 applicable: 5*5=25 >= 24
+            (4, 2, 1, 7, "low"),   # 6 applicable: 4*5=20 < 24
+            (4, 1, 2, 7, "high"),  # 5 applicable: 4*5=20 >= 20 (exact 80%)
+            (3, 2, 2, 7, "low"),   # 5 applicable: 3*5=15 < 20
+            (4, 0, 3, 7, "high"),  # 4 applicable: 4/4
+            (3, 1, 3, 7, "low"),   # 4 applicable: 3*5=15 < 16
+            (1, 0, 6, 7, "high"),  # 1 applicable: 1/1
+            (0, 1, 6, 7, "low"),   # 1 applicable: 0/1
+            (0, 0, 7, 7, "na"),    # 0 applicable: All N/A
+            (6, 0, 0, 7, "incomplete"),  # 1 open remaining
+        ]
+        for p_c, f_c, na_c, exp_c, want in tier_cases:
+            self.assertEqual(
+                jdb._compute_scorecard_tier(p_c, f_c, na_c, exp_c),
+                want,
+                msg=f"Failed tier partition for ({p_c},{f_c},{na_c},{exp_c})",
+            )
+
+        # 3. Clearing all items to 'open' deletes rows and returns ungraded
+        clr = db.save_daily_scorecard("2026-06-16", {"c1_daily_loss_limit": "open"})
+        self.assertEqual(clr["status"], "ungraded")
+        self.assertIsNone(clr["tier"])
+        chk_conn = db._connect()
+        try:
+            self.assertEqual(
+                chk_conn.execute("SELECT COUNT(*) FROM daily_scorecards WHERE trade_date_et = '2026-06-16'").fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                chk_conn.execute("SELECT COUNT(*) FROM daily_scorecard_items WHERE trade_date_et = '2026-06-16'").fetchone()[0],
+                0,
+            )
+        finally:
+            chk_conn.close()
+
+    def test_criteria_crud_last_active_guard_open_cleanup_and_archived_fail_filter(self) -> None:
+        import journal_db as jdb
+
+        db = jdb.JournalDB(self.db_path)
+
+        # Built-in hard-delete is rejected
+        with self.assertRaises(ValueError):
+            db.save_scorecard_criteria_mutation("delete", {"criterion_id": "c1_daily_loss_limit"})
+
+        # Overlong label raises ValueError WITHOUT echoing raw label text
+        secret_overlong = "SUPER_SECRET_LABEL_999_" + ("X" * 130)
+        with self.assertRaises(ValueError) as err_len:
+            db.save_scorecard_criteria_mutation("add", {"label": secret_overlong})
+        self.assertNotIn("SUPER_SECRET_LABEL_999", str(err_len.exception))
+
+        # Add custom criterion
+        added = db.save_scorecard_criteria_mutation("add", {"label": "Waited 5m after market open", "telemetry_kind": "none"})
+        cust_id = added["criterion_id"]
+        self.assertRegex(cust_id, r"^cust_[0-9a-f]{8}$")
+
+        # Seed two traded sessions so we can verify calendar & stats archived fail:<cid> filtering
+        db.ingest_executions([
+            self._mk_exec("ca1", "SCHWAB_1", "AMD", "BUY", "TO OPEN", 100, 100.0, "2026-06-10 09:35:00"),
+            self._mk_exec("ca2", "SCHWAB_1", "AMD", "SELL", "TO CLOSE", 100, 99.0, "2026-06-10 09:45:00"),
+            self._mk_exec("ca3", "SCHWAB_1", "AMD", "BUY", "TO OPEN", 100, 100.0, "2026-06-11 09:35:00"),
+            self._mk_exec("ca4", "SCHWAB_1", "AMD", "SELL", "TO CLOSE", 100, 102.0, "2026-06-11 09:45:00"),
+        ])
+
+        # Day 1 (2026-06-10): complete historical day with cust_id='fail'
+        cids_all = [c["criterion_id"] for c in db.list_scorecard_criteria(include_archived=False)]
+        day1_grades = {cid: ("fail" if cid == cust_id else "pass") for cid in cids_all}
+        d1_res = db.save_daily_scorecard("2026-06-10", day1_grades)
+        self.assertEqual(d1_res["tier"], "high")  # 7/8 = 87.5%
+
+        # Day 2 (2026-06-11): partial day where all 7 built-ins are 'pass', cust_id is left 'open'
+        day2_grades = {cid: ("open" if cid == cust_id else "pass") for cid in cids_all}
+        d2_res = db.save_daily_scorecard("2026-06-11", day2_grades)
+        self.assertEqual(d2_res["tier"], "incomplete")
+        self.assertEqual(d2_res["open_count"], 1)
+
+        # Custom criterion with >=1 answered grade rejects hard-delete
+        with self.assertRaises(ValueError):
+            db.save_scorecard_criteria_mutation("delete", {"criterion_id": cust_id})
+
+        # Archive cust_id: must atomically remove ONLY grade='open' rows (Day 2 -> 'high' 7/7)
+        # while preserving Day 1's historical 'fail' grade!
+        db.save_scorecard_criteria_mutation("archive", {"criterion_id": cust_id})
+
+        d2_after = db.get_day_detail("2026-06-11")["daily_scorecard"]
+        self.assertEqual(d2_after["tier"], "high")
+        self.assertEqual(d2_after["expected_count"], 7)
+        self.assertEqual(d2_after["pass_count"], 7)
+        self.assertEqual(d2_after["open_count"], 0)
+
+        d1_after = db.get_day_detail("2026-06-10")["daily_scorecard"]
+        self.assertEqual(d1_after["expected_count"], 8)
+        self.assertEqual(d1_after["fail_count"], 1)
+        self.assertTrue(any(it["criterion_id"] == cust_id and it["grade"] == "fail" and it["is_archived"] for it in d1_after["items"]))
+
+        # Archived criterion retains failed_days_count == 1 and remains filterable via fail:<cid>
+        crits_after = db.list_scorecard_criteria(include_archived=True)
+        arch_c = next(c for c in crits_after if c["criterion_id"] == cust_id)
+        self.assertEqual(arch_c["is_archived"], 1)
+        self.assertEqual(arch_c["failed_days_count"], 1)
+
+        # Audit MEDIUM-3: grading archived criterion on an ungraded day raises ValueError,
+        # and toggling an existing archived criterion back to 'open' removes it cleanly (never stranded incomplete!)
+        with self.assertRaises(ValueError):
+            db.save_daily_scorecard("2026-06-09", {cust_id: "fail"})
+
+        # Verify archived fail filter BEFORE toggling off, then test toggling off on another day
+        cal_fail = db.get_calendar_month(2026, 6, process_filter=f"fail:{cust_id}")
+        self.assertEqual(cal_fail["trading_days"], 1)
+        self.assertAlmostEqual(cal_fail["monthly_pnl"], -100.0, places=2)
+        st_fail = db.get_detailed_stats(date_from="2026-06-01", date_to="2026-06-30", process_filter=f"fail:{cust_id}")
+        self.assertEqual(st_fail["metrics"]["total_trades"], 1)
+        self.assertAlmostEqual(st_fail["metrics"]["total_pnl"], -100.0, places=2)
+
+        # Toggle archived cust_id back to 'open' on Day 1 -> deletes archived item, Day 1 becomes 7/7 High (not Incomplete!)
+        d1_ungraded_arch = db.save_daily_scorecard("2026-06-10", {cust_id: "open"})
+        self.assertEqual(d1_ungraded_arch["tier"], "high")
+        self.assertEqual(d1_ungraded_arch["expected_count"], 7)
+        self.assertEqual(d1_ungraded_arch["open_count"], 0)
+
+        # Audit LOW-3: out-of-bounds sort_order rejected cleanly with ValueError
+        with self.assertRaises(ValueError):
+            db.save_scorecard_criteria_mutation("add", {"label": "Overflow sort", "sort_order": 10**20})
+
+        # Audit HIGH-2: exclusion rule mutations invalidate sizing cache generation
+        g0 = db._sizing_cache_gen
+        db.set_ignore_swing_trades(True)
+        self.assertGreater(db._sizing_cache_gen, g0)
+        g1 = db._sizing_cache_gen
+        db.add_ignored_ticker("AMD")
+        self.assertGreater(db._sizing_cache_gen, g1)
+        g2 = db._sizing_cache_gen
+        db.remove_ignored_ticker("AMD")
+        self.assertGreater(db._sizing_cache_gen, g2)
+        db.set_ignore_swing_trades(False)
+
+        # Ungraded custom criterion CAN be deleted
+        unused = db.save_scorecard_criteria_mutation("add", {"label": "Unused temp rule"})
+        db.save_scorecard_criteria_mutation("delete", {"criterion_id": unused["criterion_id"]})
+
+        # Last-active-criterion guard: archive 6 of 7 remaining built-ins -> last 1 cannot be archived!
+        active_now = [c["criterion_id"] for c in db.list_scorecard_criteria(include_archived=False)]
+        self.assertEqual(len(active_now), 7)
+        for cid in active_now[:-1]:
+            db.save_scorecard_criteria_mutation("archive", {"criterion_id": cid})
+        with self.assertRaises(ValueError):
+            db.save_scorecard_criteria_mutation("archive", {"criterion_id": active_now[-1]})
+        self.assertEqual(len(db.list_scorecard_criteria(include_archived=False)), 1)
+
+        # Audit HIGH-3: reset_builtins respects SCORECARD_MAX_ACTIVE_CRITERIA (20) cap
+        # Currently 1 built-in active + 6 built-ins archived. Add 15 custom rules (total 16 active);
+        # restoring the 6 archived built-ins would create 22 active > 20 -> must reject!
+        temp_cids = []
+        for idx_cap in range(15):
+            temp_cids.append(
+                db.save_scorecard_criteria_mutation("add", {"label": f"Cap rule {idx_cap}"})["criterion_id"]
+            )
+        with self.assertRaises(ValueError):
+            db.save_scorecard_criteria_mutation("reset_builtins", {})
+        for tcid in temp_cids:
+            db.save_scorecard_criteria_mutation("delete", {"criterion_id": tcid})
+
+        # Also test delete guard when the sole remaining active criterion is an ungraded custom rule
+        sole_cust = db.save_scorecard_criteria_mutation("add", {"label": "Only active custom"})["criterion_id"]
+        db.save_scorecard_criteria_mutation("archive", {"criterion_id": active_now[-1]})
+        self.assertEqual(len(db.list_scorecard_criteria(include_archived=False)), 1)
+        with self.assertRaises(ValueError):
+            db.save_scorecard_criteria_mutation("delete", {"criterion_id": sole_cust})
+        self.assertEqual(len(db.list_scorecard_criteria(include_archived=False)), 1)
+
+    def test_pnlbak_pre_scorecard_online_restore_and_schema_validation(self) -> None:
+        import zipfile
+        import journal_db as jdb
+
+        # 1. Round-trip .pnlbak with graded scorecards & custom criterion
+        src_db = jdb.JournalDB(str(self.tmp_path / "src_sc.db"))
+        src_db.ingest_executions([
+            self._mk_exec("p1", "SCHWAB_1", "SPY", "BUY", "TO OPEN", 10, 500.0, "2026-06-10 09:35:00"),
+            self._mk_exec("p2", "SCHWAB_1", "SPY", "SELL", "TO CLOSE", 10, 502.0, "2026-06-10 09:45:00"),
+        ])
+        cust = src_db.save_scorecard_criteria_mutation("add", {"label": "No premarket chase"})
+        src_db.save_daily_scorecard(
+            "2026-06-10",
+            {c["criterion_id"]: "pass" for c in src_db.list_scorecard_criteria(include_archived=False)},
+        )
+        bak_path = self.tmp_path / "roundtrip_sc.pnlbak"
+        jdb.write_journal_backup_file(src_db, str(bak_path), app_version=APP_VERSION)
+
+        stage_dir = self.tmp_path / "stage_rt"
+        staged = jdb.stage_journal_backup_restore(str(bak_path), str(stage_dir))
+        self.assertEqual(staged["counts"]["daily_scorecards"], 1)
+
+        dst_db = jdb.JournalDB(str(self.tmp_path / "dst_sc.db"))
+        gen_before = dst_db._sizing_cache_gen
+        jdb.apply_staged_db_restore(dst_db, staged["staged_db_path"], backups_dir=str(self.tmp_path / "rst_baks"))
+        self.assertGreater(dst_db._sizing_cache_gen, gen_before)
+        d_restored = dst_db.get_day_detail("2026-06-10")["daily_scorecard"]
+        self.assertEqual(d_restored["tier"], "high")
+        self.assertEqual(d_restored["pass_count"], 8)
+        self.assertTrue(any(c["criterion_id"] == cust["criterion_id"] for c in dst_db.list_scorecard_criteria()))
+
+        # 2. Pre-scorecard .pnlbak online restore -> direct apply_staged_db_restore re-seeds 7 built-ins
+        legacy_db_path = self.tmp_path / "legacy_pre_sc.db"
+        legacy_db = jdb.JournalDB(str(legacy_db_path))
+        legacy_db.ingest_executions([
+            self._mk_exec("l1", "SCHWAB_1", "QQQ", "BUY", "TO OPEN", 10, 450.0, "2026-06-09 09:35:00"),
+            self._mk_exec("l2", "SCHWAB_1", "QQQ", "SELL", "TO CLOSE", 10, 452.0, "2026-06-09 09:45:00"),
+        ])
+        lconn = sqlite3.connect(str(legacy_db_path))
+        try:
+            lconn.execute("DROP TABLE daily_scorecard_items")
+            lconn.execute("DROP TABLE daily_scorecards")
+            lconn.execute("DROP TABLE scorecard_criteria")
+            lconn.commit()
+        finally:
+            lconn.close()
+
+        jdb.apply_staged_db_restore(dst_db, str(legacy_db_path), backups_dir=str(self.tmp_path / "rst_baks2"))
+        seeded_after = dst_db.list_scorecard_criteria(include_archived=True)
+        self.assertEqual(len(seeded_after), 7)
+
+        # 3. Tampered .pnlbak with disallowed extra column on daily_scorecards is rejected
+        tampered_db = self.tmp_path / "tampered_inner.db"
+        jdb.JournalDB(str(tampered_db))
+        tconn = sqlite3.connect(str(tampered_db), isolation_level=None)
+        try:
+            tconn.execute("PRAGMA journal_mode = DELETE;")
+            tconn.execute("ALTER TABLE daily_scorecards ADD COLUMN extra_bad_col TEXT;")
+        finally:
+            tconn.close()
+
+        db_bytes = tampered_db.read_bytes()
+        inner_m = json.dumps(
+            {
+                "config_bytes": 0,
+                "config_present": False,
+                "config_sha256": "",
+                "config_status": "absent",
+                "db_bytes": len(db_bytes),
+                "db_sha256": hashlib.sha256(db_bytes).hexdigest(),
+                "includes_secrets": False,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        inner_raw = PNLBAK_INNER_MAGIC + struct.pack(">I", len(inner_m)) + inner_m + db_bytes
+        comp = zlib.compress(inner_raw, level=4)
+        hdr = json.dumps(
+            {
+                "app": "pnl-journal",
+                "app_version": APP_VERSION,
+                "cipher": "none",
+                "compression": "zlib",
+                "created_at_utc": "2026-06-15T15:00:00Z",
+                "encrypted": False,
+                "format_version": 1,
+                "includes_secrets": False,
+                "kdf": "none",
+                "kdf_iterations": 0,
+                "nonce_hex": "",
+                "payload_bytes": len(comp),
+                "salt_hex": "",
+                "schema_version": SCHEMA_VERSION,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        prefix = PNLBAK_MAGIC + struct.pack(">I", len(hdr)) + hdr + comp
+        tampered_bak = self.tmp_path / "tampered_sc.pnlbak"
+        tampered_bak.write_bytes(prefix + hashlib.sha256(prefix).digest())
+
+        with self.assertRaises(jdb.BackupValidationError) as bv_err:
+            jdb.stage_journal_backup_restore(str(tampered_bak), str(self.tmp_path / "stage_bad"))
+        self.assertEqual(bv_err.exception.code, "disallowed_sqlite_schema")
+
+    def test_http_api_rev_isolation_notes_flush_tailscale_census_and_bug_routes(self) -> None:
+        import journal_db as jdb
+        import journal_server as js
+
+        # 1. Tailscale POST route census & bug-route normalization
+        self.assertIn("/api/scorecard/criteria", js._REMOTE_ALLOWED_POST_ROUTES)
+        self.assertTrue(any(p.match("/api/day/2026-06-15/scorecard") for p in js._REMOTE_ALLOWED_POST_PATTERNS))
+        self.assertEqual(
+            js._normalize_api_route_for_bug_signature("/api/day/2026-06-15/scorecard"),
+            "/api/day/:date/scorecard",
+        )
+        self.assertEqual(
+            js._normalize_api_route_for_bug_signature("/api/day/2026-06-15/scorecard-telemetry?pnl_mode=net"),
+            "/api/day/:date/scorecard-telemetry",
+        )
+        self.assertEqual(
+            js._normalize_api_route_for_bug_signature("/api/scorecard/criteria"),
+            "/api/scorecard/criteria",
+        )
+        for route in ("/api/day/:date/scorecard", "/api/day/:date/scorecard-telemetry", "/api/scorecard/criteria"):
+            self.assertIn(route, js.ALLOWED_BUG_ROUTES)
+
+        # 2. Live HTTP API verification
+        db = jdb.JournalDB(self.db_path)
+        db.ingest_executions([
+            self._mk_exec("h1", "SCHWAB_1", "NVDA", "BUY", "TO OPEN", 100, 100.0, "2026-06-15 09:35:00"),
+            self._mk_exec("h2", "SCHWAB_1", "NVDA", "SELL", "TO CLOSE", 100, 102.0, "2026-06-15 09:45:00"),
+            self._mk_exec("h3", "WEBULL_1", "AMD", "BUY", "TO OPEN", 100, 120.0, "2026-06-15 10:00:00"),
+            self._mk_exec("h4", "WEBULL_1", "AMD", "SELL", "TO CLOSE", 100, 117.0, "2026-06-15 10:15:00"),
+        ])
+
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(self.tmp_path / "sc_ecfg.json"),
+            token_path=str(self.tmp_path / "sc_etok.json"),
+            journal_config_path=str(self.tmp_path / "sc_jcfg.json"),
+            journal_token_path=str(self.tmp_path / "sc_jtok.json"),
+            sync_cooldown_sec=0.0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base_url = f"http://127.0.0.1:{ctx.bound_port}"
+
+            def _req(method: str, path_s: str, payload: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+                hdrs = {"X-Journal-Token": ctx.csrf_token, "X-Journal-Data-Epoch": ctx.data_epoch}
+                data_b = None
+                if payload is not None:
+                    hdrs["Content-Type"] = "application/json"
+                    data_b = json.dumps(payload).encode("utf-8")
+                r = urllib.request.Request(f"{base_url}{path_s}", data=data_b, method=method, headers=hdrs)
+                try:
+                    with opener.open(r, timeout=5.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as he:
+                    return he.code, json.loads(he.read().decode("utf-8"))
+
+            st_b, boot = _req("GET", "/api/bootstrap")
+            self.assertEqual(st_b, 200)
+            self.assertEqual(len(boot["scorecard_criteria"]), 7)
+            self.assertEqual(
+                next(c for c in boot["scorecard_criteria"] if c["criterion_id"] == "c7_circuit_breaker")["label"],
+                "Walked away at my circuit-breaker / max-loss stop",
+            )
+
+            # Independent rev counters: saving daily note at rev=100 must NOT block scorecard at rev=5
+            st_n, note_res = _req("POST", "/api/day/2026-06-15/notes", {"notes": "Solid review", "rev": 100})
+            self.assertEqual(st_n, 200)
+            self.assertTrue(note_res["ok"])
+
+            st_s1, sc1 = _req(
+                "POST",
+                "/api/day/2026-06-15/scorecard",
+                {"grades": {"c1_daily_loss_limit": "pass", "c2_planned_size": "fail"}, "rev": 5},
+            )
+            self.assertEqual(st_s1, 200)
+            self.assertNotIn("ignored", sc1)
+            self.assertEqual(sc1["daily_scorecard"]["pass_count"], 1)
+            self.assertEqual(sc1["daily_scorecard"]["fail_count"], 1)
+
+            # Stale scorecard rev=3 is ignored without mutating DB
+            st_s2, sc2 = _req(
+                "POST",
+                "/api/day/2026-06-15/scorecard",
+                {"grades": {"c1_daily_loss_limit": "fail"}, "rev": 3},
+            )
+            self.assertEqual(st_s2, 200)
+            self.assertEqual(sc2.get("ignored"), "stale_rev")
+            chk_day = db.get_day_detail("2026-06-15")["daily_scorecard"]
+            self.assertEqual(
+                next(it for it in chk_day["items"] if it["criterion_id"] == "c1_daily_loss_limit")["grade"],
+                "pass",
+            )
+
+            # Far-future POST returns 400
+            far_fut = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5)).date().isoformat()
+            st_fut, _ = _req("POST", f"/api/day/{far_fut}/scorecard", {"grades": {"c1_daily_loss_limit": "pass"}, "rev": 1})
+            self.assertEqual(st_fut, 400)
+
+            # /api/notes/flush persists BOTH daily note and scorecard atomically
+            all_pass = {c["criterion_id"]: "pass" for c in boot["scorecard_criteria"]}
+            st_fl, fl_res = _req(
+                "POST",
+                "/api/notes/flush",
+                {
+                    "daily_note": {"date": "2026-06-15", "notes": "Flushed on hide", "rev": 101},
+                    "scorecard": {"date": "2026-06-15", "grades": all_pass, "rev": 9},
+                },
+            )
+            self.assertEqual(st_fl, 200)
+            self.assertTrue(fl_res["ok"])
+            chk_after_fl = db.get_day_detail("2026-06-15")
+            self.assertEqual(chk_after_fl["daily_note"]["notes"], "Flushed on hide")
+            self.assertEqual(chk_after_fl["daily_scorecard"]["tier"], "high")
+            self.assertEqual(chk_after_fl["daily_scorecard"]["pass_count"], 7)
+
+            # GET /api/day/2026-06-15/scorecard-telemetry returns session-wide (ALL accounts: +200 - 300 = -100)
+            # AND filtered_account_note for SCHWAB_1 (+200)
+            st_tel, tel = _req("GET", "/api/day/2026-06-15/scorecard-telemetry?pnl_mode=net&account=SCHWAB_1")
+            self.assertEqual(st_tel, 200)
+            self.assertAlmostEqual(tel["telemetry"]["daily_loss_limit"]["day_pnl"], -100.0, places=2)
+            self.assertEqual(tel["telemetry"]["daily_loss_limit"]["total_trades"], 2)
+            self.assertIsNotNone(tel["filtered_account_note"])
+            self.assertEqual(tel["filtered_account_note"]["account"], "SCHWAB_1")
+            self.assertAlmostEqual(tel["filtered_account_note"]["day_pnl"], 200.0, places=2)
+            self.assertEqual(tel["filtered_account_note"]["trade_count"], 1)
+            self.assertEqual(tel["telemetry"]["circuit_breaker"]["last_exit_time_et"], "2026-06-15 10:15:00")
+            self.assertIsInstance(tel["telemetry"]["circuit_breaker"]["last_exit_ts_utc"], int)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3.0)
+
+    def test_single_pass_analytics_engine_counterpart_wld_cohorts_and_calendar_reconciliation(self) -> None:
+        import journal_db as jdb
+
+        db = jdb.JournalDB(self.db_path)
+
+        # Seed 6 baseline $10,000 notional trades on 2026-06-01..2026-06-05 so sizing baseline >= 5 exists!
+        execs = []
+        for idx, day_s in enumerate(["2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04", "2026-06-05", "2026-06-08"]):
+            execs.append(self._mk_exec(f"b{idx}a", "SCHWAB_1", "AAPL", "BUY", "TO OPEN", 100, 100.0, f"{day_s} 09:35:00"))
+            execs.append(self._mk_exec(f"b{idx}b", "SCHWAB_1", "AAPL", "SELL", "TO CLOSE", 100, 100.5, f"{day_s} 09:45:00"))
+
+        # Day A (2026-06-10): Earned Win (+$400), High Process (7/7), clean execution + 1R set
+        execs += [
+            self._mk_exec("da1", "SCHWAB_1", "NVDA", "BUY", "TO OPEN", 100, 100.0, "2026-06-10 09:35:00"),
+            self._mk_exec("da2", "SCHWAB_1", "NVDA", "SELL", "TO CLOSE", 100, 104.0, "2026-06-10 09:50:00"),
+        ]
+
+        # Day B (2026-06-11): Toxic Win (+$300 net), Low Process (3/7), WITH engine leaks:
+        #   Trade 1: loss -$100 ($10k notional) 09:35 -> 09:40
+        #   Trade 2: rapid <2m re-entry + oversized $25k notional (>2.5x) + post-loss size-up (>1.25x) -> +$400!
+        #   No 1R set -> defined_invalidation flagged too.
+        execs += [
+            self._mk_exec("db1", "SCHWAB_1", "TSLA", "BUY", "TO OPEN", 100, 100.0, "2026-06-11 09:35:00"),
+            self._mk_exec("db2", "SCHWAB_1", "TSLA", "SELL", "TO CLOSE", 100, 99.0, "2026-06-11 09:40:00"),
+            self._mk_exec("db3", "SCHWAB_1", "TSLA", "BUY", "TO OPEN", 250, 100.0, "2026-06-11 09:41:00"),
+            self._mk_exec("db4", "SCHWAB_1", "TSLA", "SELL", "TO CLOSE", 250, 101.6, "2026-06-11 09:50:00"),
+        ]
+
+        # Day C (2026-06-12): Acceptable Loss (-$150), High Process (6/7), clean execution + 1R set
+        execs += [
+            self._mk_exec("dc1", "SCHWAB_1", "MSFT", "BUY", "TO OPEN", 100, 100.0, "2026-06-12 09:35:00"),
+            self._mk_exec("dc2", "SCHWAB_1", "MSFT", "SELL", "TO CLOSE", 100, 98.5, "2026-06-12 09:55:00"),
+        ]
+
+        # Day D (2026-06-15): Unforced Loss (-$500), Low Process (2/7), G2R + 3L streak + entry after 3L!
+        #   Trade 1: +$200 (intraday peak +$200)
+        #   Trades 2,3,4: -$200, -$150, -$150 (3 consecutive losses -> now -$300)
+        #   Trade 5 (after 3L): -$200 -> final -$500 (G2R!)
+        execs += [
+            self._mk_exec("dd1", "SCHWAB_1", "AMD", "BUY", "TO OPEN", 100, 100.0, "2026-06-15 09:32:00"),
+            self._mk_exec("dd2", "SCHWAB_1", "AMD", "SELL", "TO CLOSE", 100, 102.0, "2026-06-15 09:36:00"),
+            self._mk_exec("dd3", "SCHWAB_1", "AMD", "BUY", "TO OPEN", 100, 100.0, "2026-06-15 09:45:00"),
+            self._mk_exec("dd4", "SCHWAB_1", "AMD", "SELL", "TO CLOSE", 100, 98.0, "2026-06-15 09:50:00"),
+            self._mk_exec("dd5", "SCHWAB_1", "META", "BUY", "TO OPEN", 100, 100.0, "2026-06-15 10:00:00"),
+            self._mk_exec("dd6", "SCHWAB_1", "META", "SELL", "TO CLOSE", 100, 98.5, "2026-06-15 10:05:00"),
+            self._mk_exec("dd7", "SCHWAB_1", "GOOG", "BUY", "TO OPEN", 100, 100.0, "2026-06-15 10:15:00"),
+            self._mk_exec("dd8", "SCHWAB_1", "GOOG", "SELL", "TO CLOSE", 100, 98.5, "2026-06-15 10:20:00"),
+            self._mk_exec("dd9", "SCHWAB_1", "NFLX", "BUY", "TO OPEN", 100, 100.0, "2026-06-15 10:35:00"),
+            self._mk_exec("dd10", "SCHWAB_1", "NFLX", "SELL", "TO CLOSE", 100, 98.0, "2026-06-15 10:45:00"),
+        ]
+
+        # Day E (2026-06-16): Carried overnight swing trade (opened 2026-06-15, closed 2026-06-16) -> +$250
+        #   Included in `all_closed` WLD scope, EXCLUDED from `intraday_only` WLD scope!
+        execs += [
+            self._mk_exec("de1", "SCHWAB_1", "AMZN", "BUY", "TO OPEN", 100, 100.0, "2026-06-15 15:50:00"),
+            self._mk_exec("de2", "SCHWAB_1", "AMZN", "SELL", "TO CLOSE", 100, 102.5, "2026-06-16 09:40:00"),
+        ]
+
+        # Day F (2026-06-17): Incomplete graded day (-$80)
+        execs += [
+            self._mk_exec("df1", "SCHWAB_1", "ORCL", "BUY", "TO OPEN", 100, 100.0, "2026-06-17 09:35:00"),
+            self._mk_exec("df2", "SCHWAB_1", "ORCL", "SELL", "TO CLOSE", 100, 99.2, "2026-06-17 09:45:00"),
+        ]
+
+        db.ingest_executions(execs)
+
+        # Set 1R planned_risk_dollars on Day A and Day C trades
+        for d_r, risk_val in (("2026-06-10", 100.0), ("2026-06-12", 150.0)):
+            tr_id = db.get_day_detail(d_r)["trades"][0]["trade_id"]
+            db.save_trade_risk(tr_id, planned_risk_dollars=risk_val)
+
+        cids = [c["criterion_id"] for c in db.list_scorecard_criteria(include_archived=False)]
+        all_pass = {cid: "pass" for cid in cids}
+
+        # Grade days:
+        # Day A: 7/7 High
+        db.save_daily_scorecard("2026-06-10", all_pass)
+        # Day B: 3/7 Low — deliberately self-grade c2_planned_size='pass' despite oversized 2.5x trade!
+        day_b_grades = {cid: "fail" for cid in cids}
+        day_b_grades["c1_daily_loss_limit"] = "pass"
+        day_b_grades["c2_planned_size"] = "pass"  # triggers pass_with_engine_flag_days!
+        day_b_grades["c6_profit_protection"] = "pass"
+        db.save_daily_scorecard("2026-06-11", day_b_grades)
+        # Day C: 6/7 High
+        day_c_grades = dict(all_pass)
+        day_c_grades["c6_profit_protection"] = "fail"
+        db.save_daily_scorecard("2026-06-12", day_c_grades)
+        # Day D: 2/7 Low
+        day_d_grades = {cid: "fail" for cid in cids}
+        day_d_grades["c2_planned_size"] = "pass"
+        day_d_grades["c3_no_loss_sizeup"] = "pass"
+        db.save_daily_scorecard("2026-06-15", day_d_grades)
+        # Day E: 7/7 High (overnight carry)
+        db.save_daily_scorecard("2026-06-16", all_pass)
+        # Day F: Incomplete (2/7 answered)
+        db.save_daily_scorecard("2026-06-17", {"c1_daily_loss_limit": "pass", "c2_planned_size": "fail"})
+        # Day G (2026-06-18): 0-trade graded High day!
+        db.save_daily_scorecard("2026-06-18", all_pass)
+
+        # Query Detailed Stats over 2026-06-10..2026-06-18
+        st = db.get_detailed_stats(date_from="2026-06-10", date_to="2026-06-18")
+        ps = st["process_scorecard"]
+
+        # 1. Coverage & 0-trade day separation
+        self.assertEqual(ps["traded_days_total"], 6)  # Days A..F
+        self.assertEqual(ps["graded_traded_days"], 5)  # Days A..E (complete)
+        self.assertEqual(ps["incomplete_traded_days"], 1)  # Day F
+        self.assertEqual(ps["ungraded_traded_days"], 0)
+        self.assertEqual(ps["graded_zero_trade_days"], 1)  # Day G
+
+        # 2. 2x2 Matrix exact lot-realized P&L & counts (Day F incomplete EXCLUDED!)
+        mat = ps["matrix"]
+        self.assertEqual(mat["earned_wins"]["days"], 2)  # Day A (+400) + Day E (+250)
+        self.assertAlmostEqual(mat["earned_wins"]["total_pnl"], 650.0, places=2)
+        self.assertEqual(mat["toxic_wins"]["days"], 1)  # Day B (+300)
+        self.assertAlmostEqual(mat["toxic_wins"]["total_pnl"], 300.0, places=2)
+        self.assertEqual(mat["toxic_wins"]["dates"], ["2026-06-11"])
+        self.assertAlmostEqual(mat["toxic_wins"]["pct_of_win_days"], round(100.0 / 3.0, 1), places=1)
+        self.assertEqual(mat["acceptable_losses"]["days"], 1)  # Day C (-150)
+        self.assertAlmostEqual(mat["acceptable_losses"]["total_pnl"], -150.0, places=2)
+        self.assertEqual(mat["unforced_losses"]["days"], 1)  # Day D (-500)
+        self.assertAlmostEqual(mat["unforced_losses"]["total_pnl"], -500.0, places=2)
+        self.assertAlmostEqual(mat["unforced_losses"]["pct_of_red_day_loss_dollars"], round(100.0 * 500.0 / 650.0, 1), places=1)
+
+        # 3. breakdowns["process_tiers"] sums EXACTLY to total_trades and total_pnl
+        pt_rows = st["breakdowns"]["process_tiers"]
+        self.assertEqual(sum(r["trades"] for r in pt_rows), st["metrics"]["total_trades"])
+        self.assertAlmostEqual(sum(r["pnl"] for r in pt_rows), st["metrics"]["total_pnl"], places=2)
+        pt_map = {r["label"]: r for r in pt_rows}
+        self.assertEqual(pt_map["Incomplete"]["trades"], 1)  # Day F's 1 trade
+
+        # 4. Single-pass Engine Honesty Counterpart parity vs get_day_scorecard_telemetry
+        tel_b = db.get_day_scorecard_telemetry("2026-06-11")["telemetry"]
+        self.assertGreater(tel_b["planned_size"]["oversized_count"], 0)
+        self.assertGreater(tel_b["no_loss_sizeup"]["post_loss_sizeup_count"], 0)
+        self.assertGreater(tel_b["no_chasing"]["rapid_reentry_count"], 0)
+        tel_d = db.get_day_scorecard_telemetry("2026-06-15")["telemetry"]
+        self.assertTrue(tel_d["profit_protection"]["is_g2r"])
+        self.assertGreater(tel_d["circuit_breaker"]["entries_after_3l_streak"], 0)
+
+        crit_by_id = {c["criterion_id"]: c for c in ps["criteria"]}
+        # c2_planned_size: Day B was oversized AND self-graded Pass -> pass_with_engine_flag_days == 1!
+        self.assertTrue(crit_by_id["c2_planned_size"]["has_engine_counterpart"])
+        self.assertEqual(crit_by_id["c2_planned_size"]["pass_with_engine_flag_days"], 1)
+        # c3_no_loss_sizeup, c4_no_chasing, c5_defined_invalidation, c6_profit_protection, c7_circuit_breaker all have counterparts
+        for cid_k in ("c3_no_loss_sizeup", "c4_no_chasing", "c5_defined_invalidation", "c6_profit_protection", "c7_circuit_breaker"):
+            self.assertTrue(crit_by_id[cid_k]["has_engine_counterpart"])
+            self.assertLess(crit_by_id[cid_k]["engine_clean_pct"], 100.0)
+        # c1_daily_loss_limit is empirical-only (zero Enforcer config threshold comparison)
+        self.assertFalse(crit_by_id["c1_daily_loss_limit"]["has_engine_counterpart"])
+
+        # 5. Per-scope Win vs. Loss Days cohorts (`all_closed` includes Day E carry, `intraday_only` excludes Day E)
+        wld_all_sc = st["win_loss_days"]["all_closed"]["process_scorecard"]
+        wld_intra_sc = st["win_loss_days"]["intraday_only"]["process_scorecard"]
+        self.assertEqual(wld_all_sc["win_days"]["graded_days"], 3)  # Day A, Day B, Day E
+        self.assertEqual(wld_intra_sc["win_days"]["graded_days"], 2)  # Day A, Day B ONLY (Day E excluded!)
+        self.assertEqual(wld_all_sc["loss_days"]["graded_days"], 2)  # Day C, Day D (Day F incomplete)
+
+        # 6. Calendar-vs-Matrix lot-basis process_filter reconciliation (plus Day G 0-trade tile)
+        cal_high = db.get_calendar_month(2026, 6, process_filter="high")
+        # High days in June: Day A (+400), Day C (-150), Day E (+250) = +500 across 3 trading_days; Day G is 0-trade!
+        self.assertEqual(cal_high["trading_days"], 3)
+        self.assertAlmostEqual(
+            cal_high["monthly_pnl"],
+            mat["earned_wins"]["total_pnl"] + mat["acceptable_losses"]["total_pnl"],
+            places=2,
+        )
+        cal_high_days = {d["date"]: d for wk in cal_high["weeks"] for d in wk["days"]}
+        day_g_tile = cal_high_days["2026-06-18"]
+        self.assertEqual(day_g_tile["trade_count"], 0)
+        self.assertTrue(day_g_tile["process_scorecard"]["graded"])
+        self.assertTrue(day_g_tile["process_scorecard"]["matches_process_filter"])
+
+        cal_low = db.get_calendar_month(2026, 6, process_filter="low")
+        self.assertEqual(cal_low["trading_days"], 2)
+        self.assertAlmostEqual(
+            cal_low["monthly_pnl"],
+            mat["toxic_wins"]["total_pnl"] + mat["unforced_losses"]["total_pnl"],
+            places=2,
+        )
+
+    def test_support_bundle_zero_label_leak_and_ai_prompt_privacy(self) -> None:
+        import journal_db as jdb
+        import journal_server as js
+
+        db = jdb.JournalDB(self.db_path)
+        db.ingest_executions([
+            self._mk_exec("pr1", "SCHWAB_99887766", "NVDA", "BUY", "TO OPEN", 100, 100.0, "2026-06-10 09:35:00"),
+            self._mk_exec("pr2", "SCHWAB_99887766", "NVDA", "SELL", "TO CLOSE", 100, 105.0, "2026-06-10 09:50:00"),
+            self._mk_exec("pr3", "SCHWAB_99887766", "NVDA", "BUY", "TO OPEN", 100, 100.0, "2026-06-11 09:35:00"),
+            self._mk_exec("pr4", "SCHWAB_99887766", "NVDA", "SELL", "TO CLOSE", 100, 96.0, "2026-06-11 09:50:00"),
+        ])
+
+        canary_label = "SECRET_CANARY_RULE_XYZ999 max $500 acct 99887766"
+        cust = db.save_scorecard_criteria_mutation("add", {"label": canary_label})
+        cids = [c["criterion_id"] for c in db.list_scorecard_criteria(include_archived=False)]
+        db.save_daily_scorecard("2026-06-10", {cid: "pass" for cid in cids})
+        db.save_daily_scorecard("2026-06-11", {cid: ("fail" if cid == cust["criterion_id"] else "pass") for cid in cids})
+
+        # 1. Support Bundle & DB Health: integer counts ONLY, ZERO criterion label leak
+        srv, ctx = create_journal_server(
+            db_path=self.db_path,
+            port=0,
+            max_port_tries=1,
+            config_path=str(self.tmp_path / "priv_ecfg.json"),
+            token_path=str(self.tmp_path / "priv_etok.json"),
+            journal_config_path=str(self.tmp_path / "priv_jcfg.json"),
+            journal_token_path=str(self.tmp_path / "priv_jtok.json"),
+            sync_cooldown_sec=0.0,
+        )
+        try:
+            bundle_resp = ctx.build_sanitized_support_bundle()
+            bundle = bundle_resp["bundle"]
+            dbh = bundle["database_health"]
+            self.assertEqual(dbh["graded_scorecards_count"], 2)
+            self.assertEqual(dbh["incomplete_scorecards_count"], 0)
+            self.assertEqual(dbh["custom_criteria_count"], 1)
+            bundle_json = json.dumps(bundle)
+            self.assertNotIn("SECRET_CANARY_RULE_XYZ999", bundle_json)
+            self.assertNotIn("99887766", bundle_json)
+        finally:
+            srv.server_close()
+
+        # 2. AI Prompt privacy: session & range scopes with exclude_notes=True and mask_dollars=True
+        sess_digest = db.build_behavioral_digest(scope_type="session", trade_date_et="2026-06-10")
+        range_digest = db.build_behavioral_digest(scope_type="range", date_from="2026-06-01", date_to="2026-06-30")
+
+        for dig in (sess_digest, range_digest):
+            # exclude_notes=True -> custom rule anonymized to "Custom Rule #N", canary absent
+            p_excl = js.build_sanitized_ai_prompt(
+                dig,
+                mask_dollars=False,
+                exclude_notes=True,
+                known_account_tokens=["99887766"],
+            )["prompt_text"]
+            self.assertIn("## My Process Discipline Scorecard", p_excl)
+            self.assertIn("Custom Rule #", p_excl)
+            self.assertNotIn("SECRET_CANARY_RULE_XYZ999", p_excl)
+            self.assertNotIn("99887766", p_excl)
+
+            # exclude_notes=False + mask_dollars=True -> zero literal '$' in scorecard section + acct scrubbed!
+            p_mask = js.build_sanitized_ai_prompt(
+                dig,
+                mask_dollars=True,
+                exclude_notes=False,
+                known_account_tokens=["99887766"],
+                known_secrets=["SECRET_CANARY_RULE_XYZ999"],
+            )["prompt_text"]
+            self.assertIn("## My Process Discipline Scorecard", p_mask)
+            self.assertNotIn("$500", p_mask)
+            self.assertNotIn("99887766", p_mask)
+            self.assertNotIn("SECRET_CANARY_RULE_XYZ999", p_mask)
+            sc_idx = p_mask.index("## My Process Discipline Scorecard")
+            next_hdr = p_mask.find("\n## ", sc_idx + 10)
+            sc_section = p_mask[sc_idx:] if next_hdr < 0 else p_mask[sc_idx:next_hdr]
+            self.assertNotRegex(sc_section, r"\$\s*[0-9]", f"Found unmasked dollar figure in AI scorecard section:\n{sc_section}")
+
+    def test_frontend_scorecard_node_dom_harness(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("Node.js not installed in PATH")
+
+        import journal_server as js
+
+        html_src = js.DASHBOARD_HTML_TEMPLATE
+        m_js = re.search(r"<script>\s*(.*?)\s*</script>", html_src, re.S)
+        assert m_js is not None
+        script_src = m_js.group(1)
+
+        def _extract_fn(sig: str) -> str:
+            idx = script_src.find(sig)
+            if idx < 0:
+                raise AssertionError(f"Missing JS function signature: {sig}")
+            brace = script_src.find("{", idx)
+            depth = 0
+            in_str = None
+            in_re = False
+            in_re_cls = False
+            in_sl = False
+            in_ml = False
+            last_sig = "{"
+            i = brace
+            n = len(script_src)
+            while i < n:
+                ch = script_src[i]
+                nxt = script_src[i + 1] if i + 1 < n else ""
+                if in_sl:
+                    if ch == "\n":
+                        in_sl = False
+                elif in_ml:
+                    if ch == "*" and nxt == "/":
+                        in_ml = False
+                        i += 1
+                elif in_re:
+                    if ch == "\\":
+                        i += 1
+                    elif ch == "[":
+                        in_re_cls = True
+                    elif ch == "]" and in_re_cls:
+                        in_re_cls = False
+                    elif ch == "/" and not in_re_cls:
+                        in_re = False
+                elif in_str is not None:
+                    if ch == "\\":
+                        i += 1
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch == "/" and nxt == "/":
+                        in_sl = True
+                        i += 1
+                    elif ch == "/" and nxt == "*":
+                        in_ml = True
+                        i += 1
+                    elif ch == "/" and last_sig in ("(", ",", "=", ":", "[", "!", "?", "&", "|", "{", ";", "\n"):
+                        in_re = True
+                        in_re_cls = False
+                    elif ch in ('"', "'", "`"):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return script_src[idx : i + 1]
+                    if not ch.isspace() or ch == "\n":
+                        last_sig = ch
+                i += 1
+            raise AssertionError(f"Unclosed braces for {sig}")
+
+        # Extract the real production JS functions directly from journal_server.py
+        fn_sigs = [
+            "function esc(",
+            "function isValidIsoDate(",
+            "function parseIsoDateParts(",
+            "function fmtInt(",
+            "function fmtMoney(",
+            "function fmtR(",
+            "function pnlClass(",
+            "function _pad2Tz(",
+            "function fmtLocalHmsFromTs(",
+            "function fmtLocalYmdFromTs(",
+            "function fmtLocalYmdHmsFromTs(",
+            "function _extractShortTzPart(",
+            "function getLocalTzLabelForEpoch(",
+            "function getEffectiveTzMode(",
+            "function resolveDayLocalTzLabel(",
+            "function resolveDaySessionTzLabel(",
+            "function fmtDayTime(",
+            "function applyDayTzModeDomSync(",
+            "function normalizeProcessFilterToken(",
+            "function buildCalendarTileElement(",
+            "function syncCalendarTileForDate(",
+            "function computeLocalScorecardSummary(",
+            "function buildCalendarProcessPatchFromSummary(",
+            "function disarmDayScorecardClear(",
+            "function formatScorecardTelemetryChipHtml(",
+            "function scorecardTelemetryCacheKey(",
+            "async function ensureDayScorecardTelemetryLoaded(",
+            "function renderDayCardScorecardTabLabel(",
+            "function renderDayScorecardPane(",
+            "function hydrateDayScorecardFromDetail(",
+            "function switchDayCardMode(",
+            "function handleScorecardGradeClick(",
+            "function scheduleDayScorecardSave(",
+            "function dispatchDayScorecardSave(",
+            "function renderProcessScorecardStatsReport(",
+        ]
+        extracted_js = (
+            "let _cachedLocalDtfDefault = undefined;\n"
+            "let _cachedLocalDtfUs = undefined;\n"
+            "const _localTzLabelCache = new Map();\n"
+            + "\n\n".join(_extract_fn(s) for s in fn_sigs)
+        )
+
+        # Also extract the real Clear button click handler body from journal_server.py
+        clr_sig = 'document.getElementById("dayScorecardClearBtn").addEventListener("click", function() {'
+        clr_listener_js = _extract_fn(clr_sig) + ");"
+
+        harness_body = (
+            "const assert = require('assert');\n"
+            "class FakeNode {\n"
+            "  constructor(tag, id, attrs) {\n"
+            "    this.tagName = (tag || 'div').toUpperCase();\n"
+            "    this.id = id || '';\n"
+            "    this.attrs = Object.assign({}, attrs || {});\n"
+            "    this.style = {};\n"
+            "    this.textContent = '';\n"
+            "    this._innerHTML = '';\n"
+            "    this.disabled = false;\n"
+            "    this._classes = new Set();\n"
+            "    this._listeners = {};\n"
+            "    this.children = [];\n"
+            "    this.parentNode = null;\n"
+            "    this.classList = {\n"
+            "      add: (...cs) => cs.forEach(c => this._classes.add(c)),\n"
+            "      remove: (...cs) => cs.forEach(c => this._classes.delete(c)),\n"
+            "      toggle: (c, f) => { if (f === undefined) { this._classes.has(c) ? this._classes.delete(c) : this._classes.add(c); } else if (f) { this._classes.add(c); } else { this._classes.delete(c); } },\n"
+            "      contains: (c) => this._classes.has(c),\n"
+            "    };\n"
+            "  }\n"
+            "  get className() { return Array.from(this._classes).join(' '); }\n"
+            "  set className(v) { this._classes = new Set(String(v || '').split(/\\s+/).filter(Boolean)); }\n"
+            "  get innerHTML() { return this._innerHTML; }\n"
+            "  set innerHTML(v) {\n"
+            "    this._innerHTML = String(v || '');\n"
+            "    this._tzSpans = [];\n"
+            "    const re = /<span\\s+data-tz-cell=\"([^\"]+)\"\\s+data-et=\"([^\"]*)\"\\s+data-session-date=\"([^\"]*)\"\\s+data-ts-utc=\"([^\"]*)\">([^<]*)<\\/span>/g;\n"
+            "    let m;\n"
+            "    while ((m = re.exec(this._innerHTML)) !== null) {\n"
+            "      const sp = new FakeNode('span', '', { 'data-tz-cell': m[1], 'data-et': m[2], 'data-session-date': m[3], 'data-ts-utc': m[4] });\n"
+            "      sp.textContent = m[5];\n"
+            "      this._tzSpans.push(sp);\n"
+            "    }\n"
+            "  }\n"
+            "  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }\n"
+            "  setAttribute(k, v) { this.attrs[k] = String(v); }\n"
+            "  appendChild(ch) { ch.parentNode = this; this.children.push(ch); return ch; }\n"
+            "  replaceChild(newCh, oldCh) {\n"
+            "    const i = this.children.indexOf(oldCh);\n"
+            "    if (i >= 0) { oldCh.parentNode = null; newCh.parentNode = this; this.children[i] = newCh; }\n"
+            "    return oldCh;\n"
+            "  }\n"
+            "  remove() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(c => c !== this); this.parentNode = null; } }\n"
+            "  addEventListener(ev, fn) { (this._listeners[ev] = this._listeners[ev] || []).push(fn); }\n"
+            "  click() { (this._listeners.click || []).forEach(fn => fn()); }\n"
+            "  _findAll(pred, out) {\n"
+            "    for (const c of this.children) { if (pred(c)) out.push(c); if (c._findAll) c._findAll(pred, out); }\n"
+            "    return out;\n"
+            "  }\n"
+            "  querySelector(sel) {\n"
+            "    if (sel.startsWith('.')) { const cls = sel.slice(1); return this._findAll(c => c.classList && c.classList.contains(cls), [])[0] || null; }\n"
+            "    return null;\n"
+            "  }\n"
+            "  querySelectorAll(sel) {\n"
+            "    if (sel === '[data-tz-cell]') return domById.dayScorecardList._tzSpans || [];\n"
+            "    if (sel.startsWith('.')) { const cls = sel.slice(1); return this._findAll(c => c.classList && c.classList.contains(cls), []); }\n"
+            "    return [];\n"
+            "  }\n"
+            "}\n"
+            "const domById = {};\n"
+            "[\n"
+            "  'viewDay','dayCardTabNotesBtn','dayCardTabScorecardBtn','dayNotesPane','dayScorecardPane',\n"
+            "  'dayScorecardList','dayScorecardNewerWrap','dayScorecardNewerSummary','dayScorecardNewerList',\n"
+            "  'dayScorecardProgressFill','dayScorecardSummaryText','dayScorecardClearBtn','dayScorecardAcctNote',\n"
+            "  'dayNoteSaveStatus','calGrid','scStatsScopeNote','scStatsKpiStrip','scStatsMatrixHost',\n"
+            "  'scStatsFlatNote','scStatsCriteriaTableHost','dayCurveSecTitle','dayTradesEntryTh',\n"
+            "  'dayTradesExitTh','dayOpenPositionsOpenedTh','dayExcludedEntryTh','dayExcludedExitTh',\n"
+            "  'dayChartTzEtBtn','dayChartTzLocalBtn'\n"
+            "].forEach(id => { domById[id] = new FakeNode('div', id); });\n"
+            "// Calendar tile for 2026-06-15 inside calGrid\n"
+            "const initialCalDay = { date: '2026-06-15', day: 15, in_month: true, trade_count: 2, pnl: 300, process_scorecard: null };\n"
+            "const initCalTile = new FakeNode('div', '', { 'data-date': '2026-06-15' });\n"
+            "initCalTile.className = 'cal-tile clickable win';\n"
+            "domById.calGrid.appendChild(initCalTile);\n"
+            "const document = {\n"
+            "  getElementById: (id) => domById[id] || null,\n"
+            "  createElement: (tag) => new FakeNode(tag, ''),\n"
+            "  createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt || ''), parentNode: null }),\n"
+            "  querySelectorAll: () => [],\n"
+            "};\n"
+            "let _revCounter = 0;\n"
+            "function nextNoteRev() { _revCounter += 1; return _revCounter; }\n"
+            "function writeUnsavedNotesStashToLocalStorage() {}\n"
+            "function pruneSavedItemsFromLocalStorageStash() {}\n"
+            "function invalidateAiPromptPreviews() {}\n"
+            "function showStatus() {}\n"
+            "function renderDayIntradayCurve() {}\n"
+            "const state = {\n"
+            "  selectedDate: '2026-06-15',\n"
+            "  pnlMode: 'net',\n"
+            "  pnlUnitMode: 'dollars',\n"
+            "  scratchThreshold: 0,\n"
+            "  accountFilter: 'ALL',\n"
+            "  processFilter: 'ALL',\n"
+            "  calShowProcessBadge: true,\n"
+            "  calSquareView: 'clean',\n"
+            "  calSquarePrefs: null,\n"
+            "  dayCardMode: 'notes',\n"
+            "  dayNoteDirty: false,\n"
+            "  dayScorecardData: null,\n"
+            "  dayScorecardDraft: null,\n"
+            "  dayScorecardBaseGrades: {},\n"
+            "  dayScorecardDirty: false,\n"
+            "  dayScorecardInFlight: false,\n"
+            "  dayScorecardTrailingPending: false,\n"
+            "  dayScorecardSaveTimer: null,\n"
+            "  dayScorecardSavePromise: null,\n"
+            "  dailyScorecardRev: 0,\n"
+            "  lastAppliedScorecardRevByDate: new Map(),\n"
+            "  dayScorecardTelemetryCache: new Map(),\n"
+            "  dayScorecardTelemetrySeq: 0,\n"
+            "  dayScorecardClearArmed: false,\n"
+            "  dayScorecardClearTimer: null,\n"
+            "  calendarDaysByDate: new Map([['2026-06-15', Object.assign({}, initialCalDay)]]),\n"
+            "  calendarMonthCache: { weeks: [{ days: [Object.assign({}, initialCalDay)] }] },\n"
+            "  statsCache: null,\n"
+            "  dayChartPrefs: { tzMode: 'et' },\n"
+            "  currentDayDetailData: null,\n"
+            "};\n"
+            "// Mock API calls: track POST count, allow controllable promise resolution for mid-flight & stale_rev testing\n"
+            "const apiCalls = [];\n"
+            "const pendingPostResolvers = [];\n"
+            "const tsExit = Math.floor(Date.UTC(2026, 5, 15, 14, 15, 0) / 1000); // 2026-06-15 10:15:00 EDT (UTC-4)\n"
+            "async function apiCall(url, method, body) {\n"
+            "  apiCalls.push({ url, method, body: body ? JSON.parse(JSON.stringify(body)) : null });\n"
+            "  if (url.includes('/scorecard-telemetry')) {\n"
+            "    return {\n"
+            "      ok: true,\n"
+            "      telemetry: {\n"
+            "        daily_loss_limit: { total_trades: 2, intraday_trough: -50, day_pnl: 300, r_covered_trades: 0, r_partial: false },\n"
+            "        no_loss_sizeup: { total_trades: 2, post_loss_sizeup_count: 1, max_post_loss_ratio: 2.15, avg_down_count: 1 },\n"
+            "        circuit_breaker: { total_trades: 2, max_day_loss_streak: 1, entries_after_3l_streak: 0, entries_after_trough: 1, last_exit_time_et: '2026-06-15 10:15:00', last_exit_ts_utc: tsExit },\n"
+            "      },\n"
+            "      filtered_account_note: null,\n"
+            "    };\n"
+            "  }\n"
+            "  if (url.includes('/scorecard') && method === 'POST') {\n"
+            "    return await new Promise(resolve => { pendingPostResolvers.push({ body, resolve }); });\n"
+            "  }\n"
+            "  return { ok: true };\n"
+            "}\n"
+            + extracted_js
+            + "\n"
+            + clr_listener_js
+            + "\n"
+            "(async () => {\n"
+            "  const items = [\n"
+            "    { criterion_id: 'c1_daily_loss_limit', label: 'Daily loss limit', telemetry_kind: 'daily_loss_limit', grade: 'open', is_archived: 0 },\n"
+            "    { criterion_id: 'c7_circuit_breaker', label: 'Walked away', telemetry_kind: 'circuit_breaker', grade: 'open', is_archived: 0 },\n"
+            "  ];\n"
+            "  // 1. Hydrate in Local mode BEFORE switching to Scorecard tab -> verify IMMEDIATE Local formatting on lazy telemetry injection!\n"
+            "  const expectedLocal = process.env.TEST_EXPECT_LOCAL_TIME;\n"
+            "  state.dayChartPrefs.tzMode = 'local';\n"
+            "  hydrateDayScorecardFromDetail({ date: '2026-06-15', daily_scorecard: { items, newer_ungraded_criteria: [] } });\n"
+            "  assert.strictEqual(apiCalls.length, 0, 'Lazy telemetry must NOT fetch while on Notes tab');\n"
+            "  switchDayCardMode('scorecard');\n"
+            "  await new Promise(r => setTimeout(r, 10));\n"
+            "  assert.strictEqual(apiCalls.filter(c => c.url.includes('/scorecard-telemetry')).length, 1);\n"
+            "  const spansAfterInject = domById.dayScorecardList._tzSpans;\n"
+            "  assert.strictEqual(spansAfterInject.length, 1, 'Expected circuit_breaker timestamp span with data-tz-cell');\n"
+            "  assert.strictEqual(spansAfterInject[0].textContent, expectedLocal, 'Expected immediate Local time on first telemetry inject');\n"
+            "  assert(domById.dayScorecardList.innerHTML.includes('white-space:nowrap;\">Last exit: <span data-tz-cell=\"day\"'), 'Expected nowrap Last exit span');\n"
+            "  const nlsChipHtml = formatScorecardTelemetryChipHtml('no_loss_sizeup', state.dayScorecardTelemetryCache.get(scorecardTelemetryCacheKey('2026-06-15')), '2026-06-15');\n"
+            "  assert(!nlsChipHtml.includes('&amp;middot;'), 'no_loss_sizeup must not escape &middot; literally: ' + nlsChipHtml);\n"
+            "  assert(nlsChipHtml.includes('· Max 2.15x'), 'no_loss_sizeup should render middot cleanly: ' + nlsChipHtml);\n"
+            "  // 2. Toggle to ET and run applyDayTzModeDomSync() -> updates span live to 10:15:00!\n"
+            "  state.dayChartPrefs.tzMode = 'et';\n"
+            "  applyDayTzModeDomSync();\n"
+            "  assert.strictEqual(spansAfterInject[0].textContent, '10:15:00');\n"
+            "  // Toggle back to Local -> updates back to expectedLocal!\n"
+            "  state.dayChartPrefs.tzMode = 'local';\n"
+            "  applyDayTzModeDomSync();\n"
+            "  assert.strictEqual(spansAfterInject[0].textContent, expectedLocal);\n"
+            "  // 3. Rapid clicks coalesced (~120ms) into ONE POST + live Calendar badge update!\n"
+            "  handleScorecardGradeClick('c1_daily_loss_limit', 'pass', false);\n"
+            "  handleScorecardGradeClick('c7_circuit_breaker', 'fail', false);\n"
+            "  handleScorecardGradeClick('c7_circuit_breaker', 'pass', false);\n"
+            "  // Live UI & Calendar tile updated synchronously at 0ms\n"
+            "  assert.strictEqual(domById.dayCardTabScorecardBtn.textContent, 'Scorecard · 2/2');\n"
+            "  const pill = domById.calGrid.querySelector('.cal-proc-pill');\n"
+            "  assert(pill && pill.textContent === '2/2' && pill.classList.contains('high'), 'Expected live Calendar high pill 2/2');\n"
+            "  assert.strictEqual(pendingPostResolvers.length, 0, 'Must debounce ~120ms before first POST');\n"
+            "  await new Promise(r => setTimeout(r, 170));\n"
+            "  assert.strictEqual(pendingPostResolvers.length, 1, 'Rapid clicks must coalesce into 1 POST');\n"
+            "  const firstPost = pendingPostResolvers.shift();\n"
+            "  assert.strictEqual(firstPost.body.grades.c7_circuit_breaker, 'pass');\n"
+            "  // Click arrives MID-FLIGHT (c7 -> fail): must queue 1 trailing send, and stale_rev response must NOT rollback UI!\n"
+            "  handleScorecardGradeClick('c7_circuit_breaker', 'fail', false);\n"
+            "  assert.strictEqual(domById.dayCardTabScorecardBtn.textContent, 'Scorecard · 1/2');\n"
+            "  // Resolve first in-flight POST with stale_rev -> UI must remain 1/2 (fail), and trailing POST launches!\n"
+            "  firstPost.resolve({ ok: true, ignored: 'stale_rev' });\n"
+            "  await new Promise(r => setTimeout(r, 20));\n"
+            "  assert.strictEqual(state.dayScorecardDraft.grades.c7_circuit_breaker, 'fail', 'No rollback on stale_rev');\n"
+            "  assert.strictEqual(pendingPostResolvers.length, 1, 'Trailing single-flight POST must dispatch');\n"
+            "  const secondPost = pendingPostResolvers.shift();\n"
+            "  assert.strictEqual(secondPost.body.grades.c7_circuit_breaker, 'fail');\n"
+            "  secondPost.resolve({ ok: true, daily_scorecard: { items: state.dayScorecardDraft.items, newer_ungraded_criteria: [], tier: 'low', pass_count: 1, fail_count: 1, na_count: 0, open_count: 0, expected_count: 2, applicable_count: 2, score_pct: 50, badge_text: '1/2' } });\n"
+            "  await new Promise(r => setTimeout(r, 20));\n"
+            "  assert.strictEqual(state.dayScorecardDirty, false);\n"
+            "  // 4. 2-click Clear -> Confirm Clear? flow\n"
+            "  domById.dayScorecardClearBtn.click();\n"
+            "  assert.strictEqual(state.dayScorecardClearArmed, true);\n"
+            "  assert.strictEqual(domById.dayScorecardClearBtn.textContent, 'Confirm Clear?');\n"
+            "  assert.strictEqual(state.dayScorecardDraft.grades.c1_daily_loss_limit, 'pass', '1st click must not clear');\n"
+            "  domById.dayScorecardClearBtn.click();\n"
+            "  assert.strictEqual(state.dayScorecardClearArmed, false);\n"
+            "  assert.strictEqual(domById.dayScorecardSummaryText.textContent, 'Ungraded');\n"
+            "  assert.strictEqual(domById.calGrid.querySelector('.cal-proc-pill'), null, 'Calendar pill removed after Clear');\n"
+            "  if (state.dayScorecardSaveTimer) clearTimeout(state.dayScorecardSaveTimer);\n"
+            "  // 5. 2x2 Matrix Toxic Wins spotlight & clickable date chip rendering\n"
+            "  state.statsCache = {\n"
+            "    process_scorecard: {\n"
+            "      traded_days_total: 4, graded_traded_days: 4, incomplete_traded_days: 0, ungraded_traded_days: 0,\n"
+            "      graded_zero_trade_days: 1, avg_score_pct: 75.0, filter_scope_note: true,\n"
+            "      high_days_summary: { days: 2, win_day_pct: 50.0, total_pnl: 250, avg_daily_pnl: 125, total_r: 2.0, avg_daily_r: 1.0, r_days: 2 },\n"
+            "      low_days_summary: { days: 2, win_day_pct: 50.0, total_pnl: -200, avg_daily_pnl: -100, total_r: -1.5, avg_daily_r: -0.75, r_days: 2 },\n"
+            "      process_edge_daily_delta: { pnl: 225, r: 1.75 },\n"
+            "      matrix: {\n"
+            "        earned_wins: { days: 1, total_pnl: 400, avg_pnl: 400, total_r: 3.0, avg_r: 3.0, r_days: 1, dates: ['2026-06-10'] },\n"
+            "        toxic_wins: { days: 1, total_pnl: 300, avg_pnl: 300, total_r: 1.5, avg_r: 1.5, r_days: 1, pct_of_win_days: 50.0, dates: ['2026-06-11'] },\n"
+            "        acceptable_losses: { days: 1, total_pnl: -150, avg_pnl: -150, total_r: -1.0, avg_r: -1.0, r_days: 1, dates: ['2026-06-12'] },\n"
+            "        unforced_losses: { days: 1, total_pnl: -500, avg_pnl: -500, total_r: -3.0, avg_r: -3.0, r_days: 1, pct_of_red_day_loss_dollars: 76.9, dates: ['2026-06-15'] },\n"
+            "        flat_graded_days: { days: 0, high_days: 0, low_days: 0 },\n"
+            "      },\n"
+            "      criteria: [\n"
+            "        { criterion_id: 'c2_planned_size', label: 'Stayed within my planned position size', is_archived: 0, pass_days: 3, fail_days: 1, na_days: 0, compliance_pct: 75.0, avg_pnl_when_pass: 100, avg_pnl_when_fail: -200, pass_vs_fail_delta_pnl: 300, avg_r_when_pass: 1.0, avg_r_when_fail: -2.0, pass_vs_fail_delta_r: 3.0, has_engine_counterpart: true, engine_clean_days: 3, engine_clean_pct: 75.0, pass_with_engine_flag_days: 1 },\n"
+            "      ],\n"
+            "    },\n"
+            "  };\n"
+            "  renderProcessScorecardStatsReport();\n"
+            "  assert(domById.scStatsMatrixHost.innerHTML.includes('Toxic Wins (Spotlight)'), 'Expected Toxic Wins card');\n"
+            "  assert(domById.scStatsMatrixHost.innerHTML.includes('data-sc-jump-date=\"2026-06-11\"'), 'Expected clickable Toxic Win date chip');\n"
+            "  assert(domById.scStatsMatrixHost.innerHTML.includes('50.0% of Win Days'), 'Expected Toxic Win badge');\n"
+            "  assert(domById.scStatsCriteriaTableHost.innerHTML.includes('1 flagged Pass'), 'Expected flagged Pass badge');\n"
+            "  state.pnlUnitMode = 'r';\n"
+            "  renderProcessScorecardStatsReport();\n"
+            "  assert(domById.scStatsMatrixHost.innerHTML.includes('+1.50R'), 'Expected R mode matrix rendering');\n"
+            "  console.log('SCORECARD_NODE_HARNESS_OK:' + process.env.TZ);\n"
+            "})().catch(err => { console.error(err); process.exit(1); });\n"
+        )
+
+        harness_path = self.tmp_path / "scorecard_dom_harness.js"
+        harness_path.write_text(harness_body, encoding="utf-8")
+
+        # Run under BOTH America/Chicago (CDT = UTC-5 -> 09:15:00) AND Asia/Dubai (GST = UTC+4 -> 18:15:00)
+        for tz_name, expected_local in (("America/Chicago", "09:15:00"), ("Asia/Dubai", "18:15:00")):
+            env = dict(os.environ)
+            env["TZ"] = tz_name
+            env["TEST_EXPECT_LOCAL_TIME"] = expected_local
+            proc = subprocess.run(
+                [node_bin, str(harness_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Node scorecard harness failed under TZ={tz_name}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertIn(f"SCORECARD_NODE_HARNESS_OK:{tz_name}", proc.stdout)
 
 
 def _iter_suite_tests(suite: unittest.TestSuite):

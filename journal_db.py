@@ -34,7 +34,7 @@ import statistics
 import struct
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
@@ -4294,6 +4294,167 @@ STATS_DRILLDOWN_SUBSETS = frozenset(
         "oversized",
     }
 )
+
+# ------------------------------------------------------------------------------
+# Daily Trading Discipline Scorecard Constants & Pure Helpers
+# ------------------------------------------------------------------------------
+SCORECARD_MAX_ACTIVE_CRITERIA = 20
+SCORECARD_MAX_TOTAL_CRITERIA = 64
+SCORECARD_MAX_LABEL_LEN = 120
+SCORECARD_MIN_APP_VERSION = "2.13.0"
+_SCORECARD_CRITERION_ID_RE = re.compile(r"^(?:c[1-7]_[a-z_]{1,40}|cust_[0-9a-f]{8})$")
+SCORECARD_TELEMETRY_KINDS = frozenset(
+    {
+        "none",
+        "daily_loss_limit",
+        "planned_size",
+        "no_loss_sizeup",
+        "no_chasing",
+        "defined_invalidation",
+        "profit_protection",
+        "circuit_breaker",
+    }
+)
+SCORECARD_AUTOMATED_COUNTERPART_KINDS = frozenset(
+    {
+        "planned_size",
+        "no_loss_sizeup",
+        "no_chasing",
+        "defined_invalidation",
+        "profit_protection",
+        "circuit_breaker",
+    }
+)
+SCORECARD_VALID_GRADES = frozenset({"pass", "fail", "na", "open"})
+SCORECARD_PROCESS_FILTER_EXACT = frozenset(
+    {"all", "graded", "ungraded", "high", "low", "na", "incomplete"}
+)
+SCORECARD_C7_ENFORCER_LABEL = "Walked away without overriding Enforcer"
+SCORECARD_C7_STANDALONE_LABEL = "Walked away at my circuit-breaker / max-loss stop"
+SCORECARD_BUILTIN_CRITERIA: Tuple[Tuple[str, str, str, int], ...] = (
+    ("c1_daily_loss_limit", "Respected my daily loss limit", "daily_loss_limit", 1),
+    ("c2_planned_size", "Stayed within my planned position size", "planned_size", 2),
+    ("c3_no_loss_sizeup", "Did not increase size to recover losses", "no_loss_sizeup", 3),
+    ("c4_no_chasing", "Did not chase after being stopped out", "no_chasing", 4),
+    ("c5_defined_invalidation", "Took trades with defined technical invalidation levels", "defined_invalidation", 5),
+    ("c6_profit_protection", "Respected my profit-protection rules", "profit_protection", 6),
+    ("c7_circuit_breaker", SCORECARD_C7_ENFORCER_LABEL, "circuit_breaker", 7),
+)
+SCORECARD_BUILTIN_BY_ID: Dict[str, Tuple[str, str, int]] = {
+    cid: (lbl, tk, so) for cid, lbl, tk, so in SCORECARD_BUILTIN_CRITERIA
+}
+PROCESS_TIERS_ORDERED: List[str] = [
+    "100% Clean",
+    "80–99% (High)",
+    "50–79% (Low)",
+    "<50% (Breakdown)",
+    "Incomplete",
+    "All N/A",
+    "Ungraded",
+]
+
+
+def normalize_scorecard_label(raw: Any) -> str:
+    """Validates and normalizes a scorecard criterion label (`1..120` chars, control/BiDi stripped).
+    NEVER echoes raw user label text in `ValueError` messages."""
+    if not isinstance(raw, str):
+        raise ValueError("Criterion label must be a non-empty string (1 to 120 characters).")
+    s = _LONE_SURROGATE_RE.sub("", raw)
+    s = _TILE_LABEL_WS_RE.sub(" ", s)
+    s = _TILE_LABEL_STRIP_CTRL_BIDI_RE.sub("", s)
+    s = _TILE_LABEL_MULTI_SPACE_RE.sub(" ", s).strip(" ")
+    if not s or len(s) > SCORECARD_MAX_LABEL_LEN:
+        raise ValueError("Criterion label must be 1 to 120 characters.")
+    return s
+
+
+def resolve_scorecard_criterion_label(
+    criterion_id: str,
+    stored_label: str,
+    is_custom_label: Any,
+    enforcer_active: bool = False,
+) -> str:
+    """Resolves dynamic built-in `c7_circuit_breaker` wording when `is_custom_label == 0`."""
+    if str(criterion_id or "") == "c7_circuit_breaker" and int(is_custom_label or 0) == 0:
+        return SCORECARD_C7_ENFORCER_LABEL if enforcer_active else SCORECARD_C7_STANDALONE_LABEL
+    return str(stored_label or "")
+
+
+def _compute_scorecard_tier(pass_c: int, fail_c: int, na_c: int, expected_c: int) -> str:
+    """Pure integer tier classification (`>= 80.0%` => `high` via `pass_c * 5 >= applicable * 4`)."""
+    answered = int(pass_c) + int(fail_c) + int(na_c)
+    applicable = int(expected_c) - int(na_c)
+    if answered < int(expected_c):
+        return "incomplete"
+    if applicable <= 0:
+        return "na"
+    if int(pass_c) * 5 >= applicable * 4:
+        return "high"
+    return "low"
+
+
+def format_scorecard_badge_text(
+    pass_c: int,
+    fail_c: int,
+    na_c: int,
+    expected_c: int,
+    tier: Optional[str],
+) -> str:
+    if not tier:
+        return ""
+    applicable = max(0, int(expected_c) - int(na_c))
+    if tier == "na":
+        return "N/A"
+    if tier == "incomplete":
+        return f"{int(pass_c)}/{applicable}*"
+    return f"{int(pass_c)}/{applicable}"
+
+
+def normalize_process_filter(raw: Optional[str]) -> Optional[str]:
+    """Normalizes `process_filter` (`None`/`""`/`"all"` -> `None`; exact tokens or `fail:<criterion_id>`)."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or s.lower() == "all":
+        return None
+    low = s.lower()
+    if low in SCORECARD_PROCESS_FILTER_EXACT:
+        return low
+    if low.startswith("fail:"):
+        cid = low[5:]
+        if not _SCORECARD_CRITERION_ID_RE.fullmatch(cid):
+            raise ValueError("Invalid process filter criterion.")
+        return f"fail:{cid}"
+    raise ValueError("Invalid process filter.")
+
+
+def classify_process_tier_bucket(sc_row: Optional[Mapping[str, Any]]) -> str:
+    """Maps a `daily_scorecards` summary row (or `None`) to one of the 7 `PROCESS_TIERS_ORDERED` buckets."""
+    if sc_row is None:
+        return "Ungraded"
+    tier = str(sc_row["tier"] or "")
+    if tier == "incomplete":
+        return "Incomplete"
+    exp_c = int(sc_row["expected_count"] or 0)
+    pass_c = int(sc_row["pass_count"] or 0)
+    na_c = int(sc_row["na_count"] or 0)
+    app_c = exp_c - na_c
+    if tier == "na" or app_c <= 0:
+        return "All N/A"
+    if tier == "high":
+        return "100% Clean" if pass_c == app_c else "80–99% (High)"
+    if pass_c * 2 >= app_c:
+        return "50–79% (Low)"
+    return "<50% (Breakdown)"
+
+
+def scorecard_future_date_ceiling_str(now_utc: Optional[dt.datetime] = None) -> str:
+    """Returns the UTC+14 local-calendar ceiling (`YYYY-MM-DD`) so UTC+1..UTC+14 traders
+    clicking their current local date ahead of ET midnight are never blocked."""
+    ref = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=dt.timezone.utc)
+    return (ref + dt.timedelta(hours=14)).date().isoformat()
 
 
 CHART_INDICATOR_SLOT_COUNT = 8
@@ -8876,6 +9037,9 @@ class JournalDB:
                     )
             self.db_path = target
         self._write_lock = threading.RLock()
+        self._sizing_cache_lock = threading.Lock()
+        self._sizing_cache_gen: int = 0
+        self._sizing_cache_data: Optional[Tuple[int, Dict[str, Any]]] = None
         self._wb_dedup_backup_taken_in_session: bool = False
         self.last_webull_dedup_heal: Dict[str, Any] = {
             "healed_duplicates": 0,
@@ -8892,6 +9056,87 @@ class JournalDB:
             "backup_path": None,
         }
         self.init_schema()
+
+    def invalidate_sizing_cache(self) -> None:
+        """Bumps sizing-baseline cache generation and discards any cached global sizing pass."""
+        with self._sizing_cache_lock:
+            self._sizing_cache_gen += 1
+            self._sizing_cache_data = None
+
+    @staticmethod
+    def _recompute_scorecard_summary_for_dates_in_tx(
+        conn: sqlite3.Connection,
+        dates: Optional[Iterable[str]] = None,
+    ) -> None:
+        """Recomputes `daily_scorecards` summaries from `daily_scorecard_items` for the given dates
+        (or all dates when `dates is None`). Deletes any date whose items are all `'open'`."""
+        if dates is None:
+            d_rows = conn.execute(
+                """
+                SELECT DISTINCT trade_date_et AS d FROM daily_scorecard_items
+                UNION
+                SELECT DISTINCT trade_date_et AS d FROM daily_scorecards
+                """
+            ).fetchall()
+            target_dates = [str(r["d"]) for r in d_rows if r["d"]]
+        else:
+            target_dates = sorted({str(d).strip() for d in dates if str(d or "").strip()})
+
+        for d_str in target_dates:
+            rows = conn.execute(
+                "SELECT grade, updated_at_utc FROM daily_scorecard_items WHERE trade_date_et = ?",
+                (d_str,),
+            ).fetchall()
+            expected_c = len(rows)
+            pass_c = 0
+            fail_c = 0
+            na_c = 0
+            max_ts = ""
+            for r in rows:
+                g = str(r["grade"] or "open")
+                if g == "pass":
+                    pass_c += 1
+                elif g == "fail":
+                    fail_c += 1
+                elif g == "na":
+                    na_c += 1
+                u_ts = str(r["updated_at_utc"] or "")
+                if u_ts > max_ts:
+                    max_ts = u_ts
+            answered_c = pass_c + fail_c + na_c
+            if expected_c == 0 or answered_c == 0:
+                conn.execute("DELETE FROM daily_scorecard_items WHERE trade_date_et = ?", (d_str,))
+                conn.execute("DELETE FROM daily_scorecards WHERE trade_date_et = ?", (d_str,))
+            else:
+                tier = _compute_scorecard_tier(pass_c, fail_c, na_c, expected_c)
+                eff_ts = max_ts or now_utc_iso()
+                conn.execute(
+                    """
+                    INSERT INTO daily_scorecards (
+                        trade_date_et, expected_count, pass_count, fail_count, na_count, tier, updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(trade_date_et) DO UPDATE SET
+                        expected_count = excluded.expected_count,
+                        pass_count = excluded.pass_count,
+                        fail_count = excluded.fail_count,
+                        na_count = excluded.na_count,
+                        tier = excluded.tier,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (d_str, expected_c, pass_c, fail_c, na_c, tier, eff_ts),
+                )
+
+    def _recompute_all_daily_scorecard_summaries_in_tx(self, conn: sqlite3.Connection) -> None:
+        self._recompute_scorecard_summary_for_dates_in_tx(conn, dates=None)
+        has_any_sc = conn.execute("SELECT 1 FROM daily_scorecards LIMIT 1").fetchone() is not None
+        if has_any_sc:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                VALUES ('scorecard_min_app_version', ?, ?)
+                """,
+                (SCORECARD_MIN_APP_VERSION, now_utc_iso()),
+            )
 
     def _connect(self) -> sqlite3.Connection:
         if self.db_path != ":memory:":
@@ -9294,6 +9539,40 @@ class JournalDB:
             PRIMARY KEY (symbol, trade_date_et)
         ) WITHOUT ROWID
         """,
+        """
+        CREATE TABLE IF NOT EXISTS scorecard_criteria (
+            criterion_id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            is_custom_label INTEGER NOT NULL DEFAULT 0,
+            telemetry_kind TEXT NOT NULL DEFAULT 'none',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            is_archived INTEGER NOT NULL DEFAULT 0,
+            created_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS daily_scorecard_items (
+            trade_date_et TEXT NOT NULL,
+            criterion_id TEXT NOT NULL,
+            grade TEXT NOT NULL CHECK(grade IN ('pass', 'fail', 'na', 'open')),
+            updated_at_utc TEXT NOT NULL,
+            PRIMARY KEY (trade_date_et, criterion_id)
+        ) WITHOUT ROWID
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_scorecard_items_crit ON daily_scorecard_items(criterion_id, grade, trade_date_et)",
+        """
+        CREATE TABLE IF NOT EXISTS daily_scorecards (
+            trade_date_et TEXT PRIMARY KEY,
+            expected_count INTEGER NOT NULL,
+            pass_count INTEGER NOT NULL,
+            fail_count INTEGER NOT NULL,
+            na_count INTEGER NOT NULL,
+            tier TEXT NOT NULL CHECK(tier IN ('high', 'low', 'na', 'incomplete')),
+            updated_at_utc TEXT NOT NULL
+        ) WITHOUT ROWID
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_daily_scorecards_tier ON daily_scorecards(tier, trade_date_et)",
     )
 
     def init_schema(self) -> None:
@@ -9386,6 +9665,24 @@ class JournalDB:
                     if has_import_files_table
                     else set()
                 )
+                has_scorecard_criteria_tbl = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scorecard_criteria'"
+                    ).fetchone()
+                    is not None
+                )
+                has_daily_scorecard_items_tbl = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'daily_scorecard_items'"
+                    ).fetchone()
+                    is not None
+                )
+                has_daily_scorecards_tbl = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'daily_scorecards'"
+                    ).fetchone()
+                    is not None
+                )
 
                 needs_exec_rebuild = bool(
                     has_exec_table
@@ -9411,6 +9708,14 @@ class JournalDB:
                         or (has_import_files_table and "parser_ver" not in existing_import_files_cols)
                     )
                 )
+                needs_v2_13_scorecard = bool(
+                    has_exec_table
+                    and not (
+                        has_scorecard_criteria_tbl
+                        and has_daily_scorecard_items_tbl
+                        and has_daily_scorecards_tbl
+                    )
+                )
 
                 # Universal pre-migration SQLite backup gate (runs inside BEGIN IMMEDIATE BEFORE any DDL)
                 if has_exec_table and cur_version < target_version:
@@ -9433,6 +9738,9 @@ class JournalDB:
                 elif has_exec_table and needs_v2_11_cols:
                     # One-time verified backup before v2.11 additive multi-leg option spread columns
                     self._create_verified_backup(conn, "pre-v2_11.bak")
+                elif has_exec_table and needs_v2_13_scorecard:
+                    # One-time verified backup before adding v2.13 Daily Trading Discipline Scorecard tables
+                    self._create_verified_backup(conn, "pre-v2_13.bak")
 
                 # Safe in-place `executions` table rebuild (BEFORE _CORE_SCHEMA_DDL creates indexes):
                 # NEVER rename the old `executions` table first (SQLite >= 3.26 rewrites FK targets in `exec_aliases`).
@@ -9592,6 +9900,20 @@ class JournalDB:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_lot_matches_excl_close_date ON lot_matches(is_excluded, close_date_et, close_time_et)"
                 )
+
+                # Idempotently seed the 7 built-in Daily Trading Discipline Scorecard criteria
+                ts_seed = now_utc_iso()
+                for cid, lbl, t_kind, s_ord in SCORECARD_BUILTIN_CRITERIA:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO scorecard_criteria (
+                            criterion_id, label, is_custom_label, telemetry_kind,
+                            sort_order, is_archived, created_at_utc, updated_at_utc
+                        ) VALUES (?, ?, 0, ?, ?, 0, ?, ?)
+                        """,
+                        (cid, lbl, t_kind, s_ord, ts_seed, ts_seed),
+                    )
+                self._recompute_all_daily_scorecard_summaries_in_tx(conn)
 
                 if not has_exec_table:
                     conn.execute(f"PRAGMA user_version = {target_version};")
@@ -11544,6 +11866,7 @@ class JournalDB:
             finally:
                 conn2.close()
 
+            self.invalidate_sizing_cache()
             return {"rekeyed": True, "moved_executions": moved_execs}
 
     # --------------------------------------------------------------------------
@@ -12921,6 +13244,7 @@ class JournalDB:
                 finally:
                     conn3.close()
 
+            self.invalidate_sizing_cache()
         return summary
 
     def record_import_log(self, summary: Dict[str, Any], target_ref: str) -> None:
@@ -14209,6 +14533,7 @@ class JournalDB:
 
                 if reanchored_anns > 0 or reanchored_ovs > 0:
                     self.rebuild_trades()
+                self.invalidate_sizing_cache()
 
             return {
                 "tz_id": tz_norm,
@@ -14543,6 +14868,7 @@ class JournalDB:
                     raise
                 counts = self._restamp_exclusions_in_tx(conn)
                 conn.execute("COMMIT;")
+                self.invalidate_sizing_cache()
                 return counts
             except Exception:
                 try:
@@ -16656,6 +16982,7 @@ class JournalDB:
                     (CURRENT_FIFO_ENGINE_VER, now_utc_iso()),
                 )
                 conn.execute("COMMIT;")
+                self.invalidate_sizing_cache()
                 return {
                     "closed_trades": closed_count,
                     "open_trades": open_count,
@@ -16889,6 +17216,7 @@ class JournalDB:
 
             if needs_full_rebuild:
                 self.rebuild_trades()
+            self.invalidate_sizing_cache()
 
             conn_r = self._connect()
             try:
@@ -17182,6 +17510,7 @@ class JournalDB:
             finally:
                 conn_log.close()
 
+            self.invalidate_sizing_cache()
             return {
                 "expired_count": len(expired_items),
                 "expired_trades": expired_items,
@@ -17260,6 +17589,7 @@ class JournalDB:
                 conn.close()
 
             rb = self.rebuild_trades()
+            self.invalidate_sizing_cache()
             return {
                 "undone": True,
                 "trade_id": tid,
@@ -17312,6 +17642,7 @@ class JournalDB:
                 )
                 counts = self._restamp_exclusions_in_tx(conn)
                 conn.execute("COMMIT;")
+                self.invalidate_sizing_cache()
                 return {"ignore_swing_trades": enabled, **counts}
             except Exception:
                 try:
@@ -17376,6 +17707,7 @@ class JournalDB:
                 )
                 counts = self._restamp_exclusions_in_tx(conn)
                 conn.execute("COMMIT;")
+                self.invalidate_sizing_cache()
                 return {"symbol": sym_norm, "account_scope": scope_norm, **counts}
             except Exception:
                 try:
@@ -17420,6 +17752,7 @@ class JournalDB:
                 removed = int(cur.rowcount or 0) > 0
                 counts = self._restamp_exclusions_in_tx(conn)
                 conn.execute("COMMIT;")
+                self.invalidate_sizing_cache()
                 return {"removed": removed, "symbol": sym_norm, "account_scope": scope_norm, **counts}
             except Exception:
                 try:
@@ -18247,10 +18580,12 @@ class JournalDB:
         self,
         daily_note: Optional[Dict[str, Any]] = None,
         trade_notes: Sequence[Dict[str, Any]] = (),
+        daily_scorecard: Optional[Dict[str, Any]] = None,
+        enforcer_active: bool = False,
     ) -> Dict[str, Any]:
-        """Atomically persists an optional daily note and up to 50 trade notes in a single
-        `BEGIN IMMEDIATE ... COMMIT` SQLite transaction. Skips any `trade_id` not present in
-        `trades` instead of inserting NULL-metadata orphan rows into `trade_annotations`."""
+        """Atomically persists an optional daily note, optional daily scorecard, and up to 50 trade
+        notes in a single `BEGIN IMMEDIATE ... COMMIT` SQLite transaction. Skips any `trade_id` not
+        present in `trades` instead of inserting NULL-metadata orphan rows into `trade_annotations`."""
         ts = now_utc_iso()
 
         norm_daily: Optional[Tuple[str, dt.date, str, List[str], str, str, bool, Optional[str]]] = None
@@ -18288,6 +18623,22 @@ class JournalDB:
                 norm_lbl_opt,
             )
 
+        norm_scorecard: Optional[Tuple[str, Mapping[str, Optional[str]]]] = None
+        if daily_scorecard is not None:
+            if not isinstance(daily_scorecard, dict):
+                raise ValueError("daily_scorecard must be an object")
+            sc_date = str(daily_scorecard.get("trade_date_et") or daily_scorecard.get("date") or "").strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", sc_date):
+                raise ValueError("Invalid trade_date_et in daily_scorecard")
+            try:
+                dt.date.fromisoformat(sc_date)
+            except ValueError as exc:
+                raise ValueError("Invalid trade_date_et in daily_scorecard") from exc
+            sc_grades = daily_scorecard.get("grades")
+            if not isinstance(sc_grades, Mapping):
+                raise ValueError("daily_scorecard.grades must be an object")
+            norm_scorecard = (sc_date, sc_grades)
+
         if trade_notes is None:
             raw_trade_items: List[Any] = []
         elif isinstance(trade_notes, (list, tuple)):
@@ -18315,9 +18666,10 @@ class JournalDB:
                 t_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
             norm_trades.append((tid, t_notes, t_tags))
 
-        if norm_daily is None and not norm_trades:
+        if norm_daily is None and norm_scorecard is None and not norm_trades:
             return {
                 "daily_saved": False,
+                "scorecard_saved": False,
                 "trades_saved": 0,
                 "skipped_trade_ids": [],
                 "updated_at_utc": ts,
@@ -18325,6 +18677,8 @@ class JournalDB:
 
         daily_saved = False
         daily_meta_out: Dict[str, Any] = {}
+        scorecard_saved = False
+        scorecard_out: Optional[Dict[str, Any]] = None
         trades_saved = 0
         skipped_missing_trade_ids: List[str] = []
 
@@ -18467,6 +18821,17 @@ class JournalDB:
                         )
                         trades_saved += 1
 
+                    if norm_scorecard is not None:
+                        sc_date_s, sc_grades_map = norm_scorecard
+                        scorecard_out = self._save_daily_scorecard_in_tx(
+                            conn,
+                            sc_date_s,
+                            sc_grades_map,
+                            ts=ts,
+                            enforcer_active=enforcer_active,
+                        )
+                        scorecard_saved = True
+
                     conn.execute("COMMIT;")
                 except Exception:
                     try:
@@ -18479,13 +18844,1189 @@ class JournalDB:
 
         out_res: Dict[str, Any] = {
             "daily_saved": daily_saved,
+            "scorecard_saved": scorecard_saved,
             "trades_saved": trades_saved,
             "skipped_trade_ids": skipped_missing_trade_ids,
             "updated_at_utc": ts,
         }
         if daily_meta_out:
             out_res.update(daily_meta_out)
+        if scorecard_out is not None:
+            out_res["daily_scorecard"] = scorecard_out
         return out_res
+
+    # --------------------------------------------------------------------------
+    # Daily Trading Discipline Scorecard CRUD & Session Honesty Telemetry
+    # --------------------------------------------------------------------------
+
+    def _list_scorecard_criteria_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        include_archived: bool = True,
+        enforcer_active: bool = False,
+    ) -> List[Dict[str, Any]]:
+        where_arch = "" if include_archived else "WHERE is_archived = 0"
+        crit_rows = conn.execute(
+            f"""
+            SELECT criterion_id, label, is_custom_label, telemetry_kind,
+                   sort_order, is_archived, created_at_utc, updated_at_utc
+              FROM scorecard_criteria
+              {where_arch}
+             ORDER BY is_archived ASC, sort_order ASC, created_at_utc ASC, criterion_id ASC
+            """
+        ).fetchall()
+        counts_map: Dict[str, Tuple[int, int]] = {}
+        for cr in conn.execute(
+            """
+            SELECT criterion_id,
+                   SUM(CASE WHEN grade IN ('pass', 'fail', 'na') THEN 1 ELSE 0 END) AS graded_cnt,
+                   SUM(CASE WHEN grade = 'fail' THEN 1 ELSE 0 END) AS fail_cnt
+              FROM daily_scorecard_items
+             GROUP BY criterion_id
+            """
+        ).fetchall():
+            counts_map[str(cr["criterion_id"])] = (
+                int(cr["graded_cnt"] or 0),
+                int(cr["fail_cnt"] or 0),
+            )
+        out: List[Dict[str, Any]] = []
+        for r in crit_rows:
+            cid = str(r["criterion_id"])
+            g_cnt, f_cnt = counts_map.get(cid, (0, 0))
+            is_cust_lbl = bool(int(r["is_custom_label"] or 0))
+            disp_lbl = resolve_scorecard_criterion_label(
+                cid, str(r["label"] or ""), is_cust_lbl, enforcer_active=enforcer_active
+            )
+            out.append(
+                {
+                    "criterion_id": cid,
+                    "label": disp_lbl,
+                    "is_builtin": cid in SCORECARD_BUILTIN_BY_ID,
+                    "is_custom_label": is_cust_lbl,
+                    "telemetry_kind": str(r["telemetry_kind"] or "none"),
+                    "sort_order": int(r["sort_order"] or 0),
+                    "is_archived": bool(int(r["is_archived"] or 0)),
+                    "graded_days_count": g_cnt,
+                    "failed_days_count": f_cnt,
+                    "created_at_utc": str(r["created_at_utc"] or ""),
+                    "updated_at_utc": str(r["updated_at_utc"] or ""),
+                }
+            )
+        return out
+
+    def list_scorecard_criteria(
+        self,
+        include_archived: bool = True,
+        enforcer_active: bool = False,
+    ) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN DEFERRED;")
+            res = self._list_scorecard_criteria_in_tx(
+                conn,
+                include_archived=include_archived,
+                enforcer_active=enforcer_active,
+            )
+            conn.execute("COMMIT;")
+            return res
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            conn.close()
+
+    def save_scorecard_criteria_mutation(
+        self,
+        action: str,
+        payload: Optional[Mapping[str, Any]] = None,
+        enforcer_active: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically mutates `scorecard_criteria`:
+        - `add`: caps 20 active / 64 total, 1..120 char label
+        - `update`: edit label (`is_custom_label=1`), `telemetry_kind`, `sort_order`, or batch `order` list
+        - `archive`: guards `remaining_active >= 1`, removes `'open'` items for that criterion & recomputes summaries
+        - `unarchive`: guards active cap `< 20`
+        - `delete`: custom `cust_*` only with 0 answered grades, guards `remaining_active >= 1`, cleans `'open'` items
+        - `reset_builtins`: restores the 7 built-ins (`is_custom_label=0`, default `telemetry_kind`, `is_archived=0`)."""
+        act = str(action or "").strip().lower()
+        if act not in ("add", "update", "archive", "unarchive", "delete", "reset_builtins"):
+            raise ValueError("Unsupported scorecard criteria action.")
+        pl: Dict[str, Any] = dict(payload) if isinstance(payload, Mapping) else {}
+        ts = now_utc_iso()
+        affected_cid: Optional[str] = None
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    all_rows = conn.execute(
+                        "SELECT criterion_id, label, is_custom_label, telemetry_kind, sort_order, is_archived FROM scorecard_criteria"
+                    ).fetchall()
+                    by_id: Dict[str, sqlite3.Row] = {str(r["criterion_id"]): r for r in all_rows}
+                    active_ids = {cid for cid, r in by_id.items() if int(r["is_archived"] or 0) == 0}
+
+                    if act == "add":
+                        if len(by_id) >= SCORECARD_MAX_TOTAL_CRITERIA:
+                            raise ValueError(
+                                f"Maximum of {SCORECARD_MAX_TOTAL_CRITERIA} total scorecard criteria reached."
+                            )
+                        if len(active_ids) >= SCORECARD_MAX_ACTIVE_CRITERIA:
+                            raise ValueError(
+                                f"Maximum of {SCORECARD_MAX_ACTIVE_CRITERIA} active scorecard criteria reached. Archive one before adding another."
+                            )
+                        norm_lbl = normalize_scorecard_label(pl.get("label"))
+                        t_kind = str(pl.get("telemetry_kind") or "none").strip().lower()
+                        if t_kind not in SCORECARD_TELEMETRY_KINDS:
+                            raise ValueError("Invalid telemetry_kind for scorecard criterion.")
+                        max_so = max(
+                            (int(r["sort_order"] or 0) for r in all_rows if int(r["is_archived"] or 0) == 0),
+                            default=0,
+                        )
+                        new_so = max_so + 1
+                        if "sort_order" in pl and pl["sort_order"] is not None:
+                            if (
+                                isinstance(pl["sort_order"], bool)
+                                or not isinstance(pl["sort_order"], int)
+                                or not (-1_000_000 <= int(pl["sort_order"]) <= 1_000_000)
+                            ):
+                                raise ValueError("Invalid sort_order.")
+                            new_so = int(pl["sort_order"])
+                        new_cid = ""
+                        for _ in range(16):
+                            cand = f"cust_{secrets.token_hex(4)}"
+                            if cand not in by_id:
+                                new_cid = cand
+                                break
+                        if not new_cid:
+                            raise RuntimeError("Could not allocate unique scorecard criterion_id.")
+                        conn.execute(
+                            """
+                            INSERT INTO scorecard_criteria (
+                                criterion_id, label, is_custom_label, telemetry_kind,
+                                sort_order, is_archived, created_at_utc, updated_at_utc
+                            ) VALUES (?, ?, 1, ?, ?, 0, ?, ?)
+                            """,
+                            (new_cid, norm_lbl, t_kind, new_so, ts, ts),
+                        )
+                        affected_cid = new_cid
+
+                    elif act == "update":
+                        raw_order = pl.get("order")
+                        if raw_order is not None and not pl.get("criterion_id"):
+                            if not isinstance(raw_order, list) or not raw_order:
+                                raise ValueError("order must be a non-empty list of criterion IDs.")
+                            seen_ord: Set[str] = set()
+                            for idx_o, raw_cid in enumerate(raw_order, start=1):
+                                cid_o = str(raw_cid or "").strip()
+                                if cid_o not in by_id or cid_o in seen_ord:
+                                    raise ValueError("Unknown or duplicate criterion_id in order.")
+                                seen_ord.add(cid_o)
+                                conn.execute(
+                                    "UPDATE scorecard_criteria SET sort_order = ?, updated_at_utc = ? WHERE criterion_id = ?",
+                                    (idx_o, ts, cid_o),
+                                )
+                        else:
+                            cid = str(pl.get("criterion_id") or "").strip()
+                            if cid not in by_id:
+                                raise ValueError("Unknown scorecard criterion_id.")
+                            cur_r = by_id[cid]
+                            new_lbl = str(cur_r["label"] or "")
+                            new_is_cust = int(cur_r["is_custom_label"] or 0)
+                            new_tk = str(cur_r["telemetry_kind"] or "none")
+                            new_so = int(cur_r["sort_order"] or 0)
+                            changed = False
+                            if "label" in pl and pl["label"] is not None:
+                                cand_lbl = normalize_scorecard_label(pl["label"])
+                                cur_resolved = resolve_scorecard_criterion_label(
+                                    cid,
+                                    str(cur_r["label"] or ""),
+                                    int(cur_r["is_custom_label"] or 0),
+                                    enforcer_active=enforcer_active,
+                                )
+                                builtin_meta = SCORECARD_BUILTIN_BY_ID.get(cid)
+                                if builtin_meta is not None:
+                                    builtin_defaults = {builtin_meta[0]}
+                                    if cid == "c7_circuit_breaker":
+                                        builtin_defaults.add(SCORECARD_C7_ENFORCER_LABEL)
+                                        builtin_defaults.add(SCORECARD_C7_STANDALONE_LABEL)
+                                    if cand_lbl in builtin_defaults:
+                                        new_lbl = builtin_meta[0]
+                                        new_is_cust = 0
+                                    elif cand_lbl != cur_resolved:
+                                        new_lbl = cand_lbl
+                                        new_is_cust = 1
+                                elif cand_lbl != cur_resolved:
+                                    new_lbl = cand_lbl
+                                    new_is_cust = 1
+                                changed = True
+                            if "telemetry_kind" in pl and pl["telemetry_kind"] is not None:
+                                tk_in = str(pl["telemetry_kind"]).strip().lower()
+                                if tk_in not in SCORECARD_TELEMETRY_KINDS:
+                                    raise ValueError("Invalid telemetry_kind for scorecard criterion.")
+                                new_tk = tk_in
+                                changed = True
+                            if "sort_order" in pl and pl["sort_order"] is not None:
+                                if (
+                                    isinstance(pl["sort_order"], bool)
+                                    or not isinstance(pl["sort_order"], int)
+                                    or not (-1_000_000 <= int(pl["sort_order"]) <= 1_000_000)
+                                ):
+                                    raise ValueError("Invalid sort_order.")
+                                new_so = int(pl["sort_order"])
+                                changed = True
+                            if not changed:
+                                raise ValueError("No editable fields supplied for update.")
+                            conn.execute(
+                                """
+                                UPDATE scorecard_criteria
+                                   SET label = ?, is_custom_label = ?, telemetry_kind = ?,
+                                       sort_order = ?, updated_at_utc = ?
+                                 WHERE criterion_id = ?
+                                """,
+                                (new_lbl, new_is_cust, new_tk, new_so, ts, cid),
+                            )
+                            affected_cid = cid
+
+                    elif act == "archive":
+                        cid = str(pl.get("criterion_id") or "").strip()
+                        if cid not in by_id:
+                            raise ValueError("Unknown scorecard criterion_id.")
+                        remaining_active = len(active_ids - {cid})
+                        if remaining_active < 1:
+                            raise ValueError("At least one active scorecard criterion is required.")
+                        conn.execute(
+                            "UPDATE scorecard_criteria SET is_archived = 1, updated_at_utc = ? WHERE criterion_id = ?",
+                            (ts, cid),
+                        )
+                        open_dates = [
+                            str(r["trade_date_et"])
+                            for r in conn.execute(
+                                "SELECT DISTINCT trade_date_et FROM daily_scorecard_items WHERE criterion_id = ? AND grade = 'open'",
+                                (cid,),
+                            ).fetchall()
+                        ]
+                        if open_dates:
+                            conn.execute(
+                                "DELETE FROM daily_scorecard_items WHERE criterion_id = ? AND grade = 'open'",
+                                (cid,),
+                            )
+                            self._recompute_scorecard_summary_for_dates_in_tx(conn, open_dates)
+                        affected_cid = cid
+
+                    elif act == "unarchive":
+                        cid = str(pl.get("criterion_id") or "").strip()
+                        if cid not in by_id:
+                            raise ValueError("Unknown scorecard criterion_id.")
+                        if cid not in active_ids:
+                            if len(active_ids) >= SCORECARD_MAX_ACTIVE_CRITERIA:
+                                raise ValueError(
+                                    f"Maximum of {SCORECARD_MAX_ACTIVE_CRITERIA} active scorecard criteria reached."
+                                )
+                            conn.execute(
+                                "UPDATE scorecard_criteria SET is_archived = 0, updated_at_utc = ? WHERE criterion_id = ?",
+                                (ts, cid),
+                            )
+                        affected_cid = cid
+
+                    elif act == "delete":
+                        cid = str(pl.get("criterion_id") or "").strip()
+                        if cid not in by_id:
+                            raise ValueError("Unknown scorecard criterion_id.")
+                        if cid in SCORECARD_BUILTIN_BY_ID:
+                            raise ValueError("Built-in criteria cannot be deleted; archive them instead.")
+                        ans_row = conn.execute(
+                            "SELECT COUNT(*) AS c FROM daily_scorecard_items WHERE criterion_id = ? AND grade IN ('pass', 'fail', 'na')",
+                            (cid,),
+                        ).fetchone()
+                        if int((ans_row["c"] if ans_row else 0) or 0) > 0:
+                            raise ValueError("Cannot delete a criterion with graded sessions; archive it instead.")
+                        if cid in active_ids and len(active_ids - {cid}) < 1:
+                            raise ValueError("At least one active scorecard criterion is required.")
+                        open_dates = [
+                            str(r["trade_date_et"])
+                            for r in conn.execute(
+                                "SELECT DISTINCT trade_date_et FROM daily_scorecard_items WHERE criterion_id = ? AND grade = 'open'",
+                                (cid,),
+                            ).fetchall()
+                        ]
+                        if open_dates:
+                            conn.execute(
+                                "DELETE FROM daily_scorecard_items WHERE criterion_id = ? AND grade = 'open'",
+                                (cid,),
+                            )
+                            self._recompute_scorecard_summary_for_dates_in_tx(conn, open_dates)
+                        conn.execute("DELETE FROM scorecard_criteria WHERE criterion_id = ?", (cid,))
+                        affected_cid = cid
+
+                    elif act == "reset_builtins":
+                        projected_active = active_ids | set(SCORECARD_BUILTIN_BY_ID.keys())
+                        if len(projected_active) > SCORECARD_MAX_ACTIVE_CRITERIA:
+                            raise ValueError(
+                                f"Restoring all built-in defaults would exceed the maximum of {SCORECARD_MAX_ACTIVE_CRITERIA} active criteria. Archive custom rules first."
+                            )
+                        for b_cid, b_lbl, b_tk, b_so in SCORECARD_BUILTIN_CRITERIA:
+                            conn.execute(
+                                """
+                                INSERT INTO scorecard_criteria (
+                                    criterion_id, label, is_custom_label, telemetry_kind,
+                                    sort_order, is_archived, created_at_utc, updated_at_utc
+                                ) VALUES (?, ?, 0, ?, ?, 0, ?, ?)
+                                ON CONFLICT(criterion_id) DO UPDATE SET
+                                    label = excluded.label,
+                                    is_custom_label = 0,
+                                    telemetry_kind = excluded.telemetry_kind,
+                                    sort_order = excluded.sort_order,
+                                    is_archived = 0,
+                                    updated_at_utc = excluded.updated_at_utc
+                                """,
+                                (b_cid, b_lbl, b_tk, b_so, ts, ts),
+                            )
+
+                    criteria_out = self._list_scorecard_criteria_in_tx(
+                        conn, include_archived=True, enforcer_active=enforcer_active
+                    )
+                    conn.execute("COMMIT;")
+                    return {
+                        "ok": True,
+                        "action": act,
+                        "criterion_id": affected_cid,
+                        "criteria": criteria_out,
+                    }
+                except Exception:
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+    def _build_day_scorecard_payload_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        trade_date_et: str,
+        *,
+        enforcer_active: bool = False,
+    ) -> Dict[str, Any]:
+        crit_rows = conn.execute(
+            """
+            SELECT criterion_id, label, is_custom_label, telemetry_kind, sort_order, is_archived
+              FROM scorecard_criteria
+             ORDER BY is_archived ASC, sort_order ASC, created_at_utc ASC, criterion_id ASC
+            """
+        ).fetchall()
+        item_rows = conn.execute(
+            "SELECT criterion_id, grade, updated_at_utc FROM daily_scorecard_items WHERE trade_date_et = ?",
+            (trade_date_et,),
+        ).fetchall()
+        sum_row = conn.execute(
+            "SELECT expected_count, pass_count, fail_count, na_count, tier, updated_at_utc FROM daily_scorecards WHERE trade_date_et = ?",
+            (trade_date_et,),
+        ).fetchone()
+
+        item_map: Dict[str, Tuple[str, str]] = {
+            str(r["criterion_id"]): (str(r["grade"] or "open"), str(r["updated_at_utc"] or ""))
+            for r in item_rows
+        }
+        crit_by_id: Dict[str, sqlite3.Row] = {str(r["criterion_id"]): r for r in crit_rows}
+
+        def _fmt_item(r: sqlite3.Row, grade: str, upd_ts: Optional[str]) -> Dict[str, Any]:
+            cid = str(r["criterion_id"])
+            is_cust_lbl = bool(int(r["is_custom_label"] or 0))
+            return {
+                "criterion_id": cid,
+                "label": resolve_scorecard_criterion_label(
+                    cid, str(r["label"] or ""), is_cust_lbl, enforcer_active=enforcer_active
+                ),
+                "is_builtin": cid in SCORECARD_BUILTIN_BY_ID,
+                "is_custom_label": is_cust_lbl,
+                "telemetry_kind": str(r["telemetry_kind"] or "none"),
+                "sort_order": int(r["sort_order"] or 0),
+                "is_archived": bool(int(r["is_archived"] or 0)),
+                "grade": grade,
+                "updated_at_utc": upd_ts,
+            }
+
+        if sum_row is None or not item_map:
+            active_items = [
+                _fmt_item(r, "open", None)
+                for r in crit_rows
+                if int(r["is_archived"] or 0) == 0
+            ]
+            exp_c = len(active_items)
+            return {
+                "trade_date_et": trade_date_et,
+                "status": "ungraded",
+                "graded": False,
+                "tier": None,
+                "pass_count": 0,
+                "fail_count": 0,
+                "na_count": 0,
+                "open_count": exp_c,
+                "expected_count": exp_c,
+                "applicable_count": exp_c,
+                "score_pct": None,
+                "badge_text": "",
+                "items": active_items,
+                "newer_ungraded_criteria": [],
+                "updated_at_utc": None,
+            }
+
+        items_out: List[Dict[str, Any]] = []
+        newer_out: List[Dict[str, Any]] = []
+        for r in crit_rows:
+            cid = str(r["criterion_id"])
+            if cid in item_map:
+                g_s, u_ts = item_map[cid]
+                items_out.append(_fmt_item(r, g_s, u_ts))
+            elif int(r["is_archived"] or 0) == 0:
+                newer_out.append(_fmt_item(r, "open", None))
+        # Preserve any orphaned criterion_id still present in items (defensive)
+        for cid, (g_s, u_ts) in item_map.items():
+            if cid not in crit_by_id:
+                items_out.append(
+                    {
+                        "criterion_id": cid,
+                        "label": cid,
+                        "is_builtin": cid in SCORECARD_BUILTIN_BY_ID,
+                        "is_custom_label": True,
+                        "telemetry_kind": "none",
+                        "sort_order": 999,
+                        "is_archived": True,
+                        "grade": g_s,
+                        "updated_at_utc": u_ts,
+                    }
+                )
+
+        exp_c = int(sum_row["expected_count"] or 0)
+        pass_c = int(sum_row["pass_count"] or 0)
+        fail_c = int(sum_row["fail_count"] or 0)
+        na_c = int(sum_row["na_count"] or 0)
+        open_c = max(0, exp_c - pass_c - fail_c - na_c)
+        app_c = max(0, exp_c - na_c)
+        tier_s = str(sum_row["tier"] or "incomplete")
+        score_pct: Optional[float] = (
+            round(100.0 * pass_c / app_c, 1) if (tier_s in ("high", "low") and app_c > 0) else None
+        )
+        return {
+            "trade_date_et": trade_date_et,
+            "status": "complete" if tier_s in ("high", "low", "na") else "incomplete",
+            "graded": True,
+            "tier": tier_s,
+            "pass_count": pass_c,
+            "fail_count": fail_c,
+            "na_count": na_c,
+            "open_count": open_c,
+            "expected_count": exp_c,
+            "applicable_count": app_c,
+            "score_pct": score_pct,
+            "badge_text": format_scorecard_badge_text(pass_c, fail_c, na_c, exp_c, tier_s),
+            "items": items_out,
+            "newer_ungraded_criteria": newer_out,
+            "updated_at_utc": str(sum_row["updated_at_utc"] or ""),
+        }
+
+    def _save_daily_scorecard_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        trade_date_et: str,
+        grades: Mapping[str, Optional[str]],
+        *,
+        ts: str,
+        enforcer_active: bool = False,
+        now_utc: Optional[dt.datetime] = None,
+    ) -> Dict[str, Any]:
+        d_s = str(trade_date_et or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_s):
+            raise ValueError("Invalid trade_date_et (expected YYYY-MM-DD).")
+        try:
+            dt.date.fromisoformat(d_s)
+        except ValueError as exc:
+            raise ValueError("Invalid trade_date_et (expected YYYY-MM-DD).") from exc
+        if d_s > scorecard_future_date_ceiling_str(now_utc):
+            raise ValueError("Cannot grade a future session date.")
+        if not isinstance(grades, Mapping):
+            raise ValueError("grades must be an object mapping criterion_id to grade.")
+
+        crit_rows = conn.execute(
+            "SELECT criterion_id, is_archived FROM scorecard_criteria"
+        ).fetchall()
+        known_cids: Dict[str, bool] = {
+            str(r["criterion_id"]): bool(int(r["is_archived"] or 0)) for r in crit_rows
+        }
+        active_cids = [cid for cid, is_arch in known_cids.items() if not is_arch]
+
+        norm_input: Dict[str, str] = {}
+        for raw_cid, raw_g in grades.items():
+            cid = str(raw_cid or "").strip()
+            if cid not in known_cids:
+                raise ValueError("Unknown scorecard criterion_id.")
+            if raw_g is None or str(raw_g).strip() == "":
+                g_s = "open"
+            else:
+                g_s = str(raw_g).strip().lower()
+                if g_s not in SCORECARD_VALID_GRADES:
+                    raise ValueError("Invalid grade value (expected pass, fail, na, or open).")
+            norm_input[cid] = g_s
+
+        existing_rows = conn.execute(
+            "SELECT criterion_id, grade FROM daily_scorecard_items WHERE trade_date_et = ?",
+            (d_s,),
+        ).fetchall()
+        existing_map: Dict[str, str] = {
+            str(r["criterion_id"]): str(r["grade"] or "open") for r in existing_rows
+        }
+
+        final_grades: Dict[str, str] = {}
+        archived_removed_cids: List[str] = []
+        if not existing_map:
+            # First-time grade on `d_s`: snapshot all currently active criteria (defaulting omitted to 'open')
+            for cid in active_cids:
+                final_grades[cid] = norm_input.get(cid, "open")
+            for cid, g_s in norm_input.items():
+                if known_cids.get(cid, False) and g_s != "open":
+                    raise ValueError("Cannot grade an archived criterion on a session where it was not previously graded.")
+                if cid not in final_grades and g_s != "open":
+                    final_grades[cid] = g_s
+        elif len(norm_input) == 0:
+            # Explicit empty map clears all grades on an already-graded day
+            final_grades = {}
+        else:
+            # Preserve existing historical item set + accept any newer active criterion explicitly graded
+            final_grades = dict(existing_map)
+            for cid, g_s in norm_input.items():
+                if cid in final_grades:
+                    if known_cids.get(cid, False) and g_s == "open":
+                        final_grades.pop(cid, None)
+                        archived_removed_cids.append(cid)
+                    else:
+                        final_grades[cid] = g_s
+                elif g_s != "open":
+                    if known_cids.get(cid, False):
+                        raise ValueError("Cannot grade an archived criterion on a session where it was not previously graded.")
+                    final_grades[cid] = g_s
+
+        answered_c = sum(1 for g in final_grades.values() if g in ("pass", "fail", "na"))
+        if answered_c == 0:
+            conn.execute("DELETE FROM daily_scorecard_items WHERE trade_date_et = ?", (d_s,))
+            conn.execute("DELETE FROM daily_scorecards WHERE trade_date_et = ?", (d_s,))
+        else:
+            for rm_cid in archived_removed_cids:
+                conn.execute(
+                    "DELETE FROM daily_scorecard_items WHERE trade_date_et = ? AND criterion_id = ?",
+                    (d_s, rm_cid),
+                )
+            for cid, g_s in final_grades.items():
+                conn.execute(
+                    """
+                    INSERT INTO daily_scorecard_items (trade_date_et, criterion_id, grade, updated_at_utc)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(trade_date_et, criterion_id) DO UPDATE SET
+                        grade = excluded.grade,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (d_s, cid, g_s, ts),
+                )
+            exp_c = len(final_grades)
+            pass_c = sum(1 for g in final_grades.values() if g == "pass")
+            fail_c = sum(1 for g in final_grades.values() if g == "fail")
+            na_c = sum(1 for g in final_grades.values() if g == "na")
+            tier_s = _compute_scorecard_tier(pass_c, fail_c, na_c, exp_c)
+            conn.execute(
+                """
+                INSERT INTO daily_scorecards (
+                    trade_date_et, expected_count, pass_count, fail_count, na_count, tier, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trade_date_et) DO UPDATE SET
+                    expected_count = excluded.expected_count,
+                    pass_count = excluded.pass_count,
+                    fail_count = excluded.fail_count,
+                    na_count = excluded.na_count,
+                    tier = excluded.tier,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (d_s, exp_c, pass_c, fail_c, na_c, tier_s, ts),
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO journal_meta (meta_key, meta_value, updated_at_utc)
+                VALUES ('scorecard_min_app_version', ?, ?)
+                """,
+                (SCORECARD_MIN_APP_VERSION, ts),
+            )
+
+        return self._build_day_scorecard_payload_in_tx(conn, d_s, enforcer_active=enforcer_active)
+
+    def save_daily_scorecard(
+        self,
+        trade_date_et: str,
+        grades: Mapping[str, Optional[str]],
+        *,
+        enforcer_active: bool = False,
+        now_utc: Optional[dt.datetime] = None,
+    ) -> Dict[str, Any]:
+        ts = now_utc_iso()
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    out = self._save_daily_scorecard_in_tx(
+                        conn,
+                        trade_date_et,
+                        grades,
+                        ts=ts,
+                        enforcer_active=enforcer_active,
+                        now_utc=now_utc,
+                    )
+                    conn.execute("COMMIT;")
+                    return out
+                except Exception:
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _scan_trade_executions_for_tids(
+        conn: sqlite3.Connection,
+        tids: Sequence[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Runs the exact same ECN-sweep-coalesced execution scan as `_scan_closed_trade_executions`
+        scoped strictly to explicit `tids` (so open-partial trades closing lots on a session are included)."""
+        clean_tids = sorted({str(t) for t in tids if t})
+        if not clean_tids:
+            return {}
+        ph = ",".join("?" for _ in clean_tids)
+        return JournalDB._scan_closed_trade_executions(
+            conn,
+            f"AND trade_id IN ({ph})",
+            clean_tids,
+            include_open=True,
+        )
+
+    def _get_cached_global_sizing_baselines(self) -> Dict[str, Any]:
+        """Generation-cached global `_classify_trade_sizing_baselines` over all non-excluded
+        CLOSED trades, invalidated on every execution/trade/exclusion/override/timezone/restore mutation."""
+        with self._sizing_cache_lock:
+            gen = self._sizing_cache_gen
+            if self._sizing_cache_data is not None and self._sizing_cache_data[0] == gen:
+                return self._sizing_cache_data[1]
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN DEFERRED;")
+            rows = conn.execute(
+                """
+                SELECT trade_id, symbol, underlying, asset_type, multiplier,
+                       entry_time_utc, exit_time_utc, entry_date_et, trade_date_et,
+                       total_shares, avg_entry, legs_json
+                  FROM trades
+                 WHERE status = 'CLOSED'
+                   AND is_excluded = 0
+                 ORDER BY exit_time_utc ASC, trade_id ASC
+                """
+            ).fetchall()
+            exec_scan = self._scan_closed_trade_executions(conn, "", [])
+            conn.execute("COMMIT;")
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            conn.close()
+
+        sizing_inputs: List[Dict[str, Any]] = []
+        for tr in rows:
+            tid_s = str(tr["trade_id"])
+            sh_d = to_decimal(tr["total_shares"], DEC_ZERO) or DEC_ZERO
+            scan_i = exec_scan.get(tid_s)
+            peak_qty_d = scan_i["peak_qty"] if (scan_i and scan_i["peak_qty"] > DEC_ZERO) else sh_d
+            mult_d = to_decimal(tr["multiplier"], DEC_ONE) or DEC_ONE
+            avg_ent_d = to_decimal(tr["avg_entry"], DEC_ZERO) or DEC_ZERO
+            ldoc_st = parse_trade_legs_json(tr["legs_json"])
+            sizing_inputs.append(
+                {
+                    "trade_id": tid_s,
+                    "exit_d_str": str(tr["trade_date_et"] or tr["entry_date_et"] or ""),
+                    "exit_time_utc": str(tr["exit_time_utc"] or ""),
+                    "entry_time_utc": str(tr["entry_time_utc"] or ""),
+                    "asset_lbl": _normalize_asset_type_label(tr["asset_type"]),
+                    "symbol": str(tr["symbol"] or ""),
+                    "underlying": str(tr["underlying"] or tr["symbol"] or ""),
+                    "sh_d": sh_d,
+                    "peak_qty_d": peak_qty_d,
+                    "avg_entry_d": avg_ent_d,
+                    "mult_d": mult_d,
+                    "ldoc": ldoc_st,
+                }
+            )
+        result = self._classify_trade_sizing_baselines(sizing_inputs)
+        with self._sizing_cache_lock:
+            if self._sizing_cache_gen == gen:
+                self._sizing_cache_data = (gen, result)
+        return result
+
+    @classmethod
+    def _compute_post_loss_sizeup_by_day(
+        cls,
+        records: Sequence[Dict[str, Any]],
+        scratch_tol: float,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Spread-safe, strictly causal same-day post-loss notional size-up detector (`>1.25x`
+        same-asset-type entry notional after a same-account losing close event).
+        Shared between `get_day_scorecard_telemetry` and `get_detailed_stats`."""
+        close_events: Dict[Tuple[str, str], Dict[int, List[Dict[str, Any]]]] = collections.defaultdict(
+            lambda: collections.defaultdict(list)
+        )
+        entries_by_day_acct: Dict[Tuple[str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+
+        for rec in records:
+            d_close = str(rec.get("close_date_et") or "").strip()
+            d_entry = str(rec.get("entry_date_et") or d_close).strip()
+            acct = str(rec.get("account") or "").strip().upper()
+            e_ep = cls._parse_utc_iso_epoch(rec.get("entry_time_utc"))
+            c_ep = cls._parse_utc_iso_epoch(rec.get("close_time_utc"))
+            carried_in = bool(d_entry and d_close and d_entry != d_close)
+            item = {
+                "trade_id": str(rec.get("trade_id") or ""),
+                "asset_type": str(rec.get("asset_type") or "").strip().upper(),
+                "entry_notional": float(rec.get("entry_notional") or 0.0),
+                "active_pnl": float(rec.get("active_pnl") or 0.0),
+                "entry_ep": e_ep,
+                "close_ep": c_ep,
+                "carried_in": carried_in,
+            }
+            if d_close and c_ep is not None:
+                close_events[(d_close, acct)][c_ep].append(item)
+            if not carried_in and d_entry and e_ep is not None:
+                entries_by_day_acct[(d_entry, acct)].append(item)
+
+        per_day: Dict[str, Dict[str, Any]] = {}
+        for (d_k, acct), entries in entries_by_day_acct.items():
+            ev_map = close_events.get((d_k, acct)) or {}
+            ev_sorted = [(ts, ev_map[ts]) for ts in sorted(ev_map.keys())]
+            entries_sorted = sorted(entries, key=lambda x: (int(x["entry_ep"]), x["trade_id"]))
+            for cand in entries_sorted:
+                e_ep = int(cand["entry_ep"])
+                latest_ev: Optional[Tuple[float, Dict[str, float]]] = None
+                for c_ts, items in ev_sorted:
+                    if c_ts > e_ep:
+                        break
+                    valid = []
+                    for it in items:
+                        if it["trade_id"] == cand["trade_id"]:
+                            continue
+                        if c_ts == e_ep:
+                            it_en = it["entry_ep"]
+                            if not it["carried_in"] and (it_en is None or it_en >= e_ep):
+                                continue
+                        valid.append(it)
+                    if not valid:
+                        continue
+                    ev_pnl = sum(x["active_pnl"] for x in valid)
+                    ev_not: Dict[str, float] = collections.defaultdict(float)
+                    for x in valid:
+                        if x["entry_notional"] > 0:
+                            ev_not[x["asset_type"]] += x["entry_notional"]
+                    latest_ev = (ev_pnl, ev_not)
+                if latest_ev is not None and round(latest_ev[0], 2) < -scratch_tol:
+                    prior_not = latest_ev[1].get(cand["asset_type"], 0.0)
+                    if prior_not > 0 and cand["entry_notional"] > 0:
+                        ratio = cand["entry_notional"] / prior_not
+                        slot = per_day.setdefault(
+                            d_k,
+                            {"post_loss_sizeup_count": 0, "max_post_loss_ratio": None},
+                        )
+                        if slot["max_post_loss_ratio"] is None or ratio > slot["max_post_loss_ratio"]:
+                            slot["max_post_loss_ratio"] = round(ratio, 2)
+                        if ratio > 1.25:
+                            slot["post_loss_sizeup_count"] += 1
+        return per_day
+
+    def get_day_scorecard_telemetry(
+        self,
+        trade_date_et: str,
+        pnl_mode: str = "net",
+        scratch_threshold: float = 0.0,
+        active_account: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Lazy session-wide Honesty-Check telemetry anchored strictly to `close_date_et == trade_date_et`
+        across ALL non-excluded trades (`is_excluded = 0`, all accounts, ignoring ticker/price filters,
+        honoring `pnl_mode` and `scratch_threshold`)."""
+        d_s = str(trade_date_et or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_s):
+            raise ValueError("Invalid trade_date_et (expected YYYY-MM-DD).")
+        try:
+            dt.date.fromisoformat(d_s)
+        except ValueError as exc:
+            raise ValueError("Invalid trade_date_et (expected YYYY-MM-DD).") from exc
+
+        pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
+        scratch_tol = abs(float(scratch_threshold or 0.0))
+        acct_u = str(active_account or "").strip().upper()
+        if acct_u == "ALL":
+            acct_u = ""
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN DEFERRED;")
+            lot_rows = conn.execute(
+                """
+                SELECT lm.match_id, lm.trade_id, lm.account, lm.symbol, lm.underlying,
+                       lm.asset_type, lm.matched_qty, lm.entry_price,
+                       lm.close_date_et, lm.close_time_et, lm.gross_pnl, lm.net_pnl,
+                       (SELECT ec.exec_time_utc FROM executions ec WHERE ec.exec_id = lm.close_exec_id) AS close_time_utc
+                  FROM lot_matches lm
+                 WHERE lm.is_excluded = 0
+                   AND lm.close_date_et = ?
+                 ORDER BY lm.close_time_et ASC, lm.match_id ASC
+                """,
+                (d_s,),
+            ).fetchall()
+            tids = sorted({str(r["trade_id"]) for r in lot_rows if r["trade_id"]})
+            trades_map: Dict[str, sqlite3.Row] = {}
+            exec_scan: Dict[str, Dict[str, Any]] = {}
+            if tids:
+                ph = ",".join("?" for _ in tids)
+                for tr in conn.execute(
+                    f"""
+                    SELECT trade_id, account, symbol, underlying, asset_type, multiplier, side,
+                           entry_time_utc, exit_time_utc, entry_time_et, exit_time_et,
+                           entry_date_et, trade_date_et, total_shares, avg_entry,
+                           planned_risk_dollars, legs_json
+                      FROM trades
+                     WHERE trade_id IN ({ph})
+                    """,
+                    tids,
+                ).fetchall():
+                    trades_map[str(tr["trade_id"])] = tr
+                exec_scan = self._scan_trade_executions_for_tids(conn, tids)
+            conn.execute("COMMIT;")
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            conn.close()
+
+        sizing_by_tid = self._get_cached_global_sizing_baselines().get("by_trade_id", {})
+
+        # 1. Intraday cumulative P&L & R curves (grouped by close_time_et)
+        curve_pnl_by_ts: "collections.OrderedDict[str, Decimal]" = collections.OrderedDict()
+        curve_r_by_ts: Dict[str, Decimal] = collections.defaultdict(lambda: DEC_ZERO)
+        curve_utc_by_ts: Dict[str, Optional[int]] = {}
+        trade_rollup: Dict[str, Dict[str, Any]] = {}
+        last_exit_time_et: Optional[str] = None
+        last_exit_utc_str: Optional[str] = None
+
+        def _acct_matches_filter(a_raw: str) -> bool:
+            if not acct_u:
+                return False
+            au = str(a_raw or "").strip().upper()
+            if acct_u in ("SCHWAB", "WEBULL", "MT5"):
+                return au.startswith(f"{acct_u}_")
+            return au == acct_u
+
+        filt_curve_by_ts: "collections.OrderedDict[str, Decimal]" = collections.OrderedDict()
+        filt_tids: Set[str] = set()
+
+        for lr in lot_rows:
+            tid_s = str(lr["trade_id"] or "")
+            tr_r = trades_map.get(tid_s)
+            act_d = Decimal(str(lr[pnl_col]))
+            c_et = str(lr["close_time_et"] or "")
+            c_utc = str(lr["close_time_utc"] or "").strip()
+            t_key = c_et.split(" ")[1] if " " in c_et else c_et
+            curve_pnl_by_ts[t_key] = curve_pnl_by_ts.get(t_key, DEC_ZERO) + act_d
+            c_ep_opt = _epoch_sec_or_none(c_utc, c_et)
+            if c_ep_opt is not None:
+                prev_ep = curve_utc_by_ts.get(t_key)
+                if prev_ep is None or c_ep_opt > prev_ep:
+                    curve_utc_by_ts[t_key] = c_ep_opt
+            if c_et and (last_exit_time_et is None or c_et >= last_exit_time_et):
+                last_exit_time_et = c_et
+                if c_utc:
+                    last_exit_utc_str = c_utc
+
+            if acct_u and _acct_matches_filter(str(lr["account"] or "")):
+                filt_curve_by_ts[t_key] = filt_curve_by_ts.get(t_key, DEC_ZERO) + act_d
+                if tr_r is not None:
+                    filt_tids.add(tid_s)
+
+            if tr_r is None:
+                continue
+
+            tr_risk_d = (
+                to_decimal(tr_r["planned_risk_dollars"], None)
+                if tr_r["planned_risk_dollars"] is not None
+                else None
+            )
+            if tr_risk_d is not None and tr_risk_d > DEC_ZERO:
+                curve_r_by_ts[t_key] += act_d / tr_risk_d
+
+            rec = trade_rollup.get(tid_s)
+            if rec is None:
+                mult_d = to_decimal(tr_r["multiplier"], DEC_ONE) or DEC_ONE
+                sh_d = to_decimal(tr_r["total_shares"], DEC_ZERO) or DEC_ZERO
+                avg_e_d = to_decimal(tr_r["avg_entry"], DEC_ZERO) or DEC_ZERO
+                ldoc = parse_trade_legs_json(tr_r["legs_json"])
+                scan_i = exec_scan.get(tid_s)
+                peak_q_d = scan_i["peak_qty"] if (scan_i and scan_i["peak_qty"] > DEC_ZERO) else sh_d
+                rec = {
+                    "trade_id": tid_s,
+                    "account": str(tr_r["account"] or ""),
+                    "symbol": str(tr_r["symbol"] or ""),
+                    "underlying": str(tr_r["underlying"] or tr_r["symbol"] or ""),
+                    "asset_type": str(tr_r["asset_type"] or ""),
+                    "entry_date_et": str(tr_r["entry_date_et"] or d_s),
+                    "close_date_et": d_s,
+                    "entry_time_utc": str(tr_r["entry_time_utc"] or "").strip(),
+                    "max_close_utc": c_utc,
+                    "last_close_et": c_et,
+                    "active_pnl_d": DEC_ZERO,
+                    "planned_risk_d": tr_risk_d if (tr_risk_d is not None and tr_risk_d > DEC_ZERO) else None,
+                    "entry_notional": float(sh_d * abs(avg_e_d) * mult_d),
+                    "peak_qty_d": peak_q_d,
+                    "is_spread": ldoc is not None,
+                    "is_avg_down": bool(scan_i and scan_i.get("is_avg_down")),
+                }
+                trade_rollup[tid_s] = rec
+            rec["active_pnl_d"] += act_d
+            if c_utc and (not rec["max_close_utc"] or c_utc > rec["max_close_utc"]):
+                rec["max_close_utc"] = c_utc
+            if c_et and (not rec["last_close_et"] or c_et > rec["last_close_et"]):
+                rec["last_close_et"] = c_et
+
+        run_pnl = DEC_ZERO
+        max_pnl = DEC_ZERO
+        min_pnl = DEC_ZERO
+        trough_ep: Optional[int] = None
+        run_r = DEC_ZERO
+        max_r = DEC_ZERO
+        min_r = DEC_ZERO
+        for t_k, dl_d in curve_pnl_by_ts.items():
+            run_pnl += dl_d
+            if run_pnl > max_pnl:
+                max_pnl = run_pnl
+            if run_pnl < min_pnl:
+                min_pnl = run_pnl
+                trough_ep = curve_utc_by_ts.get(t_k)
+            if t_k in curve_r_by_ts:
+                run_r += curve_r_by_ts[t_k]
+                if run_r > max_r:
+                    max_r = run_r
+                if run_r < min_r:
+                    min_r = run_r
+
+        total_trades = len(trade_rollup)
+        r_covered_trades = sum(1 for r in trade_rollup.values() if r["planned_risk_d"] is not None)
+        r_partial = bool(0 < r_covered_trades < total_trades)
+
+        # Build records for behavioral & post-loss size-up checks
+        beh_recs: List[Dict[str, Any]] = []
+        sizeup_recs: List[Dict[str, Any]] = []
+        ticker_total_tries: Dict[str, int] = collections.defaultdict(int)
+        worst_trade_pnl_d: Optional[Decimal] = None
+        worst_trade_r_d: Optional[Decimal] = None
+        avg_down_count = 0
+        oversized_count = 0
+        heavy_count = 0
+        sizing_covered = 0
+        max_rel_d: Optional[Decimal] = None
+        max_unit_d: Optional[Decimal] = None
+        max_unit_label = "sh"
+        entries_after_trough = 0
+
+        for tid_s, rec in trade_rollup.items():
+            close_utc = rec["max_close_utc"]
+            if not close_utc and rec["last_close_et"]:
+                try:
+                    close_utc = et_str_to_utc_iso(rec["last_close_et"])
+                except Exception:
+                    close_utc = ""
+            p_d: Decimal = rec["active_pnl_d"]
+            if worst_trade_pnl_d is None or p_d < worst_trade_pnl_d:
+                worst_trade_pnl_d = p_d
+            if rec["planned_risk_d"] is not None:
+                tr_r_d = p_d / rec["planned_risk_d"]
+                if worst_trade_r_d is None or tr_r_d < worst_trade_r_d:
+                    worst_trade_r_d = tr_r_d
+
+            if rec["is_avg_down"]:
+                avg_down_count += 1
+
+            und_u = (rec["underlying"] or rec["symbol"]).upper()
+            ticker_total_tries[und_u] += 1
+
+            s_info = sizing_by_tid.get(tid_s)
+            if s_info and s_info.get("rel_size_d") is not None:
+                rel_d: Decimal = s_info["rel_size_d"]
+                sizing_covered += 1
+                if max_rel_d is None or rel_d > max_rel_d:
+                    max_rel_d = rel_d
+                if rel_d > Decimal("1.5"):
+                    oversized_count += 1
+                if rel_d > Decimal("2.5"):
+                    heavy_count += 1
+
+            pq_d: Decimal = rec["peak_qty_d"]
+            if max_unit_d is None or pq_d > max_unit_d:
+                max_unit_d = pq_d
+                at_u = rec["asset_type"].upper()
+                if rec["is_spread"]:
+                    max_unit_label = "sp"
+                elif at_u == "OPTION":
+                    max_unit_label = "ct"
+                elif at_u in ("FOREX", "CFD", "FUTURE"):
+                    max_unit_label = "lots"
+                else:
+                    max_unit_label = "sh"
+
+            if trough_ep is not None and min_pnl < DEC_ZERO and rec["entry_date_et"] == d_s:
+                en_ep = self._parse_utc_iso_epoch(rec["entry_time_utc"])
+                if en_ep is not None and en_ep > trough_ep:
+                    entries_after_trough += 1
+
+            beh_recs.append(
+                {
+                    "trade_id": tid_s,
+                    "account": rec["account"],
+                    "symbol": rec["symbol"],
+                    "underlying": rec["underlying"],
+                    "entry_date_et": rec["entry_date_et"],
+                    "close_date_et": d_s,
+                    "entry_time_utc": rec["entry_time_utc"],
+                    "close_time_utc": close_utc,
+                    "active_pnl_d": p_d,
+                }
+            )
+            sizeup_recs.append(
+                {
+                    "trade_id": tid_s,
+                    "account": rec["account"],
+                    "asset_type": rec["asset_type"],
+                    "entry_date_et": rec["entry_date_et"],
+                    "close_date_et": d_s,
+                    "entry_time_utc": rec["entry_time_utc"],
+                    "close_time_utc": close_utc,
+                    "entry_notional": rec["entry_notional"],
+                    "active_pnl": float(p_d),
+                }
+            )
+
+        beh_res = self._analyze_intraday_behavioral_leaks(beh_recs, scratch_tol)
+        b_day = beh_res["per_day"].get(d_s) or {}
+        b_per_rec = beh_res["per_record"]
+        ticker_churn_count = sum(1 for r in b_per_rec if r.get("is_ticker_churn"))
+        entries_after_3l_streak = sum(1 for r in b_per_rec if r.get("tilt_streak"))
+        max_lt_tk = str(b_day.get("max_losing_ticker") or "")
+        max_lt_tot = int(ticker_total_tries.get(max_lt_tk.upper(), 0)) if max_lt_tk else 0
+
+        su_day = self._compute_post_loss_sizeup_by_day(sizeup_recs, scratch_tol).get(d_s) or {}
+
+        kept_pct: Optional[float] = None
+        if max_pnl > DEC_ZERO:
+            kept_pct = round(max(0.0, min(100.0, 100.0 * float(run_pnl / max_pnl))), 1)
+        is_g2r = bool(max_pnl >= Decimal("1.00") and run_pnl < DEC_ZERO)
+        is_fade = bool(max_pnl >= Decimal("1.00") and run_pnl * Decimal("2") < max_pnl)
+
+        last_exit_ts_utc = (
+            _epoch_sec_or_none(last_exit_utc_str, last_exit_time_et)
+            if last_exit_time_et
+            else None
+        )
+
+        filtered_account_note: Optional[Dict[str, Any]] = None
+        if acct_u:
+            f_run = DEC_ZERO
+            f_min = DEC_ZERO
+            for dl_f in filt_curve_by_ts.values():
+                f_run += dl_f
+                if f_run < f_min:
+                    f_min = f_run
+            filtered_account_note = {
+                "account": acct_u,
+                "trade_count": len(filt_tids),
+                "day_pnl": round(float(f_run), 2) or 0.0,
+                "intraday_trough": round(float(f_min), 2) or 0.0,
+            }
+
+        return {
+            "trade_date_et": d_s,
+            "pnl_mode": "gross" if pnl_col == "gross_pnl" else "net",
+            "total_trades": total_trades,
+            "filtered_account_note": filtered_account_note,
+            "telemetry": {
+                "daily_loss_limit": {
+                    "intraday_trough": round(float(min_pnl), 2) or 0.0,
+                    "day_pnl": round(float(run_pnl), 2) or 0.0,
+                    "intraday_trough_r": (round(float(min_r), 2) or 0.0) if r_covered_trades > 0 else None,
+                    "day_r": (round(float(run_r), 2) or 0.0) if r_covered_trades > 0 else None,
+                    "r_covered_trades": r_covered_trades,
+                    "total_trades": total_trades,
+                    "r_partial": r_partial,
+                },
+                "planned_size": {
+                    "oversized_count": oversized_count,
+                    "heavy_count": heavy_count,
+                    "max_rel_size": round(float(max_rel_d), 2) if max_rel_d is not None else None,
+                    "covered_trades": sizing_covered,
+                    "total_trades": total_trades,
+                    "max_unit_size": round(float(max_unit_d), 2) if max_unit_d is not None else None,
+                    "max_unit_label": max_unit_label if max_unit_d is not None else "",
+                },
+                "no_loss_sizeup": {
+                    "post_loss_sizeup_count": int(su_day.get("post_loss_sizeup_count") or 0),
+                    "max_post_loss_ratio": su_day.get("max_post_loss_ratio"),
+                    "avg_down_count": avg_down_count,
+                    "total_trades": total_trades,
+                },
+                "no_chasing": {
+                    "rapid_reentry_count": int(b_day.get("rapid_reentry_count") or 0),
+                    "max_losing_tries_one_ticker": int(b_day.get("max_losing_tries_one_ticker") or 0),
+                    "max_losing_ticker": max_lt_tk,
+                    "max_losing_ticker_total_tries": max_lt_tot,
+                    "ticker_churn_count": ticker_churn_count,
+                    "total_trades": total_trades,
+                },
+                "defined_invalidation": {
+                    "r_covered_trades": r_covered_trades,
+                    "total_trades": total_trades,
+                    "worst_trade_pnl": (round(float(worst_trade_pnl_d), 2) or 0.0) if worst_trade_pnl_d is not None else None,
+                    "worst_trade_r": (round(float(worst_trade_r_d), 2) or 0.0) if worst_trade_r_d is not None else None,
+                },
+                "profit_protection": {
+                    "intraday_peak": round(float(max_pnl), 2) or 0.0,
+                    "day_pnl": round(float(run_pnl), 2) or 0.0,
+                    "intraday_peak_r": (round(float(max_r), 2) or 0.0) if r_covered_trades > 0 else None,
+                    "day_r": (round(float(run_r), 2) or 0.0) if r_covered_trades > 0 else None,
+                    "kept_pct": kept_pct,
+                    "is_g2r": is_g2r,
+                    "is_fade": is_fade,
+                    "total_trades": total_trades,
+                },
+                "circuit_breaker": {
+                    "max_day_loss_streak": int(b_day.get("max_day_loss_streak") or 0),
+                    "entries_after_3l_streak": entries_after_3l_streak,
+                    "entries_after_trough": entries_after_trough,
+                    "last_exit_time_et": last_exit_time_et,
+                    "last_exit_ts_utc": last_exit_ts_utc,
+                    "total_trades": total_trades,
+                },
+            },
+        }
 
     def checkpoint_wal(self, busy_timeout_ms: int = 250) -> bool:
         """Best-effort bounded WAL TRUNCATE checkpoint for clean server shutdown.
@@ -18694,6 +20235,7 @@ class JournalDB:
         max_price: Any = None,
         max_price_lt: Any = None,
         price_target: str = "trades",
+        process_filter: Optional[str] = None,
     ) -> Tuple[str, List[Any]]:
         clauses: List[str] = []
         params: List[Any] = []
@@ -18758,6 +20300,28 @@ class JournalDB:
             else:
                 clauses.extend(p_preds)
             params.extend(p_params)
+
+        pf_norm = normalize_process_filter(process_filter)
+        if pf_norm is not None:
+            if pf_norm == "graded":
+                clauses.append(
+                    f"{date_col} IN (SELECT _ds.trade_date_et FROM daily_scorecards _ds WHERE _ds.trade_date_et IS NOT NULL)"
+                )
+            elif pf_norm == "ungraded":
+                clauses.append(
+                    f"COALESCE({date_col}, '') NOT IN (SELECT _ds.trade_date_et FROM daily_scorecards _ds WHERE _ds.trade_date_et IS NOT NULL)"
+                )
+            elif pf_norm in ("high", "low", "na", "incomplete"):
+                clauses.append(
+                    f"{date_col} IN (SELECT _ds.trade_date_et FROM daily_scorecards _ds WHERE _ds.tier = ? AND _ds.trade_date_et IS NOT NULL)"
+                )
+                params.append(pf_norm)
+            elif pf_norm.startswith("fail:"):
+                fail_cid = pf_norm[5:]
+                clauses.append(
+                    f"{date_col} IN (SELECT _dsi.trade_date_et FROM daily_scorecard_items _dsi WHERE _dsi.criterion_id = ? AND _dsi.grade = 'fail' AND _dsi.trade_date_et IS NOT NULL)"
+                )
+                params.append(fail_cid)
 
         where_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
         return where_sql, params
@@ -18910,11 +20474,13 @@ class JournalDB:
         min_price: Any = None,
         max_price: Any = None,
         max_price_lt: Any = None,
+        process_filter: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Returns monthly calendar grid (Sun..Sat weeks + weekly totals) summing realized P&L
         from `lot_matches` by `close_date_et` so multi-day/overnight exits land on the exact day realized."""
         pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
         scratch_tol = abs(float(scratch_threshold or 0.0))
+        pf_norm = normalize_process_filter(process_filter)
         first_day = dt.date(year, month, 1)
         if month == 12:
             next_month = dt.date(year + 1, 1, 1)
@@ -18936,6 +20502,7 @@ class JournalDB:
             max_price=max_price,
             max_price_lt=max_price_lt,
             price_target="lot_matches",
+            process_filter=pf_norm,
         )
         disabled_set: Set[str] = {
             str(a).strip().upper() for a in (disabled_sync_accounts or ()) if str(a).strip()
@@ -19004,7 +20571,30 @@ class JournalDB:
                 (month_start_s, month_end_s),
             ).fetchall()
 
-            # Distinct available years across dataset (trades + daily notes) for Year selector
+            scorecard_month_rows = conn.execute(
+                """
+                SELECT trade_date_et, expected_count, pass_count, fail_count, na_count, tier, updated_at_utc
+                  FROM daily_scorecards
+                 WHERE trade_date_et >= ? AND trade_date_et <= ?
+                """,
+                (month_start_s, month_end_s),
+            ).fetchall()
+            failed_crit_dates_month: Set[str] = set()
+            if pf_norm and pf_norm.startswith("fail:"):
+                fail_cid_m = pf_norm[5:]
+                for fr_m in conn.execute(
+                    """
+                    SELECT trade_date_et
+                      FROM daily_scorecard_items
+                     WHERE criterion_id = ? AND grade = 'fail'
+                       AND trade_date_et >= ? AND trade_date_et <= ?
+                    """,
+                    (fail_cid_m, month_start_s, month_end_s),
+                ).fetchall():
+                    if fr_m["trade_date_et"]:
+                        failed_crit_dates_month.add(str(fr_m["trade_date_et"]))
+
+            # Distinct available years across dataset (trades + daily notes + daily scorecards) for Year selector
             yr_rows = conn.execute(
                 """
                 SELECT DISTINCT substr(close_date_et, 1, 4) AS y
@@ -19013,6 +20603,9 @@ class JournalDB:
                 UNION
                 SELECT DISTINCT substr(trade_date_et, 1, 4) AS y
                   FROM daily_notes
+                UNION
+                SELECT DISTINCT substr(trade_date_et, 1, 4) AS y
+                  FROM daily_scorecards
                  ORDER BY y ASC
                 """
             ).fetchall()
@@ -19368,6 +20961,10 @@ class JournalDB:
                     "tags": parsed_tags,
                 }
 
+        scorecard_month_map: Dict[str, sqlite3.Row] = {
+            str(sr["trade_date_et"]): sr for sr in scorecard_month_rows if sr["trade_date_et"]
+        }
+
         # Build Sun (weekday=6 -> col 0) through Sat (weekday=5 -> col 6) grid
         start_offset = (first_day.weekday() + 1) % 7
         grid_start = first_day - dt.timedelta(days=start_offset)
@@ -19452,6 +21049,61 @@ class JournalDB:
                     else ""
                 )
 
+                sc_r = scorecard_month_map.get(d_str) if in_month else None
+                if sc_r is not None:
+                    sc_exp = int(sc_r["expected_count"] or 0)
+                    sc_pass = int(sc_r["pass_count"] or 0)
+                    sc_fail = int(sc_r["fail_count"] or 0)
+                    sc_na = int(sc_r["na_count"] or 0)
+                    sc_open = max(0, sc_exp - sc_pass - sc_fail - sc_na)
+                    sc_app = max(0, sc_exp - sc_na)
+                    sc_tier = str(sc_r["tier"] or "incomplete")
+                    sc_pct = (
+                        round(100.0 * sc_pass / sc_app, 1)
+                        if (sc_tier in ("high", "low") and sc_app > 0)
+                        else None
+                    )
+                    if pf_norm is None or pf_norm == "graded":
+                        sc_matches = True
+                    elif pf_norm == "ungraded":
+                        sc_matches = False
+                    elif pf_norm in ("high", "low", "na", "incomplete"):
+                        sc_matches = (sc_tier == pf_norm)
+                    elif pf_norm.startswith("fail:"):
+                        sc_matches = (d_str in failed_crit_dates_month)
+                    else:
+                        sc_matches = True
+                    proc_sc_obj: Optional[Dict[str, Any]] = {
+                        "graded": True,
+                        "tier": sc_tier,
+                        "pass_count": sc_pass,
+                        "fail_count": sc_fail,
+                        "na_count": sc_na,
+                        "open_count": sc_open,
+                        "expected_count": sc_exp,
+                        "applicable_count": sc_app,
+                        "score_pct": sc_pct,
+                        "badge_text": format_scorecard_badge_text(sc_pass, sc_fail, sc_na, sc_exp, sc_tier),
+                        "matches_process_filter": sc_matches,
+                    }
+                elif in_month:
+                    sc_matches = True if (pf_norm is None or pf_norm == "ungraded") else False
+                    proc_sc_obj = {
+                        "graded": False,
+                        "tier": None,
+                        "pass_count": 0,
+                        "fail_count": 0,
+                        "na_count": 0,
+                        "open_count": 0,
+                        "expected_count": 0,
+                        "applicable_count": 0,
+                        "score_pct": None,
+                        "badge_text": "",
+                        "matches_process_filter": sc_matches,
+                    }
+                else:
+                    proc_sc_obj = None
+
                 week_days.append(
                     {
                         "date": d_str,
@@ -19487,6 +21139,7 @@ class JournalDB:
                         "nyse_holiday": hol["name"] if hol else None,
                         "nyse_holiday_full": hol["full_name"] if hol else None,
                         "note_tags": n_info["tags"] if (in_month and n_info) else [],
+                        "process_scorecard": proc_sc_obj,
                     }
                 )
                 cur += dt.timedelta(days=1)
@@ -19534,6 +21187,7 @@ class JournalDB:
             "month": month,
             "month_name": first_day.strftime("%B %Y"),
             "pnl_mode": "gross" if pnl_col == "gross_pnl" else "net",
+            "process_filter": pf_norm or "all",
             "monthly_pnl": round(float(monthly_pnl), 2),
             "monthly_r": round(float(monthly_r_d), 2) if monthly_r_covered > 0 else None,
             "monthly_r_covered_trades": monthly_r_covered,
@@ -19567,6 +21221,7 @@ class JournalDB:
         min_price: Any = None,
         max_price: Any = None,
         max_price_lt: Any = None,
+        enforcer_active: bool = False,
     ) -> Dict[str, Any]:
         """Returns complete Day Drill-Down payload for `trade_date_et`:
         session header stats (reconciling 100% with Calendar tile `lot_matches`),
@@ -19821,6 +21476,11 @@ class JournalDB:
                 "SELECT tile_label, notes, tags_json, mood_discipline, updated_at_utc FROM daily_notes WHERE trade_date_et = ?",
                 (trade_date_et,),
             ).fetchone()
+            daily_scorecard_payload = self._build_day_scorecard_payload_in_tx(
+                conn,
+                trade_date_et,
+                enforcer_active=enforcer_active,
+            )
         finally:
             conn.close()
 
@@ -20458,6 +22118,7 @@ class JournalDB:
                 "mood_discipline": note_row["mood_discipline"] if note_row else "",
                 "updated_at_utc": note_row["updated_at_utc"] if note_row else None,
             },
+            "daily_scorecard": daily_scorecard_payload,
         }
 
     # --------------------------------------------------------------------------
@@ -22651,6 +24312,8 @@ class JournalDB:
         conn: sqlite3.Connection,
         t_where: str,
         t_params: Sequence[Any],
+        *,
+        include_open: bool = False,
     ) -> Dict[str, Dict[str, Any]]:
         """Single linear pass over `trade_executions` for filtered CLOSED non-excluded trades.
         Computes per-trade `(min_fill, max_fill, max_leg_span, peak_qty, cluster_count,
@@ -22658,6 +24321,7 @@ class JournalDB:
         contract leg (never cross-leg price diff on spreads), coalescing `0..2s` ECN sweeps
         independently per `(leg_role, exec_symbol)`, and normalizing `peak_qty` by
         `contracts_per_unit` on multi-leg spreads."""
+        status_cond = "is_excluded = 0" if include_open else "status = 'CLOSED' AND is_excluded = 0"
         exec_rows = conn.execute(
             f"""
             SELECT te.trade_id, te.leg_role, te.matched_qty, te.price, te.exec_time_et,
@@ -22668,7 +24332,7 @@ class JournalDB:
               LEFT JOIN executions e ON e.exec_id = te.exec_id
              WHERE te.trade_id IN (
                    SELECT trade_id FROM trades
-                    WHERE status = 'CLOSED' AND is_excluded = 0 {t_where}
+                    WHERE {status_cond} {t_where}
              )
              ORDER BY te.trade_id ASC, te.exec_time_et ASC, te.leg_role ASC, te.exec_id ASC
             """,
@@ -24775,7 +26439,109 @@ class JournalDB:
         lot_basis_diff: float,
         pnl_col: str,
         scratch_tol: float = 0.0,
+        scorecard_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        sc_by_date: Dict[str, Dict[str, Any]] = (
+            scorecard_context.get("sc_by_date") or {} if isinstance(scorecard_context, dict) else {}
+        )
+        sc_items_by_date: Dict[str, Dict[str, str]] = (
+            scorecard_context.get("sc_items_by_date") or {} if isinstance(scorecard_context, dict) else {}
+        )
+        sc_criteria_list: List[Dict[str, Any]] = (
+            scorecard_context.get("sc_criteria_list") or [] if isinstance(scorecard_context, dict) else []
+        )
+
+        def _build_scope_process_scorecard(w_dates: Set[str], l_dates: Set[str]) -> Dict[str, Any]:
+            def _cohort_sc(d_set: Set[str]) -> Dict[str, Any]:
+                tot_d = len(d_set)
+                graded_d = 0
+                scored_pcts: List[float] = []
+                high_d = 0
+                for d_k in d_set:
+                    sc_r = sc_by_date.get(d_k)
+                    if not sc_r:
+                        continue
+                    tier_k = str(sc_r["tier"] or "")
+                    if tier_k in ("high", "low", "na"):
+                        graded_d += 1
+                    if tier_k in ("high", "low"):
+                        app_c = int(sc_r["expected_count"]) - int(sc_r["na_count"])
+                        if app_c > 0:
+                            scored_pcts.append(100.0 * int(sc_r["pass_count"]) / app_c)
+                        if tier_k == "high":
+                            high_d += 1
+                scored_cnt = len(scored_pcts)
+                return {
+                    "total_days": tot_d,
+                    "graded_days": graded_d,
+                    "scored_days": scored_cnt,
+                    "high_days": high_d,
+                    "coverage_pct": round(100.0 * graded_d / tot_d, 1) if tot_d > 0 else None,
+                    "avg_score_pct": round(sum(scored_pcts) / scored_cnt, 1) if scored_cnt > 0 else None,
+                    "high_process_pct": round(100.0 * high_d / scored_cnt, 1) if scored_cnt > 0 else None,
+                }
+
+            win_sc = _cohort_sc(w_dates)
+            loss_sc = _cohort_sc(l_dates)
+            crit_comp: List[Dict[str, Any]] = []
+            for cr in sc_criteria_list:
+                cid = str(cr["criterion_id"])
+                w_pass = 0
+                w_fail = 0
+                l_pass = 0
+                l_fail = 0
+                for d_k in w_dates:
+                    g = (sc_items_by_date.get(d_k) or {}).get(cid)
+                    if g == "pass":
+                        w_pass += 1
+                    elif g == "fail":
+                        w_fail += 1
+                for d_k in l_dates:
+                    g = (sc_items_by_date.get(d_k) or {}).get(cid)
+                    if g == "pass":
+                        l_pass += 1
+                    elif g == "fail":
+                        l_fail += 1
+                w_app = w_pass + w_fail
+                l_app = l_pass + l_fail
+                if w_app == 0 and l_app == 0:
+                    continue
+                w_pct = round(100.0 * w_pass / w_app, 1) if w_app > 0 else None
+                l_pct = round(100.0 * l_pass / l_app, 1) if l_app > 0 else None
+                diff_pts = round(l_pct - w_pct, 1) if (w_pct is not None and l_pct is not None) else None
+                crit_comp.append(
+                    {
+                        "criterion_id": cid,
+                        "label": str(cr["label"]),
+                        "is_archived": bool(cr["is_archived"]),
+                        "win_pass_days": w_pass,
+                        "win_fail_days": w_fail,
+                        "win_compliance_pct": w_pct,
+                        "loss_pass_days": l_pass,
+                        "loss_fail_days": l_fail,
+                        "loss_compliance_pct": l_pct,
+                        "diff_pts": diff_pts,
+                    }
+                )
+            avg_score_diff_pts = (
+                round(loss_sc["avg_score_pct"] - win_sc["avg_score_pct"], 1)
+                if (win_sc["avg_score_pct"] is not None and loss_sc["avg_score_pct"] is not None)
+                else None
+            )
+            high_proc_diff_pts = (
+                round(loss_sc["high_process_pct"] - win_sc["high_process_pct"], 1)
+                if (win_sc["high_process_pct"] is not None and loss_sc["high_process_pct"] is not None)
+                else None
+            )
+            return {
+                "has_graded_data": bool((win_sc["graded_days"] + loss_sc["graded_days"]) > 0 or crit_comp),
+                "win_days": win_sc,
+                "loss_days": loss_sc,
+                "avg_score_diff_pts": avg_score_diff_pts,
+                "high_process_diff_pts": high_proc_diff_pts,
+                "criteria": crit_comp,
+            }
+
         def _build_scope(scope_recs: List[Dict[str, Any]], include_basis: bool) -> Dict[str, Any]:
             by_day: Dict[str, Dict[str, Any]] = {}
             eq_cnt = 0
@@ -24959,6 +26725,7 @@ class JournalDB:
                     lot_day_pnl_by_date=lot_day_pnl_by_date,
                     scratch_tol=scratch_tol,
                 ),
+                "process_scorecard": _build_scope_process_scorecard(win_date_set, loss_date_set),
             }
 
             if include_basis:
@@ -25018,9 +26785,12 @@ class JournalDB:
         min_price: Any = None,
         max_price: Any = None,
         max_price_lt: Any = None,
+        process_filter: Optional[str] = None,
+        enforcer_active: bool = False,
     ) -> Dict[str, Any]:
         pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
         scratch_tol = abs(float(scratch_threshold or 0.0))
+        pf_norm = normalize_process_filter(process_filter)
 
         t_where, t_params = self._build_date_and_symbol_where(
             "trade_date_et",
@@ -25033,6 +26803,7 @@ class JournalDB:
             max_price=max_price,
             max_price_lt=max_price_lt,
             price_target="trades",
+            process_filter=pf_norm,
         )
         l_where, l_params = self._build_date_and_symbol_where(
             "close_date_et",
@@ -25045,11 +26816,21 @@ class JournalDB:
             max_price=max_price,
             max_price_lt=max_price_lt,
             price_target="lot_matches",
+            process_filter=pf_norm,
+        )
+        sc_where, sc_params = self._build_date_and_symbol_where(
+            "trade_date_et",
+            symbol=None,
+            year=year,
+            date_from=date_from,
+            date_to=date_to,
+            account=None,
+            process_filter=pf_norm,
         )
 
         conn = self._connect()
         try:
-            # Single read-only WAL snapshot across trades, indexed trade_executions scan, and lot_matches
+            # Single read-only WAL snapshot across trades, indexed trade_executions scan, lot_matches, and scorecards
             conn.execute("BEGIN DEFERRED;")
             closed_trades = conn.execute(
                 f"""
@@ -25084,6 +26865,49 @@ class JournalDB:
                 """,
                 l_params,
             ).fetchall()
+
+            sc_criteria_rows = conn.execute(
+                """
+                SELECT criterion_id, label, is_custom_label, telemetry_kind, sort_order, is_archived
+                  FROM scorecard_criteria
+                 ORDER BY is_archived ASC, sort_order ASC, created_at_utc ASC, criterion_id ASC
+                """
+            ).fetchall()
+            sc_day_rows = conn.execute(
+                f"""
+                SELECT trade_date_et, expected_count, pass_count, fail_count, na_count, tier, updated_at_utc
+                  FROM daily_scorecards
+                 WHERE 1 = 1
+                   {sc_where}
+                 ORDER BY trade_date_et ASC
+                """,
+                sc_params,
+            ).fetchall()
+            sc_item_rows = conn.execute(
+                f"""
+                SELECT trade_date_et, criterion_id, grade
+                  FROM daily_scorecard_items
+                 WHERE trade_date_et IN (
+                       SELECT trade_date_et FROM daily_scorecards WHERE 1 = 1 {sc_where}
+                 )
+                """,
+                sc_params,
+            ).fetchall()
+            sc_lot_curve_rows: List[sqlite3.Row] = []
+            if sc_day_rows:
+                sc_lot_curve_rows = conn.execute(
+                    f"""
+                    SELECT close_date_et, close_time_et, {pnl_col} AS act_pnl
+                      FROM lot_matches
+                     WHERE is_excluded = 0
+                       {l_where}
+                       AND close_date_et IN (
+                           SELECT trade_date_et FROM daily_scorecards WHERE 1 = 1 {sc_where}
+                       )
+                     ORDER BY close_date_et ASC, close_time_et ASC, match_id ASC
+                    """,
+                    l_params + sc_params,
+                ).fetchall()
             conn.execute("COMMIT;")
         finally:
             try:
@@ -25092,6 +26916,41 @@ class JournalDB:
             except Exception:
                 pass
             conn.close()
+
+        sc_criteria_list: List[Dict[str, Any]] = []
+        for cr in sc_criteria_rows:
+            cid = str(cr["criterion_id"])
+            is_cust_lbl = bool(int(cr["is_custom_label"] or 0))
+            sc_criteria_list.append(
+                {
+                    "criterion_id": cid,
+                    "label": resolve_scorecard_criterion_label(
+                        cid, str(cr["label"] or ""), is_cust_lbl, enforcer_active=enforcer_active
+                    ),
+                    "is_builtin": cid in SCORECARD_BUILTIN_BY_ID,
+                    "is_custom_label": is_cust_lbl,
+                    "telemetry_kind": str(cr["telemetry_kind"] or "none"),
+                    "sort_order": int(cr["sort_order"] or 0),
+                    "is_archived": bool(int(cr["is_archived"] or 0)),
+                }
+            )
+        sc_by_date: Dict[str, Dict[str, Any]] = {
+            str(r["trade_date_et"]): {
+                "trade_date_et": str(r["trade_date_et"]),
+                "expected_count": int(r["expected_count"] or 0),
+                "pass_count": int(r["pass_count"] or 0),
+                "fail_count": int(r["fail_count"] or 0),
+                "na_count": int(r["na_count"] or 0),
+                "tier": str(r["tier"] or "incomplete"),
+                "updated_at_utc": str(r["updated_at_utc"] or ""),
+            }
+            for r in sc_day_rows
+            if r["trade_date_et"]
+        }
+        sc_items_by_date: Dict[str, Dict[str, str]] = collections.defaultdict(dict)
+        for ir in sc_item_rows:
+            if ir["trade_date_et"] and ir["criterion_id"]:
+                sc_items_by_date[str(ir["trade_date_et"])][str(ir["criterion_id"])] = str(ir["grade"] or "open")
 
         n_trades = len(closed_trades)
         pnls: List[float] = []
@@ -25194,6 +27053,7 @@ class JournalDB:
         bd_execution_style = _make_bucket_map(EXECUTION_STYLE_BUCKETS_ORDERED)
         bd_prior_loss_streak = _make_bucket_map(PRIOR_LOSS_STREAK_BUCKETS_ORDERED)
         bd_ticker_loss_streak = _make_bucket_map(TICKER_LOSS_STREAK_BUCKETS_ORDERED)
+        bd_process_tiers = _make_bucket_map(PROCESS_TIERS_ORDERED)
         bd_strategy_tag: Dict[str, Dict[str, Any]] = {}
         tag_display_casing: Dict[str, str] = {}
 
@@ -25257,6 +27117,7 @@ class JournalDB:
         other_peaks: List[Decimal] = []
         all_notionals: List[Decimal] = []
         sizing_inputs: List[Dict[str, Any]] = []
+        sizeup_range_records: List[Dict[str, Any]] = []
         first_trade_by_day: Dict[str, Tuple[Tuple[str, str, str], sqlite3.Row, Decimal, str]] = {}
         beh_records: List[Dict[str, Any]] = []
         wld_trade_records: List[Dict[str, Any]] = []
@@ -25567,6 +27428,27 @@ class JournalDB:
             side_lbl = str(tr["side"] or "Long")
             _acc_bucket(bd_side, side_lbl, p_dec, outcome, rt_vol_d, r_dec)
             _acc_bucket(bd_asset, asset_lbl, p_dec, outcome, rt_vol_d, r_dec)
+            _acc_bucket(
+                bd_process_tiers,
+                classify_process_tier_bucket(sc_by_date.get(exit_d_str)),
+                p_dec,
+                outcome,
+                rt_vol_d,
+                r_dec,
+            )
+            sizeup_range_records.append(
+                {
+                    "trade_id": tid_s,
+                    "account": str(tr["account"] or ""),
+                    "asset_type": str(tr["asset_type"] or ""),
+                    "entry_date_et": entry_d_str,
+                    "close_date_et": exit_d_str,
+                    "entry_time_utc": tr["entry_time_utc"],
+                    "close_time_utc": tr["exit_time_utc"],
+                    "entry_notional": float(entry_notional_d),
+                    "active_pnl": float(p_dec),
+                }
+            )
 
             # Earliest intraday 1st trade of day (`entry_date_et == trade_date_et == d`)
             if entry_d_str and exit_d_str and entry_d_str == exit_d_str:
@@ -26213,10 +28095,340 @@ class JournalDB:
             lot_basis_diff=lot_basis_diff,
             pnl_col=pnl_col,
             scratch_tol=scratch_tol,
+            scorecard_context={
+                "sc_by_date": sc_by_date,
+                "sc_items_by_date": sc_items_by_date,
+                "sc_criteria_list": sc_criteria_list,
+            },
         )
+
+        # Single-pass O(N) Process Scorecard analytics & automated honesty-mirror counterpart (zero N+1 queries)
+        traded_dates_sorted = sorted(lot_day_pnl_by_date.keys())
+        traded_dates_set = set(traded_dates_sorted)
+        filter_scope_note = bool(
+            (account and str(account).strip().upper() != "ALL")
+            or (symbol and str(symbol).strip())
+            or min_price is not None
+            or max_price is not None
+            or max_price_lt is not None
+        )
+
+        sizeup_by_day_range = self._compute_post_loss_sizeup_by_day(sizeup_range_records, scratch_tol)
+        beh_per_day_range = beh_res["per_day"]
+        day_trade_groups: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        for wr in wld_trade_records:
+            day_trade_groups[wr["exit_d_str"]].append(wr)
+
+        global_sizing_by_tid: Dict[str, Dict[str, Any]] = (
+            self._get_cached_global_sizing_baselines().get("by_trade_id", {})
+            if sc_day_rows
+            else {}
+        )
+        lot_curves_by_day: Dict[str, Dict[str, Decimal]] = collections.defaultdict(
+            lambda: collections.defaultdict(lambda: DEC_ZERO)
+        )
+        for lcr in sc_lot_curve_rows:
+            ld_k = str(lcr["close_date_et"] or "")
+            lt_k = str(lcr["close_time_et"] or "")
+            lot_curves_by_day[ld_k][lt_k] += to_decimal(lcr["act_pnl"], DEC_ZERO) or DEC_ZERO
+
+        day_engine_flags: Dict[str, Dict[str, bool]] = {}
+        for d_k in traded_dates_sorted:
+            d_recs = day_trade_groups.get(d_k) or []
+            b_d = beh_per_day_range.get(d_k) or {}
+            su_d = sizeup_by_day_range.get(d_k) or {}
+            flag_planned_size = any(
+                bool((global_sizing_by_tid.get(r["trade_id"]) or {}).get("is_oversized"))
+                for r in d_recs
+            )
+            flag_no_loss_sizeup = bool(
+                int(su_d.get("post_loss_sizeup_count") or 0) > 0
+                or any(bool(r.get("is_avg_down")) for r in d_recs)
+            )
+            flag_no_chasing = bool(
+                int(b_d.get("rapid_reentry_count") or 0) > 0
+                or int(b_d.get("max_losing_tries_one_ticker") or 0) >= 3
+                or any(bool(r.get("is_ticker_churn")) for r in d_recs)
+            )
+            tot_d_tr = len(d_recs)
+            r_cov_d_tr = sum(1 for r in d_recs if r.get("r_dec") is not None)
+            flag_defined_inval = bool(tot_d_tr > 0 and r_cov_d_tr < tot_d_tr)
+            flag_circuit_breaker = any(bool(r.get("tilt_streak")) for r in d_recs)
+
+            lot_day_curve = lot_curves_by_day.get(d_k)
+            run_cb = DEC_ZERO
+            peak_cb = DEC_ZERO
+            if lot_day_curve:
+                for lt_k in sorted(lot_day_curve.keys()):
+                    run_cb += lot_day_curve[lt_k]
+                    if run_cb > peak_cb:
+                        peak_cb = run_cb
+            else:
+                close_batches: Dict[Any, Decimal] = collections.defaultdict(lambda: DEC_ZERO)
+                for idx_cb, r in enumerate(d_recs):
+                    c_ep = self._parse_utc_iso_epoch(r.get("exit_time_utc"))
+                    b_key: Any = (0, c_ep) if c_ep is not None else (1, str(r.get("exit_time_et") or ""), idx_cb)
+                    close_batches[b_key] += r["p_dec"]
+                for bk in sorted(close_batches.keys()):
+                    run_cb += close_batches[bk]
+                    if run_cb > peak_cb:
+                        peak_cb = run_cb
+            flag_profit_prot = bool(
+                peak_cb >= Decimal("1.00")
+                and (run_cb < DEC_ZERO or run_cb * Decimal("2") < peak_cb)
+            )
+            day_engine_flags[d_k] = {
+                "planned_size": flag_planned_size,
+                "no_loss_sizeup": flag_no_loss_sizeup,
+                "no_chasing": flag_no_chasing,
+                "defined_invalidation": flag_defined_inval,
+                "profit_protection": flag_profit_prot,
+                "circuit_breaker": flag_circuit_breaker,
+            }
+
+        def _summarize_sc_day_group(d_list: Sequence[str]) -> Dict[str, Any]:
+            cnt = len(d_list)
+            w_d = 0
+            l_d = 0
+            tot_p_d = DEC_ZERO
+            r_ds: List[str] = []
+            tot_r_grp = DEC_ZERO
+            for d_k in d_list:
+                p_f = lot_day_pnl_by_date.get(d_k, 0.0)
+                p_c = round(p_f, 2) or 0.0
+                if p_c > 0.0:
+                    w_d += 1
+                elif p_c < 0.0:
+                    l_d += 1
+                tot_p_d += Decimal(str(p_f))
+                if d_k in daily_r_map:
+                    r_ds.append(d_k)
+                    tot_r_grp += daily_r_map[d_k]["r"]
+            r_cnt = len(r_ds)
+            return {
+                "days": cnt,
+                "win_days": w_d,
+                "loss_days": l_d,
+                "win_day_pct": round(100.0 * w_d / cnt, 1) if cnt > 0 else None,
+                "total_pnl": round(float(tot_p_d), 2) or 0.0,
+                "avg_daily_pnl": (round(float(tot_p_d / cnt), 2) or 0.0) if cnt > 0 else None,
+                "total_r": (round(float(tot_r_grp), 2) or 0.0) if r_cnt > 0 else None,
+                "avg_daily_r": (round(float(tot_r_grp / r_cnt), 2) or 0.0) if r_cnt > 0 else None,
+                "r_days": r_cnt,
+            }
+
+        high_dates_tr: List[str] = []
+        low_dates_tr: List[str] = []
+        na_dates_tr: List[str] = []
+        incomplete_dates_tr: List[str] = []
+        ungraded_dates_tr: List[str] = []
+        scored_pcts_tr: List[float] = []
+
+        for d_k in traded_dates_sorted:
+            sc_r = sc_by_date.get(d_k)
+            if sc_r is None:
+                ungraded_dates_tr.append(d_k)
+                continue
+            t_k = sc_r["tier"]
+            if t_k == "high":
+                high_dates_tr.append(d_k)
+                app_c = sc_r["expected_count"] - sc_r["na_count"]
+                if app_c > 0:
+                    scored_pcts_tr.append(100.0 * sc_r["pass_count"] / app_c)
+            elif t_k == "low":
+                low_dates_tr.append(d_k)
+                app_c = sc_r["expected_count"] - sc_r["na_count"]
+                if app_c > 0:
+                    scored_pcts_tr.append(100.0 * sc_r["pass_count"] / app_c)
+            elif t_k == "na":
+                na_dates_tr.append(d_k)
+            else:
+                incomplete_dates_tr.append(d_k)
+
+        graded_zero_trade_days = sum(
+            1
+            for d_k, sc_r in sc_by_date.items()
+            if d_k not in traded_dates_set and sc_r["tier"] in ("high", "low", "na")
+        )
+        incomplete_zero_trade_days = sum(
+            1
+            for d_k, sc_r in sc_by_date.items()
+            if d_k not in traded_dates_set and sc_r["tier"] == "incomplete"
+        )
+
+        high_days_summary = _summarize_sc_day_group(high_dates_tr)
+        low_days_summary = _summarize_sc_day_group(low_dates_tr)
+        process_edge_daily_delta = {
+            "pnl": (
+                round(high_days_summary["avg_daily_pnl"] - low_days_summary["avg_daily_pnl"], 2)
+                if (high_days_summary["avg_daily_pnl"] is not None and low_days_summary["avg_daily_pnl"] is not None)
+                else None
+            ),
+            "r": (
+                round(high_days_summary["avg_daily_r"] - low_days_summary["avg_daily_r"], 2)
+                if (high_days_summary["avg_daily_r"] is not None and low_days_summary["avg_daily_r"] is not None)
+                else None
+            ),
+        }
+
+        ew_dates: List[str] = []
+        tw_dates: List[str] = []
+        al_dates: List[str] = []
+        ul_dates: List[str] = []
+        flat_high_dates: List[str] = []
+        flat_low_dates: List[str] = []
+        for d_k in high_dates_tr:
+            p_c = round(lot_day_pnl_by_date.get(d_k, 0.0), 2) or 0.0
+            if p_c > 0.0:
+                ew_dates.append(d_k)
+            elif p_c < 0.0:
+                al_dates.append(d_k)
+            else:
+                flat_high_dates.append(d_k)
+        for d_k in low_dates_tr:
+            p_c = round(lot_day_pnl_by_date.get(d_k, 0.0), 2) or 0.0
+            if p_c > 0.0:
+                tw_dates.append(d_k)
+            elif p_c < 0.0:
+                ul_dates.append(d_k)
+            else:
+                flat_low_dates.append(d_k)
+
+        def _fmt_quadrant(d_list: Sequence[str]) -> Dict[str, Any]:
+            s_q = _summarize_sc_day_group(d_list)
+            return {
+                "days": s_q["days"],
+                "total_pnl": s_q["total_pnl"],
+                "avg_pnl": s_q["avg_daily_pnl"],
+                "total_r": s_q["total_r"],
+                "avg_r": s_q["avg_daily_r"],
+                "r_days": s_q["r_days"],
+                "dates": sorted(d_list, reverse=True)[:15],
+            }
+
+        q_earned_wins = _fmt_quadrant(ew_dates)
+        q_toxic_wins = _fmt_quadrant(tw_dates)
+        q_acceptable_losses = _fmt_quadrant(al_dates)
+        q_unforced_losses = _fmt_quadrant(ul_dates)
+        mat_win_tot = len(ew_dates) + len(tw_dates)
+        q_toxic_wins["pct_of_win_days"] = (
+            round(100.0 * len(tw_dates) / mat_win_tot, 1) if mat_win_tot > 0 else None
+        )
+        al_loss_abs_d = sum((abs(Decimal(str(lot_day_pnl_by_date.get(d, 0.0)))) for d in al_dates), DEC_ZERO)
+        ul_loss_abs_d = sum((abs(Decimal(str(lot_day_pnl_by_date.get(d, 0.0)))) for d in ul_dates), DEC_ZERO)
+        tot_red_loss_d = al_loss_abs_d + ul_loss_abs_d
+        q_unforced_losses["pct_of_red_day_loss_dollars"] = (
+            round(100.0 * float(ul_loss_abs_d / tot_red_loss_d), 1)
+            if tot_red_loss_d > DEC_ZERO
+            else None
+        )
+
+        criteria_stats_out: List[Dict[str, Any]] = []
+        for cr in sc_criteria_list:
+            cid = cr["criterion_id"]
+            p_ds: List[str] = []
+            f_ds: List[str] = []
+            na_ds: List[str] = []
+            for d_k in traded_dates_sorted:
+                g = (sc_items_by_date.get(d_k) or {}).get(cid)
+                if g == "pass":
+                    p_ds.append(d_k)
+                elif g == "fail":
+                    f_ds.append(d_k)
+                elif g == "na":
+                    na_ds.append(d_k)
+            if cr["is_archived"] and (len(p_ds) + len(f_ds) + len(na_ds)) == 0:
+                continue
+            app_days = len(p_ds) + len(f_ds)
+            comp_pct = round(100.0 * len(p_ds) / app_days, 1) if app_days > 0 else None
+            p_sum = _summarize_sc_day_group(p_ds)
+            f_sum = _summarize_sc_day_group(f_ds)
+            delta_pnl = (
+                round(p_sum["avg_daily_pnl"] - f_sum["avg_daily_pnl"], 2)
+                if (p_sum["avg_daily_pnl"] is not None and f_sum["avg_daily_pnl"] is not None)
+                else None
+            )
+            delta_r = (
+                round(p_sum["avg_daily_r"] - f_sum["avg_daily_r"], 2)
+                if (p_sum["avg_daily_r"] is not None and f_sum["avg_daily_r"] is not None)
+                else None
+            )
+
+            tk = cr["telemetry_kind"]
+            if tk in SCORECARD_AUTOMATED_COUNTERPART_KINDS:
+                eval_ds = p_ds + f_ds
+                eng_clean_d = sum(1 for d_k in eval_ds if not (day_engine_flags.get(d_k) or {}).get(tk, False))
+                eng_clean_pct: Optional[float] = (
+                    round(100.0 * eng_clean_d / len(eval_ds), 1) if eval_ds else None
+                )
+                pass_with_flag_d: Optional[int] = sum(
+                    1 for d_k in p_ds if (day_engine_flags.get(d_k) or {}).get(tk, False)
+                )
+                has_eng = True
+            else:
+                eng_clean_d = None
+                eng_clean_pct = None
+                pass_with_flag_d = None
+                has_eng = False
+
+            criteria_stats_out.append(
+                {
+                    "criterion_id": cid,
+                    "label": cr["label"],
+                    "is_builtin": cr["is_builtin"],
+                    "is_custom_label": cr["is_custom_label"],
+                    "telemetry_kind": tk,
+                    "is_archived": cr["is_archived"],
+                    "pass_days": len(p_ds),
+                    "fail_days": len(f_ds),
+                    "na_days": len(na_ds),
+                    "compliance_pct": comp_pct,
+                    "avg_pnl_when_pass": p_sum["avg_daily_pnl"],
+                    "avg_pnl_when_fail": f_sum["avg_daily_pnl"],
+                    "pass_vs_fail_delta_pnl": delta_pnl,
+                    "avg_r_when_pass": p_sum["avg_daily_r"],
+                    "avg_r_when_fail": f_sum["avg_daily_r"],
+                    "pass_vs_fail_delta_r": delta_r,
+                    "win_day_pct_pass": p_sum["win_day_pct"],
+                    "win_day_pct_fail": f_sum["win_day_pct"],
+                    "has_engine_counterpart": has_eng,
+                    "engine_clean_days": eng_clean_d,
+                    "engine_clean_pct": eng_clean_pct,
+                    "pass_with_engine_flag_days": pass_with_flag_d,
+                }
+            )
+
+        process_scorecard_report: Dict[str, Any] = {
+            "traded_days_total": len(traded_dates_sorted),
+            "graded_traded_days": len(high_dates_tr) + len(low_dates_tr) + len(na_dates_tr),
+            "incomplete_traded_days": len(incomplete_dates_tr),
+            "ungraded_traded_days": len(ungraded_dates_tr),
+            "graded_zero_trade_days": graded_zero_trade_days,
+            "incomplete_zero_trade_days": incomplete_zero_trade_days,
+            "avg_score_pct": (
+                round(sum(scored_pcts_tr) / len(scored_pcts_tr), 1) if scored_pcts_tr else None
+            ),
+            "high_days_summary": high_days_summary,
+            "low_days_summary": low_days_summary,
+            "process_edge_daily_delta": process_edge_daily_delta,
+            "filter_scope_note": filter_scope_note,
+            "matrix": {
+                "earned_wins": q_earned_wins,
+                "toxic_wins": q_toxic_wins,
+                "acceptable_losses": q_acceptable_losses,
+                "unforced_losses": q_unforced_losses,
+                "flat_graded_days": {
+                    "days": len(flat_high_dates) + len(flat_low_dates),
+                    "high_days": len(flat_high_dates),
+                    "low_days": len(flat_low_dates),
+                },
+            },
+            "criteria": criteria_stats_out,
+        }
 
         return {
             "pnl_mode": "gross" if pnl_col == "gross_pnl" else "net",
+            "process_filter": pf_norm or "all",
             "metrics": {
                 "total_pnl": total_pnl,
                 "gross_pnl": round(float(total_gross_d), 2),
@@ -26380,6 +28592,7 @@ class JournalDB:
                 "execution_style": _finalize_breakdown(bd_execution_style),
                 "prior_loss_streak": _finalize_breakdown(bd_prior_loss_streak),
                 "ticker_loss_streak": _finalize_breakdown(bd_ticker_loss_streak),
+                "process_tiers": _finalize_breakdown(bd_process_tiers),
             },
             "equity_curve": {
                 "basis": "trade_close",
@@ -26395,6 +28608,7 @@ class JournalDB:
             },
             "win_loss_days": win_loss_days,
             "session_diagnostics": win_loss_days["all_closed"]["behavior"]["overview"],
+            "process_scorecard": process_scorecard_report,
         }
 
     def get_stats_drilldown(
@@ -26410,6 +28624,7 @@ class JournalDB:
         min_price: Any = None,
         max_price: Any = None,
         max_price_lt: Any = None,
+        process_filter: Optional[str] = None,
         limit: int = 500,
     ) -> Dict[str, Any]:
         """Lazy drill-down endpoint backend for clickable KPI leak / ticker tiles.
@@ -26427,6 +28642,7 @@ class JournalDB:
 
         pnl_col = "gross_pnl" if str(pnl_mode).lower() == "gross" else "net_pnl"
         scratch_tol = abs(float(scratch_threshold or 0.0))
+        pf_norm = normalize_process_filter(process_filter)
         t_where, t_params = self._build_date_and_symbol_where(
             "trade_date_et",
             symbol=symbol,
@@ -26438,6 +28654,7 @@ class JournalDB:
             max_price=max_price,
             max_price_lt=max_price_lt,
             price_target="trades",
+            process_filter=pf_norm,
         )
 
         conn = self._connect()
@@ -26691,6 +28908,7 @@ class JournalDB:
         min_price: Any = None,
         max_price: Any = None,
         max_price_lt: Any = None,
+        process_filter: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Normalizes a session or range review scope into a deterministic, account-key-free
         `scope_key` + privacy-safe `scope_label` + structured filter columns."""
@@ -26710,6 +28928,24 @@ class JournalDB:
             min_price=min_price, max_price=max_price, max_price_lt=max_price_lt
         )
         price_spec, price_label = _format_price_filter_canon_and_label(min_f, max_f, max_lt_f)
+
+        pf_norm = normalize_process_filter(process_filter)
+        _pf_labels = {
+            "graded": "All Graded",
+            "ungraded": "Ungraded",
+            "high": "High Process (≥80%)",
+            "low": "Low Process (<80%)",
+            "incomplete": "Incomplete Process",
+            "na": "All N/A Process",
+        }
+        if pf_norm is None:
+            proc_label = ""
+        elif pf_norm in _pf_labels:
+            proc_label = _pf_labels[pf_norm]
+        elif pf_norm.startswith("fail:"):
+            proc_label = "Failed Rule Filter"
+        else:
+            proc_label = ""
 
         mode_norm = "gross" if str(pnl_mode or "net").strip().lower() == "gross" else "net"
         if isinstance(scratch_threshold, bool) or isinstance(scratch_threshold, (list, dict, tuple, set)):
@@ -26744,11 +28980,15 @@ class JournalDB:
             scope_key = f"{d_s}|SYM:{sym_norm}" if sym_norm else d_s
             if price_spec:
                 scope_key = f"{scope_key}|PRC:{price_spec}"
+            if pf_norm:
+                scope_key = f"{scope_key}|PROC:{pf_norm}"
             lbl_parts = [f"Session {d_s}"]
             if sym_norm:
                 lbl_parts.append(sym_norm)
             if price_label:
                 lbl_parts.append(price_label)
+            if proc_label:
+                lbl_parts.append(proc_label)
             if acct_raw != "ALL":
                 lbl_parts.append(acct_display)
             return {
@@ -26766,6 +29006,8 @@ class JournalDB:
                 "max_price_lt": max_lt_f,
                 "price_spec": price_spec,
                 "price_label": price_label,
+                "process_filter": pf_norm or "",
+                "process_label": proc_label,
                 "pnl_mode": mode_norm,
                 "scratch_threshold": scratch_norm,
                 "scope_label": " · ".join(lbl_parts),
@@ -26821,11 +29063,15 @@ class JournalDB:
         scope_key = f"{span_key}|SYM:{sym_norm}" if sym_norm else span_key
         if price_spec:
             scope_key = f"{scope_key}|PRC:{price_spec}"
+        if pf_norm:
+            scope_key = f"{scope_key}|PROC:{pf_norm}"
         lbl_parts = [span_lbl]
         if sym_norm:
             lbl_parts.append(sym_norm)
         if price_label:
             lbl_parts.append(price_label)
+        if proc_label:
+            lbl_parts.append(proc_label)
         if acct_raw != "ALL":
             lbl_parts.append(acct_display)
 
@@ -26844,6 +29090,8 @@ class JournalDB:
             "max_price_lt": max_lt_f,
             "price_spec": price_spec,
             "price_label": price_label,
+            "process_filter": pf_norm or "",
+            "process_label": proc_label,
             "pnl_mode": mode_norm,
             "scratch_threshold": scratch_norm,
             "scope_label": " · ".join(lbl_parts),
@@ -26897,6 +29145,7 @@ class JournalDB:
         min_price: Any = None,
         max_price: Any = None,
         max_price_lt: Any = None,
+        process_filter: Optional[str] = None,
         source: str = "handoff",
         provider: str = "manual",
         model: str = "",
@@ -26953,6 +29202,7 @@ class JournalDB:
                 min_price=min_price,
                 max_price=max_price,
                 max_price_lt=max_price_lt,
+                process_filter=process_filter,
             )
 
         ts = now_utc_iso()
@@ -27096,6 +29346,7 @@ class JournalDB:
         min_price: Any = None,
         max_price: Any = None,
         max_price_lt: Any = None,
+        process_filter: Optional[str] = None,
         limit: int = 30,
     ) -> Dict[str, Any]:
         """Lists saved AI reviews for `scope_type`:
@@ -27115,6 +29366,7 @@ class JournalDB:
             min_price=min_price,
             max_price=max_price,
             max_price_lt=max_price_lt,
+            process_filter=process_filter,
         )
         if isinstance(limit, bool) or isinstance(limit, (list, dict, tuple, set)):
             raise ValueError("Invalid integer 'limit'.")
@@ -27336,6 +29588,8 @@ class JournalDB:
         min_price: Any = None,
         max_price: Any = None,
         max_price_lt: Any = None,
+        process_filter: Optional[str] = None,
+        enforcer_active: bool = False,
     ) -> Dict[str, Any]:
         """Pre-computes compact, high-signal behavioral coaching stats directly reconciled against
         `get_day_detail` (`session` mode) and `get_detailed_stats` (`range` mode):
@@ -27345,7 +29599,7 @@ class JournalDB:
           - Winner vs. Loser mean & median hold times (excluding multi-day partials in session mode)
           - Commission & Fee drag (computed strictly over fee-known trades, isolating Webull `unavailable`)
           - Non-overlapping Top Best & Top Worst trades (with % price move & relative notional for `mask_dollars`)
-          - User session notes & empirical `1.00R` unit metadata."""
+          - User session notes, manual Process Discipline Scorecard & empirical `1.00R` unit metadata."""
         scope_info = self.canonicalize_ai_scope(
             scope_type,
             trade_date_et=trade_date_et,
@@ -27359,17 +29613,20 @@ class JournalDB:
             min_price=min_price,
             max_price=max_price,
             max_price_lt=max_price_lt,
+            process_filter=process_filter,
         )
         pnl_col = "gross_pnl" if scope_info["pnl_mode"] == "gross" else "net_pnl"
         scratch_tol = scope_info["scratch_threshold"]
         p_min = scope_info["min_price"]
         p_max = scope_info["max_price"]
         p_max_lt = scope_info["max_price_lt"]
+        pf_norm = scope_info["process_filter"] or None
 
         normalized_trades: List[Dict[str, Any]] = []
         session_notes_list: List[Dict[str, Any]] = []
         headline: Dict[str, Any] = {}
         tickers_ranked: List[Dict[str, Any]] = []
+        process_scorecard_digest: Optional[Dict[str, Any]] = None
 
         if scope_info["scope_type"] == "session":
             target_d = scope_info["base_date"]
@@ -27382,7 +29639,9 @@ class JournalDB:
                 min_price=p_min,
                 max_price=p_max,
                 max_price_lt=p_max_lt,
+                enforcer_active=enforcer_active,
             )
+            process_scorecard_digest = day_detail.get("daily_scorecard")
             s = day_detail["summary"]
             headline = {
                 "total_pnl": s["day_pnl"],
@@ -27564,7 +29823,10 @@ class JournalDB:
                 min_price=p_min,
                 max_price=p_max,
                 max_price_lt=p_max_lt,
+                process_filter=pf_norm,
+                enforcer_active=enforcer_active,
             )
+            process_scorecard_digest = detailed.get("process_scorecard")
             m = detailed["metrics"]
             wl_denom = int(m["winning_trades"]) + int(m["losing_trades"])
             headline = {
@@ -27600,6 +29862,7 @@ class JournalDB:
                 max_price=p_max,
                 max_price_lt=p_max_lt,
                 price_target="trades",
+                process_filter=pf_norm,
             )
             n_where: List[str] = []
             n_params: List[Any] = []
@@ -28101,6 +30364,7 @@ class JournalDB:
             "top_tickers_best": top_tickers_best,
             "top_tickers_worst": top_tickers_worst,
             "session_notes": session_notes_list,
+            "process_scorecard": process_scorecard_digest,
         }
 
     # --------------------------------------------------------------------------
@@ -28153,6 +30417,33 @@ class JournalDB:
             )
             q_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM quarantined_fills").fetchone() or {"c": 0})["c"] or 0)
             ohlcv_days_cnt = int((conn.execute("SELECT COUNT(*) AS c FROM ohlcv_days").fetchone() or {"c": 0})["c"] or 0)
+            graded_scorecards_cnt = int(
+                (
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM daily_scorecards WHERE tier IN ('high', 'low', 'na')"
+                    ).fetchone()
+                    or {"c": 0}
+                )["c"]
+                or 0
+            )
+            incomplete_scorecards_cnt = int(
+                (
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM daily_scorecards WHERE tier = 'incomplete'"
+                    ).fetchone()
+                    or {"c": 0}
+                )["c"]
+                or 0
+            )
+            custom_criteria_cnt = int(
+                (
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM scorecard_criteria WHERE is_custom_label = 1 OR criterion_id LIKE 'cust\\_%' ESCAPE '\\'"
+                    ).fetchone()
+                    or {"c": 0}
+                )["c"]
+                or 0
+            )
 
             src_counts: Dict[str, int] = {}
             for r in conn.execute("SELECT source, COUNT(*) AS c FROM executions GROUP BY source").fetchall():
@@ -28651,6 +30942,9 @@ class JournalDB:
             "excluded_trades_count": excl_cnt,
             "quarantined_count": q_cnt,
             "ohlcv_days_count": ohlcv_days_cnt,
+            "graded_scorecards_count": graded_scorecards_cnt,
+            "incomplete_scorecards_count": incomplete_scorecards_cnt,
+            "custom_criteria_count": custom_criteria_cnt,
             "executions_by_source": src_counts,
             "paired_webull_cross_source_count": paired_wb_cnt,
             "unpaired_webull_api_count": unpaired_wb_api_cnt,
@@ -29832,6 +32126,9 @@ _PNLBAK_ALLOWED_SQLITE_TABLES = frozenset(
         "journal_meta",
         "ohlcv_bars",
         "ohlcv_days",
+        "scorecard_criteria",
+        "daily_scorecard_items",
+        "daily_scorecards",
         "sqlite_sequence",
     }
 )
@@ -29853,8 +32150,44 @@ _PNLBAK_ALLOWED_SQLITE_INDEXES = frozenset(
         "idx_ai_reviews_scope",
         "idx_ai_reviews_recent",
         "idx_trade_overrides_acct_sym",
+        "idx_scorecard_items_crit",
+        "idx_daily_scorecards_tier",
     }
 )
+
+_PNLBAK_SCORECARD_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
+    "scorecard_criteria": frozenset(
+        {
+            "criterion_id",
+            "label",
+            "is_custom_label",
+            "telemetry_kind",
+            "sort_order",
+            "is_archived",
+            "created_at_utc",
+            "updated_at_utc",
+        }
+    ),
+    "daily_scorecard_items": frozenset(
+        {
+            "trade_date_et",
+            "criterion_id",
+            "grade",
+            "updated_at_utc",
+        }
+    ),
+    "daily_scorecards": frozenset(
+        {
+            "trade_date_et",
+            "expected_count",
+            "pass_count",
+            "fail_count",
+            "na_count",
+            "tier",
+            "updated_at_utc",
+        }
+    ),
+}
 
 _PNLBAK_ALLOWED_CONFIG_TOP_KEYS = frozenset(
     {
@@ -30791,6 +33124,18 @@ def _inspect_staged_sqlite_hardened(staged_db_path: str) -> int:
                 400,
             )
 
+        for sc_tbl, expected_cols in _PNLBAK_SCORECARD_TABLE_COLUMNS.items():
+            if sc_tbl in found_tables:
+                actual_cols = {
+                    str(r[1]) for r in conn.execute(f"PRAGMA table_info({sc_tbl})").fetchall()
+                }
+                if actual_cols != expected_cols:
+                    raise BackupValidationError(
+                        "disallowed_sqlite_schema",
+                        "Backup database contains unexpected scorecard table columns and was rejected for safety.",
+                        400,
+                    )
+
         ic_rows = conn.execute("PRAGMA integrity_check(20);").fetchall()
         if len(ic_rows) != 1 or str(ic_rows[0][0]).strip().lower() != "ok":
             raise BackupValidationError(
@@ -31150,6 +33495,7 @@ def stage_journal_backup_restore(
             ("closed_trades", "SELECT COUNT(*) FROM trades WHERE status = 'CLOSED' AND is_excluded = 0"),
             ("excluded_trades", "SELECT COUNT(*) FROM trades WHERE is_excluded = 1"),
             ("daily_notes", "SELECT COUNT(*) FROM daily_notes"),
+            ("daily_scorecards", "SELECT COUNT(*) FROM daily_scorecards"),
             ("ai_reviews", "SELECT COUNT(*) FROM ai_reviews"),
             ("ohlcv_bars", norm_ohlcv_count_sql),
         ):
@@ -31547,6 +33893,7 @@ def apply_staged_db_restore(
 
         staged_conn = _open_sqlite_readonly(staged_db_path)
         live_conn = sqlite3.connect(db_abs, timeout=max(0.2, float(busy_deadline_sec)), isolation_level=None)
+        needs_scorecard_init = False
         try:
             live_conn.execute(f"PRAGMA busy_timeout = {timeout_ms};")
             try:
@@ -31563,6 +33910,14 @@ def apply_staged_db_restore(
                 live_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             except sqlite3.OperationalError:
                 pass
+            existing_sc_tbls = {
+                str(r[0])
+                for r in live_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name IN ('scorecard_criteria', 'daily_scorecard_items', 'daily_scorecards')"
+                ).fetchall()
+            }
+            needs_scorecard_init = len(existing_sc_tbls) < 3
             new_epoch = db.rotate_data_epoch(conn=live_conn)
             if local_tester_id and _SUPPORT_TESTER_ID_RE.fullmatch(local_tester_id):
                 ts_now = now_utc_iso()
@@ -31598,6 +33953,10 @@ def apply_staged_db_restore(
                 live_conn.close()
             except Exception:
                 pass
+
+        if needs_scorecard_init:
+            db.init_schema()
+        db.invalidate_sizing_cache()
 
         _prune_pre_restore_backups(
             bak_dir,
@@ -31647,6 +34006,7 @@ def rollback_db_from_pre_restore(
                 live_conn.close()
             except Exception:
                 pass
+    db.invalidate_sizing_cache()
 
 
 def sweep_orphan_pnlbak_staging_dirs(

@@ -334,6 +334,9 @@ try:
         PNLBAK_CHUNK_BYTES,
         PNLBAK_MAGIC,
         SCHEMA_VERSION,
+        SCORECARD_BUILTIN_BY_ID,
+        SCORECARD_C7_ENFORCER_LABEL,
+        SCORECARD_C7_STANDALONE_LABEL,
         SplitAdjustedCSVConfirmationRequired,
         TradeOverrideOpenTradeError,
         _ALLOWED_INDEX_CACHE_SYMBOLS,
@@ -400,7 +403,7 @@ except Exception as _boot_import_exc:
 
 APP_SIGNATURE = "pnl-journal"
 ACCEPTED_APP_SIGNATURES = frozenset({"pnl-journal", "enforcer-journal"})
-APP_VERSION = "2.12.2"
+APP_VERSION = "2.13.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
@@ -479,11 +482,12 @@ _REMOTE_ALLOWED_POST_ROUTES = frozenset(
         "/api/ai-reviews/save",
         "/api/ai-reviews/delete",
         "/api/settings/preferences",
+        "/api/scorecard/criteria",
     }
 )
 
 _REMOTE_ALLOWED_POST_PATTERNS: Tuple[re.Pattern[str], ...] = (
-    re.compile(r"^/api/day/[^/]+/notes$"),
+    re.compile(r"^/api/day/[^/]+/(?:notes|scorecard)$"),
     re.compile(r"^/api/trades/[^/]+/(?:notes|override|risk)$"),
 )
 
@@ -2008,6 +2012,9 @@ ALLOWED_BUG_ROUTES = frozenset(
         "/api/chart-bars/import-csv",
         "/api/day/:date",
         "/api/day/:date/notes",
+        "/api/day/:date/scorecard",
+        "/api/day/:date/scorecard-telemetry",
+        "/api/scorecard/criteria",
         "/api/trades/:id/notes",
         "/api/notes/flush",
         "/api/tab-lease",
@@ -3563,6 +3570,10 @@ def _normalize_api_route_for_bug_signature(raw_path: str) -> str:
     p = str(raw_path or "").split("?", 1)[0].strip()
     if p in ALLOWED_BUG_ROUTES:
         return p
+    if p.startswith("/api/day/") and p.endswith("/scorecard-telemetry"):
+        return "/api/day/:date/scorecard-telemetry"
+    if p.startswith("/api/day/") and p.endswith("/scorecard"):
+        return "/api/day/:date/scorecard"
     if p.startswith("/api/day/") and p.endswith("/notes"):
         return "/api/day/:date/notes"
     if p.startswith("/api/day/"):
@@ -4228,6 +4239,110 @@ def build_sanitized_ai_prompt(
             ]
             lines.append("- **Worst Tickers:** " + " · ".join(w_syms))
         lines.append("")
+
+    def _format_scorecard_criterion_for_ai(item: Dict[str, Any], idx: int) -> str:
+        cid = str(item.get("criterion_id") or "")
+        is_cust = bool(item.get("is_custom_label"))
+        if cid in SCORECARD_BUILTIN_BY_ID and not is_cust:
+            if cid == "c7_circuit_breaker":
+                raw_lbl = str(item.get("label") or "")
+                return (
+                    SCORECARD_C7_ENFORCER_LABEL
+                    if raw_lbl == SCORECARD_C7_ENFORCER_LABEL
+                    else SCORECARD_C7_STANDALONE_LABEL
+                )
+            return SCORECARD_BUILTIN_BY_ID[cid][0]
+        if exclude_notes:
+            return f"Custom Rule #{idx}"
+        cleaned_lbl = _clean_prose(str(item.get("label") or ""), 120)
+        return cleaned_lbl if cleaned_lbl else f"Custom Rule #{idx}"
+
+    # Process Discipline Scorecard section (when manually graded data exists)
+    sc_dig = digest.get("process_scorecard")
+    if isinstance(sc_dig, dict):
+        if scope["scope_type"] == "session" and sc_dig.get("graded"):
+            tier_map = {
+                "high": "High Process (≥80%)",
+                "low": "Low Process (<80%)",
+                "na": "All N/A",
+                "incomplete": "Incomplete",
+            }
+            sc_tier_lbl = tier_map.get(str(sc_dig.get("tier") or ""), "Graded")
+            sc_pct = sc_dig.get("score_pct")
+            pct_part = f" ({sc_pct:.1f}%)" if sc_pct is not None else ""
+            lines.append("## My Process Discipline Scorecard")
+            lines.append(
+                f"- **Session Score:** {int(sc_dig.get('pass_count') or 0)}/{int(sc_dig.get('applicable_count') or 0)}"
+                f"{pct_part} · Tier: **{sc_tier_lbl}**"
+                + (
+                    f" · {int(sc_dig.get('open_count') or 0)} ungraded item(s)"
+                    if int(sc_dig.get("open_count") or 0) > 0
+                    else ""
+                )
+            )
+            custom_idx = 0
+            for it in (sc_dig.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
+                if bool(it.get("is_custom_label")) or str(it.get("criterion_id") or "") not in SCORECARD_BUILTIN_BY_ID:
+                    custom_idx += 1
+                lbl_ai = _format_scorecard_criterion_for_ai(it, custom_idx)
+                g_u = str(it.get("grade") or "open").upper()
+                lines.append(f"- **{g_u}:** {lbl_ai}")
+            lines.append("")
+        elif scope["scope_type"] == "range" and (
+            int(sc_dig.get("graded_traded_days") or 0) > 0
+            or int(sc_dig.get("incomplete_traded_days") or 0) > 0
+        ):
+            lines.append("## My Process Discipline Scorecard")
+            cov_s = f"{int(sc_dig.get('graded_traded_days') or 0)}/{int(sc_dig.get('traded_days_total') or 0)} traded days complete"
+            if int(sc_dig.get("incomplete_traded_days") or 0) > 0:
+                cov_s += f" ({int(sc_dig.get('incomplete_traded_days') or 0)} incomplete)"
+            avg_sc = sc_dig.get("avg_score_pct")
+            avg_part = f" · Avg Process Score: **{avg_sc:.1f}%**" if avg_sc is not None else ""
+            lines.append(f"- **Coverage:** {cov_s}{avg_part}")
+            hi_s = sc_dig.get("high_days_summary") or {}
+            lo_s = sc_dig.get("low_days_summary") or {}
+            if int(hi_s.get("days") or 0) > 0 or int(lo_s.get("days") or 0) > 0:
+                hi_wr = f"{hi_s['win_day_pct']:.1f}%" if hi_s.get("win_day_pct") is not None else "N/A"
+                lo_wr = f"{lo_s['win_day_pct']:.1f}%" if lo_s.get("win_day_pct") is not None else "N/A"
+                lines.append(
+                    f"- **High Process (≥80%, n={int(hi_s.get('days') or 0)}d):** "
+                    f"Avg Day {_fmt_pnl(hi_s.get('avg_daily_pnl'))} (Win Days {hi_wr}) | "
+                    f"**Low Process (<80%, n={int(lo_s.get('days') or 0)}d):** "
+                    f"Avg Day {_fmt_pnl(lo_s.get('avg_daily_pnl'))} (Win Days {lo_wr})"
+                )
+            mat = sc_dig.get("matrix") or {}
+            ew = mat.get("earned_wins") or {}
+            tw = mat.get("toxic_wins") or {}
+            al = mat.get("acceptable_losses") or {}
+            ul = mat.get("unforced_losses") or {}
+            if (int(ew.get("days") or 0) + int(tw.get("days") or 0) + int(al.get("days") or 0) + int(ul.get("days") or 0)) > 0:
+                lines.append(
+                    f"- **Process-vs-Outcome Matrix:** Earned Wins {int(ew.get('days') or 0)}d ({_fmt_pnl(ew.get('total_pnl'))}) · "
+                    f"Toxic Wins {int(tw.get('days') or 0)}d ({_fmt_pnl(tw.get('total_pnl'))}) · "
+                    f"Acceptable Losses {int(al.get('days') or 0)}d ({_fmt_pnl(al.get('total_pnl'))}) · "
+                    f"Unforced Losses {int(ul.get('days') or 0)}d ({_fmt_pnl(ul.get('total_pnl'))})"
+                )
+            custom_idx = 0
+            for cr in (sc_dig.get("criteria") or []):
+                if not isinstance(cr, dict):
+                    continue
+                if bool(cr.get("is_custom_label")) or str(cr.get("criterion_id") or "") not in SCORECARD_BUILTIN_BY_ID:
+                    custom_idx += 1
+                p_d = int(cr.get("pass_days") or 0)
+                f_d = int(cr.get("fail_days") or 0)
+                if p_d + f_d == 0:
+                    continue
+                lbl_ai = _format_scorecard_criterion_for_ai(cr, custom_idx)
+                comp_s = f"{cr['compliance_pct']:.1f}%" if cr.get("compliance_pct") is not None else "N/A"
+                delta_part = (
+                    f" · Pass vs Fail Avg Day Delta: {_fmt_pnl(cr.get('pass_vs_fail_delta_pnl'))}"
+                    if cr.get("pass_vs_fail_delta_pnl") is not None
+                    else ""
+                )
+                lines.append(f"- **{lbl_ai}:** {comp_s} ({p_d}P/{f_d}F){delta_part}")
+            lines.append("")
 
     # User Session Notes
     if not exclude_notes and digest["session_notes"]:
@@ -8095,6 +8210,10 @@ class JournalAppContext:
             enforcer_token_path=e_tok,
         )
 
+    def is_enforcer_active(self, mode_info: Optional[Dict[str, Any]] = None) -> bool:
+        m = mode_info if isinstance(mode_info, dict) else self.get_broker_mode()
+        return bool(m.get("use_enforcer_credentials") and m.get("enforcer_detected"))
+
     @property
     def active_broker_config_path(self) -> str:
         return str(self.get_broker_mode()["active_config_path"])
@@ -8201,6 +8320,7 @@ class JournalAppContext:
                 self._support_packet_preview_slot = None
             with self._note_rev_lock:
                 self.note_rev_tracker.clear()
+            self.db.invalidate_sizing_cache()
             self.reload_adapters()
             self.invalidate_tailscale_pref_cache()
             pref_post = self.read_user_preferences_and_relay()
@@ -9464,6 +9584,10 @@ class JournalAppContext:
             "mt5_tz_options": [{"id": k, "label": lbl} for k, lbl in MT5_SERVER_TZ_OPTIONS],
             "accounts": accounts_cat,
             "swing_rules": swing_snap,
+            "scorecard_criteria": self.db.list_scorecard_criteria(
+                include_archived=True,
+                enforcer_active=self.is_enforcer_active(mode_info),
+            ),
             "ai_review": ai_cfg,
             "updater": {
                 "git_checkout_detected": upd_snap["git_checkout_detected"],
@@ -14180,6 +14304,7 @@ def make_request_handler(ctx: JournalAppContext):
                         min_price=_q("min_price") or None,
                         max_price=_q("max_price") or None,
                         max_price_lt=_q("max_price_lt") or None,
+                        process_filter=_q("process") or None,
                     )
                     self._send_json(
                         200,
@@ -14207,6 +14332,33 @@ def make_request_handler(ctx: JournalAppContext):
                         bar_scope=_q("bar_scope", "underlying") or "underlying",
                     )
                     self._send_json(200, snap_c)
+                elif path == "/api/scorecard/criteria":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "criteria": ctx.db.list_scorecard_criteria(
+                                include_archived=True,
+                                enforcer_active=ctx.is_enforcer_active(),
+                            ),
+                        },
+                    )
+                elif path.startswith("/api/day/") and path.endswith("/scorecard-telemetry"):
+                    date_s = path[len("/api/day/"):-len("/scorecard-telemetry")].strip("/")
+                    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_s):
+                        self._send_json(400, {"ok": False, "error": "Invalid date format (expected YYYY-MM-DD)"})
+                        return
+                    dt.date.fromisoformat(date_s)
+                    scratch_t = float(_q("scratch_threshold", "0") or 0.0)
+                    if not math.isfinite(scratch_t):
+                        raise ValueError("Invalid numeric scratch_threshold")
+                    tel = ctx.db.get_day_scorecard_telemetry(
+                        trade_date_et=date_s,
+                        pnl_mode=_q("pnl_mode", "net"),
+                        scratch_threshold=scratch_t,
+                        active_account=_q("account") or None,
+                    )
+                    self._send_json(200, {"ok": True, **tel})
                 elif path.startswith("/api/day/"):
                     date_s = path[len("/api/day/"):].strip("/")
                     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_s):
@@ -14223,6 +14375,7 @@ def make_request_handler(ctx: JournalAppContext):
                         min_price=_q("min_price") or None,
                         max_price=_q("max_price") or None,
                         max_price_lt=_q("max_price_lt") or None,
+                        enforcer_active=ctx.is_enforcer_active(),
                     )
                     self._send_json(200, {"ok": True, **data})
                 elif path == "/api/stats":
@@ -14238,6 +14391,8 @@ def make_request_handler(ctx: JournalAppContext):
                         min_price=_q("min_price") or None,
                         max_price=_q("max_price") or None,
                         max_price_lt=_q("max_price_lt") or None,
+                        process_filter=_q("process") or None,
+                        enforcer_active=ctx.is_enforcer_active(),
                     )
                     self._send_json(200, {"ok": True, **data})
                 elif path == "/api/stats/drilldown":
@@ -14257,6 +14412,7 @@ def make_request_handler(ctx: JournalAppContext):
                         min_price=_q("min_price") or None,
                         max_price=_q("max_price") or None,
                         max_price_lt=_q("max_price_lt") or None,
+                        process_filter=_q("process") or None,
                         limit=lim_raw,  # type: ignore[arg-type]
                     )
                     self._send_json(200, {"ok": True, **data})
@@ -14287,6 +14443,7 @@ def make_request_handler(ctx: JournalAppContext):
                         min_price=_q("min_price") or None,
                         max_price=_q("max_price") or None,
                         max_price_lt=_q("max_price_lt") or None,
+                        process_filter=_q("process") or None,
                         limit=_q("limit", "30"),  # type: ignore[arg-type]
                     )
                     self._send_json(200, {"ok": True, **data})
@@ -14621,13 +14778,47 @@ def make_request_handler(ctx: JournalAppContext):
                                 )
                             )
 
+                    raw_scorecard = body.get("scorecard") if "scorecard" in body else body.get("daily_scorecard")
+                    parsed_scorecard: Optional[Dict[str, Any]] = None
+                    parsed_sc_rev: Optional[int] = None
+                    parsed_sc_date = ""
+                    if raw_scorecard is not None:
+                        if not isinstance(raw_scorecard, dict):
+                            self._send_json(400, {"ok": False, "error": "scorecard must be an object"})
+                            return
+                        sc_d = str(raw_scorecard.get("date") or raw_scorecard.get("trade_date_et") or "").strip()
+                        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", sc_d):
+                            self._send_json(400, {"ok": False, "error": "Invalid date format in scorecard (expected YYYY-MM-DD)"})
+                            return
+                        dt.date.fromisoformat(sc_d)
+                        sc_rev_v = raw_scorecard.get("rev")
+                        if sc_rev_v is not None:
+                            if type(sc_rev_v) is not int or sc_rev_v < 0:
+                                self._send_json(400, {"ok": False, "error": "Invalid rev in scorecard"})
+                                return
+                            parsed_sc_rev = sc_rev_v
+                        sc_grades = raw_scorecard.get("grades")
+                        if not isinstance(sc_grades, dict):
+                            self._send_json(400, {"ok": False, "error": "scorecard.grades must be an object"})
+                            return
+                        parsed_sc_date = sc_d
+                        parsed_scorecard = {"trade_date_et": sc_d, "grades": sc_grades}
+
                     stale_cnt = 0
+                    enf_act_flush = ctx.is_enforcer_active()
                     with ctx._note_rev_lock:
                         eff_daily = parsed_daily
                         if eff_daily is not None and parsed_daily_rev is not None:
                             prev_d_rev = ctx.note_rev_tracker.get(f"day:{parsed_daily_date}", -1)
                             if parsed_daily_rev < prev_d_rev:
                                 eff_daily = None
+                                stale_cnt += 1
+
+                        eff_scorecard = parsed_scorecard
+                        if eff_scorecard is not None and parsed_sc_rev is not None:
+                            prev_sc_rev = ctx.note_rev_tracker.get(f"scorecard:{parsed_sc_date}", -1)
+                            if parsed_sc_rev < prev_sc_rev:
+                                eff_scorecard = None
                                 stale_cnt += 1
 
                         dedup_trades: OrderedDict[str, Tuple[Dict[str, Any], Optional[int]]] = OrderedDict()
@@ -14655,9 +14846,13 @@ def make_request_handler(ctx: JournalAppContext):
                         flush_res = ctx.db.save_notes_batch(
                             daily_note=eff_daily,
                             trade_notes=eff_trades,
+                            daily_scorecard=eff_scorecard,
+                            enforcer_active=enf_act_flush,
                         )
                         if eff_daily is not None and parsed_daily_rev is not None:
                             ctx._set_note_rev_locked(f"day:{parsed_daily_date}", parsed_daily_rev)
+                        if eff_scorecard is not None and parsed_sc_rev is not None:
+                            ctx._set_note_rev_locked(f"scorecard:{parsed_sc_date}", parsed_sc_rev)
                         skipped_set = set(flush_res.get("skipped_trade_ids") or [])
                         for tid, t_rev in eff_trade_revs:
                             if tid not in skipped_set and t_rev is not None:
@@ -15494,6 +15689,53 @@ def make_request_handler(ctx: JournalAppContext):
                         self._send_json(409, {"ok": False, "error": msg, "job": snap})
                         return
                     self._send_json(202, {"ok": True, "job": snap})
+
+                elif path.startswith("/api/day/") and path.endswith("/scorecard"):
+                    if ctx.jobs.is_maintenance_running():
+                        self._send_json(409, {"ok": False, "code": "maintenance_running", "error": "Backup or restore is currently in progress."})
+                        return
+                    if not self._check_data_epoch_header():
+                        return
+                    date_s = path[len("/api/day/"):-len("/scorecard")].strip("/")
+                    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_s):
+                        self._send_json(400, {"ok": False, "error": "Invalid date format (expected YYYY-MM-DD)"})
+                        return
+                    dt.date.fromisoformat(date_s)
+                    grades_in = body.get("grades")
+                    if not isinstance(grades_in, dict):
+                        self._send_json(400, {"ok": False, "error": "grades must be an object"})
+                        return
+                    sc_rev = body.get("rev")
+                    if sc_rev is not None and (type(sc_rev) is not int or sc_rev < 0):
+                        self._send_json(400, {"ok": False, "error": "Invalid rev"})
+                        return
+                    enf_act_sc = ctx.is_enforcer_active()
+                    with ctx._note_rev_lock:
+                        if sc_rev is not None and sc_rev < ctx.note_rev_tracker.get(f"scorecard:{date_s}", -1):
+                            self._send_json(200, {"ok": True, "ignored": "stale_rev"})
+                            return
+                        saved_sc = ctx.db.save_daily_scorecard(
+                            date_s,
+                            grades_in,
+                            enforcer_active=enf_act_sc,
+                        )
+                        if sc_rev is not None:
+                            ctx._set_note_rev_locked(f"scorecard:{date_s}", sc_rev)
+                    self._send_json(200, {"ok": True, "daily_scorecard": saved_sc})
+
+                elif path == "/api/scorecard/criteria":
+                    if ctx.jobs.is_maintenance_running():
+                        self._send_json(409, {"ok": False, "code": "maintenance_running", "error": "Backup or restore is currently in progress."})
+                        return
+                    if not self._check_data_epoch_header():
+                        return
+                    action_s = str(body.get("action") or "").strip().lower()
+                    res_crit = ctx.db.save_scorecard_criteria_mutation(
+                        action_s,
+                        body,
+                        enforcer_active=ctx.is_enforcer_active(),
+                    )
+                    self._send_json(200, res_crit)
 
                 elif path.startswith("/api/day/") and path.endswith("/notes"):
                     if ctx.jobs.is_maintenance_running():
@@ -17512,6 +17754,8 @@ def make_request_handler(ctx: JournalAppContext):
                         min_price=body.get("min_price"),
                         max_price=body.get("max_price"),
                         max_price_lt=body.get("max_price_lt"),
+                        process_filter=str(body.get("process") or "").strip() or None,
+                        enforcer_active=ctx.is_enforcer_active(),
                     )
                     known_sec, known_accts, canaries = ctx.collect_known_redaction_tokens()
                     built = build_sanitized_ai_prompt(
@@ -17594,6 +17838,7 @@ def make_request_handler(ctx: JournalAppContext):
                         min_price=body.get("min_price"),
                         max_price=body.get("max_price"),
                         max_price_lt=body.get("max_price_lt"),
+                        process_filter=str(body.get("process") or "").strip() or None,
                         source=src_norm,
                         provider=prov_in,
                         model=str(body.get("model") or ""),
@@ -17933,6 +18178,8 @@ def make_request_handler(ctx: JournalAppContext):
                         min_price=body.get("min_price"),
                         max_price=body.get("max_price"),
                         max_price_lt=body.get("max_price_lt"),
+                        process_filter=str(body.get("process") or "").strip() or None,
+                        enforcer_active=ctx.is_enforcer_active(),
                     )
                     known_sec, known_accts, canaries = ctx.collect_known_redaction_tokens(
                         journal_doc_override=j_doc,
@@ -18134,6 +18381,7 @@ def make_request_handler(ctx: JournalAppContext):
                                 min_price=c_scope.get("min_price"),
                                 max_price=c_scope.get("max_price"),
                                 max_price_lt=c_scope.get("max_price_lt"),
+                                process_filter=c_scope.get("process_filter") or None,
                                 source=source_tag,
                                 provider=act_prov,
                                 model=extracted["model"],
@@ -18934,6 +19182,9 @@ def make_request_handler(ctx: JournalAppContext):
                     UNION
                     SELECT DISTINCT substr(trade_date_et, 1, 4) AS y
                       FROM daily_notes
+                    UNION
+                    SELECT DISTINCT substr(trade_date_et, 1, 4) AS y
+                      FROM daily_scorecards
                      ORDER BY y ASC
                     """
                 ).fetchall()
@@ -18988,6 +19239,10 @@ def make_request_handler(ctx: JournalAppContext):
                     "disabled_sync_accounts": pref_b["preferences"]["disabled_sync_accounts"],
                     "ignore_swing_trades": ctx.db.get_ignore_swing_trades(),
                     "ignored_tickers": ctx.db.list_ignored_tickers(),
+                    "scorecard_criteria": ctx.db.list_scorecard_criteria(
+                        include_archived=True,
+                        enforcer_active=ctx.is_enforcer_active(mode_info),
+                    ),
                     "webull_config": {
                         "accounts": wb_info["accounts"],
                         "default_csv_account": wb_info["default_csv_account"],
@@ -19573,6 +19828,343 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .cal-note-badge.amber {
     color: var(--amber-fg);
     background: rgba(251, 191, 36, 0.15);
+  }
+  .cal-proc-pill {
+    display: inline-flex;
+    align-items: center;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 4px;
+    letter-spacing: 0.1px;
+  }
+  .cal-proc-pill.high {
+    color: var(--green-fg);
+    background: rgba(34, 197, 94, 0.14);
+    border: 1px solid rgba(34, 197, 94, 0.30);
+  }
+  .cal-proc-pill.low {
+    color: var(--amber-fg);
+    background: rgba(251, 191, 36, 0.15);
+    border: 1px solid rgba(251, 191, 36, 0.34);
+  }
+  .cal-proc-pill.neutral {
+    color: var(--text-secondary);
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+  }
+  .cal-tile.process-dimmed {
+    opacity: 0.36;
+  }
+  .cal-tile.process-dimmed:hover {
+    opacity: 0.72;
+  }
+  .day-card-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .day-card-hdr-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .day-card-mode-tabs {
+    display: inline-flex;
+    background: #0c1420;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .day-card-mode-tabs button {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    text-transform: none;
+    letter-spacing: 0;
+    white-space: nowrap;
+  }
+  .day-card-mode-tabs button.active {
+    background: rgba(56, 189, 248, 0.16);
+    color: var(--accent-sky);
+  }
+  .sc-caption-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .sc-acct-note {
+    display: block;
+    font-size: 10.5px;
+    color: var(--accent-sky);
+    margin-top: 2px;
+  }
+  .sc-customize-link {
+    background: transparent;
+    border: none;
+    color: var(--accent-sky);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 2px 4px;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .sc-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sc-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 9px;
+    background: #0c1420;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+  }
+  .sc-row.archived {
+    border-style: dashed;
+    opacity: 0.86;
+  }
+  .sc-row-main {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .sc-row-lbl {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.3;
+    word-break: break-word;
+  }
+  .sc-chip {
+    display: inline-block;
+    max-width: 100%;
+    margin-top: 4px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 11px;
+    line-height: 1.38;
+    color: var(--text-secondary);
+    background: rgba(148, 163, 184, 0.10);
+    border: 1px solid rgba(148, 163, 184, 0.20);
+  }
+  .sc-chip.warn {
+    color: var(--amber-fg);
+    background: rgba(251, 191, 36, 0.11);
+    border-color: rgba(251, 191, 36, 0.30);
+  }
+  .sc-chip.ok {
+    color: var(--green-fg);
+    background: rgba(34, 197, 94, 0.10);
+    border-color: rgba(34, 197, 94, 0.26);
+  }
+  .sc-grade-grp {
+    display: inline-flex;
+    flex: 0 0 auto;
+    background: #080e17;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .sc-grade-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .sc-grade-btn:hover {
+    color: var(--text-primary);
+    background: rgba(148, 163, 184, 0.10);
+  }
+  .sc-grade-btn.active-pass {
+    color: var(--green-fg);
+    background: rgba(34, 197, 94, 0.22);
+  }
+  .sc-grade-btn.active-fail {
+    color: var(--red-fg);
+    background: rgba(239, 68, 68, 0.22);
+  }
+  .sc-grade-btn.active-na {
+    color: var(--text-primary);
+    background: rgba(148, 163, 184, 0.26);
+  }
+  .sc-newer-details {
+    margin-top: 8px;
+    background: #0a111c;
+    border: 1px dashed var(--border-subtle);
+    border-radius: 8px;
+    padding: 6px 9px;
+  }
+  .sc-newer-details summary {
+    cursor: pointer;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent-sky);
+    user-select: none;
+  }
+  .sc-footer {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .sc-progress-wrap {
+    flex: 1 1 180px;
+    min-width: 150px;
+  }
+  .sc-progress-track {
+    height: 6px;
+    border-radius: 99px;
+    background: rgba(148, 163, 184, 0.16);
+    overflow: hidden;
+    margin-bottom: 4px;
+  }
+  .sc-progress-fill {
+    height: 100%;
+    border-radius: 99px;
+    width: 0%;
+    background: var(--accent-sky);
+    transition: width 0.14s ease;
+  }
+  .sc-progress-fill.high { background: var(--green-fg); }
+  .sc-progress-fill.low { background: var(--amber-fg); }
+  .sc-progress-fill.neutral { background: var(--text-muted); }
+  .sc-summary-txt {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .sc-clear-btn.armed {
+    color: var(--red-fg);
+    border-color: rgba(239, 68, 68, 0.55);
+    background: rgba(239, 68, 68, 0.14);
+  }
+  .sc-settings-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 8px;
+    background: #0c1420;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    margin-bottom: 6px;
+    flex-wrap: wrap;
+  }
+  .sc-settings-row.archived {
+    opacity: 0.72;
+    border-style: dashed;
+  }
+  .sc-kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .sc-matrix-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 720px) {
+    .sc-matrix-grid { grid-template-columns: 1fr; }
+    .sc-row { flex-direction: column; align-items: stretch; }
+    .sc-grade-grp { align-self: flex-end; }
+  }
+  .sc-quad-card {
+    background: #0c1420;
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .sc-quad-card.earned { border-color: rgba(34, 197, 94, 0.34); }
+  .sc-quad-card.toxic {
+    border-color: rgba(251, 191, 36, 0.52);
+    background: rgba(251, 191, 36, 0.06);
+  }
+  .sc-quad-card.acceptable { border-color: rgba(125, 211, 252, 0.30); }
+  .sc-quad-card.unforced { border-color: rgba(239, 68, 68, 0.38); }
+  .sc-quad-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .sc-quad-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+  .sc-quad-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .sc-quad-val {
+    font-size: 19px;
+    font-weight: 700;
+    margin-bottom: 4px;
+  }
+  .sc-date-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 8px;
+  }
+  .sc-date-chip {
+    background: rgba(56, 189, 248, 0.11);
+    border: 1px solid rgba(125, 211, 252, 0.28);
+    color: var(--accent-sky);
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .sc-date-chip:hover {
+    background: rgba(56, 189, 248, 0.22);
+  }
+  .sc-flag-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--amber-fg);
+    background: rgba(251, 191, 36, 0.15);
+    border: 1px solid rgba(251, 191, 36, 0.34);
+    margin-left: 5px;
   }
   .cal-empty-banner {
     flex: 1 1 auto;
@@ -22284,6 +22876,18 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <div class="ctrl-group">
+          <span class="ctrl-label">Process</span>
+          <select id="fProcess" aria-label="Process discipline filter" style="max-width:165px;">
+            <option value="ALL">All Process</option>
+            <option value="graded">All Graded</option>
+            <option value="high">High Process (&ge;80%)</option>
+            <option value="low">Low Process (&lt;80%)</option>
+            <option value="incomplete">Incomplete</option>
+            <option value="ungraded">Ungraded</option>
+          </select>
+        </div>
+
+        <div class="ctrl-group">
           <span class="ctrl-label">Year</span>
           <select id="fYear">
             <option value="ALL">All Years</option>
@@ -22365,6 +22969,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button type="button" class="btn btn-subtle cal-sq-trigger" id="calSquareInfoBtn" aria-expanded="false" aria-controls="calSquareInfoPopover" title="Choose optional metrics to show on traded calendar squares">Square Info &#9662;</button>
           <div class="cal-sq-popover" id="calSquareInfoPopover" role="dialog" aria-label="Calendar Square Overlays">
             <div class="price-pop-hdr" style="margin-bottom:6px;">Traded Square Overlays</div>
+            <label class="sync-acct-item"><input type="checkbox" id="calSqChkProcessBadge" checked><span>Process Score Badge (X/Y)</span></label>
             <label class="sync-acct-item"><input type="checkbox" id="calSqChkWinRate" data-sq-key="win_rate"><span>Win Rate (% WR)</span></label>
             <label class="sync-acct-item"><input type="checkbox" id="calSqChkDriverTicker" data-sq-key="driver_ticker"><span>Driver Ticker (+Best / -Worst)</span></label>
             <label class="sync-acct-item"><input type="checkbox" id="calSqChkPeakFade" data-sq-key="peak_fade"><span>Peak / Trough &amp; Fade Badge</span></label>
@@ -22450,39 +23055,70 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div class="card day-notes-card">
-        <div class="sec-title">
+        <div class="sec-title day-card-hdr">
           <span>Daily Journal &amp; Session Notes</span>
-          <span id="dayNoteSaveStatus" style="font-size:11.5px;color:var(--text-muted);text-transform:none;"></span>
-        </div>
-        <div class="day-tile-label-row">
-          <label class="ctrl-label" for="dayTileLabelInput" style="margin-bottom:0;">Calendar Tile Label</label>
-          <span id="dayHolidayBadge" class="day-holiday-pill" style="display:none;"></span>
-        </div>
-        <div class="day-tile-input-row">
-          <input type="text" id="dayTileLabelInput" class="note-field" style="margin-bottom:0;flex:1 1 auto;" maxlength="80" placeholder="Optional 0-trade tile banner (e.g., Vacation Newport, TOS Outage)...">
-          <button type="button" class="btn btn-subtle" id="dayTileLabelClearBtn" style="padding:7px 11px;font-size:12px;white-space:nowrap;">Clear</button>
-        </div>
-        <div id="dayTilePresetBar" class="day-tile-presets">
-          <button type="button" class="tile-preset-chip" data-preset="Vacation">Vacation</button>
-          <button type="button" class="tile-preset-chip" data-preset="Platform Outage">Platform Outage</button>
-          <button type="button" class="tile-preset-chip" data-preset="No Setups">No Setups</button>
-          <button type="button" class="tile-preset-chip" data-preset="Personal">Personal</button>
-        </div>
-        <div class="day-tile-caption">Shown on 0-trade calendar tiles (when blank, the first line of Session Notes is used).</div>
-        <label class="ctrl-label" style="display:block;margin-bottom:4px;">Session Notes</label>
-        <textarea id="dayNotesInput" class="note-field" rows="4" placeholder="Execution review, setups traded, what went well or needs tightening..."></textarea>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-          <div>
-            <label class="ctrl-label" style="display:block;margin-bottom:4px;">Session Tags (comma-separated)</label>
-            <input type="text" id="dayTagsInput" class="note-field" style="margin-bottom:0;" placeholder="A+ Setup, Clean Stops">
-          </div>
-          <div>
-            <label class="ctrl-label" style="display:block;margin-bottom:4px;">Mood / Discipline</label>
-            <input type="text" id="dayMoodInput" class="note-field" style="margin-bottom:0;" placeholder="Calm, Followed Plan">
+          <div class="day-card-hdr-right">
+            <span id="dayNoteSaveStatus" style="font-size:11.5px;color:var(--text-muted);text-transform:none;"></span>
+            <div class="day-card-mode-tabs" role="tablist" aria-label="Session review panel mode">
+              <button type="button" id="dayCardTabNotesBtn" class="active" role="tab" aria-selected="true" aria-controls="dayNotesPane">Notes</button>
+              <button type="button" id="dayCardTabScorecardBtn" role="tab" aria-selected="false" aria-controls="dayScorecardPane">Scorecard</button>
+            </div>
           </div>
         </div>
-        <div style="margin-top:10px;display:flex;justify-content:flex-end;">
-          <button class="btn" id="saveDayNoteBtn" type="button">Save Notes</button>
+
+        <div id="dayNotesPane">
+          <div class="day-tile-label-row">
+            <label class="ctrl-label" for="dayTileLabelInput" style="margin-bottom:0;">Calendar Tile Label</label>
+            <span id="dayHolidayBadge" class="day-holiday-pill" style="display:none;"></span>
+          </div>
+          <div class="day-tile-input-row">
+            <input type="text" id="dayTileLabelInput" class="note-field" style="margin-bottom:0;flex:1 1 auto;" maxlength="80" placeholder="Optional 0-trade tile banner (e.g., Vacation Newport, TOS Outage)...">
+            <button type="button" class="btn btn-subtle" id="dayTileLabelClearBtn" style="padding:7px 11px;font-size:12px;white-space:nowrap;">Clear</button>
+          </div>
+          <div id="dayTilePresetBar" class="day-tile-presets">
+            <button type="button" class="tile-preset-chip" data-preset="Vacation">Vacation</button>
+            <button type="button" class="tile-preset-chip" data-preset="Platform Outage">Platform Outage</button>
+            <button type="button" class="tile-preset-chip" data-preset="No Setups">No Setups</button>
+            <button type="button" class="tile-preset-chip" data-preset="Personal">Personal</button>
+          </div>
+          <div class="day-tile-caption">Shown on 0-trade calendar tiles (when blank, the first line of Session Notes is used).</div>
+          <label class="ctrl-label" style="display:block;margin-bottom:4px;">Session Notes</label>
+          <textarea id="dayNotesInput" class="note-field" rows="4" placeholder="Execution review, setups traded, what went well or needs tightening..."></textarea>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div>
+              <label class="ctrl-label" style="display:block;margin-bottom:4px;">Session Tags (comma-separated)</label>
+              <input type="text" id="dayTagsInput" class="note-field" style="margin-bottom:0;" placeholder="A+ Setup, Clean Stops">
+            </div>
+            <div>
+              <label class="ctrl-label" style="display:block;margin-bottom:4px;">Mood / Discipline</label>
+              <input type="text" id="dayMoodInput" class="note-field" style="margin-bottom:0;" placeholder="Calm, Followed Plan">
+            </div>
+          </div>
+          <div style="margin-top:10px;display:flex;justify-content:flex-end;">
+            <button class="btn" id="saveDayNoteBtn" type="button">Save Notes</button>
+          </div>
+        </div>
+
+        <div id="dayScorecardPane" style="display:none;">
+          <div class="sc-caption-bar">
+            <div>
+              <span id="dayScorecardCaption">Manual process check &middot; Session-wide honesty mirror</span>
+              <span id="dayScorecardAcctNote" class="sc-acct-note num" style="display:none;"></span>
+            </div>
+            <button type="button" class="sc-customize-link" id="dayScorecardCustomizeBtn">Customize</button>
+          </div>
+          <div id="dayScorecardList" class="sc-list"></div>
+          <details id="dayScorecardNewerWrap" class="sc-newer-details" style="display:none;">
+            <summary id="dayScorecardNewerSummary">+0 newer criteria</summary>
+            <div id="dayScorecardNewerList" class="sc-list" style="margin-top:6px;"></div>
+          </details>
+          <div class="sc-footer" id="dayScorecardFooter">
+            <div class="sc-progress-wrap">
+              <div class="sc-progress-track"><div class="sc-progress-fill" id="dayScorecardProgressFill"></div></div>
+              <div class="sc-summary-txt num" id="dayScorecardSummaryText">Ungraded</div>
+            </div>
+            <button type="button" class="btn btn-subtle sc-clear-btn" id="dayScorecardClearBtn" style="padding:5px 10px;font-size:11.5px;">Clear</button>
+          </div>
         </div>
       </div>
     </div>
@@ -22693,6 +23329,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="stats-subtabs-bar" id="statsSubTabBar" role="tablist" aria-label="Detailed Statistics Views">
       <button type="button" class="stats-subtab active" id="statsSubTabOverviewBtn" role="tab" aria-selected="true" aria-controls="statsOverviewPane">Overview &amp; Breakdowns</button>
       <button type="button" class="stats-subtab" id="statsSubTabWldBtn" role="tab" aria-selected="false" aria-controls="statsWinLossDaysPane">Win vs. Loss Days</button>
+      <button type="button" class="stats-subtab" id="statsSubTabProcessBtn" role="tab" aria-selected="false" aria-controls="statsProcessScorecardPane">Process Scorecard</button>
     </div>
 
     <div class="batch-risk-panel" id="statsBatchRiskPanel">
@@ -22880,6 +23517,26 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="wld-basis-footnote" id="wldBasisFootnote" style="display:none;"></div>
       </div>
     </div>
+
+    <div id="statsProcessScorecardPane" style="display:none;">
+      <div id="scStatsScopeNote" class="wld-scope-notice" style="display:none;margin-bottom:12px;"></div>
+      <div class="sc-kpi-strip" id="scStatsKpiStrip"></div>
+      <div class="card" id="scStatsMatrixCard">
+        <div class="sec-title">
+          <span>Process-vs-Outcome 2&times;2 Matrix</span>
+          <span style="font-size:11.5px;color:var(--text-muted);text-transform:none;">Complete graded traded days (&ge;80% Good Process vs. &lt;80% Low Process)</span>
+        </div>
+        <div id="scStatsMatrixHost"></div>
+        <div id="scStatsFlatNote" class="chart-footnote" style="display:none;margin-top:8px;"></div>
+      </div>
+      <div class="card" id="scStatsCriteriaCard">
+        <div class="sec-title">
+          <span>Per-Criterion Compliance, P&amp;L Delta &amp; Honesty Mirror</span>
+          <span style="font-size:11.5px;color:var(--text-muted);text-transform:none;">Explicit Pass / Fail grades joined to filtered traded days</span>
+        </div>
+        <div class="table-wrap" id="scStatsCriteriaTableHost"></div>
+      </div>
+    </div>
   </section>
 </main>
 </div>
@@ -22986,10 +23643,40 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <div class="subtabs" id="settingsTabs" role="tablist" style="margin-bottom:12px;">
       <button type="button" class="subtab active" role="tab" aria-selected="true" data-stab="general" id="stabGeneralBtn">General &amp; Local CSV</button>
+      <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="scorecard" id="stabScorecardBtn">Scorecard</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="schwab" id="stabSchwabBtn">Schwab Sync (Optional)</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="webull" id="stabWebullBtn">Webull Sync (Optional)</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="ai_review" id="stabAiReviewBtn">AI Review (Optional)</button>
       <button type="button" class="subtab" role="tab" aria-selected="false" data-stab="backup" id="stabBackupBtn">Data &amp; Backup</button>
+    </div>
+
+    <!-- SETTINGS PANE: DAILY TRADING DISCIPLINE SCORECARD -->
+    <div class="settings-pane" id="spaneScorecard" data-spane="scorecard">
+      <div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;line-height:1.45;">
+        Customize your daily post-session process rules (up to 20 active rules). Rules are graded manually in Session Review alongside optional read-only honesty-check telemetry mirrors.
+      </div>
+      <div id="scSettingsList"></div>
+      <div style="margin-top:10px;padding:10px;background:#0c1420;border:1px solid var(--border-subtle);border-radius:8px;">
+        <div class="ctrl-label" style="margin-bottom:6px;color:var(--accent-sky);">Add Custom Process Rule</div>
+        <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">
+          <input type="text" id="scAddLabelInput" class="note-field" style="margin-bottom:0;flex:1 1 220px;" maxlength="120" placeholder="e.g., Waited for 5-minute ORB confirmation before entry">
+          <select id="scAddTelemetrySel" style="padding:6px 8px;font-size:12px;">
+            <option value="none">No Telemetry Mirror</option>
+            <option value="daily_loss_limit">Mirror: Daily Loss Limit</option>
+            <option value="planned_size">Mirror: Planned Size</option>
+            <option value="no_loss_sizeup">Mirror: No Loss Size-Up</option>
+            <option value="no_chasing">Mirror: No Chasing</option>
+            <option value="defined_invalidation">Mirror: Defined Invalidation (1R)</option>
+            <option value="profit_protection">Mirror: Profit Protection</option>
+            <option value="circuit_breaker">Mirror: Circuit Breaker</option>
+          </select>
+          <button type="button" class="btn" id="scAddCriterionBtn" style="padding:6px 12px;font-size:12px;">Add Rule</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px;">
+        <span id="scSettingsMsg" style="font-size:12px;color:var(--text-muted);"></span>
+        <button type="button" class="btn btn-subtle" id="scResetBuiltinsBtn" style="padding:5px 10px;font-size:11.5px;">Reset Built-In Defaults</button>
+      </div>
     </div>
 
     <!-- SETTINGS PANE 1: SCHWAB STANDALONE OAUTH 2.0 -->
@@ -23913,6 +24600,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     } catch (_) {}
     return def;
   }
+  const CAL_PROCESS_BADGE_KEY = "pj_cal_process_badge_v1";
+  function loadSavedCalProcessBadge() {
+    return safeStorageGet(CAL_PROCESS_BADGE_KEY, "1") !== "0";
+  }
+  function saveCalProcessBadge() {
+    safeStorageSet(CAL_PROCESS_BADGE_KEY, state.calShowProcessBadge !== false ? "1" : "0");
+  }
   function saveCalSquarePrefs() {
     try {
       safeStorageSet(CAL_SQUARE_PREFS_KEY, JSON.stringify(state.calSquarePrefs));
@@ -24415,6 +25109,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     calWeekMode: safeStorageGet("pj_cal_week_mode", "workweek") === "full" ? "full" : "workweek",
     calSquareView: loadSavedCalSquareView(),
     calSquarePrefs: loadSavedCalSquarePrefs(),
+    calShowProcessBadge: loadSavedCalProcessBadge(),
     calendarMonthCache: null,
     selectedDate: null,
     activeDates: [],
@@ -24457,6 +25152,23 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     currentDayTradesBySymbol: new Map(),
     symbol: "",
     priceFilter: { min: null, max: null, max_lt: null },
+    processFilter: "ALL",
+    scorecardCriteria: [],
+    dayCardMode: "notes",
+    dayScorecardData: null,
+    dayScorecardDraft: null,
+    dayScorecardBaseGrades: {},
+    dayScorecardDirty: false,
+    dailyScorecardRev: 0,
+    lastAppliedScorecardRevByDate: new Map(),
+    dayScorecardSaveTimer: null,
+    dayScorecardInFlight: false,
+    dayScorecardTrailingPending: false,
+    dayScorecardSavePromise: null,
+    dayScorecardTelemetryCache: new Map(),
+    dayScorecardTelemetrySeq: 0,
+    dayScorecardClearArmed: false,
+    dayScorecardClearTimer: null,
     priceHideEmpty: safeStorageGet(PRICE_HIDE_EMPTY_KEY, "0") === "1",
     drilldownState: { open: false, subset: "", data: null, bwFilter: "all", reqSeq: 0, returnFocusEl: null },
     yearFilter: "ALL",
@@ -25066,6 +25778,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (state.accountFilter && state.accountFilter !== "ALL") cnt += 1;
     if (state.symbol) cnt += 1;
     if (typeof hasActivePriceFilter === "function" && hasActivePriceFilter(state.priceFilter)) cnt += 1;
+    if (state.processFilter && state.processFilter !== "ALL") cnt += 1;
     if (state.yearFilter && state.yearFilter !== "ALL") cnt += 1;
     if (state.dateFrom || state.dateTo) cnt += 1;
     return cnt;
@@ -25274,15 +25987,26 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         rev: Number(entry.rev || 0)
       });
     });
-    return { daily: daily, trades: trades };
+    let scorecard = null;
+    if (state.dayScorecardDirty && state.dayScorecardDraft && state.dayScorecardDraft.date) {
+      if (!state.dailyScorecardRev) state.dailyScorecardRev = nextNoteRev();
+      scorecard = {
+        date: String(state.dayScorecardDraft.date),
+        grades: Object.assign({}, state.dayScorecardDraft.grades || {}),
+        baseGrades: Object.assign({}, state.dayScorecardBaseGrades || {}),
+        rev: state.dailyScorecardRev
+      };
+    }
+    return { daily: daily, trades: trades, scorecard: scorecard };
   }
 
   function buildCombinedDirtyRevSig(snap) {
     const dPart = snap.daily ? (snap.daily.date + "@" + String(snap.daily.rev || 0)) : "";
+    const scPart = snap.scorecard ? (snap.scorecard.date + "@" + String(snap.scorecard.rev || 0)) : "";
     const tParts = snap.trades.map(function(t) {
       return t.trade_id + "@" + String(t.rev || 0);
     });
-    return dPart + "|" + tParts.join(",");
+    return dPart + "|" + scPart + "|" + tParts.join(",");
   }
 
   function clearUnsavedNotesStash() {
@@ -25293,7 +26017,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function writeUnsavedNotesStashToLocalStorage(snapOpt) {
     const snap = snapOpt || collectCurrentDirtyNotesSnapshot();
-    if (!snap.daily && snap.trades.length === 0) {
+    if (!snap.daily && !snap.scorecard && snap.trades.length === 0) {
       return false;
     }
     const maxBytes = 131072; // 128 KB cap
@@ -25302,19 +26026,27 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       data_epoch: state.dataEpoch || "",
       ts: Date.now(),
       daily_note: snap.daily || null,
+      scorecard: snap.scorecard || null,
       trade_notes: snap.trades.slice(0, 50)
     };
     try {
       let jsonStr = JSON.stringify(baseObj);
       if (encodeUtf8Bytes(jsonStr).length > maxBytes) {
-        // Fit trade notes + daily note conservatively within 128 KB
+        // Fit trade notes + daily note + scorecard conservatively within 128 KB
         const trimmed = {
           db_id: SERVER_DB_ID,
           data_epoch: state.dataEpoch || "",
           ts: baseObj.ts,
           daily_note: null,
+          scorecard: null,
           trade_notes: []
         };
+        if (snap.scorecard) {
+          const withSc = Object.assign({}, trimmed, { scorecard: snap.scorecard });
+          if (encodeUtf8Bytes(JSON.stringify(withSc)).length <= maxBytes) {
+            trimmed.scorecard = snap.scorecard;
+          }
+        }
         if (snap.daily) {
           const withDaily = Object.assign({}, trimmed, { daily_note: snap.daily });
           if (encodeUtf8Bytes(JSON.stringify(withDaily)).length <= maxBytes) {
@@ -25327,7 +26059,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             trimmed.trade_notes.push(snap.trades[i]);
           }
         }
-        if (!trimmed.daily_note && trimmed.trade_notes.length === 0) {
+        if (!trimmed.daily_note && !trimmed.scorecard && trimmed.trade_notes.length === 0) {
           return false;
         }
         jsonStr = JSON.stringify(trimmed);
@@ -25339,7 +26071,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
-  function pruneSavedItemsFromLocalStorageStash(savedDailyRef, savedTradeRevMap) {
+  function pruneSavedItemsFromLocalStorageStash(savedDailyRef, savedTradeRevMap, savedScorecardRef) {
     try {
       const raw = window.localStorage.getItem(UNSAVED_NOTES_STASH_KEY);
       if (!raw) return;
@@ -25355,6 +26087,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           parsed.daily_note = null;
         }
       }
+      if (savedScorecardRef && savedScorecardRef.date && parsed.scorecard && parsed.scorecard.date === savedScorecardRef.date) {
+        const stScRev = Number(parsed.scorecard.rev || 0);
+        const svScRev = Number(savedScorecardRef.rev || 0);
+        if (!svScRev || stScRev <= svScRev) {
+          parsed.scorecard = null;
+        }
+      }
       if (savedTradeRevMap && savedTradeRevMap.size > 0 && Array.isArray(parsed.trade_notes)) {
         parsed.trade_notes = parsed.trade_notes.filter(function(item) {
           if (!item) return false;
@@ -25366,8 +26105,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
       }
       const hasDaily = Boolean(parsed.daily_note);
+      const hasSc = Boolean(parsed.scorecard);
       const hasTrades = Array.isArray(parsed.trade_notes) && parsed.trade_notes.length > 0;
-      if (!hasDaily && !hasTrades) {
+      if (!hasDaily && !hasSc && !hasTrades) {
         window.localStorage.removeItem(UNSAVED_NOTES_STASH_KEY);
       } else {
         window.localStorage.setItem(UNSAVED_NOTES_STASH_KEY, JSON.stringify(parsed));
@@ -25851,7 +26591,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       (opts.method || "GET").toUpperCase() === "POST" &&
       state.dataEpoch &&
       (
-        (path.indexOf("/api/day/") === 0 && path.slice(-6) === "/notes") ||
+        (path.indexOf("/api/day/") === 0 && (path.slice(-6) === "/notes" || path.slice(-10) === "/scorecard")) ||
+        path === "/api/scorecard/criteria" ||
         (path.indexOf("/api/trades/") === 0 && (path.slice(-6) === "/notes" || path.slice(-9) === "/override" || path.slice(-5) === "/risk")) ||
         path === "/api/trades/batch-risk" ||
         path === "/api/notes/flush" ||
@@ -26048,7 +26789,51 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
-  function buildNavSearchWithPrice(baseSearch, pf) {
+  function normalizeProcessFilterToken(raw) {
+    const s = String(raw || "").trim();
+    if (!s || s.toUpperCase() === "ALL") return "ALL";
+    const low = s.toLowerCase();
+    if (["graded", "ungraded", "high", "low", "na", "incomplete"].indexOf(low) >= 0) {
+      return low;
+    }
+    if (/^fail:(?:c[1-7]_[a-z_]{1,40}|cust_[0-9a-f]{8})$/.test(low)) {
+      return low;
+    }
+    return "ALL";
+  }
+
+  function formatProcessFilterLabel(raw) {
+    const tok = normalizeProcessFilterToken(raw);
+    if (!tok || tok === "ALL") return "";
+    if (tok === "graded") return "All Graded";
+    if (tok === "ungraded") return "Ungraded";
+    if (tok === "high") return "High Process (≥80%)";
+    if (tok === "low") return "Low Process (<80%)";
+    if (tok === "incomplete") return "Incomplete Process";
+    if (tok === "na") return "All N/A Process";
+    if (tok.indexOf("fail:") === 0) {
+      const cid = tok.slice(5);
+      const list = Array.isArray(state.scorecardCriteria) ? state.scorecardCriteria : [];
+      const found = list.find(function(c) { return c && c.criterion_id === cid; });
+      if (found && found.label) {
+        const lbl = String(found.label);
+        return "Failed: " + (lbl.length > 34 ? (lbl.slice(0, 33) + "…") : lbl);
+      }
+      return "Failed Rule";
+    }
+    return "";
+  }
+
+  function parseProcessFilterFromSearch(searchStr) {
+    try {
+      const sp = new URLSearchParams(String(searchStr || ""));
+      return normalizeProcessFilterToken(sp.get("process"));
+    } catch (_) {
+      return "ALL";
+    }
+  }
+
+  function buildNavSearchWithPrice(baseSearch, pf, procOpt) {
     try {
       const sp = new URLSearchParams(String(baseSearch || ""));
       sp.delete("min_price");
@@ -26058,6 +26843,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (n.min !== null) sp.set("min_price", fmtCanonPriceNum(n.min));
       if (n.max !== null) sp.set("max_price", fmtCanonPriceNum(n.max));
       if (n.max_lt !== null) sp.set("max_price_lt", fmtCanonPriceNum(n.max_lt));
+      if (procOpt !== undefined) {
+        const pNorm = normalizeProcessFilterToken(procOpt);
+        if (pNorm && pNorm !== "ALL") sp.set("process", pNorm);
+        else sp.delete("process");
+      }
       const qs = sp.toString();
       return qs ? ("?" + qs) : "";
     } catch (_) {
@@ -26085,7 +26875,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const pf = normalizePriceFilterObj(
       entry && entry.priceFilter !== undefined ? entry.priceFilter : (state && state.priceFilter)
     );
-    const searchOut = buildNavSearchWithPrice((window.location && window.location.search) || "", pf);
+    const procF = normalizeProcessFilterToken(
+      entry && entry.processFilter !== undefined ? entry.processFilter : (state && state.processFilter)
+    );
+    const searchOut = buildNavSearchWithPrice((window.location && window.location.search) || "", pf, procF);
     return ((window.location && window.location.pathname) || "/") + searchOut + buildNavHash(entry);
   }
 
@@ -26126,6 +26919,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const view = rawState.view;
     const pf = normalizePriceFilterObj(rawState.priceFilter);
     const pk = priceFilterToKey(pf);
+    const procF = normalizeProcessFilterToken(rawState.processFilter);
     if (view === "day") {
       if (!isValidIsoDate(rawState.date)) return null;
       const hasYm = isValidYearMonth(rawState.calYear, rawState.calMonth);
@@ -26140,7 +26934,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         fromCal: Boolean(rawState.fromCal),
         scrollY: sanitizeScrollY(rawState.scrollY),
         priceFilter: pf,
-        priceKey: pk
+        priceKey: pk,
+        processFilter: procF
       };
     }
     if (view === "stats" || view === "calendar") {
@@ -26156,7 +26951,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         fromCal: false,
         scrollY: sanitizeScrollY(rawState.scrollY),
         priceFilter: pf,
-        priceKey: pk
+        priceKey: pk,
+        processFilter: procF
       };
     }
     return null;
@@ -26178,7 +26974,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const pk = (entry.priceKey !== undefined && entry.priceKey !== null)
       ? String(entry.priceKey)
       : priceFilterToKey(entry.priceFilter);
-    return pk ? (base + "|prc:" + pk) : base;
+    const procK = (entry.processFilter && entry.processFilter !== "ALL")
+      ? String(entry.processFilter)
+      : "";
+    let out = pk ? (base + "|prc:" + pk) : base;
+    if (procK) out += "|proc:" + procK;
+    return out;
   }
 
   function isSameRenderedEntry(a, b) {
@@ -26188,7 +26989,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       a.idx === b.idx &&
       a.view === b.view &&
       (a.view !== "day" || a.date === b.date) &&
-      String(a.priceKey || "") === String(b.priceKey || "")
+      String(a.priceKey || "") === String(b.priceKey || "") &&
+      String(a.processFilter || "ALL") === String(b.processFilter || "ALL")
     );
   }
 
@@ -26263,6 +27065,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const cy = isValidYearMonth(o.calYear, o.calMonth) ? Number(o.calYear) : state.calYear;
     const cm = isValidYearMonth(o.calYear, o.calMonth) ? Number(o.calMonth) : state.calMonth;
     const pf = normalizePriceFilterObj(o.priceFilter !== undefined ? o.priceFilter : (state && state.priceFilter));
+    const procF = normalizeProcessFilterToken(o.processFilter !== undefined ? o.processFilter : (state && state.processFilter));
     return {
       pjNav: 1,
       sid: sid || state.navSid,
@@ -26274,7 +27077,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       fromCal: finalView === "day" ? Boolean(o.fromCal) : false,
       scrollY: sanitizeScrollY(o.scrollY),
       priceFilter: pf,
-      priceKey: priceFilterToKey(pf)
+      priceKey: priceFilterToKey(pf),
+      processFilter: procF
     };
   }
 
@@ -26290,10 +27094,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const targetPf = normalizePriceFilterObj(
       o.priceFilter !== undefined ? o.priceFilter : (state && state.priceFilter)
     );
+    const targetProc = normalizeProcessFilterToken(
+      o.processFilter !== undefined ? o.processFilter : (state && state.processFilter)
+    );
     const targetRouteKey = navEntryRouteKey({
       view: viewName,
       date: o.date || state.selectedDate,
-      priceFilter: targetPf
+      priceFilter: targetPf,
+      processFilter: targetProc
     });
     const liveRouteKey = liveSameSid ? navEntryRouteKey(live) : "";
 
@@ -26319,7 +27127,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         calMonth: o.calMonth,
         fromCal: cameFromCal,
         scrollY: 0,
-        priceFilter: targetPf
+        priceFilter: targetPf,
+        processFilter: targetProc
       });
       safeHistoryPush(nextEntry, buildNavUrl(nextEntry));
       const readBack = getLiveHistoryEntry();
@@ -26349,7 +27158,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       calMonth: o.calMonth,
       fromCal: keepFromCal,
       scrollY: keepScrollY,
-      priceFilter: targetPf
+      priceFilter: targetPf,
+      processFilter: targetProc
     });
     safeHistoryReplace(replEntry, buildNavUrl(replEntry));
     const readBack = getLiveHistoryEntry();
@@ -26596,6 +27406,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       adoptedForeignOrNull = true;
       const parsedHash = parseNavHash(window.location.hash);
       const urlPriceFilter = parsePriceFilterFromSearch(window.location.search);
+      const urlProcFilter = parseProcessFilterFromSearch(window.location.search);
       const freshSid = mintNavSessionId();
       if (parsedHash) {
         explicitHashMonth = Boolean(
@@ -26607,7 +27418,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           calMonth: parsedHash.calMonth || state.calMonth,
           fromCal: false,
           scrollY: 0,
-          priceFilter: urlPriceFilter
+          priceFilter: urlPriceFilter,
+          processFilter: urlProcFilter
         });
       } else {
         target = makeNavEntry("calendar", freshSid, 0, {
@@ -26615,7 +27427,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           calMonth: state.calMonth,
           fromCal: false,
           scrollY: 0,
-          priceFilter: urlPriceFilter
+          priceFilter: urlPriceFilter,
+          processFilter: urlProcFilter
         });
       }
     } else if (target.sid !== state.navSid) {
@@ -26656,6 +27469,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       myPopSeq = seq;
       state.navPopstateInFlightSeq = seq;
       state.priceFilter = normalizePriceFilterObj(target.priceFilter);
+      state.processFilter = normalizeProcessFilterToken(target.processFilter);
+      if (typeof syncProcessFilterSelectValue === "function") syncProcessFilterSelectValue();
       if (typeof syncPriceFilterUi === "function") syncPriceFilterUi();
       if (typeof syncFilterBarHighlights === "function") syncFilterBarHighlights();
       if (target.view === "day") {
@@ -26791,6 +27606,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (pf.min !== null) p.set("min_price", fmtCanonPriceNum(pf.min));
     if (pf.max !== null) p.set("max_price", fmtCanonPriceNum(pf.max));
     if (pf.max_lt !== null) p.set("max_price_lt", fmtCanonPriceNum(pf.max_lt));
+    if (state.processFilter && state.processFilter !== "ALL") p.set("process", state.processFilter);
     if (state.yearFilter && state.yearFilter !== "ALL") p.set("year", state.yearFilter);
     if (state.dateFrom) p.set("from", state.dateFrom);
     if (state.dateTo) p.set("to", state.dateTo);
@@ -26816,6 +27632,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       accountFilter: state.accountFilter,
       symbol: state.symbol,
       priceFilter: normalizePriceFilterObj(state.priceFilter),
+      processFilter: state.processFilter,
       yearFilter: state.yearFilter,
       dateFrom: state.dateFrom,
       dateTo: state.dateTo,
@@ -26839,6 +27656,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.accountFilter = snap.accountFilter;
     state.symbol = snap.symbol;
     state.priceFilter = normalizePriceFilterObj(snap.priceFilter);
+    if (snap.processFilter !== undefined) state.processFilter = normalizeProcessFilterToken(snap.processFilter);
     state.yearFilter = snap.yearFilter;
     state.dateFrom = snap.dateFrom;
     state.dateTo = snap.dateTo;
@@ -26853,6 +27671,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (fAcct) fAcct.value = snap.accountFilter;
     const fSym = document.getElementById("fSymbol");
     if (fSym) fSym.value = snap.symbol;
+    if (typeof syncProcessFilterSelectValue === "function") syncProcessFilterSelectValue();
     if (typeof syncPriceFilterUi === "function") syncPriceFilterUi();
     const fYr = document.getElementById("fYear");
     if (fYr) fYr.value = snap.yearFilter;
@@ -26975,11 +27794,25 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const rTot = Number(d.r_total_trades !== undefined ? d.r_total_trades : (d.trade_count || 0));
     const hasDayR = Boolean(isRMode && rCov > 0 && d.total_r !== null && d.total_r !== undefined);
 
+    const procSc = (d.in_month && d.process_scorecard && typeof d.process_scorecard === "object")
+      ? d.process_scorecard
+      : null;
+    const isProcDimmed = Boolean(
+      d.in_month &&
+      typeof state !== "undefined" &&
+      state &&
+      state.processFilter &&
+      state.processFilter !== "ALL" &&
+      procSc &&
+      procSc.matches_process_filter === false
+    );
+
     const cls = ["cal-tile"];
     if (!d.in_month) {
       cls.push("out-month");
     } else {
       cls.push("clickable");
+      if (isProcDimmed) cls.push("process-dimmed");
       if (hasTrades) {
         if (isRMode) {
           if (hasDayR) {
@@ -27008,11 +27841,30 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const showTiltPill = Boolean(hasTrades && sqPrefs && sqPrefs.tilt_alert && d.tilt_alert);
     const showFadePill = Boolean(hasTrades && sqPrefs && sqPrefs.peak_fade && d.is_fade);
+    const showProcPill = Boolean(
+      procSc &&
+      procSc.graded &&
+      procSc.badge_text &&
+      (typeof state === "undefined" || !state || state.calShowProcessBadge !== false)
+    );
     const showNoteBadge = Boolean(d.in_month && d.has_note);
 
-    if (showTiltPill || showFadePill) {
+    if (showTiltPill || showFadePill || showProcPill) {
       const badgeWrap = document.createElement("span");
       badgeWrap.className = "cal-top-badges";
+      if (showProcPill) {
+        const procEl = document.createElement("span");
+        const pTier = String(procSc.tier || "incomplete");
+        const pCls = pTier === "high" ? "high" : (pTier === "low" ? "low" : "neutral");
+        procEl.className = "cal-proc-pill num " + pCls;
+        procEl.textContent = String(procSc.badge_text);
+        const pctNote = (procSc.score_pct !== null && procSc.score_pct !== undefined)
+          ? (" (" + Math.round(Number(procSc.score_pct)) + "%)")
+          : "";
+        const tierLabel = pTier === "high" ? "High Process" : (pTier === "low" ? "Low Process" : (pTier === "na" ? "All N/A" : "Incomplete"));
+        procEl.title = "Process Score: " + String(procSc.badge_text) + pctNote + " · " + tierLabel;
+        badgeWrap.appendChild(procEl);
+      }
       if (showTiltPill) {
         const tiltEl = document.createElement("span");
         tiltEl.className = "cal-sq-pill tilt";
@@ -27229,6 +28081,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (typeof patch.tile_headline === "string") nextDay.tile_headline = patch.tile_headline;
     if (patch.nyse_holiday !== undefined) nextDay.nyse_holiday = patch.nyse_holiday || null;
     if (patch.nyse_holiday_full !== undefined) nextDay.nyse_holiday_full = patch.nyse_holiday_full || null;
+    if (patch.process_scorecard !== undefined) nextDay.process_scorecard = patch.process_scorecard;
     state.calendarDaysByDate.set(dateStr, nextDay);
     if (state.calendarMonthCache && Array.isArray(state.calendarMonthCache.weeks)) {
       for (let wi = 0; wi < state.calendarMonthCache.weeks.length; wi++) {
@@ -34181,6 +35034,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       state.noteEditSeq += 1;
     }
     syncDayTileLabelUi();
+    hydrateDayScorecardFromDetail(data);
 
     const trQtyTh = document.getElementById("dayTradesQtyTh");
     if (trQtyTh) {
@@ -34458,6 +35312,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             await apiCall("/api/trades/" + encodeURIComponent(tid) + "/risk", "POST", payload);
             state.openRiskEditorTid = null;
             invalidateAiPromptPreviews("both");
+            invalidateDayScorecardTelemetryCache();
             showStatus("Saved 1R risk settings.", "ok");
             await refreshCurrentView();
           } catch (e) {
@@ -34476,6 +35331,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             await apiCall("/api/trades/" + encodeURIComponent(tid) + "/risk", "POST", { clear: true });
             state.openRiskEditorTid = null;
             invalidateAiPromptPreviews("both");
+            invalidateDayScorecardTelemetryCache();
             showStatus("Cleared 1R risk settings.", "ok");
             await refreshCurrentView();
           } catch (e) {
@@ -35337,6 +36193,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const chk = document.getElementById(idMap[k]);
       if (chk) chk.checked = on;
     });
+    const procBadgeChk = document.getElementById("calSqChkProcessBadge");
+    if (procBadgeChk) {
+      procBadgeChk.checked = state.calShowProcessBadge !== false;
+    }
     if (infoBtn) {
       infoBtn.textContent = (enabledCnt > 0 ? ("Square Info (" + enabledCnt + ") ") : "Square Info ") + "\u25BE";
       infoBtn.classList.toggle("has-active", isDetails && enabledCnt > 0);
@@ -35383,6 +36243,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (state.symbol) parts.push(state.symbol);
     if (hasActivePriceFilter(state.priceFilter)) {
       parts.push(formatPriceFilterLabel(state.priceFilter));
+    }
+    if (state.processFilter && state.processFilter !== "ALL") {
+      const procLbl = formatProcessFilterLabel(state.processFilter);
+      if (procLbl) parts.push(procLbl);
     }
     if (state.dateFrom || state.dateTo) {
       parts.push((state.dateFrom || "Start") + " to " + (state.dateTo || "Now"));
@@ -36110,6 +36974,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       const res = await apiCall("/api/trades/batch-risk", "POST", buildBatchRiskPayload(mode, defaultDollars, dateOverride));
       invalidateAiPromptPreviews("both");
+      invalidateDayScorecardTelemetryCache();
       const updCnt = Number(res.updated_count || 0);
       const skipCnt = Number(res.skipped_tagged || 0) + Number(res.skipped_trailed_sl || 0) + Number(res.skipped_unresolvable || 0);
       const msg = mode === "clear_batch_defaults"
@@ -36382,7 +37247,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         { key: "sizing_tiers", label: "Position Sizing Tiers" },
         { key: "execution_style", label: "Execution Style" },
         { key: "prior_loss_streak", label: "Prior Loss Streak" },
-        { key: "ticker_loss_streak", label: "Same-Ticker Losses" }
+        { key: "ticker_loss_streak", label: "Same-Ticker Losses" },
+        { key: "process_tiers", label: "Process Score Tiers" }
       ];
     }
     return [
@@ -36408,7 +37274,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       sizing_tiers: "Vs. prior-day trailing-30 regime baseline",
       execution_style: "2s per-leg ECN sweep coalesced",
       prior_loss_streak: "Consecutive same-day losses prior to entry",
-      ticker_loss_streak: "Prior same-day losses on same underlying"
+      ticker_loss_streak: "Prior same-day losses on same underlying",
+      process_tiers: "Daily Trading Discipline Scorecard tier on exit date"
     };
     const capTxt = capMap[activeSpec.key] || "Local fills";
     host.innerHTML =
@@ -37261,6 +38128,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     renderActiveReportTab();
     syncStatsSubTabUi();
     renderWinLossDaysReport();
+    renderProcessScorecardStatsReport();
     if (state.aiReview.enabled) {
       await loadAiReviewsForScope("range");
       if (seq !== state.navActionSeq) return false;
@@ -37317,26 +38185,240 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   function syncStatsSubTabUi() {
     const isWld = state.statsSubTab === "win_loss_days";
+    const isProc = state.statsSubTab === "process_scorecard";
+    const isOv = !isWld && !isProc;
     const ovBtn = document.getElementById("statsSubTabOverviewBtn");
     const wldBtn = document.getElementById("statsSubTabWldBtn");
+    const procBtn = document.getElementById("statsSubTabProcessBtn");
     const ovPane = document.getElementById("statsOverviewPane");
     const wldPane = document.getElementById("statsWinLossDaysPane");
+    const procPane = document.getElementById("statsProcessScorecardPane");
     if (ovBtn) {
-      ovBtn.classList.toggle("active", !isWld);
-      ovBtn.setAttribute("aria-selected", !isWld ? "true" : "false");
+      ovBtn.classList.toggle("active", isOv);
+      ovBtn.setAttribute("aria-selected", isOv ? "true" : "false");
     }
     if (wldBtn) {
       wldBtn.classList.toggle("active", isWld);
       wldBtn.setAttribute("aria-selected", isWld ? "true" : "false");
     }
-    if (ovPane) ovPane.style.display = isWld ? "none" : "";
+    if (procBtn) {
+      procBtn.classList.toggle("active", isProc);
+      procBtn.setAttribute("aria-selected", isProc ? "true" : "false");
+    }
+    if (ovPane) ovPane.style.display = isOv ? "" : "none";
     if (wldPane) wldPane.style.display = isWld ? "" : "none";
+    if (procPane) procPane.style.display = isProc ? "" : "none";
 
     const isIntraday = state.wldScope === "intraday_only";
     const allBtn = document.getElementById("wldScopeAllBtn");
     const intraBtn = document.getElementById("wldScopeIntradayBtn");
     if (allBtn) allBtn.classList.toggle("active", !isIntraday);
     if (intraBtn) intraBtn.classList.toggle("active", isIntraday);
+  }
+
+  function renderProcessScorecardStatsReport() {
+    const noteEl = document.getElementById("scStatsScopeNote");
+    const kpiEl = document.getElementById("scStatsKpiStrip");
+    const matEl = document.getElementById("scStatsMatrixHost");
+    const flatEl = document.getElementById("scStatsFlatNote");
+    const tblEl = document.getElementById("scStatsCriteriaTableHost");
+    if (!kpiEl || !matEl || !tblEl) return;
+
+    const data = state.statsCache;
+    const sc = data && data.process_scorecard ? data.process_scorecard : null;
+    const isR = state.pnlUnitMode === "r";
+
+    if (!sc) {
+      if (noteEl) noteEl.style.display = "none";
+      kpiEl.innerHTML = "";
+      matEl.innerHTML = '<div class="wld-empty">No statistics loaded yet.</div>';
+      if (flatEl) flatEl.style.display = "none";
+      tblEl.innerHTML = "";
+      return;
+    }
+
+    if (noteEl) {
+      if (sc.filter_scope_note) {
+        noteEl.textContent = "Note: Process scorecards are graded per full session day and joined onto dates present in your active Account / Ticker / Price filter.";
+        noteEl.style.display = "block";
+      } else {
+        noteEl.style.display = "none";
+      }
+    }
+
+    const fmtVal = function(pnlV, rV, rDays, signed) {
+      if (isR) {
+        return (Number(rDays || 0) > 0 && rV !== null && rV !== undefined) ? fmtR(rV, signed) : "\u2014 R";
+      }
+      return (pnlV !== null && pnlV !== undefined) ? fmtMoney(pnlV, signed) : "\u2014";
+    };
+    const valCls = function(pnlV, rV, rDays) {
+      const v = isR ? (Number(rDays || 0) > 0 ? rV : null) : pnlV;
+      return (v !== null && v !== undefined) ? pnlClass(v) : "flat";
+    };
+
+    const covSubParts = [];
+    if (Number(sc.incomplete_traded_days || 0) > 0) covSubParts.push(fmtInt(sc.incomplete_traded_days) + " incomplete");
+    if (Number(sc.ungraded_traded_days || 0) > 0) covSubParts.push(fmtInt(sc.ungraded_traded_days) + " ungraded");
+    if (Number(sc.graded_zero_trade_days || 0) > 0) {
+      covSubParts.push(
+        "+" + fmtInt(sc.graded_zero_trade_days) + (sc.filter_scope_note ? " graded w/o matching trades" : " 0-trade graded")
+      );
+    }
+    const hi = sc.high_days_summary || {};
+    const lo = sc.low_days_summary || {};
+    const edge = sc.process_edge_daily_delta || {};
+    const edgeVal = isR ? edge.r : edge.pnl;
+    const edgeStr = (edgeVal !== null && edgeVal !== undefined)
+      ? (isR ? fmtR(edgeVal, true) + "/d" : fmtMoney(edgeVal, true) + "/d")
+      : "\u2014";
+
+    const kpis = [
+      {
+        k: "Graded Coverage",
+        v: fmtInt(sc.graded_traded_days || 0) + " / " + fmtInt(sc.traded_days_total || 0) + " d",
+        cls: "",
+        sub: covSubParts.length ? covSubParts.join(" \u00b7 ") : "All traded days graded"
+      },
+      {
+        k: "Avg Process Score",
+        v: (sc.avg_score_pct !== null && sc.avg_score_pct !== undefined) ? (Number(sc.avg_score_pct).toFixed(1) + "%") : "\u2014",
+        cls: (sc.avg_score_pct !== null && sc.avg_score_pct !== undefined) ? (Number(sc.avg_score_pct) >= 80 ? "pos" : "neg") : "flat",
+        sub: "Complete scored sessions"
+      },
+      {
+        k: "High Process (\u226580%)",
+        v: Number(hi.days || 0) > 0 ? (fmtVal(hi.avg_daily_pnl, hi.avg_daily_r, hi.r_days, true) + "/d") : "\u2014",
+        cls: Number(hi.days || 0) > 0 ? valCls(hi.avg_daily_pnl, hi.avg_daily_r, hi.r_days) : "flat",
+        sub: fmtInt(hi.days || 0) + "d" + (hi.win_day_pct !== null && hi.win_day_pct !== undefined ? (" \u00b7 " + Number(hi.win_day_pct).toFixed(1) + "% green days") : "")
+      },
+      {
+        k: "Low Process (<80%)",
+        v: Number(lo.days || 0) > 0 ? (fmtVal(lo.avg_daily_pnl, lo.avg_daily_r, lo.r_days, true) + "/d") : "\u2014",
+        cls: Number(lo.days || 0) > 0 ? valCls(lo.avg_daily_pnl, lo.avg_daily_r, lo.r_days) : "flat",
+        sub: fmtInt(lo.days || 0) + "d" + (lo.win_day_pct !== null && lo.win_day_pct !== undefined ? (" \u00b7 " + Number(lo.win_day_pct).toFixed(1) + "% green days") : "")
+      },
+      {
+        k: "Process Edge Delta",
+        v: edgeStr,
+        cls: (edgeVal !== null && edgeVal !== undefined) ? pnlClass(edgeVal) : "flat",
+        sub: "Avg High Day minus Low Day"
+      }
+    ];
+    kpiEl.innerHTML = kpis.map(function(c) {
+      return '<div class="stat-card"><div class="k">' + esc(c.k) + '</div>'
+        + '<div class="v num ' + esc(c.cls) + '" style="font-size:16px;">' + esc(c.v) + '</div>'
+        + '<div class="sub num">' + esc(c.sub) + '</div></div>';
+    }).join("");
+
+    const mat = sc.matrix || {};
+    const ew = mat.earned_wins || { days: 0, total_pnl: 0, avg_pnl: null, dates: [] };
+    const tw = mat.toxic_wins || { days: 0, total_pnl: 0, avg_pnl: null, pct_of_win_days: null, dates: [] };
+    const al = mat.acceptable_losses || { days: 0, total_pnl: 0, avg_pnl: null, dates: [] };
+    const ul = mat.unforced_losses || { days: 0, total_pnl: 0, avg_pnl: null, pct_of_red_day_loss_dollars: null, dates: [] };
+    const flatG = mat.flat_graded_days || { days: 0, high_days: 0, low_days: 0 };
+
+    const totalMatDays = Number(ew.days || 0) + Number(tw.days || 0) + Number(al.days || 0) + Number(ul.days || 0) + Number(flatG.days || 0);
+    if (totalMatDays === 0) {
+      matEl.innerHTML = '<div class="wld-empty">No complete graded traded sessions in this filter scope yet. Open any Session Review day and switch the right card to <strong>Scorecard</strong> to grade your process.</div>';
+      if (flatEl) flatEl.style.display = "none";
+    } else {
+      const renderQuad = function(q, clsName, titleTxt, subtitleTxt, extraBadgeTxt, showChips) {
+        const dCnt = Number(q.days || 0);
+        const totStr = dCnt > 0 ? fmtVal(q.total_pnl, q.total_r, q.r_days, true) : (isR ? "\u2014 R" : "$0.00");
+        const avgStr = dCnt > 0 ? (fmtVal(q.avg_pnl, q.avg_r, q.r_days, true) + "/d") : "\u2014";
+        const badgeHtml = extraBadgeTxt ? ('<span class="settings-badge warn num">' + esc(extraBadgeTxt) + '</span>') : "";
+        let chipsHtml = "";
+        if (showChips && Array.isArray(q.dates) && q.dates.length > 0) {
+          chipsHtml = '<div class="sc-date-chips">'
+            + q.dates.map(function(dStr) {
+                return '<button type="button" class="sc-date-chip num" data-sc-jump-date="' + esc(dStr) + '" title="Open Session Review for ' + esc(dStr) + '">' + esc(dStr) + '</button>';
+              }).join("")
+            + '</div>';
+        }
+        return '<div class="sc-quad-card ' + clsName + '">'
+          + '<div class="sc-quad-hdr"><div><div class="sc-quad-title">' + esc(titleTxt) + '</div><div class="sc-quad-sub">' + esc(subtitleTxt) + '</div></div>' + badgeHtml + '</div>'
+          + '<div class="sc-quad-val num ' + (dCnt > 0 ? valCls(q.total_pnl, q.total_r, q.r_days) : "flat") + '">' + esc(fmtInt(dCnt) + (dCnt === 1 ? " day" : " days") + " \u00b7 " + totStr) + '</div>'
+          + '<div class="sc-quad-sub num">Avg Day: ' + esc(avgStr) + '</div>'
+          + chipsHtml
+          + '</div>';
+      };
+
+      const toxicBadge = (tw.days > 0 && tw.pct_of_win_days !== null && tw.pct_of_win_days !== undefined)
+        ? (Number(tw.pct_of_win_days).toFixed(1) + "% of Win Days")
+        : "";
+      const unforcedBadge = (ul.days > 0 && ul.pct_of_red_day_loss_dollars !== null && ul.pct_of_red_day_loss_dollars !== undefined)
+        ? (Number(ul.pct_of_red_day_loss_dollars).toFixed(1) + "% of Red-Day $")
+        : "";
+
+      matEl.innerHTML = '<div class="sc-matrix-grid">'
+        + renderQuad(ew, "earned", "Earned Wins", "Good Process (\u226580%) + Green Day", "", false)
+        + renderQuad(tw, "toxic", "Toxic Wins (Spotlight)", "Low Process (<80%) + Green Day \u2014 lucky outcomes hiding leaks", toxicBadge, true)
+        + renderQuad(al, "acceptable", "Acceptable Losses", "Good Process (\u226580%) + Red Day \u2014 cost of doing business", "", false)
+        + renderQuad(ul, "unforced", "Unforced Losses", "Low Process (<80%) + Red Day \u2014 avoidable discipline leaks", unforcedBadge, true)
+        + '</div>';
+
+      if (flatEl) {
+        if (Number(flatG.days || 0) > 0) {
+          flatEl.textContent = "Flat ($0.00) complete graded days excluded from win/loss quadrants: "
+            + fmtInt(flatG.days) + " (" + fmtInt(flatG.high_days || 0) + " High / " + fmtInt(flatG.low_days || 0) + " Low).";
+          flatEl.style.display = "block";
+        } else {
+          flatEl.style.display = "none";
+        }
+      }
+    }
+
+    const critRows = Array.isArray(sc.criteria) ? sc.criteria : [];
+    if (!critRows.length) {
+      tblEl.innerHTML = '<div class="wld-empty">No criteria data available.</div>';
+      return;
+    }
+    const avgColLbl = isR ? "Avg Day (Pass / Fail R)" : "Avg Day (Pass / Fail)";
+    const deltaColLbl = isR ? "Pass vs Fail Delta (R)" : "Pass vs Fail Delta";
+    tblEl.innerHTML = '<table><thead><tr>'
+      + '<th>Rule / Criterion</th>'
+      + '<th class="r">Pass / Fail / N/A</th>'
+      + '<th class="r">Compliance</th>'
+      + '<th class="r">' + avgColLbl + '</th>'
+      + '<th class="r">' + deltaColLbl + '</th>'
+      + '<th class="r">Engine Honesty Mirror</th>'
+      + '</tr></thead><tbody>'
+      + critRows.map(function(cr) {
+          const compStr = (cr.compliance_pct !== null && cr.compliance_pct !== undefined)
+            ? (Number(cr.compliance_pct).toFixed(1) + "%")
+            : "\u2014";
+          const compCls = (cr.compliance_pct !== null && cr.compliance_pct !== undefined)
+            ? (Number(cr.compliance_pct) >= 80 ? "pos" : "neg")
+            : "flat";
+          const pAvg = isR ? cr.avg_r_when_pass : cr.avg_pnl_when_pass;
+          const fAvg = isR ? cr.avg_r_when_fail : cr.avg_pnl_when_fail;
+          const dVal = isR ? cr.pass_vs_fail_delta_r : cr.pass_vs_fail_delta_pnl;
+          const fmtOne = function(v) {
+            if (v === null || v === undefined) return "\u2014";
+            return isR ? fmtR(v, true) : fmtMoney(v, true);
+          };
+          let engHtml = '<span class="flat">Empirical only</span>';
+          if (cr.has_engine_counterpart) {
+            if (cr.engine_clean_pct !== null && cr.engine_clean_pct !== undefined) {
+              const flagCnt = Number(cr.pass_with_engine_flag_days || 0);
+              engHtml = esc(Number(cr.engine_clean_pct).toFixed(1) + "% clean")
+                + (flagCnt > 0 ? ('<span class="sc-flag-badge" title="Days marked Pass where execution telemetry detected a behavioral leak">' + esc(fmtInt(flagCnt) + " flagged Pass") + '</span>') : "");
+            } else {
+              engHtml = '<span class="flat">\u2014</span>';
+            }
+          }
+          const archTag = cr.is_archived ? ' <span class="settings-badge" style="font-size:10px;padding:1px 5px;">Archived</span>' : "";
+          return '<tr>'
+            + '<td style="font-weight:600;color:var(--text-primary);">' + esc(cr.label) + archTag + '</td>'
+            + '<td class="r num">' + esc(fmtInt(cr.pass_days || 0) + " / " + fmtInt(cr.fail_days || 0) + " / " + fmtInt(cr.na_days || 0)) + '</td>'
+            + '<td class="r num ' + compCls + '" style="font-weight:700;">' + esc(compStr) + '</td>'
+            + '<td class="r num">' + esc(fmtOne(pAvg) + " / " + fmtOne(fAvg)) + '</td>'
+            + '<td class="r num ' + (dVal !== null && dVal !== undefined ? pnlClass(dVal) : "flat") + '" style="font-weight:700;">' + esc(fmtOne(dVal)) + '</td>'
+            + '<td class="r num">' + engHtml + '</td>'
+            + '</tr>';
+        }).join("")
+      + '</tbody></table>';
   }
 
   function renderWinLossDaysReport() {
@@ -38300,6 +39382,76 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     ];
 
+    const scopeProc = scope.process_scorecard || null;
+    if (scopeProc && scopeProc.has_graded_data) {
+      const wSc = scopeProc.win_days || {};
+      const lSc = scopeProc.loss_days || {};
+      const fmtPtsChip = function(dp) {
+        if (dp === null || dp === undefined || !Number.isFinite(Number(dp)) || Math.abs(Number(dp)) < 0.05) return "";
+        const n = Number(dp);
+        return (n > 0 ? "+" : "") + n.toFixed(1) + " pts";
+      };
+      const procRows = [
+        {
+          label: "Graded Day Coverage",
+          wCell: {
+            v: fmtInt(wSc.graded_days || 0) + " / " + fmtInt(wSc.total_days || 0) + " (" + fmtWldPct(wSc.coverage_pct, 1) + ")",
+            cls: (wSc.graded_days || 0) > 0 ? "" : "flat"
+          },
+          lCell: {
+            v: fmtInt(lSc.graded_days || 0) + " / " + fmtInt(lSc.total_days || 0) + " (" + fmtWldPct(lSc.coverage_pct, 1) + ")",
+            cls: (lSc.graded_days || 0) > 0 ? "" : "flat"
+          }
+        },
+        {
+          label: "Avg Process Score %",
+          wCell: {
+            v: fmtWldPct(wSc.avg_score_pct, 1),
+            cls: (wSc.avg_score_pct !== null && wSc.avg_score_pct !== undefined) ? (Number(wSc.avg_score_pct) >= 80 ? "pos" : "neg") : "flat"
+          },
+          lCell: {
+            v: fmtWldPct(lSc.avg_score_pct, 1),
+            cls: (lSc.avg_score_pct !== null && lSc.avg_score_pct !== undefined) ? (Number(lSc.avg_score_pct) >= 80 ? "pos" : "neg") : "flat",
+            chip: fmtPtsChip(scopeProc.avg_score_diff_pts)
+          }
+        },
+        {
+          label: "Good Process Days (\u226580%)",
+          wCell: {
+            v: fmtWldPct(wSc.high_process_pct, 1),
+            cls: (wSc.scored_days || 0) > 0 ? "" : "flat",
+            sub: (wSc.scored_days || 0) > 0 ? (fmtInt(wSc.high_days || 0) + " of " + fmtInt(wSc.scored_days || 0) + " scored d") : ""
+          },
+          lCell: {
+            v: fmtWldPct(lSc.high_process_pct, 1),
+            cls: (lSc.scored_days || 0) > 0 ? "" : "flat",
+            sub: (lSc.scored_days || 0) > 0 ? (fmtInt(lSc.high_days || 0) + " of " + fmtInt(lSc.scored_days || 0) + " scored d") : "",
+            chip: fmtPtsChip(scopeProc.high_process_diff_pts)
+          }
+        }
+      ];
+      (scopeProc.criteria || []).forEach(function(cr) {
+        procRows.push({
+          label: cr.label + (cr.is_archived ? " (Archived)" : ""),
+          wCell: {
+            v: fmtWldPct(cr.win_compliance_pct, 1),
+            cls: (cr.win_compliance_pct !== null && cr.win_compliance_pct !== undefined) ? "" : "flat",
+            sub: ((cr.win_pass_days || 0) + (cr.win_fail_days || 0)) > 0 ? (fmtInt(cr.win_pass_days || 0) + "P / " + fmtInt(cr.win_fail_days || 0) + "F") : ""
+          },
+          lCell: {
+            v: fmtWldPct(cr.loss_compliance_pct, 1),
+            cls: (cr.loss_compliance_pct !== null && cr.loss_compliance_pct !== undefined) ? "" : "flat",
+            sub: ((cr.loss_pass_days || 0) + (cr.loss_fail_days || 0)) > 0 ? (fmtInt(cr.loss_pass_days || 0) + "P / " + fmtInt(cr.loss_fail_days || 0) + "F") : "",
+            chip: fmtPtsChip(cr.diff_pts)
+          }
+        });
+      });
+      sections.push({
+        title: "Process Scorecard Discipline",
+        rows: procRows
+      });
+    }
+
     let html = "";
     if (isR && rCovTot === 0) {
       html += '<div class="wld-r-hint">No trades in this filter scope have a 1R risk value yet. Use <strong>Batch Set 1R</strong> above (or set Planned Risk per trade in Session Review) to populate R-Multiple comparisons.</div>';
@@ -38424,6 +39576,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.latestTradeDate = boot.latest_trade_date;
     state.activeDates = boot.active_dates || [];
     state.hasTrades = Boolean(boot.has_trades);
+    invalidateDayScorecardTelemetryCache();
     state.hasLegacyUnparsedTosOptions = Boolean(boot.has_legacy_unparsed_tos_options);
     const legTosHintEl = document.getElementById("impLegacyTosSpreadHint");
     if (legTosHintEl) {
@@ -38467,6 +39620,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     state.disabledSyncAccounts = boot.disabled_sync_accounts || [];
     state.ignoreSwingTrades = Boolean(boot.ignore_swing_trades);
     state.ignoredTickers = boot.ignored_tickers || [];
+    if (Array.isArray(boot.scorecard_criteria)) {
+      state.scorecardCriteria = boot.scorecard_criteria;
+      populateProcessFilterOptions(state.scorecardCriteria);
+    }
 
     // Populate Account dropdown cleanly while preserving active selection
     const acctSel = document.getElementById("fAccount");
@@ -38722,11 +39879,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (state.calendarMonthCache) renderCalendarGrid(state.calendarMonthCache);
     });
   });
+  const calSqChkProcessBadgeEl = document.getElementById("calSqChkProcessBadge");
+  if (calSqChkProcessBadgeEl) {
+    calSqChkProcessBadgeEl.addEventListener("change", function() {
+      state.calShowProcessBadge = Boolean(calSqChkProcessBadgeEl.checked);
+      saveCalProcessBadge();
+      if (state.calendarMonthCache) renderCalendarGrid(state.calendarMonthCache);
+    });
+  }
   document.getElementById("calSqResetBtn").addEventListener("click", function() {
     state.calSquarePrefs = defaultCalSquarePrefs();
     state.calSquareView = "clean";
+    state.calShowProcessBadge = true;
     saveCalSquarePrefs();
     saveCalSquareView();
+    saveCalProcessBadge();
     syncCalSquareControlsUi();
     closeCalSquareInfoPopover();
     if (state.calendarMonthCache) renderCalendarGrid(state.calendarMonthCache);
@@ -39517,11 +40684,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       const acctChanged = state.accountFilter !== "ALL";
       const priceWasActive = hasActivePriceFilter(state.priceFilter);
+      const procWasActive = Boolean(state.processFilter && state.processFilter !== "ALL");
       const depY = sanitizeScrollY(window.scrollY);
       state.accountFilter = "ALL";
       safeStorageRemove(SELECTED_ACCOUNT_STORAGE_KEY);
       state.symbol = "";
       state.priceFilter = emptyPriceFilter();
+      state.processFilter = "ALL";
       state.yearFilter = "ALL";
       state.dateFrom = "";
       state.dateTo = "";
@@ -39530,6 +40699,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("fAccount").value = "ALL";
       document.getElementById("fSymbol").value = "";
       syncPriceFilterUi();
+      syncProcessFilterSelectValue();
       document.getElementById("fYear").value = "ALL";
       document.getElementById("fFrom").value = "";
       document.getElementById("fTo").value = "";
@@ -39542,14 +40712,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         state.calYear = Number(anchor.slice(0, 4));
         state.calMonth = Number(anchor.slice(5, 7));
       }
-      await refreshCurrentView(seq, priceWasActive ? { skipCalendarHashSync: true } : undefined);
-      if (priceWasActive && seq === state.navActionSeq) {
+      await refreshCurrentView(seq, (priceWasActive || procWasActive) ? { skipCalendarHashSync: true } : undefined);
+      if ((priceWasActive || procWasActive) && seq === state.navActionSeq) {
         commitNavHistory("push", {
           view: state.activeView,
           date: state.selectedDate,
           calYear: state.calYear,
           calMonth: state.calMonth,
           priceFilter: emptyPriceFilter(),
+          processFilter: "ALL",
           departingScrollY: depY
         });
       }
@@ -39609,6 +40780,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (state.activeView === "stats" && state.statsCache) {
         syncStatsSubTabUi();
         renderWinLossDaysReport();
+        renderProcessScorecardStatsReport();
+      }
+      if (state.activeView === "day" && state.dayCardMode === "scorecard") {
+        renderDayScorecardPane();
       }
       apiCall("/api/settings/preferences", "POST", { pnl_unit_mode: u }).catch(function() {});
       await refreshCurrentView(seq);
@@ -39865,6 +41040,14 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       clearTimeout(state.noteAutosaveTimer);
       state.noteAutosaveTimer = null;
     }
+    if (state.dayScorecardSaveTimer) {
+      clearTimeout(state.dayScorecardSaveTimer);
+      state.dayScorecardSaveTimer = null;
+    }
+    if (state.dayScorecardDirty || state.dayScorecardInFlight || state.dayScorecardSavePromise) {
+      const okSc = await flushDayScorecardPending();
+      if (!okSc) return false;
+    }
     if (state.noteSavePromise) {
       const okInFlight = await state.noteSavePromise;
       if (!okInFlight) return false;
@@ -39875,12 +41058,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const ok = await persistDirtyNotesQueued(true);
       if (!ok) return false;
     }
-    return !(state.dayNoteDirty || state.dirtyTradeNotes.size > 0);
+    return !(state.dayNoteDirty || state.dayScorecardDirty || state.dirtyTradeNotes.size > 0);
   }
 
   function flushNotesOnHide() {
     const snap = collectCurrentDirtyNotesSnapshot();
-    if (!snap.daily && snap.trades.length === 0) return;
+    if (!snap.daily && !snap.scorecard && snap.trades.length === 0) return;
 
     // 1. Always write synchronous localStorage crash-safety stash (with pre-edit baselines)
     writeUnsavedNotesStashToLocalStorage(snap);
@@ -39899,25 +41082,39 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       mood_discipline: snap.daily.mood_discipline,
       rev: snap.daily.rev
     } : null;
+    const wireScorecard = snap.scorecard ? {
+      date: snap.scorecard.date,
+      grades: snap.scorecard.grades,
+      rev: snap.scorecard.rev
+    } : null;
     const wireTrades = snap.trades.slice(0, 50).map(function(t) {
       return { trade_id: t.trade_id, notes: t.notes, tags: t.tags, rev: t.rev };
     });
 
     let chosenPayload = {};
     if (wireDaily) chosenPayload.daily_note = wireDaily;
+    if (wireScorecard) chosenPayload.scorecard = wireScorecard;
     if (wireTrades.length > 0) chosenPayload.trade_notes = wireTrades;
     let utf8Bytes = encodeUtf8Bytes(JSON.stringify(chosenPayload));
     let includedDaily = wireDaily;
+    let includedScorecard = wireScorecard;
     let includedTrades = wireTrades.slice();
 
     if (utf8Bytes.length > maxWireBytes) {
-      // Keep daily_note if it fits on its own, then greedily pack as many trade_notes as fit <= 56 KB
       includedDaily = null;
+      includedScorecard = null;
       includedTrades = [];
       chosenPayload = {};
-      if (wireDaily && encodeUtf8Bytes(JSON.stringify({ daily_note: wireDaily })).length <= maxWireBytes) {
-        includedDaily = wireDaily;
-        chosenPayload.daily_note = wireDaily;
+      if (wireScorecard && encodeUtf8Bytes(JSON.stringify({ scorecard: wireScorecard })).length <= maxWireBytes) {
+        includedScorecard = wireScorecard;
+        chosenPayload.scorecard = wireScorecard;
+      }
+      if (wireDaily) {
+        const candD = Object.assign({}, chosenPayload, { daily_note: wireDaily });
+        if (encodeUtf8Bytes(JSON.stringify(candD)).length <= maxWireBytes) {
+          includedDaily = wireDaily;
+          chosenPayload.daily_note = wireDaily;
+        }
       }
       for (let i = 0; i < wireTrades.length; i++) {
         const cand = Object.assign({}, chosenPayload, { trade_notes: includedTrades.concat([wireTrades[i]]) });
@@ -39928,7 +41125,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (includedTrades.length > 0) {
         chosenPayload.trade_notes = includedTrades;
       }
-      if (!includedDaily && includedTrades.length === 0) {
+      if (!includedDaily && !includedScorecard && includedTrades.length === 0) {
         return;
       }
       utf8Bytes = encodeUtf8Bytes(JSON.stringify(chosenPayload));
@@ -39936,6 +41133,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     state.lastKeepaliveFlushedRev = revSig;
     const sentDailySnap = includedDaily ? snap.daily : null;
+    const sentScSnap = includedScorecard ? snap.scorecard : null;
     const sentTradeSnaps = includedTrades.map(function(wt) {
       return { trade_id: wt.trade_id, notes: wt.notes, tags: wt.tags, rev: wt.rev };
     });
@@ -40006,6 +41204,19 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
               }
             }
           }
+          if (sentScSnap && (!resData || resData.scorecard_saved !== false)) {
+            const sentScRev = Number(sentScSnap.rev || 0);
+            if (state.dayScorecardDraft && state.dayScorecardDraft.date === sentScSnap.date && state.dailyScorecardRev === sentScRev) {
+              state.dayScorecardDirty = false;
+              state.dayScorecardBaseGrades = Object.assign({}, sentScSnap.grades);
+              if (resData && resData.daily_scorecard) {
+                state.dayScorecardData = resData.daily_scorecard;
+                syncCalendarTileForDate(sentScSnap.date, {
+                  process_scorecard: buildCalendarProcessPatchFromSummary(resData.daily_scorecard)
+                });
+              }
+            }
+          }
           sentTradeSnaps.forEach(function(st) {
             const normTrTags = normalizeTagsCsv(st.tags);
             state.tradeNoteBaseById.set(st.trade_id, { notes: st.notes, tags: normTrTags });
@@ -40023,7 +41234,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           });
           pruneSavedItemsFromLocalStorageStash(
             sentDailySnap ? { date: sentDailySnap.date, rev: sentDailySnap.rev } : null,
-            clearedRevMap
+            clearedRevMap,
+            sentScSnap ? { date: sentScSnap.date, rev: sentScSnap.rev } : null
           );
         });
       }).catch(function() {
@@ -40033,6 +41245,808 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (state.lastKeepaliveFlushedRev === revSig) state.lastKeepaliveFlushedRev = "";
     }
   }
+
+  /* ---------------- DAILY TRADING DISCIPLINE SCORECARD UI ---------------- */
+  function computeLocalScorecardSummary(items, newerItems) {
+    const list = Array.isArray(items) ? items : [];
+    const expC = list.length;
+    let passC = 0;
+    let failC = 0;
+    let naC = 0;
+    list.forEach(function(it) {
+      const g = String((it && it.grade) || "open");
+      if (g === "pass") passC += 1;
+      else if (g === "fail") failC += 1;
+      else if (g === "na") naC += 1;
+    });
+    const ansC = passC + failC + naC;
+    const openC = Math.max(0, expC - ansC);
+    const appC = Math.max(0, expC - naC);
+    if (ansC === 0) {
+      return {
+        graded: false,
+        status: "ungraded",
+        tier: null,
+        pass_count: 0,
+        fail_count: 0,
+        na_count: 0,
+        open_count: expC,
+        expected_count: expC,
+        applicable_count: expC,
+        score_pct: null,
+        badge_text: ""
+      };
+    }
+    let tier = "incomplete";
+    if (ansC < expC) {
+      tier = "incomplete";
+    } else if (appC <= 0) {
+      tier = "na";
+    } else if (passC * 5 >= appC * 4) {
+      tier = "high";
+    } else {
+      tier = "low";
+    }
+    const scorePct = (tier === "high" || tier === "low") && appC > 0
+      ? Math.round((1000 * passC) / appC) / 10
+      : null;
+    let badgeText = "";
+    if (tier === "na") badgeText = "N/A";
+    else if (tier === "incomplete") badgeText = String(passC) + "/" + String(appC) + "*";
+    else badgeText = String(passC) + "/" + String(appC);
+    return {
+      graded: true,
+      status: (tier === "incomplete") ? "incomplete" : "complete",
+      tier: tier,
+      pass_count: passC,
+      fail_count: failC,
+      na_count: naC,
+      open_count: openC,
+      expected_count: expC,
+      applicable_count: appC,
+      score_pct: scorePct,
+      badge_text: badgeText
+    };
+  }
+
+  function buildCalendarProcessPatchFromSummary(sumObj, draftItems) {
+    const s = sumObj || {};
+    const pf = normalizeProcessFilterToken(state.processFilter);
+    let matches = true;
+    if (pf && pf !== "ALL") {
+      if (pf === "graded") matches = Boolean(s.graded);
+      else if (pf === "ungraded") matches = !s.graded;
+      else if (pf === "high" || pf === "low" || pf === "na" || pf === "incomplete") {
+        matches = Boolean(s.graded && s.tier === pf);
+      } else if (pf.indexOf("fail:") === 0) {
+        const cid = pf.slice(5);
+        const srcItems = Array.isArray(draftItems) ? draftItems : (Array.isArray(s.items) ? s.items : []);
+        matches = srcItems.some(function(it) { return it && it.criterion_id === cid && it.grade === "fail"; });
+      }
+    }
+    return {
+      graded: Boolean(s.graded),
+      tier: s.tier || null,
+      pass_count: Number(s.pass_count || 0),
+      fail_count: Number(s.fail_count || 0),
+      na_count: Number(s.na_count || 0),
+      open_count: Number(s.open_count || 0),
+      expected_count: Number(s.expected_count || 0),
+      applicable_count: Number(s.applicable_count || 0),
+      score_pct: s.score_pct !== undefined ? s.score_pct : null,
+      badge_text: String(s.badge_text || ""),
+      matches_process_filter: matches
+    };
+  }
+
+  function disarmDayScorecardClear() {
+    if (state.dayScorecardClearTimer) {
+      clearTimeout(state.dayScorecardClearTimer);
+      state.dayScorecardClearTimer = null;
+    }
+    state.dayScorecardClearArmed = false;
+    const clrBtn = document.getElementById("dayScorecardClearBtn");
+    if (clrBtn) {
+      clrBtn.textContent = "Clear";
+      clrBtn.classList.remove("armed");
+    }
+  }
+
+  function formatScorecardTelemetryChipHtml(telemetryKind, telData, sessionDate) {
+    if (!telemetryKind || telemetryKind === "none") return "";
+    if (!telData || !telData.telemetry) {
+      return '<div class="sc-chip">Loading honesty mirror...</div>';
+    }
+    const t = telData.telemetry[telemetryKind];
+    if (!t) return "";
+    const isR = state.pnlUnitMode === "r";
+    const totT = Number(t.total_trades !== undefined ? t.total_trades : (telData.total_trades || 0));
+    if (totT === 0) {
+      return '<div class="sc-chip num">0 realized trades this session</div>';
+    }
+    if (telemetryKind === "daily_loss_limit") {
+      const hasR = isR && Number(t.r_covered_trades || 0) > 0 && t.intraday_trough_r !== null && t.intraday_trough_r !== undefined;
+      const trStr = hasR ? (fmtR(t.intraday_trough_r, false) + (t.r_partial ? "*" : "")) : fmtMoney(t.intraday_trough, false);
+      const clStr = hasR ? (fmtR(t.day_r, true) + (t.r_partial ? "*" : "")) : fmtMoney(t.day_pnl, true);
+      const cls = Number(t.intraday_trough || 0) < 0 ? "sc-chip num" : "sc-chip ok num";
+      return '<div class="' + cls + '">Trough ' + esc(trStr) + ' &middot; Close ' + esc(clStr) + '</div>';
+    }
+    if (telemetryKind === "planned_size") {
+      const cov = Number(t.covered_trades || 0);
+      if (cov === 0) {
+        const uStr = (t.max_unit_size !== null && t.max_unit_size !== undefined)
+          ? (fmtShares(t.max_unit_size) + " " + String(t.max_unit_label || ""))
+          : "\u2014";
+        return '<div class="sc-chip num">Max size: ' + esc(uStr) + ' (&lt;5 regime baseline trades)</div>';
+      }
+      const ov = Number(t.oversized_count || 0);
+      const hv = Number(t.heavy_count || 0);
+      const mx = (t.max_rel_size !== null && t.max_rel_size !== undefined) ? (Number(t.max_rel_size).toFixed(2) + "x") : "\u2014";
+      const cls = ov > 0 ? "sc-chip warn num" : "sc-chip ok num";
+      return '<div class="' + cls + '">Oversized (&gt;1.5x): ' + esc(fmtInt(ov))
+        + (hv > 0 ? (' &middot; Heavy (&gt;2.5x): ' + esc(fmtInt(hv))) : '')
+        + ' &middot; Max ' + esc(mx) + '</div>';
+    }
+    if (telemetryKind === "no_loss_sizeup") {
+      const su = Number(t.post_loss_sizeup_count || 0);
+      const ad = Number(t.avg_down_count || 0);
+      const mr = (t.max_post_loss_ratio !== null && t.max_post_loss_ratio !== undefined)
+        ? (' \u00b7 Max ' + Number(t.max_post_loss_ratio).toFixed(2) + 'x')
+        : '';
+      const cls = (su > 0 || ad > 0) ? "sc-chip warn num" : "sc-chip ok num";
+      return '<div class="' + cls + '">Post-loss size-up (&gt;1.25x): ' + esc(fmtInt(su)) + esc(mr)
+        + ' &middot; Avg down: ' + esc(fmtInt(ad)) + '</div>';
+    }
+    if (telemetryKind === "no_chasing") {
+      const rr = Number(t.rapid_reentry_count || 0);
+      const mlt = Number(t.max_losing_tries_one_ticker || 0);
+      const mtk = String(t.max_losing_ticker || "");
+      const mtot = Number(t.max_losing_ticker_total_tries || 0);
+      const ch = Number(t.ticker_churn_count || 0);
+      const cls = (rr > 0 || mlt >= 3 || ch > 0) ? "sc-chip warn num" : "sc-chip ok num";
+      const tkPart = mlt > 0 ? (' &middot; Max losses: ' + esc(fmtInt(mlt)) + (mtk ? (' on ' + esc(mtk) + (mtot > mlt ? (' (' + fmtInt(mtot) + 't)') : '')) : '')) : '';
+      return '<div class="' + cls + '">Rapid &lt;2m: ' + esc(fmtInt(rr)) + tkPart + ' &middot; Churn 4+: ' + esc(fmtInt(ch)) + '</div>';
+    }
+    if (telemetryKind === "defined_invalidation") {
+      const rc = Number(t.r_covered_trades || 0);
+      const wPnl = (t.worst_trade_pnl !== null && t.worst_trade_pnl !== undefined) ? fmtMoney(t.worst_trade_pnl, true) : "\u2014";
+      const wR = (t.worst_trade_r !== null && t.worst_trade_r !== undefined) ? fmtR(t.worst_trade_r, true) : "\u2014";
+      const worstDisp = isR && rc > 0 ? wR : wPnl;
+      const cls = rc < totT ? "sc-chip warn num" : "sc-chip ok num";
+      return '<div class="' + cls + '">1R Set: ' + esc(fmtInt(rc) + '/' + fmtInt(totT)) + ' &middot; Worst: ' + esc(worstDisp) + '</div>';
+    }
+    if (telemetryKind === "profit_protection") {
+      const hasR = isR && t.intraday_peak_r !== null && t.intraday_peak_r !== undefined;
+      const pkStr = hasR ? fmtR(t.intraday_peak_r, true) : fmtMoney(t.intraday_peak, true);
+      const clStr = hasR ? fmtR(t.day_r, true) : fmtMoney(t.day_pnl, true);
+      const keptStr = (t.kept_pct !== null && t.kept_pct !== undefined) ? (' (' + Number(t.kept_pct).toFixed(0) + '% kept)') : '';
+      const flagStr = t.is_g2r ? ' &middot; G2R' : (t.is_fade ? ' &middot; Fade' : '');
+      const cls = (t.is_g2r || t.is_fade) ? "sc-chip warn num" : (Number(t.intraday_peak || 0) > 0 ? "sc-chip ok num" : "sc-chip num");
+      return '<div class="' + cls + '">Peak ' + esc(pkStr) + ' &rarr; ' + esc(clStr) + esc(keptStr) + flagStr + '</div>';
+    }
+    if (telemetryKind === "circuit_breaker") {
+      const mls = Number(t.max_day_loss_streak || 0);
+      const a3l = Number(t.entries_after_3l_streak || 0);
+      const atr = Number(t.entries_after_trough || 0);
+      const leEt = String(t.last_exit_time_et || "");
+      const leUtc = (t.last_exit_ts_utc !== null && t.last_exit_ts_utc !== undefined) ? Number(t.last_exit_ts_utc) : null;
+      const leDisp = leEt ? fmtDayTime(leEt, sessionDate, leUtc) : "\u2014";
+      const leHtml = leEt
+        ? ('<span data-tz-cell="day" data-et="' + esc(leEt) + '" data-session-date="' + esc(sessionDate || "") + '" data-ts-utc="' + (leUtc !== null ? esc(String(leUtc)) : '') + '">' + esc(leDisp) + '</span>')
+        : '\u2014';
+      const cls = a3l > 0 ? "sc-chip warn num" : "sc-chip num";
+      return '<div class="' + cls + '">Max streak: ' + esc(fmtInt(mls)) + 'L &middot; After 3L+: ' + esc(fmtInt(a3l))
+        + ' &middot; Post-trough: ' + esc(fmtInt(atr)) + ' &middot; <span style="white-space:nowrap;">Last exit: ' + leHtml + '</span></div>';
+    }
+    return "";
+  }
+
+  function invalidateDayScorecardTelemetryCache() {
+    state.dayScorecardTelemetryCache.clear();
+    state.dayScorecardTelemetrySeq += 1;
+  }
+
+  function scorecardTelemetryCacheKey(dateStr) {
+    return [
+      String(dateStr || ""),
+      String(state.pnlMode || "net"),
+      String(state.scratchThreshold || 0),
+      String(state.accountFilter || "ALL")
+    ].join("|");
+  }
+
+  async function ensureDayScorecardTelemetryLoaded(dateStr) {
+    if (!isValidIsoDate(dateStr)) return;
+    const key = scorecardTelemetryCacheKey(dateStr);
+    if (state.dayScorecardTelemetryCache.has(key)) {
+      renderDayScorecardPane();
+      return;
+    }
+    const mySeq = ++state.dayScorecardTelemetrySeq;
+    const p = new URLSearchParams();
+    p.set("pnl_mode", state.pnlMode || "net");
+    p.set("scratch_threshold", String(state.scratchThreshold || 0));
+    if (state.accountFilter && state.accountFilter !== "ALL") {
+      p.set("account", state.accountFilter);
+    }
+    try {
+      const res = await apiCall("/api/day/" + encodeURIComponent(dateStr) + "/scorecard-telemetry?" + p.toString(), "GET");
+      if (state.dayScorecardTelemetryCache.size > 40) {
+        const firstK = state.dayScorecardTelemetryCache.keys().next().value;
+        if (firstK) state.dayScorecardTelemetryCache.delete(firstK);
+      }
+      state.dayScorecardTelemetryCache.set(key, res);
+      if (mySeq === state.dayScorecardTelemetrySeq && state.selectedDate === dateStr && state.dayCardMode === "scorecard") {
+        renderDayScorecardPane();
+      }
+    } catch (_) {}
+  }
+
+  function renderDayCardScorecardTabLabel() {
+    const btn = document.getElementById("dayCardTabScorecardBtn");
+    if (!btn) return;
+    const draft = state.dayScorecardDraft;
+    if (!draft) {
+      btn.textContent = "Scorecard";
+      return;
+    }
+    const sum = computeLocalScorecardSummary(draft.items, draft.newer);
+    btn.textContent = (sum.graded && sum.badge_text) ? ("Scorecard \u00b7 " + sum.badge_text) : "Scorecard";
+  }
+
+  function renderDayScorecardPane() {
+    renderDayCardScorecardTabLabel();
+    const listEl = document.getElementById("dayScorecardList");
+    const newerWrap = document.getElementById("dayScorecardNewerWrap");
+    const newerSumEl = document.getElementById("dayScorecardNewerSummary");
+    const newerListEl = document.getElementById("dayScorecardNewerList");
+    const fillEl = document.getElementById("dayScorecardProgressFill");
+    const sumTxtEl = document.getElementById("dayScorecardSummaryText");
+    const clrBtn = document.getElementById("dayScorecardClearBtn");
+    const acctNoteEl = document.getElementById("dayScorecardAcctNote");
+    if (!listEl) return;
+
+    const draft = state.dayScorecardDraft;
+    if (!draft) {
+      listEl.innerHTML = "";
+      return;
+    }
+    const telData = state.dayScorecardTelemetryCache.get(scorecardTelemetryCacheKey(draft.date)) || null;
+
+    if (acctNoteEl) {
+      const fNote = telData && telData.filtered_account_note ? telData.filtered_account_note : null;
+      if (fNote && state.accountFilter && state.accountFilter !== "ALL") {
+        acctNoteEl.textContent = "Filtered account (" + fNote.account + "): " + fmtInt(fNote.trade_count || 0)
+          + " trades · Close " + fmtMoney(fNote.day_pnl, true) + " · Trough " + fmtMoney(fNote.intraday_trough, false);
+        acctNoteEl.style.display = "block";
+      } else {
+        acctNoteEl.textContent = "";
+        acctNoteEl.style.display = "none";
+      }
+    }
+
+    const renderRowHtml = function(it, isNewer) {
+      const g = String(it.grade || "open");
+      const chipHtml = formatScorecardTelemetryChipHtml(it.telemetry_kind, telData, draft.date);
+      const archTag = it.is_archived ? ' <span class="settings-badge" style="font-size:9.5px;padding:1px 5px;">Archived</span>' : "";
+      const nAttr = isNewer ? ' data-sc-newer="1"' : ' data-sc-newer="0"';
+      return '<div class="sc-row' + (it.is_archived ? ' archived' : '') + '" data-sc-cid="' + esc(it.criterion_id) + '">'
+        + '<div class="sc-row-main"><div class="sc-row-lbl">' + esc(it.label) + archTag + '</div>' + chipHtml + '</div>'
+        + '<div class="sc-grade-grp" role="group" aria-label="Grade ' + esc(it.label) + '">'
+        + '<button type="button" class="sc-grade-btn' + (g === "pass" ? ' active-pass' : '') + '" data-sc-cid="' + esc(it.criterion_id) + '" data-sc-grade="pass"' + nAttr + ' aria-pressed="' + (g === "pass" ? "true" : "false") + '">Pass</button>'
+        + '<button type="button" class="sc-grade-btn' + (g === "fail" ? ' active-fail' : '') + '" data-sc-cid="' + esc(it.criterion_id) + '" data-sc-grade="fail"' + nAttr + ' aria-pressed="' + (g === "fail" ? "true" : "false") + '">Fail</button>'
+        + '<button type="button" class="sc-grade-btn' + (g === "na" ? ' active-na' : '') + '" data-sc-cid="' + esc(it.criterion_id) + '" data-sc-grade="na"' + nAttr + ' aria-pressed="' + (g === "na" ? "true" : "false") + '">N/A</button>'
+        + '</div></div>';
+    };
+
+    listEl.innerHTML = (draft.items || []).map(function(it) { return renderRowHtml(it, false); }).join("");
+    const newerArr = Array.isArray(draft.newer) ? draft.newer : [];
+    if (newerWrap && newerSumEl && newerListEl) {
+      if (newerArr.length > 0) {
+        newerWrap.style.display = "block";
+        newerSumEl.textContent = "+" + String(newerArr.length) + " newer " + (newerArr.length === 1 ? "criterion" : "criteria") + " added since this session was graded";
+        newerListEl.innerHTML = newerArr.map(function(it) { return renderRowHtml(it, true); }).join("");
+      } else {
+        newerWrap.style.display = "none";
+        newerListEl.innerHTML = "";
+      }
+    }
+
+    const sum = computeLocalScorecardSummary(draft.items, draft.newer);
+    if (fillEl && sumTxtEl) {
+      const answered = sum.pass_count + sum.fail_count + sum.na_count;
+      let fillPct = 0;
+      let fillCls = "sc-progress-fill";
+      let txt = "Ungraded";
+      if (!sum.graded) {
+        fillPct = 0;
+        txt = "Ungraded";
+      } else if (sum.tier === "incomplete") {
+        fillPct = sum.expected_count > 0 ? Math.round((100 * answered) / sum.expected_count) : 0;
+        fillCls += " neutral";
+        txt = String(sum.pass_count) + "/" + String(sum.applicable_count) + " \u00b7 " + String(sum.open_count) + " left";
+      } else if (sum.tier === "na") {
+        fillPct = 100;
+        fillCls += " neutral";
+        txt = "All N/A";
+      } else {
+        fillPct = Math.round(Number(sum.score_pct || 0));
+        fillCls += (sum.tier === "high" ? " high" : " low");
+        txt = String(sum.pass_count) + "/" + String(sum.applicable_count)
+          + " (" + String(Math.round(Number(sum.score_pct || 0))) + "%) \u00b7 "
+          + (sum.tier === "high" ? "High Process" : "Low Process");
+      }
+      fillEl.className = fillCls;
+      fillEl.style.width = String(Math.max(0, Math.min(100, fillPct))) + "%";
+      sumTxtEl.textContent = txt;
+    }
+    if (clrBtn) {
+      clrBtn.disabled = !sum.graded;
+    }
+  }
+
+  function hydrateDayScorecardFromDetail(data) {
+    disarmDayScorecardClear();
+    const sc = (data && data.daily_scorecard) ? data.daily_scorecard : null;
+    if (!sc) {
+      state.dayScorecardData = null;
+      state.dayScorecardDraft = null;
+      renderDayScorecardPane();
+      return;
+    }
+    const preserveLive = Boolean(
+      state.dayScorecardDraft &&
+      state.dayScorecardDraft.date === data.date &&
+      (state.dayScorecardDirty || state.dayScorecardInFlight)
+    );
+    if (!preserveLive) {
+      state.dayScorecardData = sc;
+      const itemsCopy = (sc.items || []).map(function(it) { return Object.assign({}, it); });
+      const newerCopy = (sc.newer_ungraded_criteria || []).map(function(it) { return Object.assign({}, it); });
+      const gradesMap = {};
+      itemsCopy.forEach(function(it) { gradesMap[it.criterion_id] = String(it.grade || "open"); });
+      state.dayScorecardDraft = {
+        date: data.date,
+        items: itemsCopy,
+        newer: newerCopy,
+        grades: gradesMap
+      };
+      state.dayScorecardBaseGrades = Object.assign({}, gradesMap);
+      state.dayScorecardDirty = false;
+      state.dailyScorecardRev = 0;
+    }
+    renderDayScorecardPane();
+    if (state.dayCardMode === "scorecard") {
+      ensureDayScorecardTelemetryLoaded(data.date);
+    }
+  }
+
+  function switchDayCardMode(mode) {
+    const isSc = mode === "scorecard";
+    state.dayCardMode = isSc ? "scorecard" : "notes";
+    const notesBtn = document.getElementById("dayCardTabNotesBtn");
+    const scBtn = document.getElementById("dayCardTabScorecardBtn");
+    const notesPane = document.getElementById("dayNotesPane");
+    const scPane = document.getElementById("dayScorecardPane");
+    if (notesBtn) {
+      notesBtn.classList.toggle("active", !isSc);
+      notesBtn.setAttribute("aria-selected", !isSc ? "true" : "false");
+    }
+    if (scBtn) {
+      scBtn.classList.toggle("active", isSc);
+      scBtn.setAttribute("aria-selected", isSc ? "true" : "false");
+    }
+    if (notesPane) notesPane.style.display = isSc ? "none" : "";
+    if (scPane) scPane.style.display = isSc ? "" : "none";
+    if (!isSc) {
+      disarmDayScorecardClear();
+    } else if (state.selectedDate) {
+      renderDayScorecardPane();
+      ensureDayScorecardTelemetryLoaded(state.selectedDate);
+    }
+  }
+
+  function handleScorecardGradeClick(criterionId, clickedGrade, isNewer) {
+    const draft = state.dayScorecardDraft;
+    if (!draft || !criterionId) return;
+    disarmDayScorecardClear();
+
+    let targetItem = null;
+    if (isNewer) {
+      const nIdx = (draft.newer || []).findIndex(function(it) { return it.criterion_id === criterionId; });
+      if (nIdx >= 0) {
+        targetItem = draft.newer.splice(nIdx, 1)[0];
+        draft.items.push(targetItem);
+      }
+    }
+    if (!targetItem) {
+      targetItem = (draft.items || []).find(function(it) { return it.criterion_id === criterionId; }) || null;
+    }
+    if (!targetItem) return;
+
+    const prevGrade = String(targetItem.grade || "open");
+    const nextGrade = (prevGrade === clickedGrade) ? "open" : clickedGrade;
+    targetItem.grade = nextGrade;
+    draft.grades = {};
+    draft.items.forEach(function(it) { draft.grades[it.criterion_id] = String(it.grade || "open"); });
+
+    state.dailyScorecardRev = nextNoteRev();
+    state.dayScorecardDirty = true;
+    const statusEl = document.getElementById("dayNoteSaveStatus");
+    if (statusEl) statusEl.textContent = "Saving...";
+    renderDayScorecardPane();
+
+    const liveSum = computeLocalScorecardSummary(draft.items, draft.newer);
+    syncCalendarTileForDate(draft.date, {
+      process_scorecard: buildCalendarProcessPatchFromSummary(liveSum, draft.items)
+    });
+    writeUnsavedNotesStashToLocalStorage();
+    scheduleDayScorecardSave();
+  }
+
+  function scheduleDayScorecardSave() {
+    if (state.dayScorecardSaveTimer) {
+      clearTimeout(state.dayScorecardSaveTimer);
+    }
+    state.dayScorecardSaveTimer = setTimeout(function() {
+      state.dayScorecardSaveTimer = null;
+      dispatchDayScorecardSave();
+    }, 120);
+  }
+
+  function dispatchDayScorecardSave() {
+    if (!state.dayScorecardDirty || !state.dayScorecardDraft || !state.dayScorecardDraft.date) {
+      return Promise.resolve(true);
+    }
+    if (state.dayScorecardInFlight) {
+      state.dayScorecardTrailingPending = true;
+      return state.dayScorecardSavePromise || Promise.resolve(true);
+    }
+    const sentDate = String(state.dayScorecardDraft.date);
+    const sentGrades = Object.assign({}, state.dayScorecardDraft.grades || {});
+    const sentRev = Number(state.dailyScorecardRev || nextNoteRev());
+    state.dailyScorecardRev = sentRev;
+    state.dayScorecardInFlight = true;
+    state.dayScorecardTrailingPending = false;
+
+    const p = (async function() {
+      try {
+        const res = await apiCall("/api/day/" + encodeURIComponent(sentDate) + "/scorecard", "POST", {
+          grades: sentGrades,
+          rev: sentRev
+        });
+        if (res && res.ignored === "stale_rev") {
+          return true;
+        }
+        const liveRev = Number(state.dailyScorecardRev || 0);
+        const sameDate = Boolean(state.dayScorecardDraft && state.dayScorecardDraft.date === sentDate);
+        if (sameDate && sentRev < liveRev) {
+          return true;
+        }
+        const prevApplied = Number(state.lastAppliedScorecardRevByDate.get(sentDate) || 0);
+        if (sentRev >= prevApplied) {
+          state.lastAppliedScorecardRevByDate.set(sentDate, sentRev);
+          if (sameDate && sentRev === liveRev) {
+            state.dayScorecardDirty = false;
+            state.dayScorecardBaseGrades = Object.assign({}, sentGrades);
+            if (res && res.daily_scorecard) {
+              state.dayScorecardData = res.daily_scorecard;
+              const srvItems = (res.daily_scorecard.items || []).map(function(it) { return Object.assign({}, it); });
+              const srvNewer = (res.daily_scorecard.newer_ungraded_criteria || []).map(function(it) { return Object.assign({}, it); });
+              const srvGrades = {};
+              srvItems.forEach(function(it) { srvGrades[it.criterion_id] = String(it.grade || "open"); });
+              state.dayScorecardDraft = { date: sentDate, items: srvItems, newer: srvNewer, grades: srvGrades };
+              state.dayScorecardBaseGrades = Object.assign({}, srvGrades);
+              renderDayScorecardPane();
+              syncCalendarTileForDate(sentDate, {
+                process_scorecard: buildCalendarProcessPatchFromSummary(res.daily_scorecard)
+              });
+            }
+            const statusEl = document.getElementById("dayNoteSaveStatus");
+            if (statusEl && !state.dayNoteDirty) statusEl.textContent = "Saved \u2713";
+          }
+          pruneSavedItemsFromLocalStorageStash(null, null, { date: sentDate, rev: sentRev });
+          invalidateAiPromptPreviews("both");
+        }
+        return true;
+      } catch (e) {
+        writeUnsavedNotesStashToLocalStorage();
+        if (state.dayScorecardDraft && state.dayScorecardDraft.date === sentDate) {
+          const statusEl = document.getElementById("dayNoteSaveStatus");
+          if (statusEl) statusEl.textContent = "Save failed";
+        }
+        if (!e || !e.isOffline) {
+          showStatus("Failed saving scorecard: " + ((e && e.message) || "Request failed"), "err");
+        }
+        return false;
+      } finally {
+        state.dayScorecardInFlight = false;
+        if (state.dayScorecardSavePromise === p) {
+          state.dayScorecardSavePromise = null;
+        }
+        const needsTrailing = Boolean(
+          state.dayScorecardTrailingPending ||
+          (state.dayScorecardDirty && state.dayScorecardDraft && state.dayScorecardDraft.date === sentDate && Number(state.dailyScorecardRev || 0) > sentRev)
+        );
+        state.dayScorecardTrailingPending = false;
+        if (needsTrailing) {
+          dispatchDayScorecardSave();
+        }
+      }
+    })();
+    state.dayScorecardSavePromise = p;
+    return p;
+  }
+
+  async function flushDayScorecardPending() {
+    if (state.dayScorecardSaveTimer) {
+      clearTimeout(state.dayScorecardSaveTimer);
+      state.dayScorecardSaveTimer = null;
+    }
+    let guard = 0;
+    while ((state.dayScorecardInFlight || state.dayScorecardDirty) && guard < 4) {
+      guard += 1;
+      if (state.dayScorecardInFlight && state.dayScorecardSavePromise) {
+        await state.dayScorecardSavePromise;
+      } else if (state.dayScorecardDirty) {
+        const ok = await dispatchDayScorecardSave();
+        if (!ok) return false;
+      }
+    }
+    return !state.dayScorecardDirty;
+  }
+
+  function populateProcessFilterOptions(criteriaList) {
+    const sel = document.getElementById("fProcess");
+    if (!sel) return;
+    const list = Array.isArray(criteriaList) ? criteriaList : [];
+    const activeCrits = list.filter(function(c) { return c && !c.is_archived; });
+    const archivedFailed = list.filter(function(c) { return c && c.is_archived && Number(c.failed_days_count || 0) > 0; });
+
+    let html = ''
+      + '<option value="ALL">All Process</option>'
+      + '<option value="graded">All Graded</option>'
+      + '<option value="high">High Process (\u226580%)</option>'
+      + '<option value="low">Low Process (&lt;80%)</option>'
+      + '<option value="incomplete">Incomplete</option>'
+      + '<option value="ungraded">Ungraded</option>';
+    if (activeCrits.length > 0) {
+      html += '<optgroup label="Failed Criterion">'
+        + activeCrits.map(function(c) {
+            return '<option value="fail:' + esc(c.criterion_id) + '">Failed: ' + esc(c.label) + '</option>';
+          }).join("")
+        + '</optgroup>';
+    }
+    if (archivedFailed.length > 0) {
+      html += '<optgroup label="Archived (Historical Failures)">'
+        + archivedFailed.map(function(c) {
+            return '<option value="fail:' + esc(c.criterion_id) + '">Failed (Archived): ' + esc(c.label) + '</option>';
+          }).join("")
+        + '</optgroup>';
+    }
+    sel.innerHTML = html;
+    syncProcessFilterSelectValue();
+  }
+
+  function syncProcessFilterSelectValue() {
+    const sel = document.getElementById("fProcess");
+    if (!sel) return;
+    const desired = normalizeProcessFilterToken(state.processFilter);
+    const validVals = [];
+    for (let i = 0; i < sel.options.length; i++) {
+      validVals.push(String(sel.options[i].value || ""));
+    }
+    if (validVals.indexOf(desired) >= 0) {
+      sel.value = desired;
+      state.processFilter = desired;
+    } else {
+      sel.value = "ALL";
+      state.processFilter = "ALL";
+    }
+  }
+
+  function renderScorecardSettingsList() {
+    const host = document.getElementById("scSettingsList");
+    if (!host) return;
+    const list = Array.isArray(state.scorecardCriteria) ? state.scorecardCriteria : [];
+    const activeList = list.filter(function(c) { return c && !c.is_archived; });
+    const archivedList = list.filter(function(c) { return c && c.is_archived; });
+    const telemetryOpts = [
+      ["none", "No Mirror"],
+      ["daily_loss_limit", "Daily Loss Limit"],
+      ["planned_size", "Planned Size"],
+      ["no_loss_sizeup", "No Loss Size-Up"],
+      ["no_chasing", "No Chasing"],
+      ["defined_invalidation", "Defined Invalidation (1R)"],
+      ["profit_protection", "Profit Protection"],
+      ["circuit_breaker", "Circuit Breaker"]
+    ];
+
+    const buildRow = function(c, idx, isArchived) {
+      const canArchive = !isArchived && activeList.length > 1;
+      const canDelete = !c.is_builtin && Number(c.graded_days_count || 0) === 0 && (isArchived || activeList.length > 1);
+      const hintTxt = Number(c.graded_days_count || 0) > 0
+        ? ('Applies to ' + fmtInt(c.graded_days_count) + ' graded ' + (c.graded_days_count === 1 ? 'session' : 'sessions'))
+        : 'Not yet graded';
+      const optsHtml = telemetryOpts.map(function(pair) {
+        return '<option value="' + esc(pair[0]) + '"' + (c.telemetry_kind === pair[0] ? ' selected' : '') + '>' + esc(pair[1]) + '</option>';
+      }).join("");
+      const moveBtns = isArchived ? '' : (
+        '<button type="button" class="btn btn-subtle" data-sc-act="up" data-sc-cid="' + esc(c.criterion_id) + '"' + (idx === 0 ? ' disabled' : '') + ' style="padding:3px 6px;font-size:11px;" title="Move up">&uarr;</button>'
+        + '<button type="button" class="btn btn-subtle" data-sc-act="down" data-sc-cid="' + esc(c.criterion_id) + '"' + (idx === activeList.length - 1 ? ' disabled' : '') + ' style="padding:3px 6px;font-size:11px;" title="Move down">&darr;</button>'
+      );
+      const archBtn = isArchived
+        ? '<button type="button" class="btn btn-subtle" data-sc-act="unarchive" data-sc-cid="' + esc(c.criterion_id) + '" style="padding:4px 8px;font-size:11px;">Unarchive</button>'
+        : '<button type="button" class="btn btn-subtle" data-sc-act="archive" data-sc-cid="' + esc(c.criterion_id) + '"' + (canArchive ? '' : ' disabled title="At least one active criterion is required"') + ' style="padding:4px 8px;font-size:11px;">Archive</button>';
+      const delBtn = canDelete
+        ? '<button type="button" class="btn btn-danger-subtle" data-sc-act="delete" data-sc-cid="' + esc(c.criterion_id) + '" style="padding:4px 8px;font-size:11px;">Delete</button>'
+        : '';
+      return '<div class="sc-settings-row' + (isArchived ? ' archived' : '') + '" data-sc-row-cid="' + esc(c.criterion_id) + '">'
+        + moveBtns
+        + '<input type="text" class="note-field sc-edit-label" maxlength="120" value="' + esc(c.label) + '" style="margin:0;flex:1 1 200px;padding:4px 7px;font-size:12px;">'
+        + '<select class="sc-edit-tel" style="padding:4px 6px;font-size:11.5px;">' + optsHtml + '</select>'
+        + '<button type="button" class="btn btn-subtle" data-sc-act="save" data-sc-cid="' + esc(c.criterion_id) + '" style="padding:4px 8px;font-size:11px;">Save</button>'
+        + archBtn + delBtn
+        + '<div style="width:100%;font-size:10.5px;color:var(--text-muted);padding-left:2px;">' + esc(hintTxt) + (c.is_builtin ? ' · Built-in' : ' · Custom') + '</div>'
+        + '</div>';
+    };
+
+    let html = activeList.map(function(c, i) { return buildRow(c, i, false); }).join("");
+    if (archivedList.length > 0) {
+      html += '<div class="ctrl-label" style="margin:10px 0 6px;">Archived Rules (Historical Grades Preserved)</div>'
+        + archivedList.map(function(c, i) { return buildRow(c, i, true); }).join("");
+    }
+    host.innerHTML = html;
+  }
+
+  async function runScorecardCriteriaMutation(payload, successMsg) {
+    const msgEl = document.getElementById("scSettingsMsg");
+    if (msgEl) {
+      msgEl.style.color = "var(--text-muted)";
+      msgEl.textContent = "Saving...";
+    }
+    try {
+      const res = await apiCall("/api/scorecard/criteria", "POST", payload);
+      if (res && Array.isArray(res.criteria)) {
+        state.scorecardCriteria = res.criteria;
+        populateProcessFilterOptions(state.scorecardCriteria);
+        renderScorecardSettingsList();
+      }
+      if (msgEl) {
+        msgEl.style.color = "var(--green-fg)";
+        msgEl.textContent = successMsg || "Saved.";
+      }
+      await refreshCurrentView();
+      return true;
+    } catch (e) {
+      if (msgEl) {
+        msgEl.style.color = "var(--red-fg)";
+        msgEl.textContent = (e && e.message) || "Could not update criteria.";
+      }
+      return false;
+    }
+  }
+
+  document.getElementById("dayCardTabNotesBtn").addEventListener("click", function() {
+    switchDayCardMode("notes");
+  });
+  document.getElementById("dayCardTabScorecardBtn").addEventListener("click", function() {
+    switchDayCardMode("scorecard");
+  });
+  document.getElementById("dayScorecardCustomizeBtn").addEventListener("click", function() {
+    openSettingsModal("scorecard");
+  });
+  document.getElementById("dayScorecardPane").addEventListener("click", function(ev) {
+    const btn = ev.target && ev.target.closest ? ev.target.closest(".sc-grade-btn") : null;
+    if (!btn) return;
+    const cid = String(btn.getAttribute("data-sc-cid") || "");
+    const grade = String(btn.getAttribute("data-sc-grade") || "");
+    const isNewer = btn.getAttribute("data-sc-newer") === "1";
+    handleScorecardGradeClick(cid, grade, isNewer);
+  });
+  document.getElementById("dayScorecardClearBtn").addEventListener("click", function() {
+    const draft = state.dayScorecardDraft;
+    if (!draft) return;
+    if (!state.dayScorecardClearArmed) {
+      state.dayScorecardClearArmed = true;
+      const clrBtn = document.getElementById("dayScorecardClearBtn");
+      if (clrBtn) {
+        clrBtn.textContent = "Confirm Clear?";
+        clrBtn.classList.add("armed");
+      }
+      if (state.dayScorecardClearTimer) clearTimeout(state.dayScorecardClearTimer);
+      state.dayScorecardClearTimer = setTimeout(function() {
+        disarmDayScorecardClear();
+      }, 4000);
+      return;
+    }
+    disarmDayScorecardClear();
+    (draft.items || []).forEach(function(it) { it.grade = "open"; });
+    draft.grades = {};
+    (draft.items || []).forEach(function(it) { draft.grades[it.criterion_id] = "open"; });
+    state.dailyScorecardRev = nextNoteRev();
+    state.dayScorecardDirty = true;
+    renderDayScorecardPane();
+    const liveSum = computeLocalScorecardSummary(draft.items, draft.newer);
+    syncCalendarTileForDate(draft.date, {
+      process_scorecard: buildCalendarProcessPatchFromSummary(liveSum, draft.items)
+    });
+    writeUnsavedNotesStashToLocalStorage();
+    scheduleDayScorecardSave();
+  });
+
+  document.getElementById("fProcess").addEventListener("change", function(ev) {
+    const nextProc = normalizeProcessFilterToken(ev.target.value);
+    if (nextProc === state.processFilter) return;
+    runUiAction(async function(seq) {
+      const depY = sanitizeScrollY(window.scrollY);
+      state.processFilter = nextProc;
+      syncProcessFilterSelectValue();
+      await refreshCurrentView(seq, { skipCalendarHashSync: true });
+      if (seq === state.navActionSeq) {
+        commitNavHistory("push", {
+          view: state.activeView,
+          date: state.selectedDate,
+          calYear: state.calYear,
+          calMonth: state.calMonth,
+          processFilter: nextProc,
+          departingScrollY: depY
+        });
+      }
+    });
+  });
+
+  document.getElementById("scSettingsList").addEventListener("click", function(ev) {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("[data-sc-act]") : null;
+    if (!btn || btn.disabled) return;
+    const act = String(btn.getAttribute("data-sc-act") || "");
+    const cid = String(btn.getAttribute("data-sc-cid") || "");
+    if (!cid) return;
+    if (act === "up" || act === "down") {
+      const activeIds = (state.scorecardCriteria || []).filter(function(c) { return c && !c.is_archived; }).map(function(c) { return c.criterion_id; });
+      const idx = activeIds.indexOf(cid);
+      const swapIdx = act === "up" ? (idx - 1) : (idx + 1);
+      if (idx < 0 || swapIdx < 0 || swapIdx >= activeIds.length) return;
+      const tmp = activeIds[idx];
+      activeIds[idx] = activeIds[swapIdx];
+      activeIds[swapIdx] = tmp;
+      runScorecardCriteriaMutation({ action: "update", order: activeIds }, "Order updated.");
+    } else if (act === "save") {
+      const row = btn.closest(".sc-settings-row");
+      const lblIn = row ? row.querySelector(".sc-edit-label") : null;
+      const telSel = row ? row.querySelector(".sc-edit-tel") : null;
+      runScorecardCriteriaMutation({
+        action: "update",
+        criterion_id: cid,
+        label: lblIn ? lblIn.value : "",
+        telemetry_kind: telSel ? telSel.value : "none"
+      }, "Rule updated.");
+    } else if (act === "archive" || act === "unarchive" || act === "delete") {
+      runScorecardCriteriaMutation({ action: act, criterion_id: cid }, act === "archive" ? "Rule archived." : (act === "unarchive" ? "Rule restored." : "Rule deleted."));
+    }
+  });
+  document.getElementById("scAddCriterionBtn").addEventListener("click", function() {
+    const lblIn = document.getElementById("scAddLabelInput");
+    const telSel = document.getElementById("scAddTelemetrySel");
+    const rawLbl = lblIn ? lblIn.value : "";
+    if (!rawLbl.trim()) {
+      const msgEl = document.getElementById("scSettingsMsg");
+      if (msgEl) { msgEl.style.color = "var(--amber-fg)"; msgEl.textContent = "Enter a rule label (1 to 120 characters)."; }
+      return;
+    }
+    runScorecardCriteriaMutation({
+      action: "add",
+      label: rawLbl,
+      telemetry_kind: telSel ? telSel.value : "none"
+    }, "Rule added.").then(function(ok) {
+      if (!ok) return;
+      if (lblIn) lblIn.value = "";
+      if (telSel) telSel.value = "none";
+    });
+  });
+  document.getElementById("scResetBuiltinsBtn").addEventListener("click", function() {
+    runScorecardCriteriaMutation({ action: "reset_builtins" }, "Built-in defaults restored.");
+  });
 
   document.getElementById("saveDayNoteBtn").addEventListener("click", function() {
     persistDayNote();
@@ -40309,6 +42323,36 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     syncStatsSubTabUi();
     renderWinLossDaysReport();
   });
+  const _statsSubTabProcessBtn = document.getElementById("statsSubTabProcessBtn");
+  if (_statsSubTabProcessBtn) {
+    _statsSubTabProcessBtn.addEventListener("click", function() {
+      state.statsSubTab = "process_scorecard";
+      syncStatsSubTabUi();
+      renderProcessScorecardStatsReport();
+    });
+  }
+  const _statsProcessScorecardPane = document.getElementById("statsProcessScorecardPane");
+  if (_statsProcessScorecardPane) {
+    _statsProcessScorecardPane.addEventListener("click", function(ev) {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-sc-jump-date]") : null;
+      if (!btn) return;
+      const dTarget = String(btn.getAttribute("data-sc-jump-date") || "").trim();
+      if (!isValidIsoDate(dTarget)) return;
+      runUiAction(async function(seq) {
+        const depY = sanitizeScrollY(window.scrollY);
+        const loaded = await openDayView(dTarget, seq);
+        if (!loaded || seq !== state.navActionSeq) return false;
+        commitNavHistory("push", {
+          view: "day",
+          date: state.selectedDate,
+          calYear: state.calYear,
+          calMonth: state.calMonth,
+          fromCal: false,
+          departingScrollY: depY
+        });
+      });
+    });
+  }
   document.getElementById("wldScopeAllBtn").addEventListener("click", function() {
     state.wldScope = "all_closed";
     syncStatsSubTabUi();
@@ -41298,6 +43342,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       return;
     }
     state.settingsSnap = snap;
+    if (Array.isArray(snap.scorecard_criteria)) {
+      state.scorecardCriteria = snap.scorecard_criteria;
+      populateProcessFilterOptions(state.scorecardCriteria);
+      renderScorecardSettingsList();
+    }
     applyBrokerSyncToolbarVisibility(snap);
 
     const enfCard = document.getElementById("enforcerLinkCard");
@@ -44499,11 +46548,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   function buildFallbackAiScope(scopeType) {
     const pf = normalizePriceFilterObj(state.priceFilter);
     const pLbl = hasActivePriceFilter(pf) ? formatPriceFilterLabel(pf) : "";
+    const procLbl = (state.processFilter && state.processFilter !== "ALL")
+      ? formatProcessFilterLabel(state.processFilter)
+      : "";
     if (scopeType === "session") {
       const d = state.selectedDate || state.latestTradeDate || state.todayEt || "";
       const lblParts = [d ? ("Session " + d) : "Session"];
       if (state.symbol) lblParts.push(state.symbol);
       if (pLbl) lblParts.push(pLbl);
+      if (procLbl) lblParts.push(procLbl);
       return {
         scope_type: "session",
         date: d,
@@ -44516,6 +46569,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         max_price: pf.max !== null ? fmtCanonPriceNum(pf.max) : "",
         max_price_lt: pf.max_lt !== null ? fmtCanonPriceNum(pf.max_lt) : "",
         price_key: priceFilterToKey(pf),
+        process: (state.processFilter && state.processFilter !== "ALL") ? state.processFilter : "",
         pnl_mode: state.pnlMode || "net",
         scratch_threshold: Number(state.scratchThreshold || 0),
         scope_label: lblParts.join(" · "),
@@ -44537,6 +46591,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const rParts = [spanLbl];
     if (state.symbol) rParts.push(state.symbol);
     if (pLbl) rParts.push(pLbl);
+    if (procLbl) rParts.push(procLbl);
     return {
       scope_type: "range",
       date: "",
@@ -44549,6 +46604,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       max_price: pf.max !== null ? fmtCanonPriceNum(pf.max) : "",
       max_price_lt: pf.max_lt !== null ? fmtCanonPriceNum(pf.max_lt) : "",
       price_key: priceFilterToKey(pf),
+      process: (state.processFilter && state.processFilter !== "ALL") ? state.processFilter : "",
       pnl_mode: state.pnlMode || "net",
       scratch_threshold: Number(state.scratchThreshold || 0),
       scope_label: rParts.join(" · "),
@@ -44564,12 +46620,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const snapPk = snap.price_key !== undefined
       ? String(snap.price_key || "")
       : priceFilterToKey({ min: snap.min_price, max: snap.max_price, max_lt: snap.max_price_lt });
+    const snapProc = String(snap.process || "");
+    const curProc = String(cur.process || "");
     if (scopeType === "session") {
       return (
         snap.date === cur.date &&
         snap.account === cur.account &&
         snap.symbol === cur.symbol &&
         snapPk === cur.price_key &&
+        snapProc === curProc &&
         snap.pnl_mode === cur.pnl_mode &&
         Math.abs(Number(snap.scratch_threshold || 0) - Number(cur.scratch_threshold || 0)) < 1e-6
       );
@@ -44581,6 +46640,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       snap.account === cur.account &&
       snap.symbol === cur.symbol &&
       snapPk === cur.price_key &&
+      snapProc === curProc &&
       snap.pnl_mode === cur.pnl_mode &&
       Math.abs(Number(snap.scratch_threshold || 0) - Number(cur.scratch_threshold || 0)) < 1e-6
     );
@@ -45292,6 +47352,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (curScope.min_price) params.set("min_price", curScope.min_price);
     if (curScope.max_price) params.set("max_price", curScope.max_price);
     if (curScope.max_price_lt) params.set("max_price_lt", curScope.max_price_lt);
+    if (curScope.process) params.set("process", curScope.process);
     params.set("pnl_mode", curScope.pnl_mode);
     params.set("scratch_threshold", String(curScope.scratch_threshold));
 
@@ -45378,6 +47439,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         min_price: reqScope.min_price || null,
         max_price: reqScope.max_price || null,
         max_price_lt: reqScope.max_price_lt || null,
+        process: reqScope.process || null,
         pnl_mode: reqScope.pnl_mode,
         scratch_threshold: reqScope.scratch_threshold,
         exclude_notes: excludeNotes
@@ -45624,6 +47686,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       min_price: reqScope.min_price || null,
       max_price: reqScope.max_price || null,
       max_price_lt: reqScope.max_price_lt || null,
+      process: reqScope.process || null,
       pnl_mode: reqScope.pnl_mode,
       scratch_threshold: reqScope.scratch_threshold,
       exclude_notes: excludeNotes,
@@ -45797,6 +47860,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         min_price: effScope.min_price || null,
         max_price: effScope.max_price || null,
         max_price_lt: effScope.max_price_lt || null,
+        process: effScope.process || null,
         pnl_mode: effScope.pnl_mode,
         scratch_threshold: effScope.scratch_threshold,
         source: draftMeta ? draftMeta.source : "handoff",
@@ -46711,6 +48775,9 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (stash.daily_note && isValidIsoDate(stash.daily_note.date)) {
       datesToFetch.add(stash.daily_note.date);
     }
+    if (stash.scorecard && isValidIsoDate(stash.scorecard.date)) {
+      datesToFetch.add(stash.scorecard.date);
+    }
     const stTrades = Array.isArray(stash.trade_notes) ? stash.trade_notes.slice(0, 50) : [];
     stTrades.forEach(function(item) {
       if (item && isValidIsoDate(item.date)) datesToFetch.add(item.date);
@@ -46811,7 +48878,45 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       replayPayload.trade_notes = replayTrades;
     }
 
-    if (replayPayload.daily_note || replayPayload.trade_notes) {
+    if (stash.scorecard && isValidIsoDate(stash.scorecard.date) && stash.scorecard.grades && typeof stash.scorecard.grades === "object") {
+      const ssc = stash.scorecard;
+      const scDayDoc = fetchedByDate.get(ssc.date);
+      const curSc = (scDayDoc && scDayDoc.daily_scorecard) || {};
+      const validCids = new Set();
+      (state.scorecardCriteria || []).forEach(function(c) { if (c && c.criterion_id) validCids.add(c.criterion_id); });
+      (curSc.items || []).forEach(function(it) { if (it && it.criterion_id) validCids.add(it.criterion_id); });
+      (curSc.newer_ungraded_criteria || []).forEach(function(it) { if (it && it.criterion_id) validCids.add(it.criterion_id); });
+      const filteredGrades = {};
+      Object.keys(ssc.grades).forEach(function(k) {
+        if (validCids.size === 0 || validCids.has(k)) {
+          filteredGrades[k] = ssc.grades[k];
+        }
+      });
+      const filteredBase = {};
+      Object.keys(ssc.baseGrades || {}).forEach(function(k) {
+        if (validCids.size === 0 || validCids.has(k)) {
+          filteredBase[k] = ssc.baseGrades[k];
+        }
+      });
+      const curGrades = {};
+      (curSc.items || []).forEach(function(it) { curGrades[it.criterion_id] = String(it.grade || "open"); });
+      const canonGrades = function(gObj) {
+        const keys = Object.keys(gObj || {}).sort();
+        return keys.map(function(k) { return k + "=" + String(gObj[k] || "open"); }).join("|");
+      };
+      const curSig = canonGrades(curGrades);
+      const tgtSig = canonGrades(filteredGrades);
+      const baseSig = canonGrades(filteredBase);
+      if (Object.keys(filteredGrades).length > 0 && curSig !== tgtSig && curSig === baseSig) {
+        replayPayload.scorecard = {
+          date: ssc.date,
+          grades: filteredGrades,
+          rev: nextNoteRev()
+        };
+      }
+    }
+
+    if (replayPayload.daily_note || replayPayload.scorecard || replayPayload.trade_notes) {
       try {
         const replayRes = await apiCall("/api/notes/flush", "POST", replayPayload);
         if (replayPayload.daily_note && replayRes && replayRes.daily_saved !== false) {
@@ -46827,6 +48932,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             tilePatch.nyse_holiday_full = replayRes.daily_nyse_holiday_full;
           }
           syncCalendarTileForDate(replayPayload.daily_note.date, tilePatch);
+        }
+        if (replayPayload.scorecard && replayRes && replayRes.scorecard_saved !== false && replayRes.daily_scorecard) {
+          syncCalendarTileForDate(replayPayload.scorecard.date, {
+            process_scorecard: buildCalendarProcessPatchFromSummary(replayRes.daily_scorecard)
+          });
         }
         clearUnsavedNotesStash();
         if (handledDailyDate) clearStashedDayNoteDraft(handledDailyDate);
@@ -46980,9 +49090,13 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const initialHist = getLiveHistoryEntry();
     const initialHash = parseNavHash(window.location.hash);
     const urlInitPrice = parsePriceFilterFromSearch(window.location.search);
+    const urlInitProc = parseProcessFilterFromSearch(window.location.search);
     state.priceFilter = hasActivePriceFilter(urlInitPrice)
       ? urlInitPrice
       : normalizePriceFilterObj(initialHist ? initialHist.priceFilter : null);
+    state.processFilter = (urlInitProc && urlInitProc !== "ALL")
+      ? urlInitProc
+      : normalizeProcessFilterToken(initialHist ? initialHist.processFilter : "ALL");
     state.navSid = initialHist ? initialHist.sid : mintNavSessionId();
     try {
       applyWeekModeButtons();
